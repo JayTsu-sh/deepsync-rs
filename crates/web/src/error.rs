@@ -1,3 +1,5 @@
+use std::str::Utf8Error;
+
 use app::error::AppError;
 use app::error::StorageError;
 use axum::Json;
@@ -104,6 +106,10 @@ pub enum WebError {
     /// 名称已存在
     #[error("{entity} with name '{name}' already exists")]
     DuplicateName { entity: String, name: String },
+
+    /// 导出路径和组名在 Web 浏览接口中使用 UTF-8 字符串。
+    #[error("NFS export response contains invalid UTF-8")]
+    NfsExportInvalidUtf8(#[source] Utf8Error),
 
     /// Storage 层错误（如 NFS 查询失败）
     #[error("Storage error: {0}")]

@@ -1,13 +1,12 @@
-use app::error::StorageError;
-use data_mover::storage::{list_buckets, list_exports};
 use std::path::{Path, PathBuf};
-use task_model::ObservedEntryExt;
+use std::str::{self, Utf8Error};
 
+use app::error::StorageError;
 use app::storage_factory::{StorageRole, create_storage_for_role};
-use data_mover::storage::S3BucketInfo;
-use task_model::StorageEntryMessage;
+use data_mover::storage::{S3BucketInfo, list_buckets, list_exports};
+use task_model::{ObservedEntryExt, StorageEntryMessage};
 
-use crate::error::Result;
+use crate::error::{Result, WebError};
 
 #[derive(Debug)]
 pub struct DirEntryItem {
@@ -26,6 +25,16 @@ pub struct ListDirsResult {
 pub struct NfsExportEntry {
     pub path: String,
     pub groups: Vec<String>,
+}
+
+fn decode_nfs_export<'a>(
+    path: &[u8], groups: impl IntoIterator<Item = &'a [u8]>,
+) -> std::result::Result<NfsExportEntry, Utf8Error> {
+    let decode = |bytes: &[u8]| str::from_utf8(bytes).map(str::to_owned);
+    Ok(NfsExportEntry {
+        path: decode(path)?,
+        groups: groups.into_iter().map(decode).collect::<std::result::Result<_, _>>()?,
+    })
 }
 
 /// 存储浏览服务，封装目录浏览、`NFS` 导出查询、`S3` 桶列表等操作
@@ -56,13 +65,11 @@ impl StorageBrowserService {
         };
 
         let exports = list_exports(&host).await.map_err(StorageError::from)?;
-        Ok(exports
+        exports
             .into_iter()
-            .map(|e| NfsExportEntry {
-                path: e.path,
-                groups: e.groups,
-            })
-            .collect())
+            .map(|entry| decode_nfs_export(&entry.path, entry.groups.iter().map(AsRef::as_ref)))
+            .collect::<std::result::Result<_, _>>()
+            .map_err(WebError::NfsExportInvalidUtf8)
     }
 
     /// 列出 S3 兼容存储的桶列表
@@ -188,5 +195,26 @@ fn split_path_for_browse(path_str: &str) -> (PathBuf, String) {
             .map(|s| s.to_string_lossy().to_string())
             .unwrap_or_default();
         (parent.to_path_buf(), file_name)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Utf8Error, decode_nfs_export};
+
+    #[test]
+    fn nfs_export_browsing_preserves_utf8_paths_and_groups() -> Result<(), Utf8Error> {
+        let groups = ["研发组".as_bytes()];
+        let entry = decode_nfs_export("/共享".as_bytes(), groups)?;
+        assert_eq!(entry.path, "/共享");
+        assert_eq!(entry.groups, ["研发组"]);
+        Ok(())
+    }
+
+    #[test]
+    fn nfs_export_browsing_refuses_non_utf8_paths_and_groups() {
+        let invalid = b"\xff".as_slice();
+        assert!(decode_nfs_export(invalid, []).is_err());
+        assert!(decode_nfs_export(b"/share", [invalid]).is_err());
     }
 }
