@@ -156,7 +156,12 @@ pub(super) async fn run_persisted(request: ScanRequest<'_>, config: AppConfig) -
         Some(consumers) => consumers,
         None => ConsumerManager::statistics_only(&consumer_config)?,
     };
-    if let Err(error) = &result
+    if let Err(AppError::ObservationScanIncomplete { entry_failures }) = &result {
+        consumers
+            .task_statistics()
+            .finish_incomplete_scan(*entry_failures)
+            .await;
+    } else if let Err(error) = &result
         && !matches!(error, AppError::ObservationScanCancelled)
     {
         consumers.record_task_error(error).await;

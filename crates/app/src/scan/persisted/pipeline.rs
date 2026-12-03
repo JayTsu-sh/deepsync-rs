@@ -12,10 +12,7 @@ use crate::{
     error::{AppError, Result},
 };
 use data_mover::traversal::RemoteScanFailure;
-use data_mover::{
-    model::ObservedEntry,
-    traversal::{TraversalOrder, TraversalOutcome},
-};
+use data_mover::{model::ObservedEntry, traversal::TraversalOrder};
 use db::{
     scan::ScanStore,
     scan::{FINALIZING, ScanRecovery, ScanResumeState},
@@ -353,7 +350,10 @@ async fn produce(
         progress,
     )
     .await;
-    if result.is_err() {
+    if result
+        .as_ref()
+        .is_err_and(|error| !matches!(error, AppError::ObservationScanIncomplete { .. }))
+    {
         cancel.cancel();
         input.stop().await;
     }
@@ -398,6 +398,9 @@ async fn produce_items(
                     }
                 }
                 ResumableScanItem::Statistics(value) => cancel.interrupt(progress.push(*value, statistics)).await??,
+                ResumableScanItem::UnnamedChildFailure(failure) => {
+                    cancel.interrupt(statistics.record_unnamed_child(&failure)).await?;
+                }
                 ResumableScanItem::Checkpoint(checkpoint) => {
                     cancel.interrupt(deliver(&forwarder, &mut pending)).await??;
                     let before = source.prefetched_batches();
@@ -446,14 +449,7 @@ async fn produce_items(
     cancel.interrupt(forwarder.barrier()).await??;
 
     let outcome = cancel.interrupt(source.finish()).await??;
-    if !matches!(outcome,TraversalOutcome::Completed(ref completion) if completion.totals.failed_children==0 && completion.totals.listing_failures==0)
-    {
-        return Err(AppError::ScanError(
-            "Scan paused or incomplete; checkpoint retained, generation not committed".into(),
-        ));
-    }
-    progress.finish()?;
-    statistics.complete_scan().await;
+    progress.finish_scan(outcome, statistics).await?;
     state.phase = FINALIZING;
     state.observed_entries = statistics.scanned_entries().await;
     state.advance()?;

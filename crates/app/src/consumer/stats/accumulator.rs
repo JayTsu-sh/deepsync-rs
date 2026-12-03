@@ -724,7 +724,7 @@ impl StatsKind {
         }
     }
     pub(crate) fn scan_prefix(&self, counts: &ScanCounts) -> Self {
-        match self {
+        let mut prefix = match self {
             Self::Full(value) => Self::Full(value.scan_prefix(counts)),
             Self::Incremental(value) => Self::Incremental(IncrementalStats {
                 skipped_count: value.skipped_count,
@@ -740,6 +740,21 @@ impl StatsKind {
                 log_path: value.log_path.clone(),
                 start_time: value.start_time,
             }),
+        };
+        prefix.set_scan_entry_errors(counts.failed.total());
+        prefix
+    }
+    pub(crate) fn set_scan_entry_errors(&mut self, failed: u64) {
+        self.scan_error_stats().scan = usize::try_from(failed).unwrap_or(usize::MAX);
+    }
+    pub(crate) fn count_scan_entry_error(&mut self) {
+        let errors = self.scan_error_stats();
+        errors.scan = errors.scan.saturating_add(1);
+    }
+    fn scan_error_stats(&mut self) -> &mut ErrorStats {
+        match self {
+            Self::Full(value) => &mut value.error_stats,
+            Self::Incremental(value) => &mut value.error_stats,
         }
     }
     pub fn update_from_message(&mut self, message: &StorageEntryMessage) {

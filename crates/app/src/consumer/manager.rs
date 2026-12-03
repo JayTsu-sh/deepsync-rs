@@ -17,10 +17,12 @@ use std::time::{Duration, Instant};
 
 // 外部crate
 use data_mover::model::ObservedEntry;
+use data_mover::traversal::ScanFailure;
 use db::ClickHouseDatabase;
 use task_model::TargetRetention;
 #[cfg(test)]
 use task_model::TargetRetentionReason;
+use task_model::diagnostics::safe_diagnostic_text;
 use task_model::migration::{CopyGenerationPhase, MigrationMode, MigrationReport};
 use task_model::observation::ObservedScanEvent;
 use task_model::{ErrorEvent, GenerationCommitResult, StorageEntryMessage};
@@ -81,9 +83,31 @@ impl TaskStatistics {
         }
     }
 
+    pub(crate) async fn record_unnamed_child(&self, failure: &ScanFailure) {
+        if let Some(sc) = &self.inner {
+            let reason = format!("{}; {}", failure.failure, failure.failure.diagnostic());
+            warn!(path = %safe_diagnostic_text(failure.path.as_str()), reason = %safe_diagnostic_text(&reason), "Scan skipped an entry with an unreadable name");
+            let recorded = journal::record_diagnostic(sc, None, |state| {
+                state.stats.count_scan_entry_error();
+                state.enqueue_operation_diagnostic(ErrorEvent::Scan, Some(failure.path.as_str()), &reason);
+            })
+            .await;
+            if let Err(error) = recorded {
+                StatisticConsumer::diagnostic_failure(sc, error).await;
+            }
+        }
+    }
+
+    pub(crate) async fn finish_incomplete_scan(&self, entry_failures: u64) {
+        if let Some(sc) = &self.inner {
+            sc.lock().await.finish_incomplete_scan(entry_failures);
+        }
+    }
+
     pub(crate) async fn restore_scan_counts(&self, counts: ScanCounts) {
         if let Some(sc) = &self.inner {
             let mut sc = sc.lock().await;
+            sc.stats.set_scan_entry_errors(counts.failed.total());
             if let Some(snapshot) = &mut sc.scan_snapshot {
                 snapshot.distributions_complete = counts.retained.total() == 0;
                 snapshot.counts = counts;

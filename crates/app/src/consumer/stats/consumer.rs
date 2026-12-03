@@ -164,6 +164,11 @@ impl StatisticConsumer {
             }
         }
     }
+    pub(crate) fn finish_incomplete_scan(&mut self, entry_failures: u64) {
+        self.stats.set_scan_entry_errors(entry_failures);
+        self.callback.runtime.state = ScanRuntimePhase::Failed;
+        self.callback.runtime.current_error = Some(AppError::ObservationScanIncomplete { entry_failures }.to_string());
+    }
     pub fn update_observed_event(&mut self, event: &ObservedScanEvent) {
         if matches!(event, ObservedScanEvent::Candidate(_)) {
             return;
@@ -252,15 +257,22 @@ impl StatisticConsumer {
             _ => None,
         };
         if let Some((event, path, reason)) = diagnostic {
-            let reason = safe_diagnostic_text(reason);
-            let retained = self
-                .callback
-                .outbox
-                .enqueue("operation", &format!("{event:?}"), &reason, path);
-            self.callback.diagnostics_incomplete |= !retained;
+            let reason = self.enqueue_operation_diagnostic(event, path, reason);
             self.callback.runtime.current_error = Some(reason);
             self.callback.runtime.state = ScanRuntimePhase::Failed;
         }
+    }
+
+    pub(crate) fn enqueue_operation_diagnostic(
+        &mut self, event: ErrorEvent, path: Option<&str>, reason: &str,
+    ) -> String {
+        let reason = safe_diagnostic_text(reason);
+        let retained = self
+            .callback
+            .outbox
+            .enqueue("operation", &format!("{event:?}"), &reason, path);
+        self.callback.diagnostics_incomplete |= !retained;
+        reason
     }
 
     /// 获取 per-chunk 实时字节计数器（Copy job 使用）
@@ -283,7 +295,13 @@ impl StatisticConsumer {
             scan.retained_entries = counts.retained.total();
             scan.distributions_complete = counts.retained.total() == 0;
         }
-        self.report_for_scan(false, snapshot.as_ref())
+        let mut report = self.report_for_scan(false, snapshot.as_ref());
+        match &mut report.detail {
+            ProgressDetail::Full { error_count, .. } | ProgressDetail::Incremental { error_count, .. } => {
+                *error_count = counts.failed.total();
+            }
+        }
+        report
     }
     fn report_for_scan(&self, is_final: bool, snapshot: Option<&ScanSnapshot>) -> ProgressReport {
         let mut report = self.progress_bar.to_report(self.stats.job_id());

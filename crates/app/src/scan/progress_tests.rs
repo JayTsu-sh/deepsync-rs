@@ -8,7 +8,7 @@ use crate::{
 };
 use data_mover::{
     model::StoragePath,
-    traversal::{Checkpoint, EntryKindCounts},
+    traversal::{Checkpoint, EntryKindCounts, ScanTotals, TraversalCompletion},
 };
 use db::ClickHouseConfig;
 use utils::app_config::DatabaseConfig;
@@ -45,6 +45,49 @@ async fn manager() -> Result<ConsumerManager> {
         .initialize_scan_statistics(&storage, false, Some(1_700_000_000_000_000_000))
         .await?;
     Ok(manager)
+}
+
+#[tokio::test]
+async fn resumed_scan_with_an_unnamed_child_in_the_confirmed_prefix_remains_incomplete()
+-> std::result::Result<(), Box<dyn std::error::Error>> {
+    let manager = manager().await?;
+    let statistics = manager.task_statistics();
+    let mut progress = ScanProgress::new(TraversalOrder::Blocks, ScanCounts::default(), None);
+    let mut directory = block("a", 1, 1, true);
+    directory.scanned.unknown = 1;
+    directory.failed.unknown = 1;
+    progress.push(directory, &statistics).await?;
+    let prefix = progress.checkpoint_counts()?.clone();
+    let checkpoint = statistics.checkpoint_for_scan_prefix(&prefix).await?;
+    let saved: serde_json::Value = serde_json::from_str(&checkpoint)?;
+    assert_eq!(saved["report"]["detail"]["error_count"], 1);
+    progress.confirm(vec![1]);
+
+    progress
+        .resumed(
+            &TraversalResume {
+                attempt: 2,
+                checkpoint: Some(Checkpoint::from_bytes(vec![1].into())),
+            },
+            &statistics,
+        )
+        .await?;
+    progress.push(block("b", 2, 1, true), &statistics).await?;
+    let result = progress
+        .finish_scan(
+            TraversalOutcome::Completed(TraversalCompletion::new(ScanTotals::default())),
+            &statistics,
+        )
+        .await;
+    assert!(matches!(
+        result,
+        Err(AppError::ObservationScanIncomplete { entry_failures: 1 })
+    ));
+    let snapshot = statistics.snapshot().await.unwrap();
+    assert_eq!(snapshot.counts.retained.regular_files, 3);
+    assert_eq!(snapshot.counts.failed.total(), 1);
+    assert!(!snapshot.complete);
+    Ok(())
 }
 fn block(path: &str, count: u64, revision: u64, complete: bool) -> DirectoryStatistics {
     let kinds = EntryKindCounts {
