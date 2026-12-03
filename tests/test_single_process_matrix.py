@@ -287,7 +287,7 @@ class SingleProcessMatrixTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "artifact identity"):
             self.validator.validate_report(report)
 
-    def test_runner_and_nightly_own_the_eight_profile_gate(self):
+    def test_runner_and_workflows_enforce_their_matrix_profiles(self):
         runner = (ROOT / "tests" / "lab" / "run-single-process-matrix.sh").read_text(encoding="utf-8")
         workflow = (ROOT / ".github" / "workflows" / "nightly.yml").read_text(encoding="utf-8")
         release = (ROOT / ".github" / "workflows" / "release-validation.yml").read_text(encoding="utf-8")
@@ -307,8 +307,10 @@ class SingleProcessMatrixTest(unittest.TestCase):
         self.assertIn("printf '%s/%s/%s?%s'", runner)
         self.assertIn("TS_SINGLE_DEFER_CIFS", runner)
         self.assertIn("deferred_profiles", runner)
-        self.assertIn("TS-SINGLE 64-cell matrix", workflow)
-        self.assertNotIn('TS_SINGLE_DEFER_CIFS: "true"', workflow)
+        self.assertIn("TS-SINGLE 49-cell matrix (CIFS deferred)", workflow)
+        self.assertIn('TS_SINGLE_DEFER_CIFS: "true"', workflow)
+        self.assertIn("TS-SINGLE 64-cell matrix", release)
+        self.assertIn('TS_SINGLE_DEFER_CIFS: "false"', release)
         for workflow_text in (workflow, release):
             matrix = workflow_text.index("id: single_matrix")
             reconcile = workflow_text.index("id: reconcile_matrix", matrix)
@@ -326,7 +328,7 @@ class SingleProcessMatrixTest(unittest.TestCase):
             self.assertIn("always()", workflow_text[upload:])
             self.assertIn("~/.local/state/terrasync-single-matrix/", workflow_text[upload:])
         for secret in ("LAB_CIFS_NIGHTLY_USERNAME", "LAB_CIFS_NIGHTLY_PASSWORD"):
-            self.assertIn(f"${{{{ secrets.{secret} }}}}", workflow)
+            self.assertNotIn(secret, workflow)
             self.assertIn(f"${{{{ secrets.{secret} }}}}", release)
         self.assertTrue(VALIDATOR_PATH.stat().st_mode & 0o111)
         self.assertTrue((ROOT / "tests" / "lab" / "run-single-process-matrix.sh").stat().st_mode & 0o111)
@@ -796,6 +798,18 @@ class MatrixRunnerTest(unittest.TestCase):
         self.assertLess(events.index(hdfs_delete[0]), next(i for i, event in enumerate(events) if event[0] == "--delete-cifs-run"))
         self.assertTrue(self.receipt.exists())
         self.assertFalse(self.lab_root.exists() and (self.lab_root / "single-process-matrix").exists())
+
+    def test_deferred_cifs_runs_and_reconciles_without_cifs_credentials(self):
+        self.env["TS_SINGLE_DEFER_CIFS"] = "true"
+        del self.env["LAB_CIFS_NIGHTLY_USERNAME"]
+        del self.env["LAB_CIFS_NIGHTLY_PASSWORD"]
+        with self.start("", lifecycle=True) as process:
+            report, _, stdout, stderr = self.finish(process)
+        self.assertEqual(process.returncode, 0, stderr)
+        self.assertIn("49 independent cells, deferred=cifs_fas2750", stdout)
+        self.assertEqual(report["deferred_profiles"], ["cifs_fas2750"])
+        load_validator().validate_report(report)
+        self.assertFalse(self.receipt.exists())
 
     def test_legacy_credentials_do_not_satisfy_the_full_gate(self):
         self.env["LAB_CIFS_USERNAME"] = self.env.pop("LAB_CIFS_NIGHTLY_USERNAME")

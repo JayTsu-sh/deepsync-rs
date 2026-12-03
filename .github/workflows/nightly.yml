@@ -72,13 +72,11 @@ jobs:
         run: |
           TERRASYNC_BINARY="$CARGO_TARGET_DIR/release/terrasync" \
             flock --wait 10800 /tmp/terrasync-lab-tests.lock tests/lab/run-e2e.sh "$RUN_ID"
-      - name: TS-SINGLE 64-cell matrix
+      - name: TS-SINGLE 49-cell matrix (CIFS deferred)
         id: single_matrix
         if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         env:
-          TS_SINGLE_DEFER_CIFS: "false"
-          LAB_CIFS_NIGHTLY_USERNAME: ${{ secrets.LAB_CIFS_NIGHTLY_USERNAME }}
-          LAB_CIFS_NIGHTLY_PASSWORD: ${{ secrets.LAB_CIFS_NIGHTLY_PASSWORD }}
+          TS_SINGLE_DEFER_CIFS: "true"
           LAB_DXN_S3_ENDPOINT: ${{ vars.LAB_DXN_NIGHTLY_ENDPOINT }}
           LAB_DXN_S3_BUCKET: ${{ vars.LAB_DXN_NIGHTLY_BUCKET }}
           LAB_DXN_S3_ACCESS_KEY: ${{ secrets.LAB_DXN_NIGHTLY_ACCESS_KEY }}
@@ -96,8 +94,6 @@ jobs:
           LIFECYCLE_OUTCOME: ${{ steps.single_matrix.outcome }}
           TS_SINGLE_WORKFLOW_CANCELLED: ${{ job.status == 'cancelled' }}
           FINALIZER_OUTCOME: ${{ steps.single_matrix.outputs.finalizer_outcome }}
-          LAB_CIFS_NIGHTLY_USERNAME: ${{ secrets.LAB_CIFS_NIGHTLY_USERNAME }}
-          LAB_CIFS_NIGHTLY_PASSWORD: ${{ secrets.LAB_CIFS_NIGHTLY_PASSWORD }}
           LAB_DXN_S3_ENDPOINT: ${{ vars.LAB_DXN_NIGHTLY_ENDPOINT }}
           LAB_DXN_S3_BUCKET: ${{ vars.LAB_DXN_NIGHTLY_BUCKET }}
           LAB_DXN_S3_ACCESS_KEY: ${{ secrets.LAB_DXN_NIGHTLY_ACCESS_KEY }}

@@ -385,10 +385,10 @@ HTTP proxy. Rust 1.95.0 with Clippy and rustfmt must be preinstalled; nightly
 sets `RUSTUP_TOOLCHAIN=1.95.0` and verifies it instead of downloading tools at
 runtime.
 
-The full `TS-SINGLE` matrix reads the dedicated CIFS identity from
-`LAB_CIFS_NIGHTLY_USERNAME` and `LAB_CIFS_NIGHTLY_PASSWORD`. Nightly and Release
-validation bind these Actions secrets to the matrix and its recovery step. The DXN profile
-also requires `LAB_DXN_S3_ACCESS_KEY` and `LAB_DXN_S3_SECRET_KEY`.
+Release validation supplies the dedicated CIFS identity through
+`LAB_CIFS_NIGHTLY_USERNAME` and `LAB_CIFS_NIGHTLY_PASSWORD` in the matrix and its
+recovery step. The DXN profile requires `LAB_DXN_S3_ACCESS_KEY` and
+`LAB_DXN_S3_SECRET_KEY`.
 
 `run-e2e.sh` retains the directed 4-by-4 compatibility suite across Local,
 NFSv3, NFSv4.1, and standard S3, verifies every destination by
@@ -505,10 +505,12 @@ matrix covers 64 ordered pairs of Local, NFSv3, NFSv4.0, NFSv4.1, FAS2750 CIFS,
 standard S3, DXN S3, and HDFS. Each cell preloads its source, uses the
 protocol-neutral `Storage + run_local_transfer` path, verifies the copy with
 BLAKE3 and compares the fixture and destination readback SHA-256 digests.
-The validator requires all 64 cells. The latest preload, copy and readback
+The full gate requires all 64 cells. The latest preload, copy and readback
 attempts must succeed for each cell with the expected endpoints. The latest
 attempts must also confirm CIFS setup and HDFS, CIFS and DXN cleanup.
-`TS_SINGLE_DEFER_CIFS=true` runs the 49 non-CIFS pairs as a diagnostic.
+While FAS2750 is unreachable, Nightly sets `TS_SINGLE_DEFER_CIFS=true` and
+validates the 49 non-CIFS pairs with `cifs_fas2750` recorded in
+`deferred_profiles`. Release validation requires the full 64-cell matrix.
 
 Recovery reports retain the producer outcome, the initial finalizer outcome,
 and the lifecycle step outcome separately when known. The wrapper records the
