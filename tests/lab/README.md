@@ -403,31 +403,44 @@ an isolated ClickHouse database that is created and dropped for every run.
 
 Nightly reaches the five-node `hdfscluster` through `with-hdfs-tunnel.sh`:
 NameNodes `10.30.3.160/162`, DataNodes `10.30.3.161/163/164`, and the
-KDC on `.164`. The runner cannot route directly to this data network. The
-wrapper opens loopback-only SSH forwards through `10.128.135.164`, creates
-per-process Kerberos, HDFS and hostname configuration, and removes them and
-the tunnel afterward. Both HDFS gates hold the shared lab lock while the
-forwards are active. The gateway is a single point of failure for the test
-path; NameNode HA does not make the gateway highly available.
+primary and replica KDCs on `.164/161`. Both HDFS gates hold the shared lab
+lock while the wrapper opens loopback-only forwards and installs per-process
+HDFS, Kerberos and hostname configuration. The client keeps the `hdfscluster`
+nameservice.
+
+Startup tries SSH gateway `10.128.135.164` first and `10.128.135.161` second.
+Each candidate has a 10-second readiness budget. A private Unix socket checks
+TCP routes through the same authenticated session. Readiness requires both
+NameNodes, at least two DataNodes and at least one KDC. After a failed attempt,
+the wrapper reaps that SSH process before starting the next. It removes the
+readiness socket before launching the gate and records the selected gateway
+in the HDFS routing fingerprint. The Kerberos configuration lists the reachable
+KDC first and includes the other for client failover. TCP readiness proves
+reachability. The existing HDFS operations prove authentication and service
+availability. Startup fallback never restarts a gate whose workload already ran.
 
 The runner-only directory `~/.local/share/terrasync-hdfs-ci` contains
 `tunnel_key`, pinned `known_hosts`, `client.keytab`, and the extracted Ubuntu
-`libnss-wrapper` library under `pkg/usr/lib/x86_64-linux-gnu/`. The dedicated
-`terrasync-fwd` SSH key is restricted to the six required TCP destinations;
-`terrasync-lab-ci@HDFS.INTERNAL` owns only its private test directory under
-`/tmp/terrasync-nightly/terrasync-lab-ci`. Protect these files as credentials.
-No node service keytab or HDFS administrator keytab belongs on the runner.
-The runner also installs `hdfs-runner/loopback.nft` at
-`/etc/terrasync-hdfs/loopback.nft`, enables the adjacent systemd service, and
-installs `hdfs-runner/sudoers-read-rules` through `visudo`. These rules reject
-access to the six local forward ports from every OS UID except the CI UID
-1000; the sudo rule permits only reading this nftables table. The wrapper
-checks the rules before opening a tunnel. Jobs using the same `github-runner`
-account share its credentials and remain in the same trust boundary.
+`libnss-wrapper` library under `pkg/usr/lib/x86_64-linux-gnu/`. Install pins for
+both gateways, restrict the forwarding key on each to the seven approved
+NameNode, DataNode and KDC destinations, and provision the replica for the
+same Kerberos realm and principals. The test principal owns only its private
+directory under `/tmp/terrasync-nightly/terrasync-lab-ci`. Keep node service and
+administrator keytabs off the runner.
+
+Stage the updated `hdfs-runner/loopback.nft` to
+`/etc/terrasync-hdfs/loopback.nft` and apply it through the existing systemd unit
+while holding the lab lock and with no running tunnel. The rules reject access
+to the seven forwarded address and port pairs from every OS UID except the CI
+UID 1000. The installed read-only sudoers rule lets the wrapper validate that
+table before opening SSH. During rollout a runner with the exact previous table
+continues to use the primary gateway and KDC only. Any other rule mismatch stops
+before forwarding. Jobs running as the same runner account share its trust
+boundary.
 The HDFS connector currently does not expose a typed cause for every
 connection-stage failure, so cleanup reports `connection_unknown` when that
 cause is unavailable; operation-stage failures retain their typed class.
-The wrapper is Nightly-specific; callers of the underlying scripts can still
+The wrapper is Nightly-specific. Callers of the underlying scripts can still
 supply their own HDFS environment and `LAB_HDFS_BASE_PATH`.
 
 The HDFS certification runs the pinned `data-mover` revision against the

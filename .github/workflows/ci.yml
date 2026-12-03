@@ -45,7 +45,7 @@ jobs:
     steps:
       - uses: actions/checkout@v5
       - name: HDFS attempt lifecycle contract
-        run: python3 -m unittest discover -s tests -p test_hdfs_lab.py
+        run: python3 -m unittest discover -s tests -p "test_hdfs*.py"
 
   mcp:
     runs-on: ubuntu-latest
