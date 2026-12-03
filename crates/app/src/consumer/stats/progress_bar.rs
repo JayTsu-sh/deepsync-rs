@@ -274,6 +274,7 @@ impl ProgressBar {
                     .store(retained.regular_files + retained.symlinks, Ordering::Relaxed);
                 c.total_dir_count.store(retained.directories, Ordering::Relaxed);
                 c.total_count.store(snapshot.retained_entries, Ordering::Relaxed);
+                c.error_count.store(snapshot.counts.failed.total(), Ordering::Relaxed);
                 c.total_size
                     .store(snapshot.counts.regular_file_bytes, Ordering::Relaxed);
             }
@@ -284,6 +285,7 @@ impl ProgressBar {
                 c.scanned_symlink_count.store(retained.symlinks, Ordering::Relaxed);
                 c.scanned_size
                     .store(snapshot.counts.regular_file_bytes, Ordering::Relaxed);
+                c.error_count.store(snapshot.counts.failed.total(), Ordering::Relaxed);
             }
         }
         self.scan_progress

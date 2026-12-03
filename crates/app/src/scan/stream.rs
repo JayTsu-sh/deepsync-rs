@@ -12,10 +12,7 @@ use crate::{
     scan::{ScanRequest, cancellation::ScanCancellation, progress::ScanProgress, walk_options},
     storage_factory::{StorageRole, create_storage_for_role},
 };
-use data_mover::{
-    model::ObservedEntry,
-    traversal::{TraversalOrder, TraversalOutcome},
-};
+use data_mover::{model::ObservedEntry, traversal::TraversalOrder};
 use std::{sync::Arc, time::Duration};
 #[cfg(test)]
 use task_model::StorageEntryMessage;
@@ -58,13 +55,7 @@ pub(super) async fn run(request: ScanRequest<'_>, config: AppConfig) -> Result<(
     let result = consume_observed(&mut source, &statistics, &mut progress, &cancel).await;
     let result = match result {
         Ok(()) => match source.finish().await {
-            Ok(TraversalOutcome::Completed(value))
-                if value.totals.failed_children == 0 && value.totals.listing_failures == 0 =>
-            {
-                statistics.complete_scan().await;
-                Ok(())
-            }
-            Ok(_) => Err(AppError::ScanError("Scan did not complete".into())),
+            Ok(outcome) => progress.finish_scan(outcome, &statistics).await,
             Err(error) => Err(error.into()),
         },
         Err(error) => {
@@ -82,7 +73,9 @@ pub(super) async fn run(request: ScanRequest<'_>, config: AppConfig) -> Result<(
     } else {
         result
     };
-    if let Err(error) = &result
+    if let Err(AppError::ObservationScanIncomplete { entry_failures }) = &result {
+        statistics.finish_incomplete_scan(*entry_failures).await;
+    } else if let Err(error) = &result
         && !request.cancel.is_cancelled()
     {
         manager.record_task_failures(&[error.to_string()]).await;
@@ -134,13 +127,16 @@ async fn consume_observed(
             Some(Ok(ResumableScanItem::Statistics(value))) => {
                 cancel.interrupt(progress.push(*value, statistics)).await??;
             }
+            Some(Ok(ResumableScanItem::UnnamedChildFailure(failure))) => {
+                cancel.interrupt(statistics.record_unnamed_child(&failure)).await?;
+            }
             Some(Ok(ResumableScanItem::Checkpoint(_))) => {}
             Some(Err(error)) => return Err(error.into()),
             None => break,
         }
     }
     statistics.record_observations(&entries).await;
-    progress.finish()
+    Ok(())
 }
 
 #[cfg(test)]

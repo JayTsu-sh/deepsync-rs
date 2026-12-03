@@ -433,7 +433,10 @@ mod tests {
             .into_iter()
             .map(|item| match item {
                 ResumableScanItem::Checkpoint(bytes) => bytes[0],
-                ResumableScanItem::Entry(_) | ResumableScanItem::Statistics(_) | ResumableScanItem::Resumed(_) => {
+                ResumableScanItem::Entry(_)
+                | ResumableScanItem::Statistics(_)
+                | ResumableScanItem::Resumed(_)
+                | ResumableScanItem::UnnamedChildFailure(_) => {
                     panic!("unexpected entry")
                 }
             })
