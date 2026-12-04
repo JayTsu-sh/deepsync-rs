@@ -4,11 +4,17 @@ set -euo pipefail
 umask 077
 
 managed=false
+client_faults=false
+if [[ "${1:-}" == --client-faults ]]; then
+  client_faults=true
+  shift
+fi
 launching=false
 cancel_pending=false
 script_dir="$(cd -- "$(dirname -- "$0")" && pwd)"
 probe_pid=""
 tunnel_pid=""
+fault_proxy_pid=""
 command_pid=""
 terminate_command() {
   if [[ "$launching" == true ]]; then
@@ -64,6 +70,10 @@ cleanup() {
   if [[ -n "$probe_pid" ]]; then
     kill "$probe_pid" 2>/dev/null || true
     wait "$probe_pid" 2>/dev/null || true
+  fi
+  if [[ -n "$fault_proxy_pid" ]]; then
+    kill "$fault_proxy_pid" 2>/dev/null || true
+    wait "$fault_proxy_pid" 2>/dev/null || true
   fi
   stop_tunnel
   rm -rf -- "$runtime"
@@ -128,8 +138,11 @@ fi
 ssh_forwards=()
 targets=()
 for forward in "${forwards[@]}"; do
-  ssh_forwards+=(-L "$forward")
   targets+=("${forward#*:*:}")
+  if [[ "$client_faults" == true && "$forward" =~ :(8020|9866)$ ]]; then
+    continue
+  fi
+  ssh_forwards+=(-L "$forward")
 done
 if [[ "$managed" == false ]]; then
   runtime="$(mktemp -d "${RUNNER_TEMP:-/tmp}/terrasync-hdfs-tunnel.XXXXXXXX")"
@@ -215,7 +228,9 @@ start_tunnel() {
   fi
   wait "$probe_pid" || probe_status=$?
   probe_pid=""
-  rm -f -- "$runtime/$socket" || return 1
+  if [[ "$client_faults" == false ]]; then
+    rm -f -- "$runtime/$socket" || return 1
+  fi
   (( probe_status == 0 )) && kill -0 "$tunnel_pid" 2>/dev/null
 }
 
@@ -238,6 +253,24 @@ else
   write_krb5_config "$replica_kdc_forward" "$primary_kdc_forward"
 fi
 echo "HDFS tunnel ready via $selected_gateway" >&2
+if [[ "$client_faults" == true ]]; then
+  export LAB_HDFS_CLIENT_FAULT_SOCKET="$runtime/fault"
+  export LAB_HDFS_CLIENT_FAULT_PROXY="$script_dir/hdfs-client-fault-proxy.py"
+  launching=true
+  (
+    cd -- "$runtime"
+    exec python3 "$LAB_HDFS_CLIENT_FAULT_PROXY" serve "./ready-${selected_gateway##*.}" ./fault
+  ) &
+  fault_proxy_pid=$!
+  launching=false
+  [[ "$cancel_pending" == false ]] || terminate_command
+  for _ in {1..100}; do
+    [[ -S "$LAB_HDFS_CLIENT_FAULT_SOCKET" ]] && break
+    kill -0 "$fault_proxy_pid" 2>/dev/null || break
+    sleep 0.05
+  done
+  [[ -S "$LAB_HDFS_CLIENT_FAULT_SOCKET" ]] || { echo 'HDFS client fault proxy did not start' >&2; exit 1; }
+fi
 export LD_PRELOAD="$nss${LD_PRELOAD:+:$LD_PRELOAD}" NSS_WRAPPER_HOSTS="$runtime/hosts"
 export NSS_WRAPPER_PASSWD=/etc/passwd NSS_WRAPPER_GROUP=/etc/group KRB5_CONFIG="$runtime/krb5.conf"
 export LAB_HDFS_LOCATION='hdfs://terrasync-lab-ci%40HDFS.INTERNAL@hdfscluster/'
@@ -256,4 +289,7 @@ if [[ "$managed" == true ]]; then
 fi
 command_pid=""
 (( command_status == 0 )) || exit "$command_status"
+if [[ -n "$fault_proxy_pid" ]]; then
+  kill -0 "$fault_proxy_pid" 2>/dev/null || { echo 'HDFS client fault proxy exited during the command' >&2; exit 1; }
+fi
 kill -0 "$tunnel_pid" 2>/dev/null || { echo 'HDFS tunnel exited during the command' >&2; exit 1; }
