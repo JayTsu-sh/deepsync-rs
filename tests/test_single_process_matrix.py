@@ -318,6 +318,7 @@ class SingleProcessMatrixTest(unittest.TestCase):
             upload = workflow_text.index("Upload TS-SINGLE matrix evidence", finalize)
             self.assertIn("if: ${{ always()", workflow_text[:matrix])
             self.assertIn(f'/tmp/terrasync-lab-tests.lock tests/lab/{LIFECYCLE_PATH.name}', workflow_text[matrix:reconcile])
+            self.assertIn('"$RUN_ID" --hdfs-tunnel', workflow_text[matrix:reconcile])
             self.assertIn("always()", workflow_text[reconcile:finalize])
             self.assertIn("steps.single_matrix.outputs.reconciled != 'true'", workflow_text[reconcile:finalize])
             self.assertNotIn("--hdfs-tunnel", workflow_text[reconcile:upload])
@@ -330,10 +331,12 @@ class SingleProcessMatrixTest(unittest.TestCase):
         for secret in ("LAB_CIFS_NIGHTLY_USERNAME", "LAB_CIFS_NIGHTLY_PASSWORD"):
             self.assertNotIn(secret, workflow)
             self.assertIn(f"${{{{ secrets.{secret} }}}}", release)
+        self.assertNotIn("hdfs-ha", release)
+        self.assertNotIn("/var/lib/data-mover-lab/", release)
         self.assertTrue(VALIDATOR_PATH.stat().st_mode & 0o111)
         self.assertTrue((ROOT / "tests" / "lab" / "run-single-process-matrix.sh").stat().st_mode & 0o111)
 
-    def test_release_ref_preflight_rejects_legacy_producer_before_lab_setup(self):
+    def test_release_ref_preflight_requires_lifecycle_and_hdfs_tunnel_before_lab_setup(self):
         release = (ROOT / ".github" / "workflows" / "release-validation.yml").read_text()
         start = release.index("      - name: Verify release ref supports the matrix lifecycle")
         end = release.index("\n      - ", start + 1)
@@ -347,8 +350,11 @@ class SingleProcessMatrixTest(unittest.TestCase):
             (lab / "run-single-process-matrix.sh").touch(mode=0o700)
             (lab / "reconcile-single-process-matrix.sh").touch(mode=0o700)
             (lab / VALIDATOR_PATH.name).touch(mode=0o700)
-            for version, has_supervisor, expected in ((1, True, 2), (2, True, 2), (3, True, 2), (4, False, 2), (4, True, 0)):
-                with self.subTest(version=version, has_supervisor=has_supervisor):
+            tunnel = lab / "with-hdfs-tunnel.sh"
+            cases = ((1, True, True, 2), (2, True, True, 2), (3, True, True, 2),
+                     (4, False, True, 2), (4, True, False, 2), (4, True, True, 0))
+            for version, has_supervisor, has_tunnel, expected in cases:
+                with self.subTest(version=version, has_supervisor=has_supervisor, has_tunnel=has_tunnel):
                     lifecycle = lab / LIFECYCLE_PATH.name
                     lifecycle.write_text(f"#!/bin/bash\n# TS-SINGLE lifecycle contract v{version}\n")
                     lifecycle.chmod(0o700)
@@ -357,6 +363,10 @@ class SingleProcessMatrixTest(unittest.TestCase):
                         supervisor.touch()
                     else:
                         supervisor.unlink(missing_ok=True)
+                    if has_tunnel:
+                        tunnel.touch(mode=0o700)
+                    else:
+                        tunnel.unlink(missing_ok=True)
                     result = subprocess.run(["bash", "-ec", command], cwd=directory, capture_output=True, text=True)
                     self.assertEqual(result.returncode, expected, result.stdout + result.stderr)
                     if expected != 0:

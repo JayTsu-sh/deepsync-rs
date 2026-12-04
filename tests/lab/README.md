@@ -397,12 +397,12 @@ same-backend incremental synchronization and the local filter contract. The
 nightly workflow separately runs the real two-process QUIC tests. Each run uses
 an isolated ClickHouse database that is created and dropped for every run.
 
-Nightly reaches the five-node `hdfscluster` through `with-hdfs-tunnel.sh`:
-NameNodes `10.30.3.160/162`, DataNodes `10.30.3.161/163/164`, and the
-primary and replica KDCs on `.164/161`. Both HDFS gates hold the shared lab
-lock while the wrapper opens loopback-only forwards and installs per-process
-HDFS, Kerberos and hostname configuration. The client keeps the `hdfscluster`
-nameservice.
+The Nightly and Release matrices reach the five-node `hdfscluster` through
+`with-hdfs-tunnel.sh`. NameNodes use `10.30.3.160/162`, DataNodes use
+`10.30.3.161/163/164`, and the primary and replica KDCs use `.164/161`.
+The shared lab lock covers loopback forwarding and per-process HDFS, Kerberos
+and hostname configuration. Each matrix uses its own run directory under the
+same authenticated test root. The client keeps the `hdfscluster` nameservice.
 
 Startup tries SSH gateway `10.128.135.164` first and `10.128.135.161` second.
 Each candidate has a 10-second readiness budget. A private Unix socket checks
@@ -436,8 +436,8 @@ boundary.
 The HDFS connector currently does not expose a typed cause for every
 connection-stage failure, so cleanup reports `connection_unknown` when that
 cause is unavailable; operation-stage failures retain their typed class.
-The wrapper is Nightly-specific. Callers of the underlying scripts can still
-supply their own HDFS environment and `LAB_HDFS_BASE_PATH`.
+Direct callers of the underlying scripts can supply their own HDFS environment
+and `LAB_HDFS_BASE_PATH`.
 
 The HDFS certification runs the pinned `data-mover` revision against the
 lab's Kerberos HDFS cluster. It exercises single-process and separate QUIC
@@ -523,8 +523,9 @@ reconciliation; an unavailable phase outcome is omitted rather than inferred.
 
 Dispatch Release validation from `main`. It defaults to the dispatch commit.
 A supplied branch, commit or tag must resolve to a commit reachable from
-`main` and include `TS-SINGLE lifecycle contract v4`. The job checks the
-selected checkout before starting lab checks or fixture setup.
+`main` and include `TS-SINGLE lifecycle contract v4` and the executable HDFS
+tunnel wrapper. The job checks the selected checkout before starting lab
+checks or fixture setup.
 
 Enforcing the dispatch ref at runner admission requires GitHub runner-group
 policy that allows only trusted workflow paths pinned to protected refs.

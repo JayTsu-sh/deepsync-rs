@@ -23,10 +23,6 @@ jobs:
     timeout-minutes: 360
     env:
       RUN_ID: release-${{ github.run_id }}-${{ github.run_attempt }}
-      LAB_HDFS_LOCATION: hdfs://hdfs%2Fterrasync-runner%40HDFS.LOCAL@hdfs-ha/
-      LAB_HDFS_ADMIN_USER: hdfs/terrasync-runner@HDFS.LOCAL
-      LAB_HDFS_CONFIG_DIR: /var/lib/data-mover-lab/hadoop
-      LAB_HDFS_KEYTAB: /var/lib/data-mover-lab/terrasync-runner.keytab
       LAB_DXN_S3_ACCESS_KEY: ${{ secrets.LAB_DXN_S3_ACCESS_KEY }}
       LAB_DXN_S3_SECRET_KEY: ${{ secrets.LAB_DXN_S3_SECRET_KEY }}
     steps:
@@ -48,9 +44,9 @@ jobs:
           lifecycle=tests/lab/run-and-reconcile-single-process-matrix.sh
           if [[ ! -x "$lifecycle" || ! -x tests/lab/run-single-process-matrix.sh ||
                 ! -x tests/lab/reconcile-single-process-matrix.sh || ! -x tests/lab/validate-single-process-matrix.py ||
-                ! -r tests/lab/run-single-matrix-operation.py ]] ||
+                ! -r tests/lab/run-single-matrix-operation.py || ! -x tests/lab/with-hdfs-tunnel.sh ]] ||
              ! grep -Fxq '# TS-SINGLE lifecycle contract v4' "$lifecycle"; then
-            echo '::error::The selected release ref does not support TS-SINGLE lifecycle contract v4. Select a ref containing the current matrix producer and reconciler.'
+            echo '::error::The selected release ref does not support TS-SINGLE lifecycle contract v4 with the HDFS tunnel.'
             exit 2
           fi
       - uses: dtolnay/rust-toolchain@stable
@@ -75,7 +71,7 @@ jobs:
           TS_SINGLE_DEFER_CIFS: "false"
           LAB_CIFS_NIGHTLY_USERNAME: ${{ secrets.LAB_CIFS_NIGHTLY_USERNAME }}
           LAB_CIFS_NIGHTLY_PASSWORD: ${{ secrets.LAB_CIFS_NIGHTLY_PASSWORD }}
-        run: exec flock --no-fork --wait 10800 /tmp/terrasync-lab-tests.lock tests/lab/run-and-reconcile-single-process-matrix.sh "$RUN_ID" --direct
+        run: exec flock --no-fork --wait 10800 /tmp/terrasync-lab-tests.lock tests/lab/run-and-reconcile-single-process-matrix.sh "$RUN_ID" --hdfs-tunnel
       - name: Recover interrupted TS-SINGLE reconciliation
         id: reconcile_matrix
         if: ${{ always() && steps.single_matrix.outputs.reconciled != 'true' && steps.single_matrix.outcome != 'skipped' && steps.single_matrix.outcome != '' }}
