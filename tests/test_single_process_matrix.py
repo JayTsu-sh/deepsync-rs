@@ -163,6 +163,13 @@ class SingleProcessMatrixTest(unittest.TestCase):
         self.assertTrue(VALIDATOR_PATH.stat().st_mode & 0o111)
         self.assertTrue((ROOT / "tests" / "lab" / "run-single-process-matrix.sh").stat().st_mode & 0o111)
 
+    def test_dxn_defaults_target_the_private_matrix_resources(self):
+        result = subprocess.run(
+            ["bash", "-ec", 'source tests/lab/common.sh; echo "$LAB_NFS40_EXPORT $LAB_DXN_S3_BUCKET"'],
+            cwd=ROOT, env={"PATH": "/usr/bin:/bin"}, capture_output=True, text=True, check=True,
+        )
+        self.assertEqual(result.stdout.strip(), "/deepsync_nightly deepsync-rs-nightly-dxn")
+
     def test_hdfs_run_root_preserves_nameservice_case(self):
         command = (
             'source tests/lab/common.sh; '

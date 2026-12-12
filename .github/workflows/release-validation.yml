@@ -22,10 +22,6 @@ jobs:
     timeout-minutes: 360
     env:
       RUN_ID: release-${{ github.run_id }}-${{ github.run_attempt }}
-      LAB_CIFS_USERNAME: ${{ secrets.LAB_CIFS_USERNAME }}
-      LAB_CIFS_PASSWORD: ${{ secrets.LAB_CIFS_PASSWORD }}
-      LAB_DXN_S3_ACCESS_KEY: ${{ secrets.LAB_DXN_S3_ACCESS_KEY }}
-      LAB_DXN_S3_SECRET_KEY: ${{ secrets.LAB_DXN_S3_SECRET_KEY }}
     steps:
       - uses: actions/checkout@v5
         with:
@@ -57,6 +53,12 @@ jobs:
         id: single_matrix
         env:
           TS_SINGLE_DEFER_CIFS: "false"
+          LAB_CIFS_USERNAME: ${{ secrets.LAB_CIFS_NIGHTLY_USERNAME }}
+          LAB_CIFS_PASSWORD: ${{ secrets.LAB_CIFS_NIGHTLY_PASSWORD }}
+          LAB_DXN_S3_ENDPOINT: ${{ vars.LAB_DXN_NIGHTLY_ENDPOINT }}
+          LAB_DXN_S3_BUCKET: ${{ vars.LAB_DXN_NIGHTLY_BUCKET }}
+          LAB_DXN_S3_ACCESS_KEY: ${{ secrets.LAB_DXN_NIGHTLY_ACCESS_KEY }}
+          LAB_DXN_S3_SECRET_KEY: ${{ secrets.LAB_DXN_NIGHTLY_SECRET_KEY }}
         run: exec flock --no-fork --wait 10800 /tmp/terrasync-lab-tests.lock tests/lab/with-hdfs-tunnel.sh tests/lab/run-single-process-matrix.sh "$RUN_ID"
       - name: Upload TS-SINGLE matrix evidence after failure or cancellation
         if: ${{ always() && (steps.single_matrix.outcome == 'failure' || steps.single_matrix.outcome == 'cancelled') }}

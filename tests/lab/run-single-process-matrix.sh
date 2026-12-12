@@ -239,9 +239,9 @@ profile_fingerprint() {
   case "$1" in
     local) printf '%s' 'vm102-data-mover-rs/local-filesystem' ;;
     nfs3) printf '%s' 'shared-nfs3/10.10.1.12-to-10.10.1.13' ;;
-    nfs40) printf '%s' 'dxn-nfs40/10.131.7.201/jay_nfs' ;;
+    nfs40) printf 'dxn-nfs40/%s%s' "$LAB_NFS40_DATA" "$LAB_NFS40_EXPORT" ;;
     nfs41) printf '%s' 'shared-nfs41/10.10.1.12-to-10.10.1.13' ;;
-    cifs_fas2750) printf '%s' 'fas2750/10.128.61.200+10.128.61.201/ontap_lisaauto_cifs' ;;
+    cifs_fas2750) printf 'fas2750/%s+%s/%s' "$LAB_CIFS_SOURCE_DATA" "$LAB_CIFS_DEST_DATA" "$LAB_CIFS_SHARE" ;;
     s3_standard) printf '%s' 'shared-standard-s3/10.10.1.12-to-10.10.1.13' ;;
     s3_dxn) printf 'shared-real-dxn/%s' "$LAB_DXN_S3_ENDPOINT" ;;
     hdfs) printf '%s' "${LAB_HDFS_FINGERPRINT:-hdfs-kerberos/direct}" ;;

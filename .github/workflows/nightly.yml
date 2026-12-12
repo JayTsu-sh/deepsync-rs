@@ -25,8 +25,6 @@ jobs:
       TERRASYNC_NFS41_DEST: 10.10.1.13:/srv/nfs/v4
       TERRASYNC_S3_SOURCE: http://10.10.1.12:9000
       TERRASYNC_S3_DEST: http://10.10.1.13:9000
-      LAB_CIFS_USERNAME: ${{ secrets.LAB_CIFS_USERNAME }}
-      LAB_CIFS_PASSWORD: ${{ secrets.LAB_CIFS_PASSWORD }}
     steps:
       - uses: actions/checkout@v5
       - name: Isolate Cargo on the shared runner

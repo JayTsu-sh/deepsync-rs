@@ -391,14 +391,12 @@ HTTP proxy. Rust 1.95.0 with Clippy and rustfmt must be preinstalled; nightly
 sets `RUSTUP_TOOLCHAIN=1.95.0` and verifies it instead of downloading tools at
 runtime.
 
-The `TS-SINGLE` matrix additionally requires CI-only `LAB_CIFS_USERNAME`,
-`LAB_CIFS_PASSWORD`, `LAB_DXN_S3_ACCESS_KEY`, and `LAB_DXN_S3_SECRET_KEY`.
-The FAS2750 share defaults to `ontap_lisaauto_cifs`; all values can be
-overridden by runner-only `LAB_*` settings and must never enter logs or reports.
-Its writable lab root is `ci/terrasync-data-mover` by default
-(`LAB_CIFS_WRITABLE_ROOT`), rather than the share root. This is required because
-the FAS volume uses UNIX security style and the SMB user receives ordinary
-`Change` permissions, not ownership or ACL-administration rights.
+The DXN-1 matrix uses its private NFSv4.0 export `/deepsync_nightly`
+and unversioned S3 bucket `deepsync-rs-nightly-dxn` at `10.131.7.201:8184`.
+The dedicated FAS2750 share `deepsync_nightly` is available on
+`10.128.61.102` and `10.128.61.103`. Release passes the dedicated
+`LAB_CIFS_NIGHTLY_USERNAME` and `LAB_CIFS_NIGHTLY_PASSWORD` secrets
+only to the matrix step.
 
 `run-e2e.sh` retains the directed 4-by-4 compatibility suite across Local,
 NFSv3, NFSv4.1, and standard S3, verifies every destination by
@@ -541,7 +539,7 @@ does not route through the legacy URL-dispatching CLI. FAS2750 and DXN
 credentials are CI secrets; reports contain only profile-level environment
 fingerprints.
 
-While FAS2750 CIFS root provisioning is explicitly deferred, nightly sets
+Until the matrix supports ownership-checked CIFS cleanup, Nightly sets
 `TS_SINGLE_DEFER_CIFS=true`. This emits and validates the 49-cell product of
 the remaining seven profiles, with `cifs_fas2750` recorded in
 `deferred_profiles`; it is not a substitute for the 64-cell acceptance gate.
