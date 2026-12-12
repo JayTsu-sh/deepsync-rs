@@ -48,7 +48,15 @@ jobs:
       - run: flock --wait 10800 /tmp/terrasync-lab-tests.lock cargo test --locked --test remote_process_e2e --no-fail-fast
       - run: cargo build --release --all-features --locked
       - name: TS-SINGLE 64-cell matrix
+        id: single_matrix
         run: flock --wait 10800 /tmp/terrasync-lab-tests.lock tests/lab/run-single-process-matrix.sh "$RUN_ID"
+      - name: Upload TS-SINGLE matrix evidence after failure or cancellation
+        if: ${{ always() && (steps.single_matrix.outcome == 'failure' || steps.single_matrix.outcome == 'cancelled') }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: single-process-matrix-${{ env.RUN_ID }}
+          path: ${{ runner.temp }}/terrasync-harness-results/${{ env.RUN_ID }}-single-process
+          if-no-files-found: warn
       - name: Checksums
         run: sha256sum target/release/terrasync | tee release-sha256.txt
       - name: Build manifest

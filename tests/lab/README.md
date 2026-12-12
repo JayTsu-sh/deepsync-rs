@@ -534,7 +534,14 @@ The DXN test identity is supplied through `LAB_DXN_NIGHTLY_ACCESS_KEY` and
 reachable from the runner. The matrix cleans up objects and unfinished uploads
 under its own DXN prefix and records the configured endpoint in the evidence.
 If a transfer cell fails, the matrix records that failure and continues to
-collect results. The evidence validator still requires every active cell to pass.
+collect results. The validator requires every active cell and both run phases
+to pass. The v2 `matrix.json` records execution and initial cleanup exit codes
+independently. The runner replaces it atomically at phase boundaries. A null
+exit code means the corresponding phase has no confirmed result. A backend
+marked `unknown` may have received writes or cleanup requests. Treat an
+interrupted report as diagnostic evidence only. Nightly and Release attempt
+to upload it on failure or cancellation. Use a new run ID for a new attempt so the
+original evidence stays available.
 
 `run-source-metadata-guard.py` requires a unique `nightly-source-metadata-guard-*`
 prefix already held by a `prepare-run.sh` / `cleanup-run.sh` lifecycle and

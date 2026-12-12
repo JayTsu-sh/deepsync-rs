@@ -4,8 +4,8 @@ import pathlib
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
-
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 VALIDATOR_PATH = ROOT / "tests" / "lab" / "validate-single-process-matrix.py"
@@ -39,12 +39,13 @@ class SingleProcessMatrixTest(unittest.TestCase):
                     "artifact_links": [f"cell:{source}__{destination}"],
                 })
         return {
-            "schema_version": 1,
+            "schema_version": 2,
             "repository": "JayTsu-sh/terrasync-rs",
             "exact_commit": "a" * 40,
             "dependency_commits": {"data-mover-rs": "b" * 40},
             "run_id": "release-matrix-test",
             "mode": "terrasync_single_process",
+            "phases": {"execution": 0, "cleanup": 0},
             "cleanup": {"hdfs": "passed", "s3_dxn": "passed"},
             "cells": cells,
         }
@@ -60,7 +61,7 @@ class SingleProcessMatrixTest(unittest.TestCase):
             log = pathlib.Path(directory) / "cleanup.log"
             log.write_text("Authentication in path\nHDFS_CLEANUP_FAILURE=Capacity\nsecret-value\n")
             command = 'source tests/lab/common.sh; report_hdfs_cleanup_failure 1 "$1"'
-            result = subprocess.run(["bash", "-c", command, "_", str(log)], cwd=ROOT, capture_output=True, text=True)
+            result = subprocess.run(["bash", "-c", command, "_", str(log)], cwd=ROOT, capture_output=True, text=True, check=False)
             self.assertIn("Capacity", result.stderr)
             self.assertNotIn("Authentication", result.stderr)
             self.assertNotIn("secret-value", result.stderr)
@@ -179,6 +180,135 @@ class SingleProcessMatrixTest(unittest.TestCase):
         )
         self.assertIn("hdfs/terrasync-runner@HDFS.LOCAL", common)
         self.assertNotIn("hdfs://root@10.131.9.30:9000/", common)
+
+
+class MatrixRunnerTest(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.root = pathlib.Path(temporary.name)
+        self.bin = self.root / "bin"
+        self.bin.mkdir()
+        self.run_id = f"nightly-{self.root.name}"
+        self.aggregate = self.root / "terrasync-harness-results" / f"{self.run_id}-single-process" / "matrix.json"
+        for name in ("core-site.xml", "hdfs-site.xml", "client.keytab"):
+            (self.root / name).touch()
+        self.install("cargo", """#!/bin/sh
+if [ "$1" = metadata ]; then
+    printf '{"target_directory":"/mock-target"}'
+fi
+""")
+        self.install("timeout", """#!/bin/sh
+case "$*" in
+    *assert-unversioned*) exit "${SETUP_EXIT:-0}" ;;
+    *verify-clean-prefix*)
+        if [ "${PAUSE_CLEANUP:-0}" = 1 ]; then
+            touch "$RUNNER_TEMP/cleanup-started"
+            while [ ! -e "$RUNNER_TEMP/release-cleanup" ]; do sleep 0.05; done
+        fi
+        exit "${CLEANUP_EXIT:-0}"
+        ;;
+    *) exit 0 ;;
+esac
+""")
+        self.install("driver", """#!/bin/sh
+case "$7" in
+    matrix-preload-*) cp "$3/payload.bin" "$RUNNER_TEMP/${7#matrix-preload-}.bin" ;;
+    matrix-copy-local__local) exit "${CELL_EXIT:-0}" ;;
+    matrix-copy-*) exit 0 ;;
+    matrix-readback-*) cp "$RUNNER_TEMP/${7#matrix-readback-}.bin" "$6/payload.bin" ;;
+    *) exit 42 ;;
+esac
+""")
+        self.env = {
+            "PATH": f"{self.bin}:/usr/bin:/bin",
+            "RUNNER_TEMP": str(self.root),
+            "LAB_HDFS_CONFIG_DIR": str(self.root),
+            "LAB_HDFS_KEYTAB": str(self.root / "client.keytab"),
+            "LAB_S3_ACCESS_KEY": "fixture",
+            "LAB_S3_SECRET_KEY": "fixture",
+            "LAB_DXN_S3_ENDPOINT": "http://127.0.0.1:1",
+            "LAB_DXN_S3_ACCESS_KEY": "fixture",
+            "LAB_DXN_S3_SECRET_KEY": "fixture",
+            "TERRASYNC_SINGLE_MATRIX_BINARY": str(self.bin / "driver"),
+            "TS_SINGLE_DEFER_CIFS": "true",
+        }
+
+    def install(self, name, source):
+        path = self.bin / name
+        path.write_text(source)
+        path.chmod(0o700)
+
+    def command(self):
+        return [str(ROOT / "tests" / "lab" / "run-single-process-matrix.sh"), self.run_id]
+
+    def invoke(self, **overrides):
+        return subprocess.run(
+            self.command(),
+            cwd=ROOT, env=dict(self.env, **overrides), capture_output=True, text=True,
+            check=False, timeout=30,
+        )
+
+    def test_setup_failure_publishes_execution_result_without_claiming_cleanup(self):
+        result = self.invoke(SETUP_EXIT="23")
+        self.assertEqual(result.returncode, 23, result.stderr)
+        self.assertTrue(self.aggregate.exists(), result.stderr)
+        report = json.loads(self.aggregate.read_text())
+        self.assertEqual(report["phases"], {"execution": 23, "cleanup": 0})
+        self.assertEqual(report["cleanup"], {"hdfs": "not_attempted", "s3_dxn": "not_attempted"})
+        self.assertEqual(report["cells"], [])
+
+
+    def test_passing_matrix_publishes_both_successful_phases(self):
+        result = self.invoke()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        report = load_validator().validate(self.aggregate)
+        self.assertEqual(report["phases"], {"execution": 0, "cleanup": 0})
+        self.assertEqual(len(report["cells"]), 49)
+
+    def test_execution_failure_survives_successful_cleanup(self):
+        result = self.invoke(CELL_EXIT="23")
+        self.assertEqual(result.returncode, 1, result.stderr)
+        report = json.loads(self.aggregate.read_text())
+        self.assertEqual(report["phases"], {"execution": 1, "cleanup": 0})
+        self.assertEqual(report["cleanup"], {"hdfs": "passed", "s3_dxn": "passed"})
+        self.assertEqual(len(report["cells"]), 49)
+        with self.assertRaisesRegex(ValueError, "phases must both finish successfully"):
+            load_validator().validate_report(report)
+
+    def test_initial_cleanup_failure_survives_reusing_the_run_id(self):
+        result = self.invoke(CLEANUP_EXIT="23")
+        self.assertEqual(result.returncode, 1, result.stderr)
+        original = self.aggregate.read_bytes()
+        report = json.loads(original)
+        self.assertEqual(report["phases"], {"execution": 0, "cleanup": 1})
+        self.assertEqual(report["cleanup"], {"hdfs": "passed", "s3_dxn": "failed"})
+        self.assertNotEqual(self.invoke().returncode, 0)
+        self.assertEqual(self.aggregate.read_bytes(), original)
+
+    def test_cancellation_keeps_execution_result_and_writes_cleanup_status(self):
+        release = self.root / "release-cleanup"
+        with subprocess.Popen(
+            self.command(),
+            cwd=ROOT, env=dict(self.env, PAUSE_CLEANUP="1"),
+            stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True,
+        ) as process:
+            try:
+                cutoff = time.monotonic() + 30
+                while not (self.root / "cleanup-started").exists():
+                    self.assertIsNone(process.poll(), "runner exited before reaching cleanup")
+                    self.assertLess(time.monotonic(), cutoff, "cleanup did not start")
+                    time.sleep(0.05)
+                report = json.loads(self.aggregate.read_text())
+                self.assertEqual(report["phases"], {"execution": 0, "cleanup": None})
+                process.terminate()
+            finally:
+                release.touch()
+            _, stderr = process.communicate(timeout=10)
+        self.assertEqual(process.returncode, 143, stderr)
+        report = json.loads(self.aggregate.read_text())
+        self.assertEqual(report["phases"], {"execution": 0, "cleanup": 143})
+        self.assertEqual(report["cleanup"], {"hdfs": "passed", "s3_dxn": "passed"})
 
 
 if __name__ == "__main__":
