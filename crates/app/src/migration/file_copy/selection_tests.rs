@@ -15,7 +15,8 @@ use crate::callback::CallbackEndpoint;
 use crate::config::JobType;
 use crate::consumer::stats::callback_state::CallbackState;
 use crate::consumer::stats::{FullStats, IncrementalStats, ProgressBar, ProgressDetail, StatisticConsumer, StatsKind};
-use crate::migration::file_copy::{CopyOptions, VersionCopyScope, copy_versions, prepare_directory};
+use crate::migration::copy_history;
+use crate::migration::file_copy::{CopyOptions, prepare_directory};
 use crate::migration::remote::RemoteSessionState;
 use crate::observed_fixtures::{directory_marker, observation};
 use crate::storage_factory::{CreateStorageOptions, create_storage};
@@ -57,14 +58,13 @@ async fn unsupported_content_history_is_one_skip_without_success_failure_or_coun
     let mut broadcaster = BroadcastForwarder::new(4);
     let mut receiver = broadcaster.subscribe();
     // 若进入传输，该观察不属于本地 source，会立即失败；跳过决策无需访问源端。
-    copy_versions(
-        ObservedItem::all(&entry),
+    copy_history(
+        &entry,
         &destination,
         &destination,
         CopyOptions::default(),
         "directory-object",
         &broadcaster,
-        VersionCopyScope::WholeEntry,
     )
     .await?;
     let skipped = receiver.recv().await.unwrap();

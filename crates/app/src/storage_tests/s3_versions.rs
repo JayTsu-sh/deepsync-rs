@@ -8,10 +8,10 @@ use crate::config::JobType;
 use crate::consumer::stats::callback_state::CallbackState;
 use crate::consumer::stats::{FullStats, ProgressBar, ProgressDetail, StatisticConsumer, StatsKind};
 use crate::error::AppError;
+use crate::migration::copy_history;
 use crate::migration::file_copy::CopyOptions;
 use crate::migration::file_copy::prepare_directory;
 use crate::migration::file_copy::transfer as copy_transfer;
-use crate::migration::file_copy::{VersionCopyScope, copy_versions};
 use crate::migration::local::receiver::ReceiverConfig;
 use crate::migration::local::sender::copy_queue::copy_queue;
 use crate::migration::local::sender::{SenderWorkerConfig, sender_worker};
@@ -203,8 +203,8 @@ async fn nonempty_slash_objects_skip_filesystems_but_copy_complete_keys_and_hist
         };
         for entry in &entries {
             if entry.history().is_some() {
-                copy_versions(
-                    ObservedItem::all(entry),
+                copy_history(
+                    entry,
                     &source,
                     &destination,
                     CopyOptions {
@@ -213,7 +213,6 @@ async fn nonempty_slash_objects_skip_filesystems_but_copy_complete_keys_and_hist
                     },
                     "slash-objects",
                     &broadcaster,
-                    VersionCopyScope::WholeEntry,
                 )
                 .await?;
             } else {
@@ -531,14 +530,13 @@ async fn metadata_failures_copy_every_version_but_count_one_failed_entry() -> Te
     )));
     let mut broadcaster = BroadcastForwarder::new(64);
     let mut receiver = broadcaster.subscribe();
-    let result = copy_versions(
-        ObservedItem::all(&entry),
+    let result = copy_history(
+        &entry,
         &source,
         &destination,
         CopyOptions::default(),
         "metadata-failures",
         &broadcaster,
-        VersionCopyScope::WholeEntry,
     )
     .await;
     assert!(
@@ -652,14 +650,13 @@ async fn full_copy_counts_versioned_source_by_delivered_entry() -> TestResult {
         let destination = create_storage(&std::env::var(variable)?, CreateStorageOptions::default()).await?;
         let mut broadcaster = BroadcastForwarder::new(64);
         let mut receiver = broadcaster.subscribe();
-        copy_versions(
-            ObservedItem::all(&entry),
+        copy_history(
+            &entry,
             &source,
             &destination,
             CopyOptions::default(),
             "entry-count-live",
             &broadcaster,
-            VersionCopyScope::WholeEntry,
         )
         .await?;
         drop(broadcaster);

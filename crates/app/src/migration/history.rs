@@ -1,5 +1,5 @@
 //! 按逻辑 entry 管理历史版本的交付、失败阻断和一次计数；不持有完整历史或已完成 entry 集合。
-use std::{collections::HashMap, iter::once, path::PathBuf, sync::Arc};
+use std::{collections::HashMap, path::PathBuf, sync::Arc};
 
 use data_mover::model::{ObjectHistory, ObservedEntry};
 use task_model::observation::{EntryStatistics, ObservedItem, ObservedView};
@@ -9,9 +9,7 @@ use tracing::error;
 use crate::broadcast::BroadcastForwarder;
 use crate::error::{AppError, Result, StorageError};
 use crate::migration::file_copy::selection::skip_unrepresentable;
-use crate::migration::file_copy::{
-    CopyOptions, VersionCopyScope, VersionFailureContext, copy_versions, retain_version,
-};
+use crate::migration::file_copy::{CopyOptions, VersionFailureContext, VersionSelection, copy_version, retain_version};
 use crate::storage_factory::StorageContext;
 
 #[derive(Clone, Copy)]
@@ -201,14 +199,14 @@ impl HistoryCopyWorker {
             }
             .into())
         } else {
-            copy_versions(
-                once(item.clone()),
+            copy_version(
+                item.clone(),
                 &self.context.source,
                 &self.context.destination,
                 self.context.options.clone(),
                 &self.context.job_id,
                 &self.context.broadcaster,
-                VersionCopyScope::SelectedVersion {
+                VersionSelection {
                     change,
                     target_history,
                     metadata_target: target,
@@ -364,6 +362,31 @@ fn merge_change(previous: Option<EntryChange>, next: EntryChange) -> EntryChange
         (Some(EntryChange::Changed(left)), EntryChange::Changed(right)) if left == right => EntryChange::Changed(left),
         _ => EntryChange::Changed(ChangeKind::Both),
     }
+}
+
+/// 存储契约测试通过与全量迁移相同的历史处理器提交一个完整分段。
+#[cfg(test)]
+pub(crate) async fn copy_history(
+    entry: &Arc<ObservedEntry>, from: &StorageContext, to: &StorageContext, options: CopyOptions, job_id: &str,
+    broadcaster: &BroadcastForwarder<StorageEntryMessage>,
+) -> Result<()> {
+    let mut worker = HistoryCopyWorker::new(
+        HistoryCopyContext {
+            source: Arc::new(from.clone()),
+            destination: Arc::new(to.clone()),
+            broadcaster: broadcaster.clone(),
+            options,
+            job_id: job_id.into(),
+        },
+        HistoryCopyPolicy {
+            active_entry_limit: 1,
+            target_history: None,
+            completion: HistoryCompletion::Full,
+            recovering: false,
+        },
+    );
+    worker.copy_segment(entry).await?;
+    worker.finish().await
 }
 
 #[cfg(test)]

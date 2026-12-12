@@ -16,6 +16,8 @@ mod entry;
 pub(crate) mod execution;
 pub(crate) mod file_copy;
 mod history;
+#[cfg(test)]
+pub(crate) use history::copy_history;
 pub(crate) mod local;
 pub mod local_transfer;
 pub(crate) mod plan;

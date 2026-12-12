@@ -4,7 +4,6 @@ use std::sync::atomic::Ordering;
 
 use data_mover::model::{ObservationMode, ObservationPlan, ObservedEntry};
 use task_model::StorageEntryMessage;
-use task_model::observation::ObservedItem;
 use tokio::sync::Mutex;
 
 use super::{TestResult, segmented_sender};
@@ -13,7 +12,8 @@ use crate::callback::CallbackEndpoint;
 use crate::config::JobType;
 use crate::consumer::stats::callback_state::CallbackState;
 use crate::consumer::stats::{FullStats, ProgressBar, ProgressDetail, StatisticConsumer, StatsKind};
-use crate::migration::file_copy::{CopyOptions, VersionCopyScope, copy_versions};
+use crate::migration::copy_history;
+use crate::migration::file_copy::CopyOptions;
 use crate::scan::source::WalkOptions;
 use crate::storage_factory::{CreateStorageOptions, StorageContext, create_storage};
 
@@ -79,8 +79,8 @@ async fn whole_entry(source: &StorageContext, entry: &Arc<ObservedEntry>, integr
     let bytes = consumer.get_bytes_tracker();
     let mut broadcaster = BroadcastForwarder::new(64);
     let mut receiver = broadcaster.subscribe();
-    let result = copy_versions(
-        ObservedItem::all(entry),
+    let result = copy_history(
+        entry,
         source,
         &target,
         CopyOptions {
@@ -90,7 +90,6 @@ async fn whole_entry(source: &StorageContext, entry: &Arc<ObservedEntry>, integr
         },
         "target-metadata",
         &broadcaster,
-        VersionCopyScope::WholeEntry,
     )
     .await;
     assert!(

@@ -19,7 +19,7 @@ use tokio::{
 };
 use tokio_util::sync::CancellationToken;
 
-use super::{CopyOptions, VersionCopyScope, copy_versions, transfer};
+use super::{CopyOptions, VersionSelection, copy_version, transfer};
 use crate::migration::entry::{EntryCopy, EntryScope};
 use crate::scan::observe_path;
 use crate::storage_factory::{CreateStorageOptions, StorageContext, create_storage};
@@ -132,8 +132,8 @@ async fn cancelled_metadata_only_copy_does_not_mutate_the_existing_target() -> T
     let cancel = CancellationToken::new();
     cancel.cancel();
     let broadcaster = BroadcastForwarder::<StorageEntryMessage>::new(8);
-    let result = copy_versions(
-        [ObservedItem::from(entry)].into_iter(),
+    let result = copy_version(
+        ObservedItem::from(entry),
         &source,
         &target,
         CopyOptions {
@@ -142,7 +142,7 @@ async fn cancelled_metadata_only_copy_does_not_mutate_the_existing_target() -> T
         },
         "metadata-cancel",
         &broadcaster,
-        VersionCopyScope::SelectedVersion {
+        VersionSelection {
             change: EntryChange::Changed(ChangeKind::MetadataOnly),
             target_history: false,
             metadata_target: None,
@@ -219,8 +219,8 @@ async fn verify_metadata_only_cancellation(applying: bool, version_workflow: boo
     let mut messages = broadcaster.subscribe();
     let copying = async {
         if version_workflow {
-            copy_versions(
-                [ObservedItem::from(entry.clone())].into_iter(),
+            copy_version(
+                ObservedItem::from(entry.clone()),
                 &source,
                 &target,
                 CopyOptions {
@@ -229,7 +229,7 @@ async fn verify_metadata_only_cancellation(applying: bool, version_workflow: boo
                 },
                 "metadata-cancel",
                 &broadcaster,
-                VersionCopyScope::SelectedVersion {
+                VersionSelection {
                     change: EntryChange::Changed(ChangeKind::MetadataOnly),
                     target_history: false,
                     metadata_target: None,
@@ -333,8 +333,8 @@ async fn real_metadata_repair(
         .await;
     }
     let binding = case.target_version.clone().map(MetadataTargetVersion::Bound);
-    copy_versions(
-        [ObservedItem::from(entry)].into_iter(),
+    copy_version(
+        ObservedItem::from(entry),
         &source,
         &target,
         CopyOptions {
@@ -343,7 +343,7 @@ async fn real_metadata_repair(
         },
         "real-metadata-cancel",
         &broadcaster,
-        VersionCopyScope::SelectedVersion {
+        VersionSelection {
             change: EntryChange::Changed(ChangeKind::MetadataOnly),
             target_history: binding.is_some(),
             metadata_target: binding.as_ref(),

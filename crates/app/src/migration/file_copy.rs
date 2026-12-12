@@ -28,7 +28,7 @@ pub(crate) use transfer::CopiedPublication;
 pub(super) use version_failure::VersionFailureContext;
 #[cfg(test)]
 pub(crate) use versions::selected_copy_items;
-pub(crate) use versions::{VersionCopyScope, copy_versions, retain_version};
+pub(crate) use versions::{VersionSelection, copy_version, retain_version};
 
 #[cfg(test)]
 mod metadata_copy_tests;
