@@ -4,12 +4,15 @@ use std::collections::HashMap;
 use super::accumulator::{FileSizeRange, StatsKind, TimeRange};
 use crate::config::JobType;
 use task_model::report::{
-    ExtensionStatEntry, FileSizeRangeStatEntry, FinalStats, IncrementalDeltaStats, JobResult, JobSummary,
-    TimeRangeStatEntry,
+    ExtensionStatEntry, FileSizeRangeStatEntry, FinalStats, IncrementalDeltaStats, TimeRangeStatEntry,
 };
+
+#[cfg(test)]
+use task_model::report::{JobResult, JobSummary};
 
 impl StatsKind {
     /// 生成最终结果报告（替代 `StatisticJobStats`）
+    #[cfg(test)]
     pub fn to_job_result(&self) -> JobResult {
         match self {
             StatsKind::Full(s) => JobResult {

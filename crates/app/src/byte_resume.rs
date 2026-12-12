@@ -34,6 +34,7 @@ pub fn part_path_for(dest_rel: &Path) -> PathBuf {
 
 /// 该路径是否为续传临时文件（`.terrasync-part` 后缀）。
 /// `--delete-target` 的孤儿清理必须跳过这类文件，否则会破坏进行中的续传进度。
+#[cfg(any(feature = "remote", test))]
 pub fn is_part_file(path: &Path) -> bool {
     path.as_os_str().to_string_lossy().ends_with(PART_SUFFIX)
 }
@@ -90,6 +91,7 @@ impl IntervalSet {
     }
 
     /// 返回 [0, total) 范围内尚未覆盖的缺失区间。
+    #[cfg(test)]
     pub fn missing(&self, total: u64) -> Vec<(u64, u64)> {
         let mut res = Vec::new();
         let mut cur = 0u64;
@@ -112,6 +114,7 @@ impl IntervalSet {
     }
 
     /// [0, total) 是否已被完全覆盖。
+    #[cfg(test)]
     pub fn covers(&self, total: u64) -> bool {
         self.missing(total).is_empty()
     }
@@ -225,12 +228,8 @@ impl ByteResumeStore {
         Some(state.completed)
     }
 
-    /// `.part` 文件的目标端相对路径。
-    pub fn part_relative_path(&self) -> &str {
-        &self.part_relative_path
-    }
-
     /// 当前缺失（待传输）的 offset 区间。
+    #[cfg(test)]
     pub async fn missing_intervals(&self) -> Vec<(u64, u64)> {
         self.inner.lock().await.completed.missing(self.src_size)
     }
@@ -247,6 +246,7 @@ impl ByteResumeStore {
     }
 
     /// 已完成区间是否覆盖整个文件 `[0, src_size)`。
+    #[cfg(test)]
     pub async fn is_complete(&self) -> bool {
         self.inner.lock().await.completed.covers(self.src_size)
     }

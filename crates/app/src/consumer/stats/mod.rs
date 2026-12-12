@@ -21,10 +21,9 @@ pub(super) mod task;
 mod entry_count_tests;
 
 // 重新导出：上层只需 `use crate::consumer::stats::*` 即可拿到常用类型
-pub use accumulator::{
-    FileSizeRange, FullStats, IncrementalStats, StatsKind, TimeRange, calculate_file_size_range, calculate_time_range,
-    format_bytes, print_integrity_check_result,
-};
+#[cfg(feature = "remote")]
+pub(crate) use accumulator::format_bytes;
+pub use accumulator::{FileSizeRange, FullStats, IncrementalStats, StatsKind, TimeRange, print_integrity_check_result};
 pub use consumer::StatisticConsumer;
 pub use progress_bar::{DirectoryMetadataProgressBar, ProgressBar};
 #[cfg(test)]

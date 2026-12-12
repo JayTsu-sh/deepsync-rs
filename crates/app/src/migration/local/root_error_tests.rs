@@ -174,7 +174,7 @@ async fn preserve_reporting_failure(deliverable: bool) -> Result<()> {
     assert!(matches!(metadata.as_ref(), AppError::CopyRootMetadataFailure {
         phase: "root_source_metadata_capture", source, ..
     } if matches!(source.as_ref(), StorageError::SourceMetadataAcquisitionFailed { .. })));
-    assert_eq!(manager.get_consumer_count(), 0);
+    assert!(!manager.has_database_consumer());
     assert!(!target_dir.path().join("payload").exists());
     let before: StatisticsCheckpoint = serde_json::from_str(&manager.task_statistics().statistics_checkpoint().await?)?;
     assert_eq!(before.report.task_error_count, 1, "journal failure already counted");

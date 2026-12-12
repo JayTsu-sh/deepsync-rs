@@ -2,9 +2,10 @@
 //!
 //! 该模块提供了删除指定路径下所有文件和目录的功能，支持递归删除并实时显示进度。
 
-use crate::rm::progress as deletion;
-pub(crate) mod progress;
-// 标准库
+mod progress;
+#[cfg(any(feature = "remote", test))]
+pub(crate) use progress::delete_dir_all;
+
 use std::time::Duration;
 
 // 外部crate
@@ -19,7 +20,7 @@ use crate::storage_factory::{StorageRole, create_storage_for_role};
 use crate::error::Result;
 
 /// 删除指定路径下的所有文件和目录，并实时显示进度
-pub async fn rm(path: &str) -> Result<()> {
+pub async fn delete_tree(path: &str) -> Result<()> {
     let path = path.trim();
 
     info!("开始删除路径: {}", redact_storage_url(path));
@@ -34,7 +35,7 @@ pub async fn rm(path: &str) -> Result<()> {
     pb.enable_steady_tick(Duration::from_secs(2));
 
     let concurrency = AppConfig::fetch()?.delete.concurrency;
-    let iter = deletion::delete_dir_all_with_progress(storage.storage(), None, concurrency).await?;
+    let iter = progress::delete_dir_all_with_progress(storage.storage(), None, concurrency).await?;
 
     let mut file_count: u64 = 0;
     let mut dir_count: u64 = 0;

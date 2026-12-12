@@ -24,7 +24,7 @@ use app::config::SyncJobConfig;
 use app::migration::incremental_copy_changes;
 #[cfg(feature = "remote")]
 use app::migration::remote::{send, serve};
-use app::prelude::{integrity_check, parse_bandwidth_string, rm, scan, sync};
+use app::prelude::{delete_tree, integrity_check, parse_bandwidth_string, scan, sync};
 use data_mover::redact_storage_url;
 use tracing::info;
 use utils::app_config::AppConfig;
@@ -365,7 +365,7 @@ pub async fn ace_copy_cmd(
 pub async fn rm_cmd(path: &str) -> Result<()> {
     info!("执行删除命令，路径: {}", redact_storage_url(path));
 
-    rm(path).await?;
+    delete_tree(path).await?;
 
     Ok(())
 }

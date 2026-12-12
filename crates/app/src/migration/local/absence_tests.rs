@@ -16,7 +16,7 @@ use uuid::Uuid;
 use super::target_reconciliation::apply_deletions_and_renames;
 use crate::broadcast::BroadcastForwarder;
 use crate::config::{ConsoleConfig, ConsumerConfig, JobType};
-use crate::consumer::{DatabaseConsumer, traits::Consumer};
+use crate::consumer::DatabaseConsumer;
 use crate::error::{AppError, Result, StorageError};
 use crate::migration::entry::EntryCopy;
 use crate::migration::file_copy::CopyOptions;

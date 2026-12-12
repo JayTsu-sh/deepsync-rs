@@ -1,8 +1,8 @@
+use crate::deletion;
 use crate::migration::file_copy::CopyOptions;
 use crate::migration::file_copy::namespace as copy_namespace;
 use crate::migration::file_copy::transfer as copy_transfer;
 use crate::migration::remote::stream as commit_stream;
-use crate::rm::progress as deletion;
 use crate::scan::observe_path;
 use crate::scan::source::{ResumableScanItem, ScanSourceMode, WalkOptions};
 use crate::storage_factory::{CreateStorageOptions, StorageContext, create_storage};

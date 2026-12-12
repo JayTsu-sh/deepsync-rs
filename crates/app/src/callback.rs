@@ -1,4 +1,5 @@
 //! Callback 地址的解析、校验和安全诊断；不参与存储 URL 的协议解析。
+pub use crate::consumer::stats::diagnostics::DiagnosticOutbox;
 use std::fmt;
 
 use thiserror::Error;

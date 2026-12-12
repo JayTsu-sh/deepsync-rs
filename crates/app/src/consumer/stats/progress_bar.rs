@@ -728,8 +728,4 @@ impl DirectoryMetadataProgressBar {
     pub fn finish(&mut self) {
         self.pb.finish();
     }
-
-    pub fn get_total_dir_count(&self) -> u64 {
-        self.total_dir_count.load(Ordering::Relaxed)
-    }
 }

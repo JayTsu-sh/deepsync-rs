@@ -48,7 +48,6 @@ pub type CallbackGuard = (JoinHandle<()>, reqwest::Client);
 pub struct StatisticConsumer {
     pub stats: StatsKind,
     pub progress_bar: ProgressBar,
-    pub job_dir: String,
     pub callback_url: Option<CallbackEndpoint>,
     /// 纯增量扫描的 generation 是否成功提交；其他任务保持 `None`。
     pub generation_committed: Option<bool>,
@@ -396,6 +395,7 @@ impl StatisticConsumer {
     }
 
     /// 发送最终回调（`is_final=true`），优先复用已有 client
+    #[cfg(test)]
     pub async fn send_final_callback(consumer: &Arc<Mutex<Self>>, client: Option<&reqwest::Client>) {
         Self::send_final_with_database(consumer, client, None, Duration::from_secs(2)).await;
     }
@@ -429,7 +429,7 @@ impl StatisticConsumer {
     // ─── 生命周期拆分 ───
 
     /// 启动一次性生命周期：进度条显示线程 + HTTP 回调轮询任务。
-    /// 与 [`end()`](Self::end) 成对调用；多阶段 pipeline 只调一次 begin。
+    /// 与 [`end_with_database()`](Self::end_with_database) 成对调用；多阶段 pipeline 只调一次 begin。
     pub async fn begin(consumer: Arc<Mutex<Self>>) -> Option<CallbackGuard> {
         {
             let mut c = consumer.lock().await;
@@ -500,10 +500,6 @@ impl StatisticConsumer {
     }
 
     /// 结束生命周期：abort HTTP 回调循环 → 发送 final 回调 → finalize（打印报告 + join 显示线程）。
-    pub async fn end(consumer: Arc<Mutex<Self>>, callback: Option<CallbackGuard>) {
-        Self::end_with_database(consumer, callback, None, false).await;
-    }
-
     pub(crate) async fn end_with_database(
         consumer: Arc<Mutex<Self>>, callback: Option<CallbackGuard>, database: Option<&ClickHouseDatabase>,
         cancelled: bool,
@@ -561,7 +557,6 @@ mod tests {
                 String::new(),
             )),
             progress_bar: ProgressBar::new(JobType::Scan),
-            job_dir: String::new(),
             callback_url: Some(CallbackEndpoint::parse(&format!("http://{address}/progress"))?),
             generation_committed: Some(false),
             migration: None,
@@ -617,7 +612,6 @@ mod tests {
                 String::new(),
             )),
             progress_bar: ProgressBar::new(JobType::IncrementalScan),
-            job_dir: String::new(),
             callback_url: None,
             generation_committed: Some(false),
             migration: None,

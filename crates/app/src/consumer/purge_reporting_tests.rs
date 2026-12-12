@@ -8,7 +8,7 @@ use std::path::Path;
 
 fn manager() -> ConsumerManager {
     ConsumerManager {
-        consumers: vec![],
+        database_consumer: None,
         stats_consumer: Some(Arc::new(Mutex::new(StatisticConsumer {
             stats: StatsKind::Full(FullStats::new(
                 JobType::Copy,
@@ -17,7 +17,6 @@ fn manager() -> ConsumerManager {
                 String::new(),
             )),
             progress_bar: ProgressBar::new(JobType::Copy),
-            job_dir: String::new(),
             callback_url: None,
             generation_committed: None,
             migration: None,

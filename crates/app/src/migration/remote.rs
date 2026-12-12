@@ -10,9 +10,9 @@ pub use connection::{send, serve};
 #[cfg(any(feature = "remote", test))]
 mod disk_commit;
 #[cfg(any(feature = "remote", test))]
-mod file_diff;
-#[cfg(any(feature = "remote", test))]
 mod file_commit;
+#[cfg(any(feature = "remote", test))]
+mod file_diff;
 #[cfg(any(feature = "remote", test))]
 mod inventory;
 #[cfg(any(feature = "remote", test))]

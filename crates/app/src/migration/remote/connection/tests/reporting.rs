@@ -225,7 +225,6 @@ async fn statistic_consumer_progress_callback_matches_local_incremental_copy_pay
             String::new(),
         )),
         progress_bar: ProgressBar::new(JobType::IncrementalCopy),
-        job_dir: String::new(),
         callback_url: Some(CallbackEndpoint::parse(&callback_url).unwrap()),
         generation_committed: None,
         migration: None,
@@ -257,7 +256,7 @@ async fn statistic_consumer_progress_callback_matches_local_incremental_copy_pay
     .await
     .expect("应在超时前收到周期性回调");
 
-    StatisticConsumer::end(stats_consumer, callback_guard).await;
+    StatisticConsumer::end_with_database(stats_consumer, callback_guard, None, false).await;
     // 给 mock server 处理最后一次请求的时间（写响应发生在 POST 之后短暂延迟内）
     tokio::time::sleep(Duration::from_millis(200)).await;
 

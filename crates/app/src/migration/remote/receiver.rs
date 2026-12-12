@@ -1,10 +1,10 @@
 //! 远端 Receiver 按会话比较目标、接收数据并收束落盘结果。
 use super::file_diff::{SignatureCalculator, calculate_block_size};
+use crate::deletion;
 use crate::migration::file_copy::copied_tags_required;
 use crate::migration::file_copy::metadata as copy_metadata;
 use crate::migration::file_copy::namespace as copy_namespace;
 use crate::migration::file_copy::selection::unrepresentable_object;
-use crate::rm::progress as deletion;
 use data_mover::storage::read_current_range;
 use futures::StreamExt;
 use std::collections::HashMap;

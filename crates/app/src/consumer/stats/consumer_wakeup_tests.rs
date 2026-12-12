@@ -16,7 +16,6 @@ fn consumer() -> StatisticConsumer {
             String::new(),
         )),
         progress_bar: ProgressBar::new(JobType::Copy),
-        job_dir: String::new(),
         callback_url: None,
         generation_committed: None,
         migration: None,

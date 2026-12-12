@@ -26,7 +26,6 @@ fn consumer(integrity: bool) -> TestResult<StatisticConsumer> {
             String::new(),
         )),
         progress_bar: ProgressBar::new(JobType::Copy),
-        job_dir: String::new(),
         callback_url: Some(CallbackEndpoint::parse(&std::env::var(
             "LAB_TARGET_METADATA_CALLBACK",
         )?)?),

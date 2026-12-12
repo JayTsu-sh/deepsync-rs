@@ -28,7 +28,6 @@ use super::DatabaseConsumer;
 use crate::{callback::CallbackEndpoint, migration::local::LocalMigration};
 use crate::{
     config::{ConsoleConfig, ConsumerConfig, JobType, SyncJobConfig},
-    consumer::traits::Consumer,
     error::{AppError, Result},
     migration_fixtures::request,
     observed_fixtures::observation,

@@ -31,7 +31,6 @@ use crate::consumer::stats::{
     FullStats, IncrementalStats, ProgressBar, StatisticConsumer, StatsKind, consumer::CallbackGuard,
 };
 use crate::consumer::stats::{callback_state::CallbackState, journal};
-use crate::consumer::traits::Consumer;
 use crate::error::{AppError, Result};
 use crate::job_execution::CopyDatabaseExecution;
 #[cfg(test)]
@@ -39,8 +38,8 @@ use task_model::report::{ProgressDetail, ProgressReport};
 
 /// 消费者管理器 - 负责创建、启动和管理多个消费者实例
 pub struct ConsumerManager {
-    /// 消费者列表，存储所有已注册的消费者实例
-    consumers: Vec<Box<dyn Consumer>>,
+    /// 每次执行最多有一个事实写入端，通知可以单独使用数据库。
+    database_consumer: Option<DatabaseConsumer>,
     /// 统计消费者，通过 `Arc<Mutex>` 持有以便任务完成后读取统计结果
     stats_consumer: Option<Arc<Mutex<StatisticConsumer>>>,
     /// `begin_lifecycle()` 启动的周期 HTTP 回调守卫，在 `end_lifecycle()` 中 abort + 复用 client
@@ -171,7 +170,7 @@ impl ConsumerManager {
     pub(crate) async fn prepare_copy_consumers(
         &mut self, config: &ConsumerConfig, database: Option<ClickHouseDatabase>,
     ) -> Result<()> {
-        if self.copy_pipeline_prepared || self.callback_guard.is_some() || !self.consumers.is_empty() {
+        if self.copy_pipeline_prepared || self.callback_guard.is_some() || self.database_consumer.is_some() {
             return Err(AppError::ConfigError("复制消费者只能在生命周期开始前准备一次".into()));
         }
         if !matches!(config.job_type, JobType::Copy | JobType::IncrementalCopy) {
@@ -194,9 +193,7 @@ impl ConsumerManager {
             let mut state = state.lock().await;
             Self::reset_copy_statistics(&mut state, config.job_type.clone());
         }
-        if let Some(consumer) = consumer {
-            self.add_consumer(Box::new(consumer));
-        }
+        self.database_consumer = consumer;
         self.copy_pipeline_prepared = true;
         Ok(())
     }
@@ -209,68 +206,36 @@ impl ConsumerManager {
             .as_ref()
             .map(|consumer| consumer.database().clone())
             .or(notification_database);
-        let mut manager = Self {
-            consumers: Vec::new(),
-            stats_consumer: None,
+        let job_type = consumer_config.job_type.clone();
+        let job_id = consumer_config.job_id.clone();
+        let command = consumer_config.console_config.raw_command_line.clone();
+        let log_path = utils::logger::get_current_app_log_path();
+        let stats = match job_type {
+            JobType::Scan | JobType::Copy | JobType::IntegrityCheck => {
+                StatsKind::Full(FullStats::new(job_type.clone(), job_id, command, log_path))
+            }
+            JobType::IncrementalScan | JobType::IncrementalCopy => {
+                StatsKind::Incremental(IncrementalStats::new(job_type.clone(), job_id, command, log_path))
+            }
+        };
+        let statistics = StatisticConsumer {
+            stats,
+            progress_bar: ProgressBar::new(job_type),
+            callback_url: consumer_config.progress_callback_url.clone(),
+            generation_committed: None,
+            migration: None,
+            pb_handle: None,
+            scan_snapshot: None,
+            callback: CallbackState::with_database(notification_database.clone()),
+        };
+        Self {
+            database_consumer: consumer,
+            stats_consumer: Some(Arc::new(Mutex::new(statistics))),
             callback_guard: None,
             notification_database,
             copy_pipeline_prepared: false,
             copy_database_execution: None,
-        };
-        if let Some(consumer) = consumer {
-            manager.add_consumer(Box::new(consumer));
-            debug!("Database consumer initialized successfully");
         }
-
-        // 根据 JobType 初始化对应的统计消费者
-        {
-            let job_type = consumer_config.job_type.clone();
-            let job_id = consumer_config.job_id.clone();
-            let command = consumer_config.console_config.raw_command_line.clone();
-            let log_path = utils::logger::get_current_app_log_path();
-            let job_dir = consumer_config.job_dir.clone();
-            let callback_url = consumer_config.progress_callback_url.clone();
-
-            let sc = match job_type {
-                JobType::Scan | JobType::Copy | JobType::IntegrityCheck => StatisticConsumer {
-                    stats: StatsKind::Full(FullStats::new(job_type.clone(), job_id, command, log_path)),
-                    progress_bar: ProgressBar::new(job_type),
-                    job_dir,
-                    callback_url,
-                    generation_committed: None,
-                    migration: None,
-                    pb_handle: None,
-                    scan_snapshot: None,
-                    callback: CallbackState::with_database(manager.notification_database.clone()),
-                },
-                JobType::IncrementalScan | JobType::IncrementalCopy => StatisticConsumer {
-                    stats: StatsKind::Incremental(IncrementalStats::new(job_type.clone(), job_id, command, log_path)),
-                    progress_bar: ProgressBar::new(job_type),
-                    job_dir,
-                    callback_url,
-                    generation_committed: None,
-                    migration: None,
-                    pb_handle: None,
-                    scan_snapshot: None,
-                    callback: CallbackState::with_database(manager.notification_database.clone()),
-                },
-            };
-            manager.stats_consumer = Some(Arc::new(Mutex::new(sc)));
-            debug!("Statistic consumer initialized successfully");
-        }
-
-        // 验证至少有一个消费者被成功初始化
-        if manager.consumers.is_empty() && manager.stats_consumer.is_none() {
-            warn!("No consumers were successfully initialized");
-        }
-
-        manager
-    }
-
-    /// 向消费者管理器添加一个消费者
-    pub fn add_consumer(&mut self, consumer: Box<dyn Consumer + Send + Sync>) {
-        self.consumers.push(consumer);
-        debug!("Added consumer, total consumers: {}", self.consumers.len());
     }
 
     /// 启动一次性生命周期：进度条 + HTTP 回调循环。必须与 [`end_lifecycle`](Self::end_lifecycle) 成对调用。
@@ -286,15 +251,14 @@ impl ConsumerManager {
     /// 启动所有已注册的消费者
     ///
     /// 为每个消费者通过 [`BroadcastForwarder`] 订阅独立的 mpsc 通道并启动异步任务。
-    /// 可多次调用：每次给所有 `consumers` 重新 `start()`、给 `StatisticConsumer` 订阅新 rx + 启动
+    /// 可多次调用：每次重新启动事实消费者、给 `StatisticConsumer` 订阅新 rx + 启动
     /// [`StatisticConsumer::process`] 任务，共用同一个 `Arc<Mutex<StatisticConsumer>>` 累计统计。
     pub async fn start_consumers(
         &mut self, broadcaster: &mut BroadcastForwarder<StorageEntryMessage>,
     ) -> Result<Vec<tokio::task::JoinHandle<Result<()>>>> {
-        debug!("Starting {} consumers", self.consumers.len());
         let mut handles = Vec::new();
 
-        for consumer in &mut self.consumers {
+        if let Some(consumer) = &mut self.database_consumer {
             let receiver = broadcaster.subscribe();
             let consumer_handle = consumer.start(receiver).await?;
             handles.push(consumer_handle);
@@ -325,9 +289,9 @@ impl ConsumerManager {
         }
     }
 
-    /// 获取已注册的消费者数量
-    pub fn get_consumer_count(&self) -> usize {
-        self.consumers.len()
+    #[cfg(test)]
+    pub(crate) fn has_database_consumer(&self) -> bool {
+        self.database_consumer.is_some()
     }
 
     /// 在 consumer 任务已经退出后，把任务级失败写入同一份最终统计。
@@ -438,7 +402,6 @@ mod resume_tests {
                     String::new(),
                 )),
                 progress_bar: ProgressBar::new(JobType::Copy),
-                job_dir: String::new(),
                 callback_url: None,
                 generation_committed: None,
                 migration: None,
@@ -447,7 +410,7 @@ mod resume_tests {
                 callback: Default::default(),
             };
             let manager = ConsumerManager {
-                consumers: vec![],
+                database_consumer: None,
                 stats_consumer: Some(Arc::new(Mutex::new(statistics))),
                 callback_guard: None,
                 notification_database: None,
@@ -578,7 +541,6 @@ mod resume_tests {
                 String::new(),
             )),
             progress_bar: ProgressBar::new(JobType::Copy),
-            job_dir: String::new(),
             callback_url: None,
             generation_committed: None,
             migration: None,
@@ -587,7 +549,7 @@ mod resume_tests {
             callback: Default::default(),
         };
         let manager = ConsumerManager {
-            consumers: vec![],
+            database_consumer: None,
             stats_consumer: Some(Arc::new(Mutex::new(stats))),
             callback_guard: None,
             notification_database: None,
@@ -644,7 +606,6 @@ mod resume_tests {
                 String::new(),
             )),
             progress_bar: ProgressBar::new(JobType::IncrementalScan),
-            job_dir: String::new(),
             callback_url: None,
             generation_committed: None,
             migration: None,
@@ -653,7 +614,7 @@ mod resume_tests {
             callback: Default::default(),
         };
         let manager = ConsumerManager {
-            consumers: vec![],
+            database_consumer: None,
             stats_consumer: Some(Arc::new(Mutex::new(stats))),
             callback_guard: None,
             notification_database: None,
@@ -764,7 +725,6 @@ mod resume_tests {
         let mut stats = StatisticConsumer {
             stats: StatsKind::Full(full),
             progress_bar: ProgressBar::new(JobType::Scan),
-            job_dir: String::new(),
             callback_url: None,
             generation_committed: None,
             migration: None,
@@ -798,7 +758,7 @@ mod resume_tests {
             migration: None,
         })?;
         let manager = ConsumerManager {
-            consumers: vec![],
+            database_consumer: None,
             stats_consumer: Some(Arc::new(Mutex::new(stats))),
             callback_guard: None,
             notification_database: None,

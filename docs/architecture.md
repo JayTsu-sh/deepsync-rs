@@ -10,14 +10,18 @@
 | 复制代次 | [代次策略](../crates/task-model/src/migration.rs) 和 [代次持久化](../crates/db/src/catalogue/copy_generation.rs) | db 开启代次时调用 `CopyGenerationPlan::decide`。上一代选择删源时，本轮重新全量。判断需覆盖已开始后失败或取消的代次。 |
 | 远端会话 | [Sender](../crates/app/src/migration/remote/connection/sender.rs) 和 [Receiver](../crates/app/src/migration/remote/receiver.rs) | Receiver 的 [TransferLedger](../crates/app/src/migration/remote/receiver/ledger.rs) 记录请求和终态。收到 `TransferDone` 后仍需等请求完成，带编号的重复终态只计一次。 |
 
-代次提交结果描述 ClickHouse 中的事实，任务终态还包括必要的收尾。即使代次已经提交，收尾失败仍可能导致任务失败。回调确认只覆盖对应的交付批次。相关术语见[领域词汇表](../GLOSSARY.md)。
+代次提交结果描述 ClickHouse 中的事实，任务终态还包括必要的收尾。即使代次已经提交，收尾失败仍可能导致任务失败。持久化扫描只有收到提交回执才报告已提交。请求已发出但结果不确定时省略该字段，流式扫描也省略该字段。[任务统计](../crates/app/src/consumer/stats/task.rs) 管理检查点、恢复与对账。回调确认只覆盖对应的交付批次。相关术语见[领域词汇表](../GLOSSARY.md)。
 
 ## 从调用入口跟踪业务
+
+`app` 按扫描、迁移、校验和删除组织用例。只有迁移需要选择执行拓扑。一个进程直接操作两个端点走 `migration::local`，包括 S3 到本地、NFS 到 S3。两个进程通过 Sender 和 Receiver 协作走 `migration::remote`，即使两端都是本地磁盘。后端协议由存储适配层处理。
 
 - **扫描**从 [app::scan::scan](../crates/app/src/scan.rs) 进入。[统计适配](../crates/app/src/scan/statistics.rs) 把存储遍历结果转换成任务模型，[消费者](../crates/app/src/consumer/stats/) 汇总事件。[报告模型](../crates/task-model/src/report.rs) 统一进度和执行历史的计数。全量文件数已包含软链接，增量分别保存两类数量，展示时使用 `ProgressDetail::totals`。
 - **单进程迁移**从 [app::migration::sync](../crates/app/src/migration.rs) 进入。[LocalMigration](../crates/app/src/migration/local.rs) 管理通知和执行生命周期，[代次编排](../crates/app/src/migration/local/lifecycle.rs) 持有作业租约，选择全量或增量并收尾。
 - **双进程迁移**从 [app::migration::remote](../crates/app/src/migration/remote.rs) 的 `send` 和 `serve` 进入。会话决定清单、请求、写入确认和收尾。[transport](../crates/transport/src/) 负责协议协商、消息、编解码与 QUIC 流控。[file_diff](../crates/app/src/migration/remote/file_diff.rs) 在会话内部计算文件块签名、匹配和重建步骤，直接复用传输消息的块签名。
-- **Web 任务执行**由 [TaskRunner](../crates/web/src/application/task_runner.rs) 管理并发准入、取消和终态写回。[TaskRun](../crates/web/src/infrastructure/task_adapter.rs) 把任务和端点转换为 CLI 共用的 `ScanRequest` 或 `SyncJobConfig`。Web 的任务与执行记录通过仓储保存在 SQLite。
+- **校验**由 [integrity_check](../crates/app/src/integrity_check.rs) 独立比较源和目标。迁移期间的发布后校验直接决定该项能否完成，保留在 [file_copy](../crates/app/src/migration/file_copy.rs)。
+- **删除**由 [delete_tree](../crates/app/src/deletion.rs) 执行用户明确指定的路径删除，CLI 沿用 `rm`。迁移完成后的删源、孤儿目标清理分别由迁移策略判断，底层可以共用递归删除。
+- **Web 任务执行**由 [TaskRunner](../crates/web/src/application/task_runner.rs) 管理并发准入、取消和终态写回。[TaskRun](../crates/web/src/infrastructure/task_adapter.rs) 把任务和端点转换为 CLI 共用的 `ScanRequest` 或 `SyncJobConfig`。一次执行固定一份数据库配置。同步历史在收到本轮代次计划后记录全量或增量，计划尚未确定时留空。启动和终态写回分别在同一 SQLite 事务中更新任务和执行记录。
 - **Web 目录分析**由 [Web 仓储](../crates/web/src/infrastructure/analysis_repo.rs) 发起请求并解析结果。[db::scan::analysis](../crates/db/src/scan/analysis.rs) 根据部署方式选择表和任务范围，生成列探测与聚合查询。目录前缀使用绑定参数。
 
 ## 单进程迁移的修改入口

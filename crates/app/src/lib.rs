@@ -1,28 +1,28 @@
 #![recursion_limit = "256"]
 
-//! 产品任务入口。调用方提交扫描或迁移请求，执行、统计和收尾由应用层协调。
+//! 产品任务入口。调用方提交扫描、迁移、校验或删除请求，执行、统计和收尾由应用层协调。
 //! 共享的任务事实、迁移决策和报告契约见 `task_model`。
 
 // 对外任务用例
 #[cfg(windows)]
 pub mod ace;
+pub mod deletion;
 pub mod integrity_check;
 pub mod migration;
-pub mod rm;
 pub mod scan;
 
 // 执行环境与事件交付
 pub mod broadcast;
-pub mod byte_resume;
+mod byte_resume;
 pub mod callback;
 pub mod config;
-pub mod consumer;
-pub mod dir_walker;
+mod consumer;
+mod dir_walker;
 pub mod error;
 mod job_execution;
 pub mod storage_factory;
-pub mod tar_pack;
-pub mod task_stream;
+mod tar_pack;
+mod task_stream;
 
 /// 公共 API 的 prelude 模块
 ///
@@ -35,20 +35,16 @@ pub mod prelude {
     /// Windows ACL相关功能（仅Windows平台可用）
     #[cfg(windows)]
     pub use crate::ace::{copy_aces, list_security_info};
-    /// 配置类型
-    pub use crate::config::{ConsumerConfig, ScanConfig, SyncJobConfig};
-    /// 消费者相关类型
-    pub use crate::consumer::{Consumer, ConsumerManager, DatabaseConsumer, StatisticConsumer};
+    pub use crate::config::SyncJobConfig;
+    pub use crate::deletion::delete_tree;
     /// 错误处理类型
     pub use crate::error::{AppError, Result};
     /// 完整性检查
     pub use crate::integrity_check::integrity_check;
     /// 文件复制功能
     pub use crate::migration::sync;
-    /// 文件删除功能
-    pub use crate::rm::rm;
     /// 文件扫描功能
-    pub use crate::scan::{ScanRequest, ScanType, scan};
+    pub use crate::scan::{ScanRequest, scan};
 }
 
 #[cfg(test)]

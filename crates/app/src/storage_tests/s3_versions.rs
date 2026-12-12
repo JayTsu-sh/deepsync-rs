@@ -189,7 +189,6 @@ async fn nonempty_slash_objects_skip_filesystems_but_copy_complete_keys_and_hist
                 String::new(),
             )),
             progress_bar: ProgressBar::new(JobType::Copy),
-            job_dir: String::new(),
             callback_url: if filesystem {
                 Some(CallbackEndpoint::parse(&std::env::var("LAB_MIGRATION_CALLBACK_URL")?)?)
             } else {
@@ -494,7 +493,6 @@ async fn metadata_failures_copy_every_version_but_count_one_failed_entry() -> Te
             String::new(),
         )),
         progress_bar: ProgressBar::new(JobType::Copy),
-        job_dir: String::new(),
         callback_url: std::env::var("LAB_MIGRATION_CALLBACK_URL")
             .ok()
             .as_deref()

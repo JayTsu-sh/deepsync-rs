@@ -129,7 +129,6 @@ mod tests {
                 String::new(),
             )),
             progress_bar: ProgressBar::new(JobType::Scan),
-            job_dir: String::new(),
             callback_url: None,
             generation_committed: None,
             migration: None,
