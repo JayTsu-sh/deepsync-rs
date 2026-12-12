@@ -139,20 +139,51 @@ pub(super) fn mount_concurrency_for_pair(src_path: &str, dest_path: &str) -> usi
     std::cmp::min(mount_concurrency_for(src_path), mount_concurrency_for(dest_path))
 }
 
-/// 等待所有 worker 完成 mount 初始化，输出存活汇总
-///
-/// 使用 countdown latch：每个 worker mount 完成（无论成功/失败）后 `done_counter` +1，
-/// 等到所有 pool 的 done 计数都达到 expected 后汇总。
-pub(super) async fn wait_for_mount_init(pools: &[(&AtomicUsize, &AtomicUsize, &str)], expected: usize) {
+/// 每个角色独立统计启动结果，共用同一个挂载信号量。
+#[derive(Default)]
+pub(super) struct MountProgress {
+    done: AtomicUsize,
+    started: AtomicUsize,
+}
+
+impl MountProgress {
+    pub(super) fn attempt(self: &Arc<Self>) -> MountAttempt {
+        MountAttempt(self.clone())
+    }
+}
+
+/// 在 spawn 前登记，即使任务在首次轮询前退出也能完成计数。
+pub(super) struct MountAttempt(Arc<MountProgress>);
+
+impl MountAttempt {
+    pub(super) async fn initialize(
+        self, semaphore: &Semaphore, src: &str, dest: &str, block_size: Option<usize>, label: &str,
+        cancel: Option<&CancellationToken>,
+    ) -> Result<StoragePair> {
+        let pair = create_storage_pair_with_retry(semaphore, src, dest, block_size, label, cancel)
+            .await
+            .inspect_err(|error| tracing::error!("{label}: Failed to create StoragePair: {error}"))?;
+        self.0.started.fetch_add(1, Ordering::Relaxed);
+        Ok(pair)
+    }
+}
+
+impl Drop for MountAttempt {
+    fn drop(&mut self) {
+        self.0.done.fetch_add(1, Ordering::Release);
+    }
+}
+
+pub(super) async fn wait_for_mount_init(pools: &[(&MountProgress, &str)], expected: usize) {
     let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
     loop {
         let all_done = pools
             .iter()
-            .all(|(done, _, _)| done.load(Ordering::Acquire) >= expected);
+            .all(|(pool, _)| pool.done.load(Ordering::Acquire) >= expected);
         if all_done || tokio::time::Instant::now() > deadline {
             let mut all_alive = true;
-            for &(_, alive, label) in pools {
-                let count = alive.load(Ordering::Acquire);
+            for &(pool, label) in pools {
+                let count = pool.started.load(Ordering::Acquire);
                 if count < expected {
                     warn!("{} startup degraded: {}/{} alive", label, count, expected);
                     all_alive = false;
@@ -236,6 +267,30 @@ pub(super) async fn create_storage_pair_with_retry(
 #[cfg(test)]
 mod mount_concurrency_tests {
     use super::{NFS_MOUNT_CONCURRENCY, NON_NFS_MOUNT_CONCURRENCY, mount_concurrency_for, mount_concurrency_for_pair};
+
+    #[tokio::test]
+    async fn startup_counts_dropped_cancelled_and_ready_attempts_once() {
+        use super::{Arc, CancellationToken, MountProgress, Ordering, Semaphore};
+        let pool = Arc::new(MountProgress::default());
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().to_str().unwrap();
+        let sem = Semaphore::new(1);
+        drop(pool.attempt());
+        let cancelled = CancellationToken::new();
+        cancelled.cancel();
+        assert!(
+            pool.attempt()
+                .initialize(&sem, path, path, None, "cancelled", Some(&cancelled))
+                .await
+                .is_err()
+        );
+        pool.attempt()
+            .initialize(&sem, path, path, None, "ready", None)
+            .await
+            .unwrap();
+        assert_eq!(pool.done.load(Ordering::Acquire), 3);
+        assert_eq!(pool.started.load(Ordering::Acquire), 1);
+    }
 
     #[test]
     fn nfs_path_uses_nfs_quota() {

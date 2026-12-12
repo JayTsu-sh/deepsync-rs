@@ -1,5 +1,5 @@
 //! 增量复制 worker 的任务执行与存储连接；编排入口负责扫描、阶段屏障和最终收尾。
-use super::storage::{create_storage_pair_with_retry, mount_concurrency_for_pair, wait_for_mount_init};
+use super::storage::{MountProgress, mount_concurrency_for_pair, wait_for_mount_init};
 use crate::{
     broadcast::BroadcastForwarder,
     config::SyncJobConfig,
@@ -11,10 +11,7 @@ use crate::{
     tar_pack,
     task_stream::AsyncReceiver,
 };
-use std::sync::{
-    Arc,
-    atomic::{AtomicUsize, Ordering},
-};
+use std::sync::Arc;
 use task_model::{
     ChangeKind, EntryChange, ErrorEvent, ObservedEntryExt, StorageEntryMessage, TargetRetention, TargetRetentionReason,
 };
@@ -34,8 +31,7 @@ pub(super) async fn spawn_handlers(
     // ── 10.5. 创建 mount 限流信号量 + 完成计数器 ──
     // 容量按 storage 类型选择（详见 sync 路径同名注释）。
     let mount_semaphore = Arc::new(Semaphore::new(mount_concurrency_for_pair(&c.src_path, &c.dest_path)));
-    let alive_handlers = Arc::new(AtomicUsize::new(0));
-    let mount_done_handlers = Arc::new(AtomicUsize::new(0));
+    let handlers = Arc::new(MountProgress::default());
 
     // ── 11. 启动 N 个 handler worker（MPMC 竞争消费，每个 worker 独立 StoragePair） ──
     let mut handler_handles = Vec::new();
@@ -51,35 +47,22 @@ pub(super) async fn spawn_handlers(
         let job_id = c.job_id.clone();
         let job_dir = c.job_dir.clone();
         let mount_sem = mount_semaphore.clone();
-        let alive_counter = alive_handlers.clone();
-        let done_counter = mount_done_handlers.clone();
+        let attempt = handlers.attempt();
 
         let span = info_span!("inc_handler_worker", handler_id);
         let handle = tokio::spawn(
             async move {
                 // 每个 worker 创建独立 StoragePair（带限流重试，防止 portmapper 过载）
-                let storage_pair = match create_storage_pair_with_retry(
-                    &mount_sem,
-                    &src_path_c,
-                    &dest_path_c,
-                    block_size,
-                    &format!("Handler {handler_id}"),
-                    transfer_options.cancel.as_ref(),
-                )
-                .await
-                {
-                    Ok(pair) => pair,
-                    Err(e) => {
-                        error!(
-                            "Handler worker {}: Failed to create StoragePair after retries: {}",
-                            handler_id, e
-                        );
-                        done_counter.fetch_add(1, Ordering::Release);
-                        return Err(e);
-                    }
-                };
-                alive_counter.fetch_add(1, Ordering::Relaxed);
-                done_counter.fetch_add(1, Ordering::Release);
+                let storage_pair = attempt
+                    .initialize(
+                        &mount_sem,
+                        &src_path_c,
+                        &dest_path_c,
+                        block_size,
+                        &format!("Handler {handler_id}"),
+                        transfer_options.cancel.as_ref(),
+                    )
+                    .await?;
                 let src = storage_pair.get_src_storage().clone();
                 let dest = storage_pair.get_dest_storage().clone();
 
@@ -242,7 +225,7 @@ pub(super) async fn spawn_handlers(
     // drop work_rx 本体（只有 clone 在 worker 手里）
 
     // ── 11.5. 等待所有 handler worker 完成 mount 初始化，输出存活汇总 ──
-    wait_for_mount_init(&[(&mount_done_handlers, &alive_handlers, "Handler")], copy_concurrency).await;
+    wait_for_mount_init(&[(&handlers, "Handler")], copy_concurrency).await;
 
     handler_handles
 }

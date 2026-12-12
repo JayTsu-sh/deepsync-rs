@@ -9,14 +9,14 @@ use super::pipeline::{PipelineConfig, cleanup_check, read_policy};
 use db::ClickHouseDatabase;
 use task_model::migration::MigrationMode;
 use tokio::sync::Semaphore;
-use tracing::{Instrument, error, info, info_span};
+use tracing::{Instrument, info, info_span};
 use utils::app_config::AppConfig;
 
 #[cfg(windows)]
 use super::storage::report_local_privileges;
 use super::{
     LocalMigration,
-    storage::{create_storage_pair_with_retry, mount_concurrency_for_pair, wait_for_mount_init},
+    storage::{MountProgress, mount_concurrency_for_pair, wait_for_mount_init},
 };
 use crate::broadcast::{BroadcastForwarder, DEFAULT_CHANNEL_CAPACITY};
 use crate::consumer::ConsumerManager;
@@ -130,10 +130,8 @@ impl LocalMigration {
         // 容量按 storage 类型选择：仅 NFS 因 portmapper / 特权端口冲突需要限速，
         // CIFS/SMB / S3 / 本地放开到 NON_NFS_MOUNT_CONCURRENCY 让 16 个握手并行完成。
         let mount_semaphore = Arc::new(Semaphore::new(mount_concurrency_for_pair(&c.src_path, &c.dest_path)));
-        let alive_senders = Arc::new(AtomicUsize::new(0));
-        let alive_receivers = Arc::new(AtomicUsize::new(0));
-        let mount_done_senders = Arc::new(AtomicUsize::new(0));
-        let mount_done_receivers = Arc::new(AtomicUsize::new(0));
+        let senders = Arc::new(MountProgress::default());
+        let receivers = Arc::new(MountProgress::default());
 
         // ── 启动 N 个 Receiver worker（每个创建自己的 StoragePair，和原始 sync_inner 一致） ──
         let mut receiver_handles = Vec::new();
@@ -148,8 +146,7 @@ impl LocalMigration {
             let bc = broadcaster.clone();
             let task_counter = active_tokio_task_counter.clone();
             let mount_sem = mount_semaphore.clone();
-            let alive_counter = alive_receivers.clone();
-            let done_counter = mount_done_receivers.clone();
+            let attempt = receivers.attempt();
             let execution = consumer_manager.copy_database_execution();
             let cleanup_connections = early_cleanup.as_ref().map(FullCleanupStage::connections);
             let ready_files = early_cleanup.as_ref().and_then(FullCleanupStage::ready_files);
@@ -158,28 +155,16 @@ impl LocalMigration {
             let handle = tokio::spawn(
                 CopyDatabaseExecution::run_optional_child(execution, async move {
                     // 每个 worker 创建自己的 StoragePair（带限流重试，防止 portmapper 过载）
-                    let storage_pair = match create_storage_pair_with_retry(
-                        &mount_sem,
-                        &src_path,
-                        &dest_path,
-                        block_size,
-                        &format!("Receiver {recv_id}"),
-                        cfg.cancel.as_ref(),
-                    )
-                    .await
-                    {
-                        Ok(pair) => pair,
-                        Err(e) => {
-                            error!(
-                                "Receiver {}: Failed to create StoragePair after retries: {}",
-                                recv_id, e
-                            );
-                            done_counter.fetch_add(1, Ordering::Release);
-                            return Err(e);
-                        }
-                    };
-                    alive_counter.fetch_add(1, Ordering::Relaxed);
-                    done_counter.fetch_add(1, Ordering::Release);
+                    let storage_pair = attempt
+                        .initialize(
+                            &mount_sem,
+                            &src_path,
+                            &dest_path,
+                            block_size,
+                            &format!("Receiver {recv_id}"),
+                            cfg.cancel.as_ref(),
+                        )
+                        .await?;
                     let src = storage_pair.get_src_storage().clone();
                     let dest = storage_pair.get_dest_storage().clone();
                     if let Some(connections) = cleanup_connections {
@@ -238,36 +223,23 @@ impl LocalMigration {
             let ec = entry_counter.clone();
             let sc = size_counter.clone();
             let mount_sem = mount_semaphore.clone();
-            let alive_counter = alive_senders.clone();
-            let done_counter = mount_done_senders.clone();
+            let attempt = senders.attempt();
             let execution = consumer_manager.copy_database_execution();
 
             let span = info_span!("sender_worker", worker_id = worker_id);
             let handle = tokio::spawn(
                 CopyDatabaseExecution::run_optional_child(execution, async move {
                     // 每个 Sender worker 创建自己的 StoragePair（带限流重试，防止 portmapper 过载）
-                    let storage_pair = match create_storage_pair_with_retry(
-                        &mount_sem,
-                        &src_path,
-                        &dest_path,
-                        block_size,
-                        &format!("Sender {worker_id}"),
-                        copy_cfg.cancel.as_ref(),
-                    )
-                    .await
-                    {
-                        Ok(pair) => pair,
-                        Err(e) => {
-                            error!(
-                                "Sender {}: Failed to create StoragePair after retries: {}",
-                                worker_id, e
-                            );
-                            done_counter.fetch_add(1, Ordering::Release);
-                            return Err(e);
-                        }
-                    };
-                    alive_counter.fetch_add(1, Ordering::Relaxed);
-                    done_counter.fetch_add(1, Ordering::Release);
+                    let storage_pair = attempt
+                        .initialize(
+                            &mount_sem,
+                            &src_path,
+                            &dest_path,
+                            block_size,
+                            &format!("Sender {worker_id}"),
+                            copy_cfg.cancel.as_ref(),
+                        )
+                        .await?;
                     let src = storage_pair.get_src_storage().clone();
                     let dest = storage_pair.get_dest_storage().clone();
                     sender_worker(
@@ -281,14 +253,7 @@ impl LocalMigration {
         }
 
         // ── 等待所有 worker 完成 mount 初始化，输出存活汇总 ──
-        wait_for_mount_init(
-            &[
-                (&mount_done_senders, &alive_senders, "Sender"),
-                (&mount_done_receivers, &alive_receivers, "Receiver"),
-            ],
-            copy_concurrency,
-        )
-        .await;
+        wait_for_mount_init(&[(&senders, "Sender"), (&receivers, "Receiver")], copy_concurrency).await;
         // 通知 stats_reporter：mount 期已结束，后续 active_tasks 不足才视为异常。
         mount_completed.store(true, Ordering::Release);
 
