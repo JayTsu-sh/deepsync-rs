@@ -172,6 +172,18 @@ with socket.socket(socket.AF_UNIX) as server:
                 if process.poll() is None:
                     os.killpg(process.pid, signal.SIGKILL)
 
+    def test_tunnel_exit_during_kdc_selection_prevents_command_start(self):
+        # 模拟探测通过后、任务启动前 SSH 退出。
+        self.install("grep", """#!/bin/sh
+kill -TERM "$(cat "$STARTS.pid")"
+sleep 0.15
+exec /usr/bin/grep "$@"
+""")
+        result = self.invoke()
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertEqual(result.stdout, "")
+        self.assertEqual(self.starts.read_text().splitlines(), [PRIMARY])
+
     def test_tunnel_exit_stops_the_running_command_without_restarting_it(self):
         result = subprocess.run(
             [str(LAB / "with-hdfs-tunnel.sh"), sys.executable, "-c",

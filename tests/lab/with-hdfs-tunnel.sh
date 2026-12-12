@@ -379,26 +379,29 @@ export LAB_HDFS_LOCATION='hdfs://terrasync-lab-ci%40HDFS.INTERNAL@hdfscluster/'
 export LAB_HDFS_ADMIN_USER='terrasync-lab-ci@HDFS.INTERNAL' LAB_HDFS_CONFIG_DIR="$runtime"
 export LAB_HDFS_KEYTAB="$ci_dir/client.keytab" LAB_HDFS_BASE_PATH='/tmp/terrasync-nightly/terrasync-lab-ci'
 export LAB_HDFS_FINGERPRINT="hdfscluster-kerberos/10.30.3.160+10.30.3.162/ssh-gateway-$selected_gateway"
+check_forwards() {
+  if ! kill -0 "$tunnel_pid" 2>/dev/null ||
+     { [[ -n "$fault_proxy_pid" ]] && ! kill -0 "$fault_proxy_pid" 2>/dev/null; }; then
+    echo 'HDFS tunnel or fault proxy exited' >&2
+    terminate_command 1
+  fi
+}
+check_forwards
 launching=true
 setsid "$@" &
 command_pid=$!
 launching=false
 [[ "$cancel_pending" == false ]] || terminate_command
 command_status=0
-# 运行中一旦丢失隧道或代理，停止当前工作组，不能在另一网关重放已启动的任务。
-children=("$command_pid" "$tunnel_pid")
-if [[ -n "$fault_proxy_pid" ]]; then children+=("$fault_proxy_pid"); fi
-wait -n -p finished "${children[@]}" || command_status=$?
-if [[ "${finished:-}" != "$command_pid" ]]; then
-  echo 'HDFS tunnel or fault proxy exited during the command' >&2
-  terminate_command 1
-fi
+# wait -n 会跳过登记前已退出的子进程。启动交接和运行期间都要检查转发进程。
+while kill -0 "$command_pid" 2>/dev/null; do
+  check_forwards
+  sleep 0.2
+done
+wait "$command_pid" || command_status=$?
 if [[ "$managed" == true ]]; then
   kill -KILL -- "-$command_pid" 2>/dev/null || true
 fi
 command_pid=""
 (( command_status == 0 )) || exit "$command_status"
-if [[ -n "$fault_proxy_pid" ]]; then
-  kill -0 "$fault_proxy_pid" 2>/dev/null || { echo 'HDFS client fault proxy exited during the command' >&2; exit 1; }
-fi
-kill -0 "$tunnel_pid" 2>/dev/null || { echo 'HDFS tunnel exited during the command' >&2; exit 1; }
+check_forwards
