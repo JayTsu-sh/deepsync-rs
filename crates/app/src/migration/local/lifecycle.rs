@@ -298,6 +298,18 @@ async fn finish_generation(
 mod tests {
     use super::*;
 
+    use crate::task_stream::combine_copy_results;
+
+    #[test]
+    fn concurrent_phase_cancellation_preserves_independent_failures() {
+        let stopped = || AppError::from(StorageError::Cancelled).in_copy_phase("full_copy_send");
+        let cancelled = combine_copy_results([Err(stopped()), Err(stopped())]);
+        assert_eq!(terminal_phase(&cancelled, true), CopyGenerationPhase::Cancelled);
+        assert_eq!(terminal_phase(&cancelled, false), CopyGenerationPhase::Failed);
+        let mixed = combine_copy_results([Err(stopped()), Err(AppError::ConfigError("invalid".into()))]);
+        assert_eq!(terminal_phase(&mixed, true), CopyGenerationPhase::Failed);
+    }
+
     #[test]
     fn only_confirmed_user_cancellation_changes_generation_phase() {
         let stopped = Err(AppError::CopyExecutionStopped {

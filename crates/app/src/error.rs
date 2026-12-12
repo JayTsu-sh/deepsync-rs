@@ -454,6 +454,10 @@ impl AppError {
             Self::DatabaseError(error) => error.is_confirmed_scan_cancellation(),
             Self::CopyExecutionStopped { source, .. } => source.is_confirmed_cancellation(),
             Self::CopyPhaseFailure { source, .. } => source.is_confirmed_cancellation(),
+            // 只有所有阶段都明确取消时，才允许用户请求将整次执行标成取消。
+            Self::CopyPhaseFailures { source, additional } => {
+                source.is_confirmed_cancellation() && additional.iter().all(Self::is_confirmed_cancellation)
+            }
             _ => false,
         }
     }
