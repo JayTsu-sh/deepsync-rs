@@ -89,19 +89,20 @@ pub(super) struct CifsFailure {
 
 impl CifsFailure {
     fn blocks_cleanup(&self) -> bool {
-        let class = match &self.source {
-            CifsError::Ownership => return true,
-            CifsError::Role(StorageRoleFailure::Entry(error)) => error.class(),
-            CifsError::Role(StorageRoleFailure::Session(error)) => error.class(),
-            _ => return false,
-        };
-        matches!(class, FailureClass::Authentication | FailureClass::PermissionDenied)
-            || (class == FailureClass::Conflict
+        let class = self.source.cause().failure_class();
+        matches!(self.source, CifsError::Ownership)
+            || class.is_some_and(is_access_denial)
+            || (matches!(self.source, CifsError::Role(_))
+                && class == Some(FailureClass::Conflict)
                 && matches!(
                     self.phase,
                     "observe_scope" | "observe_marker" | "observe_data" | "confirm_absence"
                 ))
     }
+}
+
+fn is_access_denial(class: FailureClass) -> bool {
+    matches!(class, FailureClass::Authentication | FailureClass::PermissionDenied)
 }
 
 fn at<T, E: Into<CifsError>>(phase: &'static str, result: Result<T, E>) -> Result<T, CifsFailure> {
@@ -412,12 +413,22 @@ async fn delete_data(storage: &Storage, root: StoragePath) -> Result<(), CifsErr
         },
     )?;
     let mut failure = None;
+    let mut denial = None;
     while let Some(item) = deletion.next_item().await {
         if let DeleteTreeItem::EntryFailure(error) = item {
-            failure.get_or_insert(error);
+            if is_access_denial(error.class()) {
+                denial.get_or_insert(error);
+            } else {
+                failure.get_or_insert(error);
+            }
         }
     }
-    match deletion.finish().await? {
+    let outcome = deletion.finish().await;
+    // 已收到的拒绝证据必须保留到清理收尾，防止对端继续删除。
+    if let Some(error) = denial {
+        return Err(error.into());
+    }
+    match outcome? {
         DeleteTreeOutcome::Cancelled => Err(CifsError::Cancelled),
         DeleteTreeOutcome::Completed(result) => match failure {
             Some(error) => Err(error.into()),
@@ -543,27 +554,36 @@ impl Action {
 
     pub(super) async fn run(self, run_id: &str, role: &str) -> Result<(), CifsFailure> {
         let role = at("endpoint", Role::parse(role))?;
-        let result = self.execute(run_id, role).await;
+        let result = async {
+            let receipt = at("load_receipt", receipt_path())?;
+            self.execute(run_id, role, &receipt, role.connect(None)).await
+        }
+        .await;
         report_failure(role, &result);
         result
     }
 
-    async fn execute(self, run_id: &str, role: Role) -> Result<(), CifsFailure> {
-        let receipt = at("load_receipt", receipt_path())?;
+    async fn execute(
+        self, run_id: &str, role: Role, receipt: &Path, connect: impl Future<Output = Result<Storage, CifsError>>,
+    ) -> Result<(), CifsFailure> {
         match (&self, role) {
-            (Self::Prepare, Role::Source) => return at("persist_receipt", OwnedScope::prepare(run_id, &receipt)),
+            (Self::Prepare, Role::Source) => return at("persist_receipt", OwnedScope::prepare(run_id, receipt)),
             (Self::Claim, Role::Source) | (Self::Verify, Role::Destination) | (Self::Delete | Self::Confirm, _) => (),
             _ => return at("endpoint", Err(CifsError::InvalidScope)),
         }
-        let mut owned = at("load_receipt", OwnedScope::from_receipt(run_id, &receipt))?;
-        if matches!(self, Self::Delete | Self::Confirm) {
+        let mut owned = at("load_receipt", OwnedScope::from_receipt(run_id, receipt))?;
+        let cleanup = matches!(self, Self::Delete | Self::Confirm);
+        if cleanup {
             owned.check_cleanup_authority()?;
         }
-        let storage = at("connect", role.connect(None).await)?;
+        let storage = match at("connect", connect.await) {
+            Err(error) if cleanup => return owned.finish_cleanup(receipt, role, Err(error)),
+            result => result?,
+        };
         match self {
             Self::Claim => {
                 let namespace = at("claim_scope", storage.namespace())?;
-                owned.claim(namespace.as_ref(), &receipt).await
+                owned.claim(namespace.as_ref(), receipt).await
             }
             Self::Verify => {
                 at(
@@ -575,12 +595,12 @@ impl Action {
                 let (_, marker) = owned.paths()?;
                 let namespace = at("observe_marker", storage.namespace())?;
                 at("observe_marker", verify_marker(namespace.as_ref(), &marker).await)?;
-                owned.advance(Phase::Ready, &receipt)
+                owned.advance(Phase::Ready, receipt)
             }
-            Self::Delete => owned.cleanup(&storage, &receipt, role).await,
+            Self::Delete => owned.cleanup(&storage, receipt, role).await,
             Self::Confirm => {
                 let result = owned.confirm_absence(&storage).await;
-                owned.finish_cleanup(&receipt, role, result)
+                owned.finish_cleanup(receipt, role, result)
             }
             Self::Prepare => at("endpoint", Err(CifsError::InvalidScope)),
         }
@@ -589,11 +609,12 @@ impl Action {
 
 #[cfg(test)]
 mod tests {
+    use std::future::ready;
     use std::process::Command;
     use std::sync::Arc;
 
     use async_trait::async_trait;
-    use data_mover::model::{BackendIdentity, BackendKind, Operation, Transience};
+    use data_mover::model::{BackendIdentity, BackendKind, BackendSessionFailure, Operation, Transience};
     use data_mover::storage::{
         BackendCapabilities, CapabilityAvailability, ListRequest, ListingStream, LocalBackendConfig, SourceDescriptor,
         StorageBuilder, UnsupportedReason,
@@ -677,6 +698,7 @@ mod tests {
         DeleteScopeAck,
         LateCell(PathBuf),
         ObserveMarker(FailureClass),
+        DeleteData(Vec<FailureClass>, Option<FailureClass>),
         CancelOnMarker(CancellationToken),
         CancelOnCreate(CancellationToken),
     }
@@ -749,6 +771,41 @@ mod tests {
             }
             Ok(())
         }
+
+        fn delete_batch_size(&self) -> NonZeroUsize {
+            if let Fault::DeleteData(entries, terminal) = &self.fault {
+                return NonZeroUsize::new(entries.len() + usize::from(terminal.is_some())).unwrap();
+            }
+            NonZeroUsize::MIN
+        }
+
+        async fn delete_batch(&self, paths: &[StoragePath]) -> Vec<Result<(), StorageRoleFailure>> {
+            if let Fault::DeleteData(entries, terminal) = &self.fault {
+                assert_eq!(paths.len(), self.delete_batch_size().get());
+                let mut results: Vec<_> = paths
+                    .iter()
+                    .zip(entries)
+                    .map(|(path, &class)| Err(failure(path, class)))
+                    .collect();
+                if let Some(class) = terminal {
+                    results.push(Err(StorageRoleFailure::Session(
+                        BackendSessionFailure::new(
+                            Operation::Namespace,
+                            *class,
+                            Transience::Unknown,
+                            "injected fixture failure",
+                        )
+                        .unwrap(),
+                    )));
+                }
+                return results;
+            }
+            let mut results = Vec::with_capacity(paths.len());
+            for path in paths {
+                results.push(self.delete(path).await);
+            }
+            results
+        }
     }
 
     fn faulty(storage: &Storage, fault: Fault) -> TestResult<Storage> {
@@ -778,6 +835,163 @@ mod tests {
         let owned = OwnedScope::from_receipt(RUN_ID, &receipt)?;
         let source = local(&share).await?;
         Ok((temp, receipt, share, owned, source))
+    }
+
+    #[tokio::test]
+    async fn cleanup_connect_denials_block_the_peer_but_disconnect_allows_retry() -> TestResult {
+        for confirm in [false, true] {
+            for (message, expected_phase) in [
+                ("Unexpected message status: Access Denied (0xc0000022).", Phase::Blocked),
+                (
+                    "Server returned an error message with status: Logon Failure (0xc000006d).",
+                    Phase::Blocked,
+                ),
+                ("Transport error: Not connected", Phase::Ready),
+            ] {
+                let (_temp, receipt, share, mut owned, source) = fixture().await?;
+                owned.claim(source.namespace()?.as_ref(), &receipt).await?;
+                owned.advance(Phase::Ready, &receipt)?;
+                let action = if confirm { Action::Confirm } else { Action::Delete };
+                let connect_error = BackendConnectError::new(BackendKind::Cifs, message);
+                let error = action
+                    .execute(RUN_ID, Role::Source, &receipt, ready(Err(connect_error.into())))
+                    .await
+                    .unwrap_err();
+                assert_eq!(error.phase, "connect");
+                let reload = OwnedScope::from_receipt(RUN_ID, &receipt)?;
+                assert_eq!(reload.phase, expected_phase, "confirm={confirm}, {message}");
+                let retry = Action::Delete
+                    .execute(RUN_ID, Role::Destination, &receipt, async {
+                        assert_eq!(expected_phase, Phase::Ready, "blocked peer attempted to connect");
+                        Ok(local(&share).await.unwrap())
+                    })
+                    .await;
+                if expected_phase == Phase::Blocked {
+                    assert!(matches!(retry.unwrap_err().source, CifsError::Ownership));
+                    assert!(share.join(&owned.scope).is_dir());
+                } else {
+                    retry?;
+                    assert!(!share.join(&owned.scope).exists());
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn recursive_delete_denial_outweighs_an_earlier_disconnect() -> TestResult {
+        for (entries, terminal) in [
+            (vec![FailureClass::Connectivity, FailureClass::PermissionDenied], None),
+            (
+                vec![FailureClass::Connectivity, FailureClass::PermissionDenied],
+                Some(FailureClass::Connectivity),
+            ),
+            (
+                vec![
+                    FailureClass::Connectivity,
+                    FailureClass::PermissionDenied,
+                    FailureClass::Cancelled,
+                ],
+                None,
+            ),
+        ] {
+            let (_temp, receipt, share, mut owned, source) = fixture().await?;
+            owned.claim(source.namespace()?.as_ref(), &receipt).await?;
+            owned.advance(Phase::Ready, &receipt)?;
+            let data = share.join(&owned.scope).join(MATRIX_DIR);
+            fs::create_dir(&data)?;
+            for index in 0..(entries.len() + usize::from(terminal.is_some())) {
+                fs::write(data.join(format!("entry-{index}")), "inspect")?;
+            }
+            let fault = Fault::DeleteData(entries, terminal);
+            let error = owned
+                .cleanup(&faulty(&source, fault)?, &receipt, Role::Source)
+                .await
+                .unwrap_err();
+            assert_eq!(error.phase, "delete_data");
+            assert!(
+                matches!(error.source, CifsError::DeleteEntry(ref entry) if entry.class() == FailureClass::PermissionDenied),
+                "{error:?}"
+            );
+            let mut reload = OwnedScope::from_receipt(RUN_ID, &receipt)?;
+            assert_eq!(reload.phase, Phase::Blocked);
+            let peer = local(&share).await?;
+            assert!(matches!(
+                reload
+                    .cleanup(&peer, &receipt, Role::Destination)
+                    .await
+                    .unwrap_err()
+                    .source,
+                CifsError::Ownership
+            ));
+            assert_eq!(fs::read_to_string(data.join("entry-0"))?, "inspect");
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn recursive_delete_terminal_authentication_failure_blocks_the_peer() -> TestResult {
+        let (_temp, receipt, share, mut owned, source) = fixture().await?;
+        owned.claim(source.namespace()?.as_ref(), &receipt).await?;
+        owned.advance(Phase::Ready, &receipt)?;
+        let data = share.join(&owned.scope).join(MATRIX_DIR);
+        fs::create_dir(&data)?;
+        fs::write(data.join("entry"), "inspect")?;
+        let fault = Fault::DeleteData(vec![], Some(FailureClass::Authentication));
+        let error = owned
+            .cleanup(&faulty(&source, fault)?, &receipt, Role::Source)
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            error.source,
+            CifsError::DeleteTerminal(DeleteTreeTerminalFailure::Session(ref session))
+                if session.class() == FailureClass::Authentication
+        ));
+        let mut reload = OwnedScope::from_receipt(RUN_ID, &receipt)?;
+        assert_eq!(reload.phase, Phase::Blocked);
+        let peer = local(&share).await?;
+        assert!(matches!(
+            reload
+                .cleanup(&peer, &receipt, Role::Destination)
+                .await
+                .unwrap_err()
+                .source,
+            CifsError::Ownership
+        ));
+        assert_eq!(fs::read_to_string(data.join("entry"))?, "inspect");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn recursive_delete_disconnect_and_cancellation_allow_peer_cleanup() -> TestResult {
+        for last_class in [FailureClass::Timeout, FailureClass::Cancelled] {
+            let (_temp, receipt, share, mut owned, source) = fixture().await?;
+            owned.claim(source.namespace()?.as_ref(), &receipt).await?;
+            owned.advance(Phase::Ready, &receipt)?;
+            let data = share.join(&owned.scope).join(MATRIX_DIR);
+            fs::create_dir(&data)?;
+            fs::write(data.join("entry-0"), "inspect")?;
+            fs::write(data.join("entry-1"), "inspect")?;
+            let fault = Fault::DeleteData(vec![FailureClass::Connectivity, last_class], None);
+            let error = owned
+                .cleanup(&faulty(&source, fault)?, &receipt, Role::Source)
+                .await
+                .unwrap_err();
+            if last_class == FailureClass::Cancelled {
+                assert!(matches!(error.source, CifsError::Cancelled));
+            } else {
+                assert!(matches!(
+                    error.source,
+                    CifsError::DeleteEntry(ref entry) if entry.class() == FailureClass::Connectivity
+                ));
+            }
+            let mut reload = OwnedScope::from_receipt(RUN_ID, &receipt)?;
+            assert_eq!(reload.phase, Phase::Ready);
+            let peer = local(&share).await?;
+            reload.cleanup(&peer, &receipt, Role::Destination).await?;
+            assert!(!share.join(&owned.scope).exists());
+        }
+        Ok(())
     }
 
     #[tokio::test]

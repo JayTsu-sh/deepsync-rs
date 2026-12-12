@@ -13,6 +13,10 @@ pub(super) struct Cause {
 }
 
 impl Cause {
+    pub(super) fn failure_class(self) -> Option<FailureClass> {
+        self.class
+    }
+
     pub(super) fn class(class: FailureClass) -> Self {
         Self {
             class: Some(class),
