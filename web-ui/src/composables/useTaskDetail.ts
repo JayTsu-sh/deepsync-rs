@@ -10,7 +10,7 @@ import {
   getTaskProgress,
   getExecutionLogs,
 } from '../api/tasks'
-import type { MigrationTask, TaskExecution, ExecutionStats, TaskProgressSnapshot, TaskLog } from '../api/tasks'
+import type { MigrationTask, TaskExecution, TaskProgressSnapshot, TaskLog } from '../api/tasks'
 import { getEndpoint } from '../api/endpoints'
 import type { Endpoint } from '../api/endpoints'
 import { getFilterFields } from '../api/filters'
@@ -41,14 +41,27 @@ export function useTaskDetail(id: string, options?: TaskDetailOptions) {
   const expandedExecutionId = ref<string | null>(null)
 
   const isRunning = computed(() => task.value?.status === 'running')
-  const scanStats = computed<ExecutionStats | null>(() => {
-    // If there is an expanded execution, use its stats
-    if (expandedExecutionId.value) {
-      const exec = executions.value.find((e) => e.id === expandedExecutionId.value)
-      return exec?.stats || null
+  // 实时进度属于当前执行，目录分析接口仅提供任务最近一次的结果。
+  const report = computed(() => {
+    const selected = executions.value.find((execution) => execution.id === expandedExecutionId.value)
+    if (selected && selected.status !== 'running') {
+      const latest = !isRunning.value && selected.id === executions.value[0]?.id && selected.status === 'completed'
+      return {
+        status: selected.status,
+        statusLabel: statusLabelMap[selected.status],
+        errorMessage: selected.error_message,
+        isRunning: false,
+        liveProgress: null,
+        scanStats: selected.stats ?? null,
+        analyticsData: latest ? analyticsData.value : null,
+        loadingAnalytics: latest && loadingAnalytics.value,
+      }
     }
-    const completed = executions.value.find((e) => e.stats)
-    return completed?.stats || null
+    if (!isRunning.value) return null
+    return {
+      status: 'running', isRunning: true, liveProgress: liveProgress.value,
+      scanStats: null, analyticsData: null, loadingAnalytics: false,
+    }
   })
   const taskTypeLabel = computed(() => {
     if (!task.value) return ''
@@ -72,9 +85,7 @@ export function useTaskDetail(id: string, options?: TaskDetailOptions) {
         liveProgress.value = null
         if (prevStatus === 'running') {
           executions.value = await listExecutions(id)
-          // 任务刚完成，自动跳转到最新执行的报告
-          const latestWithStats = executions.value.find((e) => e.stats)
-          if (latestWithStats) expandedExecutionId.value = latestWithStats.id
+          expandedExecutionId.value = executions.value[0]?.id ?? null
           if (task.value.status === 'completed') loadAnalytics()
         }
       }
@@ -253,10 +264,11 @@ export function useTaskDetail(id: string, options?: TaskDetailOptions) {
     executions.value = execs
     filterFields.value = fields
 
-    // 页面加载时自动展开最新有 stats 的执行
-    if (!expandedExecutionId.value) {
-      const latestWithStats = execs.find((e) => e.stats)
-      if (latestWithStats) expandedExecutionId.value = latestWithStats.id
+    if (isRunning.value) {
+      expandedExecutionId.value = null
+      liveProgress.value = null
+    } else if (!expandedExecutionId.value) {
+      expandedExecutionId.value = execs[0]?.id ?? null
     }
 
     if (task.value.status === 'running') {
@@ -300,14 +312,9 @@ export function useTaskDetail(id: string, options?: TaskDetailOptions) {
     sourceEndpoint,
     destEndpoint,
     executions,
-    liveProgress,
-    isRunning,
-    analyticsData,
-    loadingAnalytics,
-    scanStats,
+    report,
     taskTypeLabel,
     activeTab,
-    expandedExecutionId,
     filterFields,
     selectedExecutionId,
     logLevelFilter,
