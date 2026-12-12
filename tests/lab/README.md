@@ -665,7 +665,7 @@ Nightly and Release set the DXN S3 endpoint and private test bucket through
 The DXN test identity is supplied through `LAB_DXN_NIGHTLY_ACCESS_KEY` and
 `LAB_DXN_NIGHTLY_SECRET_KEY` Actions secrets. Its RGW HTTP endpoint must be
 reachable from the runner. The matrix cleans up objects and unfinished uploads
-under its own DXN prefix and records the configured endpoint in the evidence.
+under its own DXN prefix and records the configured endpoint and bucket in the evidence.
 Each cleanup attempt rechecks bucket versioning before any DXN mutation.
 If a transfer cell fails, the matrix records that failure and continues to
 collect results. The validator requires every active cell and both run phases

@@ -11,6 +11,8 @@ import time
 from datetime import UTC, datetime
 from pathlib import Path
 
+CIFS_SERVERS = ("10.128.61.102", "10.128.61.103")
+CIFS_SHARE = "deepsync_nightly"
 CLASSES = {
     "Authentication", "PermissionDenied", "Connectivity", "Timeout", "InvalidInput", "Unsupported",
     "NotFound", "Conflict", "Capacity", "Corruption", "Protocol", "Throttled", "Cancelled", "Internal",
@@ -116,7 +118,7 @@ def redacted_diagnostics(log):
     rules = {
         "phase": PHASES,
         "role": {"source", "destination", "orchestration"},
-        "endpoint": {None, "10.128.61.102", "10.128.61.103"},
+        "endpoint": {None, *CIFS_SERVERS},
         "class": CLASSES | {None},
         "operation": OPERATIONS | {None},
         "provenance": {"typed", "classified", "adapter_diagnostic", "unclassified"},
@@ -167,7 +169,23 @@ def finish(path, exit_code, log):
     durable_write(path, status)
 
 
-def cell(evidence, source, destination, outcome, started, completed, fingerprint, expected, actual):
+def fingerprint(profile, env):
+    """Only include public routing fields. A storage URL can contain credentials."""
+    if profile == "local":
+        return "vm102-data-mover-rs/local-filesystem"
+    if profile == "nfs40":
+        return f"dxn-nfs40/{env['LAB_NFS40_DATA']}{env['LAB_NFS40_EXPORT']}"
+    if profile == "cifs_fas2750":
+        return f"fas2750/{'+'.join(CIFS_SERVERS)}/{CIFS_SHARE}"
+    if profile == "s3_dxn":
+        return f"shared-real-dxn/{env['LAB_DXN_S3_ENDPOINT']}/{env['LAB_DXN_S3_BUCKET']}"
+    if profile == "hdfs":
+        return env.get("LAB_HDFS_FINGERPRINT") or "hdfs-kerberos/direct"
+    name = {"s3_standard": "standard-s3", "nfs3": "nfs3", "nfs41": "nfs41"}[profile]
+    return f"shared-{name}/{env['LAB_SOURCE_DATA']}-to-{env['LAB_DEST_DATA']}"
+
+
+def cell(evidence, source, destination, outcome, started, completed, expected, actual):
     name = f"{source}__{destination}.json"
     durable_write(evidence / name, {
         "gate_id": f"TS-SINGLE/{source}__{destination}",
@@ -177,7 +195,7 @@ def cell(evidence, source, destination, outcome, started, completed, fingerprint
         "fixture_set": "single-process-functional-v1",
         "started_at": started,
         "completed_at": completed,
-        "environment_fingerprint": fingerprint,
+        "environment_fingerprint": f"{fingerprint(source, os.environ)} -> {fingerprint(destination, os.environ)}",
         "artifact_links": [f"artifact:{name}"],
         "expected_sha256": expected,
         "readback_sha256": actual or None,

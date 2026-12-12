@@ -555,6 +555,28 @@ class SingleProcessMatrixTest(unittest.TestCase):
                         self.assertEqual(report["producer_outcome"], "success")
                         self.assertEqual(report["lifecycle_outcome"], "failure")
 
+    def test_cell_evidence_tracks_current_shares_and_bucket(self):
+        lab = ROOT / "tests/lab"
+        spec = importlib.util.spec_from_file_location("matrix_evidence", lab / "single-matrix-evidence.py")
+        evidence = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(evidence)
+        env = {
+            "LAB_SOURCE_DATA": "src", "LAB_DEST_DATA": "dst",
+            "LAB_NFS40_DATA": "dxn", "LAB_NFS40_EXPORT": "/isolated",
+            "LAB_DXN_S3_ENDPOINT": "http://dxn:8184", "LAB_DXN_S3_BUCKET": "private-bucket",
+            "LAB_HDFS_FINGERPRINT": "test-route", "LAB_DXN_S3_SECRET_KEY": "do-not-report",
+        }
+        driver = (ROOT / "crates/app/examples/single_process_matrix/cifs.rs").read_text()
+        for key, value in zip(("Source", "Destination"), evidence.CIFS_SERVERS, strict=True):
+            self.assertIn(f'Self::{key} => "{value}"', driver)
+        self.assertIn(f'const SHARE: &str = "{evidence.CIFS_SHARE}"', driver)
+        self.assertEqual(evidence.fingerprint("cifs_fas2750", env), "fas2750/10.128.61.102+10.128.61.103/deepsync_nightly")
+        self.assertEqual(evidence.fingerprint("nfs40", env), "dxn-nfs40/dxn/isolated")
+        self.assertEqual(evidence.fingerprint("s3_dxn", env), "shared-real-dxn/http://dxn:8184/private-bucket")
+        self.assertEqual(evidence.fingerprint("hdfs", env), "test-route")
+        for name in ("nfs3", "nfs41", "s3_standard"):
+            self.assertIn("src-to-dst", evidence.fingerprint(name, env))
+
     def test_dxn_defaults_target_the_private_matrix_resources(self):
         result = subprocess.run(
             ["bash", "-ec", 'source tests/lab/common.sh; echo "$LAB_NFS40_EXPORT $LAB_DXN_S3_BUCKET"'],

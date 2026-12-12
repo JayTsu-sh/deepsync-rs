@@ -15,6 +15,7 @@ if [[ "${TS_SINGLE_DEFER_CIFS:-false}" == true ]]; then
   deferred_profiles=(cifs_fas2750)
   cifs_enabled=false
 fi
+export LAB_NFS40_DATA LAB_NFS40_EXPORT LAB_HDFS_FINGERPRINT
 export LAB_SOURCE_DATA LAB_DEST_DATA LAB_S3_BUCKET LAB_S3_ACCESS_KEY LAB_S3_SECRET_KEY
 export LAB_DXN_S3_BUCKET LAB_DXN_S3_ENDPOINT LAB_DXN_S3_ACCESS_KEY LAB_DXN_S3_SECRET_KEY
 
@@ -177,20 +178,6 @@ cell_transfer() {
   record_operation "$operation" true 120s "$1:$2" "$4:$5" -- "$binary" "$@"
 }
 
-profile_fingerprint() {
-  case "$1" in
-    local) printf '%s' 'vm102-data-mover-rs/local-filesystem' ;;
-    nfs3) printf '%s' 'shared-nfs3/10.10.1.12-to-10.10.1.13' ;;
-    nfs40) printf 'dxn-nfs40/%s%s' "$LAB_NFS40_DATA" "$LAB_NFS40_EXPORT" ;;
-    nfs41) printf '%s' 'shared-nfs41/10.10.1.12-to-10.10.1.13' ;;
-    cifs_fas2750) printf '%s' 'fas2750/10.128.61.102+10.128.61.103/deepsync_nightly' ;;
-    s3_standard) printf '%s' 'shared-standard-s3/10.10.1.12-to-10.10.1.13' ;;
-    s3_dxn) printf 'shared-real-dxn/%s' "$LAB_DXN_S3_ENDPOINT" ;;
-    hdfs) printf '%s' "${LAB_HDFS_FINGERPRINT:-hdfs-kerberos/direct}" ;;
-    *) echo "unknown matrix profile: $1" >&2; return 2 ;;
-  esac
-}
-
 run_cell() {
   local source="$1" destination="$2"
   local cell="${source}__${destination}"
@@ -239,7 +226,7 @@ PY
   fi
   completed="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
   evidence cell "$source" "$destination" "$phase_outcome" "$started" "$completed" \
-    "$(profile_fingerprint "$source") -> $(profile_fingerprint "$destination")" "$expected" "$actual"
+    "$expected" "$actual"
   if [[ "$phase_outcome" != passed ]]; then cell_status=1; fi
   echo "TS-SINGLE/$cell $phase_outcome"
 }
