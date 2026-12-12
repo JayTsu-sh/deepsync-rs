@@ -1,10 +1,6 @@
 //! 不落库扫描的轻量通道；与持久化通道共享取消及故障域。
 use super::statistics::scan_capabilities;
-#[cfg(test)]
-use crate::broadcast::BroadcastForwarder;
 use crate::error::StorageError;
-#[cfg(test)]
-use crate::scan::source::WalkDirAsyncIterator;
 use crate::scan::source::{ResumableScan, ResumableScanItem, ScanSourceMode};
 use crate::{
     config::{JobType, initialize_consumer_config},
@@ -18,10 +14,6 @@ use data_mover::{
     traversal::{TraversalOrder, TraversalOutcome},
 };
 use std::{sync::Arc, time::Duration};
-#[cfg(test)]
-use task_model::StorageEntryMessage;
-#[cfg(test)]
-use tokio::task::JoinHandle;
 use tokio::time::{MissedTickBehavior, interval};
 use utils::app_config::AppConfig;
 
@@ -55,20 +47,10 @@ pub(super) async fn run(request: ScanRequest<'_>, config: AppConfig) -> Result<(
         .await?;
     let statistics = manager.task_statistics();
     let recovery_progress = statistics.watch_recovery(source.recovery_status()).await;
-    let mut progress = ScanProgress::new(order, Default::default(), None);
+    let mut progress = ScanProgress::new(order, task_model::report::ScanCounts::default(), None);
     manager.begin_lifecycle().await;
-    let result = consume_observed(&mut source, &statistics, &mut progress, &cancel).await;
-    let result = match result {
-        Ok(()) => match source.finish().await {
-            Ok(TraversalOutcome::Completed(value))
-                if value.totals.failed_children == 0 && value.totals.listing_failures == 0 =>
-            {
-                statistics.complete_scan().await;
-                Ok(())
-            }
-            Ok(_) => Err(AppError::ScanError("Scan did not complete".into())),
-            Err(error) => Err(error.into()),
-        },
+    let outcome = match consume_observed(&mut source, &statistics, &mut progress, &cancel).await {
+        Ok(()) => source.finish().await.map_err(AppError::from),
         Err(error) => {
             let _ = source.stop().await;
             Err(error)
@@ -77,20 +59,32 @@ pub(super) async fn run(request: ScanRequest<'_>, config: AppConfig) -> Result<(
     if let Some(progress) = recovery_progress {
         progress.finish().await;
     }
-    let result = if request.cancel.is_cancelled() {
-        Err(AppError::ObservationScanCancelled)
-    } else if let Some(error) = failure.failure() {
-        Err(StorageError::from(error).into())
-    } else {
-        result
-    };
-    if let Err(error) = &result
-        && !request.cancel.is_cancelled()
-    {
-        manager.record_task_failures(&[error.to_string()]).await;
+    let requested = request.cancel.is_cancelled();
+    let result = scan_result(outcome, failure.failure().map(StorageError::from), requested);
+    let cancelled = requested && result.as_ref().is_err_and(AppError::is_confirmed_cancellation);
+    match &result {
+        Ok(()) => statistics.complete_scan().await,
+        Err(error) if !cancelled => manager.record_task_failures(&[error.to_string()]).await,
+        Err(_) => {}
     }
-    manager.end_lifecycle(cancel.token().is_cancelled()).await;
+    manager.end_lifecycle(cancelled).await;
     result
+}
+
+/// 源端故障会停止读取。用户取消只解释遍历明确返回的取消，不覆盖已确认的完成或故障。
+fn scan_result(outcome: Result<TraversalOutcome>, source_failure: Option<StorageError>, requested: bool) -> Result<()> {
+    if let Some(error) = source_failure {
+        return Err(error.into());
+    }
+    match outcome? {
+        TraversalOutcome::Completed(value)
+            if value.totals.failed_children == 0 && value.totals.listing_failures == 0 =>
+        {
+            Ok(())
+        }
+        TraversalOutcome::Cancelled if requested => Err(AppError::ObservationScanCancelled),
+        _ => Err(AppError::ScanError("Scan did not complete".into())),
+    }
 }
 
 fn streaming_order() -> TraversalOrder {
@@ -142,113 +136,68 @@ async fn consume_observed(
 }
 
 #[cfg(test)]
-async fn consume(
-    iterator: &WalkDirAsyncIterator, forwarder: &BroadcastForwarder<StorageEntryMessage>, cancel: &ScanCancellation,
-) -> Result<()> {
-    while let Some(message) = cancel.interrupt(iterator.next()).await? {
-        cancel.interrupt(forwarder.broadcast(message)).await??;
-    }
-    Ok(())
-}
-
-#[cfg(test)]
-async fn finish_consumers(handles: Vec<JoinHandle<Result<()>>>, cancel: &ScanCancellation) -> Result<()> {
-    let mut failure = None;
-    for mut handle in handles {
-        let result = tokio::select! {
-            biased;
-            () = cancel.cancelled() => { handle.abort(); handle.await }
-            result = &mut handle => result,
-        };
-        match result {
-            Ok(Ok(())) => {}
-            Err(error) if error.is_cancelled() && cancel.token().is_cancelled() => {}
-            Ok(Err(error)) => {
-                failure.get_or_insert(error);
-            }
-            Err(error) => {
-                failure.get_or_insert(error.into());
-            }
-        }
-    }
-    failure.map_or(Ok(()), Err)
-}
-
-#[cfg(test)]
 mod tests {
     use super::*;
-    use crate::task_stream::AsyncReceiver;
-    use std::future::pending;
-    use std::io::{Error as IoError, ErrorKind};
-    use std::sync::Arc;
-    use std::sync::atomic::{AtomicBool, Ordering};
-    use std::time::Duration;
-    use task_model::ErrorEvent;
-    use tokio::time::{sleep, timeout};
+    use data_mover::traversal::{ScanTotals, TraversalCompletion};
     use tokio_util::sync::CancellationToken;
 
-    #[tokio::test]
-    async fn consumer_failure_keeps_type_and_drains_later_tasks() {
-        let completed = Arc::new(AtomicBool::new(false));
-        let done = completed.clone();
-        let failed = tokio::spawn(async { Err(AppError::IoError(IoError::from(ErrorKind::TimedOut))) });
-        let later = tokio::spawn(async move {
-            sleep(Duration::from_millis(20)).await;
-            done.store(true, Ordering::Release);
-            Ok(())
-        });
-        let cancel = ScanCancellation::new(CancellationToken::new());
-        let result = finish_consumers(vec![failed, later], &cancel).await;
-        assert!(matches!(result, Err(AppError::IoError(error)) if error.kind() == ErrorKind::TimedOut));
-        assert!(completed.load(Ordering::Acquire));
+    fn completed(totals: ScanTotals) -> TraversalOutcome {
+        TraversalOutcome::Completed(TraversalCompletion::new(totals))
     }
 
-    #[tokio::test]
-    async fn consumer_panic_preserves_join_error() {
-        let handle = tokio::spawn(async { panic!("consumer regression fixture") });
-        let cancel = ScanCancellation::new(CancellationToken::new());
-        assert!(
-            matches!(finish_consumers(vec![handle], &cancel).await, Err(AppError::TaskJoinError(error)) if error.is_panic())
+    #[test]
+    fn late_cancellation_keeps_a_confirmed_completion() {
+        assert!(scan_result(Ok(completed(ScanTotals::default())), None, true).is_ok());
+    }
+
+    #[test]
+    fn late_cancellation_cannot_hide_an_incomplete_listing() {
+        let mut totals = ScanTotals::default();
+        totals.listing_failures = 1;
+        assert!(matches!(
+            scan_result(Ok(completed(totals)), None, true),
+            Err(AppError::ScanError(_))
+        ));
+    }
+
+    #[test]
+    fn a_storage_failure_takes_priority_over_a_cancelled_reader() {
+        let result = scan_result(
+            Err(AppError::ObservationScanCancelled),
+            Some(StorageError::FileNotFound("fixture".into())),
+            true,
         );
+        assert!(matches!(
+            result,
+            Err(AppError::StorageError(StorageError::FileNotFound(_)))
+        ));
+    }
+
+    #[test]
+    fn traversal_cancellation_requires_a_user_request() {
+        assert!(matches!(
+            scan_result(Ok(TraversalOutcome::Cancelled), None, true),
+            Err(AppError::ObservationScanCancelled)
+        ));
+        assert!(matches!(
+            scan_result(Ok(TraversalOutcome::Cancelled), None, false),
+            Err(AppError::ScanError(_))
+        ));
     }
 
     #[tokio::test]
-    async fn cancellation_drains_aborted_consumers() {
-        let handle = tokio::spawn(async { pending::<Result<()>>().await });
-        let user = CancellationToken::new();
-        user.cancel();
-        let cancel = ScanCancellation::new(user);
-        assert!(finish_consumers(vec![handle], &cancel).await.is_ok());
-    }
-
-    #[tokio::test]
-    async fn cancellation_interrupts_output_backpressure() -> Result<()> {
-        let (sender, receiver) = async_channel::bounded(2);
-        for _ in 0..2 {
-            sender
-                .send(StorageEntryMessage::Error {
-                    event: ErrorEvent::Scan,
-                    path: "fixture".into(),
-                    entry: None,
-                    reason: "fixture".into(),
-                })
-                .await
-                .map_err(|error| AppError::ScanError(error.to_string()))?;
-        }
-        drop(sender);
-        let iterator = AsyncReceiver::new(receiver);
-        let mut forwarder = BroadcastForwarder::new(1);
-        let _blocked_consumer = forwarder.subscribe();
+    async fn cancellation_interrupts_pending_statistics() {
         let user = CancellationToken::new();
         let cancel = ScanCancellation::new(user.clone());
-        let (result, ()) = tokio::join!(
-            timeout(Duration::from_secs(1), consume(&iterator, &forwarder, &cancel)),
-            async {
-                sleep(Duration::from_millis(30)).await;
-                user.cancel();
-            },
-        );
+        let result = tokio::time::timeout(Duration::from_secs(1), async {
+            tokio::join!(
+                biased;
+                cancel.interrupt(std::future::pending::<()>()),
+                async { user.cancel() },
+            )
+            .0
+        })
+        .await;
         assert!(matches!(result, Ok(Err(AppError::ObservationScanCancelled))));
-        Ok(())
     }
 }
