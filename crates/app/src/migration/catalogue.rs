@@ -8,25 +8,10 @@ use db::{ClickHouseDatabase, DatabaseError};
 use task_model::{ChangeKind, EntryChange, MetadataTargetVersion, StorageEntryMessage};
 use tracing::trace;
 
-#[cfg(test)]
-use crate::scan::ScanType;
 use crate::{broadcast::BroadcastForwarder, error::Result};
 
 #[cfg(all(test, unix))]
 mod migration_tests;
-
-#[cfg(test)]
-pub(crate) async fn determine_sync_type(db: &ClickHouseDatabase) -> Result<ScanType> {
-    let previous = db.latest_copy_generation().await?;
-    Ok(match previous {
-        Some(previous)
-            if previous.request.source_cleanup.retains_source() && db.copy_baseline_available(&previous).await? =>
-        {
-            ScanType::Incremental
-        }
-        _ => ScanType::Full,
-    })
-}
 
 pub(crate) async fn batch_processing_to_generate_message(
     database: &ClickHouseDatabase, batch: &[Arc<ObservedEntry>], broadcaster: BroadcastForwarder<StorageEntryMessage>,
@@ -90,7 +75,7 @@ mod tests {
     use reqwest::StatusCode;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::time::Duration;
-    use task_model::migration::{CopyGeneration, CopyGenerationPhase, CopyGenerationPlan};
+    use task_model::migration::{CopyGeneration, CopyGenerationPhase, CopyGenerationPlan, MigrationMode};
     use tokio::time::sleep;
 
     #[derive(serde::Serialize, clickhouse::Row)]
@@ -127,9 +112,9 @@ mod tests {
     #[tokio::test]
     async fn only_a_source_retaining_generation_can_be_an_incremental_baseline() -> Result<()> {
         for (previous, expected) in [
-            (None, ScanType::Full),
-            (Some(false), ScanType::Full),
-            (Some(true), ScanType::Incremental),
+            (None, MigrationMode::Full),
+            (Some(false), MigrationMode::Full),
+            (Some(true), MigrationMode::Incremental),
         ] {
             let mock = Mock::new();
             let database = fixture_database(&mock);
@@ -152,7 +137,7 @@ mod tests {
                     descriptor: serde_json::to_string(&generation)?,
                     root_snapshot: String::new(),
                 }]));
-                if reserved {
+                {
                     mock.add(handlers::provide([1u64]));
                     mock.add(handlers::provide([1u64]));
                     mock.add(handlers::provide([StateRow {
@@ -163,7 +148,13 @@ mod tests {
             } else {
                 mock.add(handlers::provide([0u64]));
             }
-            assert_eq!(determine_sync_type(&database).await?, expected);
+            let prior = database.latest_copy_generation().await?;
+            let available = match &prior {
+                Some(generation) => database.copy_baseline_available(generation).await?,
+                None => false,
+            };
+            let plan = CopyGenerationPlan::decide(&request("preview", true), prior.as_ref(), available)?;
+            assert_eq!(plan.mode, expected);
         }
         Ok(())
     }
@@ -174,8 +165,8 @@ mod tests {
         let database = fixture_database(&mock);
         mock.add(handlers::failure(StatusCode::FORBIDDEN));
         assert!(matches!(
-            determine_sync_type(&database).await,
-            Err(AppError::DatabaseError(_))
+            database.latest_copy_generation().await,
+            Err(DatabaseError::ClickHouseError(_))
         ));
     }
 

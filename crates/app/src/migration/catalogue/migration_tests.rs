@@ -17,14 +17,14 @@ use tokio_util::sync::CancellationToken;
 use utils::app_config::ClickHouseMode;
 use uuid::Uuid;
 
-use super::determine_sync_type;
 use crate::error::{AppError, Result, StorageError};
 use crate::migration::completion;
 use crate::migration::file_copy::metadata::set_entry_metadata;
 use crate::migration::file_copy::{CopyOptions, copy_file};
 use crate::migration::source_cleanup::{SourceCleanupCheck, remove_confirmed_sources};
-use crate::scan::{ScanType, observe_path};
+use crate::scan::observe_path;
 use crate::storage_factory::{CreateStorageOptions, create_storage};
+use task_model::migration::MigrationMode;
 
 async fn unchanged_copy_is_deleted(config: &ClickHouseConfig) -> Result<()> {
     let source_root = tempdir()?;
@@ -59,10 +59,13 @@ async fn unchanged_copy_is_deleted(config: &ClickHouseConfig) -> Result<()> {
     drop(database);
     let metadata = std::fs::metadata(target_root.path().join("payload"))?;
     let database = ClickHouseDatabase::connect(config, "unchanged_move").await?;
-    assert_eq!(determine_sync_type(&database).await?, ScanType::Incremental);
     database
         .begin_copy_generation(&request("same-source-target", false))
         .await?;
+    assert_eq!(
+        database.current_copy_generation().await?.plan.mode,
+        MigrationMode::Incremental
+    );
     let current = Arc::new(observe_path(source.storage(), Path::new("payload")).await?);
     let changes = database
         .compare_catalogue_batch(&[current], ComparisonMode::AwaitCopyAcknowledgement)
@@ -144,10 +147,10 @@ async fn moved_copy_is_retained(config: &ClickHouseConfig, incomplete: bool) -> 
     drop(database);
     let before = std::fs::metadata(target_root.path().join("payload"))?;
     let database = ClickHouseDatabase::connect(config, &job).await?;
-    assert_eq!(determine_sync_type(&database).await?, ScanType::Full);
     database
         .begin_copy_generation(&request("same-source-target", true))
         .await?;
+    assert_eq!(database.current_copy_generation().await?.plan.mode, MigrationMode::Full);
     assert_eq!(database.get_count("base").await?, 0);
     assert_eq!(database.detect_deleted_items().await?.count(), 0);
     database.commit_scan_generation().await?;
