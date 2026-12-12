@@ -55,8 +55,24 @@ const analysisTitle = computed(() => {
   return '扫描分析'
 })
 
+const outcomes = computed((): Record<string, number> | null => {
+  const stats = props.isRunning ? props.liveProgress : props.scanStats
+  const changes = stats?.changes
+  if (changes) {
+    return { 新增: changes.new, 修改: changes.changed, 删除: changes.deleted, 重命名: changes.renamed }
+  }
+  const check = stats?.integrity
+  if (check) {
+    return {
+      通过: check.passed, 目标缺失: check.missing, 不一致: check.mismatched, 无法验证: check.unverified,
+      跳过: check.skipped, 已修复: check.fixed, 部分修复: check.partially_fixed, 修复失败: check.fix_failed,
+    }
+  }
+  return null
+})
+
 const scanSpeed = (progress: TaskProgressSnapshot) =>
-  progress.elapsed_secs > 0 ? formatNumber(Math.round(progress.scanned_files / progress.elapsed_secs)) : '0'
+  progress.elapsed_secs > 0 ? formatNumber(Math.round((progress.scanned_files + progress.scanned_dirs) / progress.elapsed_secs)) : '0'
 </script>
 
 <template>
@@ -82,26 +98,26 @@ const scanSpeed = (progress: TaskProgressSnapshot) =>
     <div v-if="isRunning && liveProgress" class="bg-blue-50 border border-blue-200 rounded-[10px] p-5 mb-6">
       <div class="grid grid-cols-3 gap-4">
         <div class="flex flex-col items-center gap-1">
-          <span class="text-xs text-gray-400 font-medium">已扫描文件</span>
+          <span class="text-xs text-gray-400 font-medium">{{ isIntegrityType ? '已校验文件' : '已扫描文件' }}</span>
           <span class="text-xl font-semibold text-gray-700 tabular-nums">{{
             formatNumber(liveProgress.scanned_files)
           }}</span>
         </div>
         <div class="flex flex-col items-center gap-1">
-          <span class="text-xs text-gray-400 font-medium">已扫描目录</span>
+          <span class="text-xs text-gray-400 font-medium">{{ isIntegrityType ? '已校验目录' : '已扫描目录' }}</span>
           <span class="text-xl font-semibold text-gray-700 tabular-nums">{{
             formatNumber(liveProgress.scanned_dirs)
           }}</span>
         </div>
         <div class="flex flex-col items-center gap-1">
-          <span class="text-xs text-gray-400 font-medium">数据量</span>
+          <span class="text-xs text-gray-400 font-medium">{{ isSyncType ? '实际传输' : '数据量' }}</span>
           <span class="text-xl font-semibold text-gray-700 tabular-nums">{{
-            formatBytes(liveProgress.total_bytes)
+            formatBytes(isSyncType ? (liveProgress.transferred_bytes ?? 0) : liveProgress.total_bytes)
           }}</span>
         </div>
         <div class="flex flex-col items-center gap-1">
-          <span class="text-xs text-gray-400 font-medium">扫描速度</span>
-          <span class="text-xl font-semibold text-gray-700 tabular-nums">{{ scanSpeed(liveProgress) }} 个/秒</span>
+          <span class="text-xs text-gray-400 font-medium">{{ isSyncType ? '迁移速率' : isIntegrityType ? '校验速度' : '扫描速度' }}</span>
+          <span class="text-xl font-semibold text-gray-700 tabular-nums">{{ isSyncType ? formatBytes(liveProgress.speed_bytes_per_sec) + '/s' : scanSpeed(liveProgress) + ' 个/秒' }}</span>
         </div>
         <div class="flex flex-col items-center gap-1">
           <span class="text-xs text-gray-400 font-medium">已耗时</span>
@@ -125,12 +141,19 @@ const scanSpeed = (progress: TaskProgressSnapshot) =>
     </div>
     <div v-else-if="isRunning && !liveProgress" class="bg-blue-50 border border-blue-200 rounded-[10px] p-5 mb-6">
       <div class="flex items-center justify-center py-6 text-gray-400">
-        <NSpin :size="16" class="mr-2" /> 正在初始化扫描...
+        <NSpin :size="16" class="mr-2" /> 正在初始化任务...
       </div>
     </div>
 
+    <dl v-if="outcomes" class="grid grid-cols-2 gap-4 rounded-lg bg-gray-50 p-5 mb-6 md:grid-cols-4">
+      <div v-for="(value, label) in outcomes" :key="label" class="text-center">
+        <dt class="text-sm text-gray-500">{{ label }}</dt>
+        <dd class="m-0 mt-1 text-lg font-semibold tabular-nums">{{ formatNumber(value) }}</dd>
+      </div>
+    </dl>
+
     <!-- 概览统计 -->
-    <div v-if="scanStats" class="bg-gray-50 border border-gray-200 rounded-[10px] p-5 mb-6">
+    <div v-if="scanStats && !isIntegrityType" class="bg-gray-50 border border-gray-200 rounded-[10px] p-5 mb-6">
       <div class="grid grid-cols-2 gap-6 items-start">
         <div class="flex flex-col items-center">
           <div class="text-[13px] text-gray-400 font-medium mb-3 uppercase tracking-wide">数据时间分布</div>
@@ -157,7 +180,7 @@ const scanSpeed = (progress: TaskProgressSnapshot) =>
               <div
                 class="flex justify-between items-center px-4 py-2.5 border-b border-gray-100 transition-colors hover:bg-gray-50"
               >
-                <span class="text-sm text-gray-500">已迁移</span>
+                <span class="text-sm text-gray-500">{{ scanStats.changes ? '已扫描文件' : '已迁移文件' }}</span>
                 <span class="text-base font-semibold text-blue-600 tabular-nums"
                   >{{ formatNumber(scanStats.scanned_files) }} 个</span
                 >
@@ -183,6 +206,10 @@ const scanSpeed = (progress: TaskProgressSnapshot) =>
               <div
                 class="flex justify-between items-center px-4 py-2.5 border-b border-gray-100 transition-colors hover:bg-gray-50"
               >
+                <span class="text-sm text-gray-500">实际传输</span>
+                <span class="text-base font-semibold text-gray-700 tabular-nums">{{ formatBytes(scanStats.transferred_bytes) }}</span>
+              </div>
+              <div class="flex justify-between items-center px-4 py-2.5 border-b border-gray-100">
                 <span class="text-sm text-gray-500">迁移速率</span>
                 <span class="text-base font-semibold text-gray-700 tabular-nums"
                   >{{ formatBytes(scanStats.avg_speed_bytes_per_sec) }}/s</span
@@ -196,7 +223,7 @@ const scanSpeed = (progress: TaskProgressSnapshot) =>
               </div>
             </div>
           </template>
-          <!-- scan / integrity_check 类型使用原始标签 -->
+          <!-- 扫描统计 -->
           <template v-else>
             <div class="flex flex-col">
               <div
@@ -241,7 +268,7 @@ const scanSpeed = (progress: TaskProgressSnapshot) =>
                 <span class="text-base font-semibold text-gray-700 tabular-nums"
                   >{{
                     scanStats.duration_secs > 0
-                      ? formatNumber(Math.round(scanStats.scanned_files / scanStats.duration_secs))
+                      ? formatNumber(Math.round((scanStats.scanned_files + scanStats.scanned_dirs) / scanStats.duration_secs))
                       : '0'
                   }}
                   个/秒</span
@@ -263,7 +290,7 @@ const scanSpeed = (progress: TaskProgressSnapshot) =>
 
     <!-- 分布图表 -->
     <div
-      v-if="analyticsData && scanStats && scanStats.scanned_files > 0"
+      v-if="!isIntegrityType && analyticsData && scanStats && scanStats.scanned_files > 0"
       class="bg-gray-50 border border-gray-200 rounded-[10px] p-5"
     >
       <div class="flex justify-between items-end mb-4">

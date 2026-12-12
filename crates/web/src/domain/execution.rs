@@ -7,9 +7,41 @@ use chrono::Utc;
 use task_model::migration::MigrationMode;
 use uuid::Uuid;
 
+/// 增量任务的条目变化，扫描与迁移保留各自的事件含义。
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+pub struct ChangeCounts {
+    pub new: u64,
+    pub changed: u64,
+    pub deleted: u64,
+    pub renamed: u64,
+}
+impl ChangeCounts {
+    pub fn from_report(report: &ProgressReport) -> Option<Self> {
+        match report.detail {
+            task_model::report::ProgressDetail::Incremental {
+                new_count,
+                changed_count,
+                deleted_count,
+                renamed_count,
+                ..
+            } => Some(Self {
+                new: new_count,
+                changed: changed_count,
+                deleted: deleted_count,
+                renamed: renamed_count,
+            }),
+            task_model::report::ProgressDetail::Full { .. } => None,
+        }
+    }
+}
+
 /// 执行统计数据（值对象）
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ExecutionStats {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub changes: Option<ChangeCounts>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub integrity: Option<task_model::integrity::IntegritySummary>,
     #[serde(default)]
     pub skipped_count: u64,
     pub scanned_files: u64,
@@ -29,6 +61,8 @@ impl From<&ProgressReport> for ExecutionStats {
     fn from(report: &ProgressReport) -> Self {
         let totals = report.detail.totals();
         Self {
+            changes: ChangeCounts::from_report(report),
+            integrity: report.final_stats.as_ref().and_then(|stats| stats.integrity),
             skipped_count: report.skipped_count,
             scanned_files: totals.scanned_files,
             scanned_dirs: totals.scanned_dirs,

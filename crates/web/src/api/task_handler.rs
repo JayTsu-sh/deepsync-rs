@@ -141,10 +141,18 @@ fn progress_report_to_snapshot(report: &ProgressReport) -> Result<serde_json::Va
         "scanned_files": totals.scanned_files,
         "scanned_dirs": totals.scanned_dirs,
         "total_bytes": totals.total_bytes,
+        "transferred_bytes": totals.transferred_bytes,
+        "target_preserved_count": report.target_preserved_count,
         "error_count": totals.error_count,
         "elapsed_secs": report.elapsed_secs,
         "speed_bytes_per_sec": report.speed_bytes_per_sec,
     });
+    if let Some(changes) = crate::domain::execution::ChangeCounts::from_report(report) {
+        snapshot["changes"] = serde_json::to_value(changes)?;
+    }
+    if let Some(summary) = report.final_stats.as_ref().and_then(|stats| stats.integrity) {
+        snapshot["integrity"] = serde_json::to_value(summary)?;
+    }
     snapshot["skipped_count"] = serde_json::to_value(report.skipped_count)?;
     snapshot["task_error_count"] = serde_json::to_value(report.task_error_count)?;
     snapshot["diagnostics_complete"] = serde_json::to_value(report.diagnostics_complete)?;
@@ -195,7 +203,7 @@ mod progress_tests {
             "target_preserved_count":0, "job_id":"links", "job_type":"IncrementalScan", "elapsed_secs":1.0,
             "speed_bytes_per_sec":0.0, "is_final":true,
             "detail":{"kind":"Incremental", "scanned_files":10, "scanned_dirs":2,
-                "scanned_symlinks":4, "scanned_size":0, "transferred_bytes":0,
+                "scanned_symlinks":4, "scanned_size":100, "transferred_bytes":17,
                 "error_count":0, "new_count":0, "new_size":0, "changed_count":0,
                 "changed_size":0, "deleted_count":0, "deleted_size":0,
                 "renamed_count":0, "renamed_size":0}
@@ -203,6 +211,9 @@ mod progress_tests {
         let snapshot = progress_report_to_snapshot(&report)?;
         assert_eq!(snapshot["scanned_files"], 14);
         assert_eq!(snapshot["scanned_dirs"], 2);
+        assert_eq!(snapshot["total_bytes"], 100);
+        assert_eq!(snapshot["transferred_bytes"], 17);
+        assert_eq!(snapshot["changes"]["renamed"], 0);
         Ok(())
     }
 

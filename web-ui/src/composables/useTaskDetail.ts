@@ -146,6 +146,7 @@ export function useTaskDetail(id: string, options?: TaskDetailOptions) {
   // Execution columns — matches design: ID, 状态, 开始时间, 持续时间, 迁移容量, 迁移速率, 操作
   const executionColumns = computed(() => {
     const isSync = task.value?.task_type === 'sync'
+    const isCheck = task.value?.task_type === 'integrity_check'
     return [
       {
         title: 'ID',
@@ -177,19 +178,19 @@ export function useTaskDetail(id: string, options?: TaskDetailOptions) {
         render: (row: TaskExecution) => (row.stats ? formatDuration(row.stats.duration_secs) : '--'),
       },
       {
-        title: isSync ? '迁移容量' : '扫描容量',
+        title: isSync ? '实际传输' : isCheck ? '校验容量' : '扫描容量',
         key: 'volume',
         width: 100,
-        render: (row: TaskExecution) => (row.stats ? formatBytes(row.stats.total_bytes) : '--'),
+        render: (row: TaskExecution) => (row.stats ? formatBytes(isSync ? row.stats.transferred_bytes : row.stats.total_bytes) : '--'),
       },
       {
-        title: isSync ? '迁移速率' : '扫描速度',
+        title: isSync ? '迁移速率' : isCheck ? '校验速度' : '扫描速度',
         key: 'speed',
         render: (row: TaskExecution) => {
           if (!row.stats) return '--'
           if (isSync) return `${formatBytes(row.stats.avg_speed_bytes_per_sec)}/s`
           return row.stats.duration_secs > 0
-            ? `${formatNumber(Math.round(row.stats.scanned_files / row.stats.duration_secs))} 个/秒`
+            ? `${formatNumber(Math.round((row.stats.scanned_files + row.stats.scanned_dirs) / row.stats.duration_secs))} 个/秒`
             : '--'
         },
       },
@@ -228,7 +229,7 @@ export function useTaskDetail(id: string, options?: TaskDetailOptions) {
 
   // Data loading
   async function loadAnalytics() {
-    if (analyticsData.value || loadingAnalytics.value) return
+    if (task.value?.task_type === 'integrity_check' || analyticsData.value || loadingAnalytics.value) return
     loadingAnalytics.value = true
     try {
       analyticsData.value = await getTaskAnalytics(id)

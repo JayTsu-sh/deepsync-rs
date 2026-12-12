@@ -25,3 +25,34 @@ describe('迁移跳过统计', () => {
     expect(wrapper.get('[data-testid="copy-skipped-count"]').text()).toBe('0 个')
   })
 })
+
+describe('按任务结果展示统计', () => {
+  const props = {
+    status: 'completed', isRunning: false, liveProgress: null,
+    analyticsData: null, loadingAnalytics: false,
+  }
+
+  it('校验分别展示缺失、差异和无法验证，不请求分布表', () => {
+    const integrity = { passed: 8, missing: 2, mismatched: 3, unverified: 1, skipped: 0, fixed: 1, partially_fixed: 1, fix_failed: 0 }
+    const wrapper = shallowMount(ScanAnalysis, {
+      props: { ...props, taskType: 'integrity_check', scanStats: { ...stats, integrity } },
+    })
+    expect(wrapper.text()).toContain('目标缺失2')
+    expect(wrapper.text()).toContain('不一致3')
+    expect(wrapper.text()).toContain('无法验证1')
+    expect(wrapper.text()).not.toContain('数据时间分布')
+  })
+
+  it('增量迁移区分清单和实际传输量，并列出四类变化', () => {
+    const changes = { new: 1, changed: 2, deleted: 3, renamed: 4 }
+    const wrapper = shallowMount(ScanAnalysis, {
+      props: { ...props, taskType: 'sync', scanStats: { ...stats, transferred_bytes: 2, changes } },
+    })
+    expect(wrapper.text()).toContain('实际传输2 B')
+    expect(wrapper.text()).toContain('新增1')
+    expect(wrapper.text()).toContain('修改2')
+    expect(wrapper.text()).toContain('删除3')
+    expect(wrapper.text()).toContain('重命名4')
+    expect(wrapper.text()).not.toContain('已迁移')
+  })
+})

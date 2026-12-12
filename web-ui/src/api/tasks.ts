@@ -57,7 +57,21 @@ export interface TaskExecution {
   storage_error?: StorageFailureDetail
 }
 
-export interface ExecutionStats {
+interface TaskOutcomes {
+  changes?: { new: number; changed: number; deleted: number; renamed: number }
+  integrity?: {
+    passed: number
+    missing: number
+    mismatched: number
+    unverified: number
+    skipped: number
+    fixed: number
+    partially_fixed: number
+    fix_failed: number
+  }
+}
+
+export interface ExecutionStats extends TaskOutcomes {
   scanned_files: number
   scanned_dirs: number
   total_bytes: number
@@ -266,7 +280,8 @@ export async function deleteExecution(id: string): Promise<void> {
   await throwIfError(res)
 }
 
-export interface TaskProgressSnapshot {
+export interface TaskProgressSnapshot extends TaskOutcomes {
+  transferred_bytes?: number
   target_preserved_count?: number
   skipped_count?: number
   task_error_count?: number
