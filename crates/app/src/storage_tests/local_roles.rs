@@ -237,7 +237,16 @@ async fn namespace_symlinks_and_recursive_delete_use_storage_roles() -> TestResu
         Path::new("b/data")
     );
     let directory = observe_path(storage.storage(), Path::new("a")).await?;
-    deletion::delete_dir_all(storage.storage(), &directory).await?;
+    let mut latest = None;
+    let done = deletion::remove_tree(storage.storage(), Some(directory.get_relative_path()), 4, |counts| {
+        latest = Some(*counts)
+    })
+    .await?;
+    assert_eq!(latest, Some(done));
+    assert_eq!(
+        (done.deleted_entries, done.deleted_directories, done.entry_failures),
+        (2, 2, 0)
+    );
     assert!(!root.path().join("a").exists());
     Ok(())
 }

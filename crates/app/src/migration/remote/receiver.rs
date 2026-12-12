@@ -561,7 +561,9 @@ impl RemoteSessionState {
             }
             let result = if orphan.get_is_dir() {
                 info!("[Receiver Remote] Deleting orphaned dir: {:?}", path);
-                deletion::delete_dir_all(dest.storage(), orphan).await
+                deletion::remove_tree(dest.storage(), Some(orphan.get_relative_path()), 4, |_| {})
+                    .await
+                    .map(|_| ())
             } else {
                 info!("[Receiver Remote] Deleting orphaned file: {:?}", path);
                 copy_namespace::delete_file(dest.storage(), orphan).await

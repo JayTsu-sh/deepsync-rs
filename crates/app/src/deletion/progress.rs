@@ -1,20 +1,18 @@
-use crate::error::storage::{Result, StorageError, operation};
+//! 逐项报告已确认的删除，排空会话后才返回完成回执。
+use crate::error::storage::{Result, StorageError};
 use crate::storage_factory::path;
-use data_mover::model::*;
-use data_mover::storage::Storage;
-use std::path::{Path, PathBuf};
-#[cfg(any(feature = "remote", test))]
-use task_model::ObservedEntryExt;
-use tokio_util::sync::CancellationToken;
-
-use crate::task_stream::AsyncReceiver;
+use data_mover::model::EntryKind;
 use data_mover::storage::{
-    DeleteTreeItem, DeleteTreeOutcome, DeleteTreeRequest, DeleteTreeTerminalFailure, StorageRoleFailure, delete_tree,
+    DeleteTreeCompletion, DeleteTreeItem, DeleteTreeOutcome, DeleteTreeRequest, DeleteTreeTerminalFailure, Storage,
+    StorageRoleFailure, delete_tree,
 };
-use std::num::NonZeroUsize;
-pub async fn delete_dir_all_with_progress(
-    storage: &Storage, sub: Option<&Path>, concurrency: usize,
-) -> Result<AsyncReceiver<DeleteEvent>> {
+use std::{num::NonZeroUsize, path::Path};
+use tokio_util::sync::CancellationToken;
+use tracing::debug;
+
+pub(crate) async fn remove_tree(
+    storage: &Storage, sub: Option<&Path>, concurrency: usize, mut progress: impl FnMut(&DeleteTreeCompletion),
+) -> Result<DeleteTreeCompletion> {
     let mut session = delete_tree(
         storage,
         DeleteTreeRequest {
@@ -26,88 +24,47 @@ pub async fn delete_dir_all_with_progress(
         },
     )
     .map_err(StorageError::from)?;
-    let (tx, rx) = async_channel::bounded(128);
-    tokio::spawn(async move {
-        while let Some(item) = session.next_item().await {
-            let event = match item {
-                DeleteTreeItem::Deleted { path, kind } => DeleteEvent {
-                    relative_path: path.as_str().into(),
-                    is_dir: kind == EntryKind::Directory,
-                    error: None,
-                    failure: None,
-                },
-                DeleteTreeItem::EntryFailure(f) => DeleteEvent {
-                    relative_path: f.path().as_str().into(),
-                    is_dir: false,
-                    error: Some(f.to_string()),
-                    failure: Some(DeleteEventFailure::Entry(f)),
-                },
-            };
-            if tx.send(event).await.is_err() {
-                return;
-            }
-        }
-        let result = session.finish().await;
-        if !matches!(&result, Ok(DeleteTreeOutcome::Completed(_))) {
-            let _ = tx
-                .send(DeleteEvent {
-                    relative_path: PathBuf::new(),
-                    is_dir: false,
-                    error: Some("recursive deletion did not complete".into()),
-                    failure: match result {
-                        Ok(DeleteTreeOutcome::Cancelled) => Some(DeleteEventFailure::Cancelled),
-                        Err(source) => Some(DeleteEventFailure::Terminal(source)),
-                        Ok(DeleteTreeOutcome::Completed(_)) => None,
-                    },
-                })
-                .await;
-        }
-    });
-    Ok(AsyncReceiver::new(rx))
-}
-
-#[cfg(any(feature = "remote", test))]
-pub async fn delete_dir_all(storage: &Storage, entry: &ObservedEntry) -> Result<()> {
-    let events = delete_dir_all_with_progress(storage, Some(entry.get_relative_path()), 4).await?;
+    let mut counts = DeleteTreeCompletion {
+        deleted_entries: 0,
+        deleted_directories: 0,
+        entry_failures: 0,
+    };
     let mut failure = None;
-    while let Some(event) = events.next().await {
-        if let Err(error) = event.into_deleted() {
+    while let Some(item) = session.next_item().await {
+        if let Err(error) = record(&mut counts, item) {
             failure.get_or_insert(error);
         }
+        progress(&counts);
     }
-    // channel EOF 在 native finish 之后，所有在途删除均已收束。
-    failure.map_or(Ok(()), Err)
+    let result = finish(session.finish().await);
+    if let Some(error) = failure {
+        return Err(error);
+    }
+    result
 }
 
-#[derive(Debug, Clone)]
-pub struct DeleteEvent {
-    pub relative_path: PathBuf,
-    pub is_dir: bool,
-    pub error: Option<String>,
-    // 保留删除引擎的有类型原因，供任务收尾判定。
-    failure: Option<DeleteEventFailure>,
-}
-
-#[derive(Debug, Clone)]
-enum DeleteEventFailure {
-    Cancelled,
-    Entry(EntryOperationFailure),
-    Terminal(DeleteTreeTerminalFailure),
-}
-
-impl DeleteEvent {
-    /// 只把实际删除证据交给进度计数；失败保留原生原因并阻止成功收尾。
-    pub(crate) fn into_deleted(self) -> Result<(PathBuf, bool)> {
-        match self.failure {
-            Some(DeleteEventFailure::Entry(source)) => return Err(StorageRoleFailure::Entry(source).into()),
-            Some(DeleteEventFailure::Terminal(source)) => return Err(source.into()),
-            Some(DeleteEventFailure::Cancelled) => return Err(StorageError::Cancelled),
-            None => {}
+fn record(counts: &mut DeleteTreeCompletion, item: DeleteTreeItem) -> Result<()> {
+    match item {
+        DeleteTreeItem::Deleted { path, kind } => {
+            debug!(path=%path.as_str(),"已确认删除条目");
+            if kind == EntryKind::Directory {
+                counts.deleted_directories += 1;
+            } else {
+                counts.deleted_entries += 1;
+            }
+            Ok(())
         }
-        if let Some(error) = self.error {
-            return Err(operation(error));
+        DeleteTreeItem::EntryFailure(source) => {
+            counts.entry_failures += 1;
+            Err(StorageRoleFailure::Entry(source).into())
         }
-        Ok((self.relative_path, self.is_dir))
+    }
+}
+
+fn finish(outcome: std::result::Result<DeleteTreeOutcome, DeleteTreeTerminalFailure>) -> Result<DeleteTreeCompletion> {
+    match outcome? {
+        DeleteTreeOutcome::Cancelled => Err(StorageError::Cancelled),
+        DeleteTreeOutcome::Completed(receipt) => Ok(receipt),
     }
 }
 
