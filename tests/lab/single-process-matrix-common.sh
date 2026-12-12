@@ -14,7 +14,7 @@ matrix_paths() {
   export TS_SINGLE_MATRIX_RUN_ID="$run_id" TS_SINGLE_CIFS_RECEIPT="$state_root/cifs-receipt.json"
   export LAB_CIFS_NIGHTLY_USERNAME LAB_CIFS_NIGHTLY_PASSWORD
   export LAB_HDFS_LOCATION LAB_HDFS_ADMIN_USER LAB_HDFS_CONFIG_DIR LAB_HDFS_KEYTAB
-  export LAB_HDFS_BASE_PATH="${LAB_HDFS_BASE_PATH:-/tmp/terrasync-nightly}"
+  export LAB_HDFS_BASE_PATH
   hdfs_scope="${run_id%%-*}-$(printf %s "$run_id" | sha256sum | cut -d' ' -f1)-matrix"
   matrix_prefix="ci/$run_id/single-process-matrix"
 }

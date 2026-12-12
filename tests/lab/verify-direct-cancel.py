@@ -17,6 +17,8 @@ import shutil
 import subprocess
 import time
 
+from rust_cases import binary_case
+
 
 WORKER = r'''
 import base64, hashlib, json, os, pathlib, socket, subprocess, sys, time
@@ -167,7 +169,7 @@ def run_case(args, phase, retry, source, expected_hash, token, report):
                     TERRASYNC_CANCEL_SOURCE=str(source), TERRASYNC_CANCEL_TRIGGER=str(trigger))
                 with (args.work_dir / (label + '-sender.log')).open('w') as sender_log:
                     driver = subprocess.Popen([str(args.sender_test_binary), '--ignored', '--exact',
-                        'close_real_quic_during_direct_transfer', '--nocapture'], env=env,
+                        args.cancel_case, '--nocapture'], env=env,
                         stdout=sender_log, stderr=subprocess.STDOUT)
                     observed = json_line(worker, driver)
                     assert observed['phase'] == phase
@@ -219,6 +221,7 @@ def main(args):
         raise ValueError('invalid isolated run id')
     if args.size < 64 * 1024 * 1024:
         raise ValueError('fixture must be at least 64 MiB')
+    args.cancel_case = binary_case(args.sender_test_binary, 'close_real_quic_during_direct_transfer')
     args.work_dir.mkdir(parents=True, exist_ok=False)
     token = os.urandom(24).hex()
     token_file = args.work_dir / 'token'

@@ -24,8 +24,9 @@ use utils::app_config::AppConfig;
 use crate::callback::CallbackEndpoint;
 use crate::config::SyncJobConfig;
 use crate::consumer::stats::delivery::tests::{Reply, Server, server};
-use crate::report::{ProgressDetail, ProgressReport};
-use crate::sync::sync;
+use crate::migration::sync;
+use task_model::report::{ProgressDetail, ProgressReport};
+use tokio_util::sync::CancellationToken;
 
 const MIB: u64 = 1024 * 1024;
 const FILE: &str = "payload";
@@ -47,31 +48,36 @@ async fn copy_progress_child() -> TestResult {
         "checkpoint" => TransferMode::Checkpoint,
         _ => return Err("unexpected copy progress policy".into()),
     };
-    sync(SyncJobConfig {
-        job_id: "copy-progress".into(),
-        job_dir: format!("{root}/job"),
-        job_dir_pre_existing: Path::new(&format!("{root}/job")).exists(),
-        src_path: format!("{root}/source"),
-        dest_path: env::var("TERRASYNC_COPY_PROGRESS_TARGET").unwrap_or_else(|_| format!("{root}/target")),
-        source_cleanup: SourceCleanupPolicy::Retain,
-        enable_integrity_check: env::var_os("TERRASYNC_COPY_PROGRESS_READ_BACK").is_some(),
-        enable_acl: false,
-        r#match: None,
-        exclude: None,
-        qos: Some(env::var("TERRASYNC_COPY_PROGRESS_QOS")?),
-        peak_qos_rate: 1.0,
-        block_size: Some("4MiB".into()),
-        delta_size_threshold: None,
-        file_list: None,
-        iops: None,
-        packaged: false,
-        package_depth: 0,
-        raw_command_line: String::new(),
-        progress_callback_url: Some(CallbackEndpoint::parse(&env::var("TERRASYNC_COPY_PROGRESS_CALLBACK")?)?),
-        transfer_mode,
-        delete_target: false,
-        concurrency: Some(1),
-    })
+    sync(
+        SyncJobConfig {
+            job_id: "copy-progress".into(),
+            job_dir: format!("{root}/job"),
+
+            src_path: format!("{root}/source"),
+            dest_path: env::var("TERRASYNC_COPY_PROGRESS_TARGET").unwrap_or_else(|_| format!("{root}/target")),
+            source_cleanup: SourceCleanupPolicy::Retain,
+            enable_integrity_check: env::var_os("TERRASYNC_COPY_PROGRESS_READ_BACK").is_some(),
+            enable_acl: false,
+            r#match: None,
+            exclude: None,
+            qos: Some(env::var("TERRASYNC_COPY_PROGRESS_QOS")?),
+            peak_qos_rate: 1.0,
+            block_size: Some("4MiB".into()),
+            delta_size_threshold: None,
+            file_list: None,
+            iops: None,
+            packaged: false,
+            package_depth: 0,
+            raw_command_line: String::new(),
+            progress_callback_url: Some(CallbackEndpoint::parse(&env::var("TERRASYNC_COPY_PROGRESS_CALLBACK")?)?),
+            transfer_mode,
+            delete_target: false,
+            concurrency: Some(1),
+        },
+        CancellationToken::new(),
+        &AppConfig::fetch()?,
+        None,
+    )
     .await?;
     Ok(())
 }

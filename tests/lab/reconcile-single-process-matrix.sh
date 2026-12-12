@@ -25,6 +25,7 @@ finish() {
   local status=$?
   trap - EXIT
   if [[ "$cancelled" == true ]]; then
+    if [[ "${TS_SINGLE_INITIAL_CLEANUP:-false}" == true ]]; then evidence phase cleanup 143 || true; fi
     evidence mark workflow_outcome cancelled || true
     evidence publish || true
     status=143
@@ -99,6 +100,7 @@ if evidence touched dxn && [[ "$(evidence status dxn.abort):$(evidence status dx
   fi
 fi
 check_cancelled
+if [[ "${TS_SINGLE_INITIAL_CLEANUP:-false}" == true ]]; then evidence phase cleanup "$status"; fi
 evidence publish
 (( status == 0 )) || exit "$status"
 if ! evidence touched hdfs || [[ "$(evidence status hdfs.delete)" == passed ]]; then

@@ -20,8 +20,8 @@ use uuid::Uuid;
 
 use super::diagnostic::{Cause, emit, record};
 
-const SHARE: &str = "terrasync_nightly";
-const USERNAME: &str = r"LIZYAD\tsnightly";
+const SHARE: &str = "deepsync_nightly";
+const USERNAME: &str = r"USMP_TEST\dsnightly";
 const MATRIX_DIR: &str = "single-process-matrix";
 
 #[derive(Debug, Error)]
@@ -135,8 +135,8 @@ impl Role {
 
     fn server(self) -> &'static str {
         match self {
-            Self::Source => "10.128.61.200",
-            Self::Destination => "10.128.61.201",
+            Self::Source => "10.128.61.102",
+            Self::Destination => "10.128.61.103",
         }
     }
 
@@ -202,8 +202,6 @@ fn cell_path(role: Role, cell: &str) -> Result<StoragePath, CifsError> {
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 enum Phase {
     Prepared,
-    // 旧回执在发出 CREATE_NEW 前后都可能停留在 Planned。
-    #[serde(alias = "Planned")]
     Creating,
     Created,
     Claimed,
@@ -609,14 +607,14 @@ mod tests {
 
     #[test]
     fn only_the_dedicated_identity_and_share_are_configured() -> TestResult {
-        for (role, server) in [(Role::Source, "10.128.61.200"), (Role::Destination, "10.128.61.201")] {
+        for (role, server) in [(Role::Source, "10.128.61.102"), (Role::Destination, "10.128.61.103")] {
             let config = role.config(None, USERNAME.into(), "fixture-password".into())?;
             assert_eq!((config.server.as_str(), config.share.as_str()), (server, SHARE));
             assert!(!config.ensure_dir);
             assert_eq!(config.guest_policy, CifsGuestPolicy::Deny);
             assert_eq!(config.signing_policy, CifsSigningPolicy::Required);
             assert!(matches!(
-                role.config(None, r"LIZYAD\peer".into(), "secret".into()),
+                role.config(None, r"USMP_TEST\peer".into(), "secret".into()),
                 Err(CifsError::Credentials)
             ));
         }
@@ -877,7 +875,7 @@ mod tests {
         assert_eq!(diagnostics.len(), 2, "{stderr}");
         assert_eq!(diagnostics[0]["phase"], "create_cell");
         assert_eq!(diagnostics[0]["role"], "destination");
-        assert_eq!(diagnostics[0]["endpoint"], "10.128.61.201");
+        assert_eq!(diagnostics[0]["endpoint"], "10.128.61.103");
         assert_eq!(diagnostics[0]["write_outcome"], "acknowledged");
         assert_eq!(diagnostics[1]["phase"], "connect_cell");
         assert_eq!(diagnostics[1]["class"], "Connectivity");

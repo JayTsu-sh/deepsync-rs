@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# TS-SINGLE matrix report v3
 set -euo pipefail
 umask 077
 source "$(dirname "$0")/single-process-matrix-common.sh"
@@ -20,6 +21,7 @@ export LAB_DXN_S3_BUCKET LAB_DXN_S3_ENDPOINT LAB_DXN_S3_ACCESS_KEY LAB_DXN_S3_SE
 runtime_root="$lab_root/runtime"
 raw_log="$runtime_root/operation.log"
 hdfs_touched=false
+cell_status=0
 watch_matrix_cancellation
 
 cleanup_hdfs() (
@@ -39,8 +41,13 @@ cleanup() {
   local status="$?"
   trap - EXIT
   if [[ -f "$state_root/run.json" ]]; then
-    if [[ "$hdfs_touched" == true ]]; then
-      cleanup_hdfs || status=1
+    local execution="$status"
+    if [[ "$cancelled" == true ]]; then execution=143; fi
+    if (( execution == 0 )); then execution="$cell_status"; fi
+    evidence phase execution "$execution" || status=1
+    if [[ "$hdfs_touched" == true ]] && ! cleanup_hdfs; then
+      evidence phase cleanup 1 || true
+      status=1
     fi
     if [[ "$cancelled" == true ]] || (( status == 130 || status == 143 )); then
       status=143
@@ -168,12 +175,12 @@ profile_fingerprint() {
   case "$1" in
     local) printf '%s' 'vm102-data-mover-rs/local-filesystem' ;;
     nfs3) printf '%s' 'shared-nfs3/10.10.1.12-to-10.10.1.13' ;;
-    nfs40) printf '%s' 'dxn-nfs40/10.131.7.201/jay_nfs' ;;
+    nfs40) printf 'dxn-nfs40/%s%s' "$LAB_NFS40_DATA" "$LAB_NFS40_EXPORT" ;;
     nfs41) printf '%s' 'shared-nfs41/10.10.1.12-to-10.10.1.13' ;;
-    cifs_fas2750) printf '%s' 'fas2750/10.128.61.200+10.128.61.201/terrasync_nightly' ;;
+    cifs_fas2750) printf '%s' 'fas2750/10.128.61.102+10.128.61.103/deepsync_nightly' ;;
     s3_standard) printf '%s' 'shared-standard-s3/10.10.1.12-to-10.10.1.13' ;;
     s3_dxn) printf 'shared-real-dxn/%s' "$LAB_DXN_S3_ENDPOINT" ;;
-    hdfs) printf '%s' "${LAB_HDFS_FINGERPRINT:-hdfs-ha-kerberos/10.131.9.30+10.131.9.33}" ;;
+    hdfs) printf '%s' "${LAB_HDFS_FINGERPRINT:-hdfs-kerberos/direct}" ;;
     *) echo "unknown matrix profile: $1" >&2; return 2 ;;
   esac
 }
@@ -227,6 +234,7 @@ PY
   completed="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
   evidence cell "$source" "$destination" "$phase_outcome" "$started" "$completed" \
     "$(profile_fingerprint "$source") -> $(profile_fingerprint "$destination")" "$expected" "$actual"
+  if [[ "$phase_outcome" != passed ]]; then cell_status=1; fi
   echo "TS-SINGLE/$cell $phase_outcome"
 }
 

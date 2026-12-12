@@ -23,12 +23,6 @@ jobs:
     timeout-minutes: 360
     env:
       RUN_ID: release-${{ github.run_id }}-${{ github.run_attempt }}
-      LAB_HDFS_LOCATION: hdfs://hdfs%2Fterrasync-runner%40HDFS.LOCAL@hdfs-ha/
-      LAB_HDFS_ADMIN_USER: hdfs/terrasync-runner@HDFS.LOCAL
-      LAB_HDFS_CONFIG_DIR: /var/lib/data-mover-lab/hadoop
-      LAB_HDFS_KEYTAB: /var/lib/data-mover-lab/terrasync-runner.keytab
-      LAB_DXN_S3_ACCESS_KEY: ${{ secrets.LAB_DXN_S3_ACCESS_KEY }}
-      LAB_DXN_S3_SECRET_KEY: ${{ secrets.LAB_DXN_S3_SECRET_KEY }}
     steps:
       - uses: actions/checkout@v5
         with:
@@ -48,7 +42,13 @@ jobs:
           lifecycle=tests/lab/run-and-reconcile-single-process-matrix.sh
           if [[ ! -x "$lifecycle" || ! -x tests/lab/run-single-process-matrix.sh ||
                 ! -x tests/lab/reconcile-single-process-matrix.sh || ! -x tests/lab/validate-single-process-matrix.py ||
+                ! -x tests/lab/with-hdfs-tunnel.sh || ! -r tests/lab/single-matrix-evidence.py ||
+                ! -r tests/lab/common.sh || ! -r tests/lab/single-process-matrix-common.sh ||
                 ! -r tests/lab/run-single-matrix-operation.py ]] ||
+             ! grep -Fxq '# HDFS matrix tunnel v2' tests/lab/with-hdfs-tunnel.sh ||
+             ! grep -Fxq '# TS-SINGLE matrix report v3' tests/lab/run-single-process-matrix.sh ||
+             ! grep -Fxq '# TS-SINGLE matrix report v3' tests/lab/validate-single-process-matrix.py ||
+             ! grep -Fxq '# TS-SINGLE matrix report v3' tests/lab/single-matrix-evidence.py ||
              ! grep -Fxq '# TS-SINGLE lifecycle contract v5' "$lifecycle"; then
             echo '::error::The selected release ref does not support TS-SINGLE lifecycle contract v5. Select a ref containing the current matrix producer and reconciler.'
             exit 2
@@ -75,7 +75,14 @@ jobs:
           TS_SINGLE_DEFER_CIFS: "false"
           LAB_CIFS_NIGHTLY_USERNAME: ${{ secrets.LAB_CIFS_NIGHTLY_USERNAME }}
           LAB_CIFS_NIGHTLY_PASSWORD: ${{ secrets.LAB_CIFS_NIGHTLY_PASSWORD }}
-        run: exec flock --no-fork --wait 10800 /tmp/terrasync-lab-tests.lock tests/lab/run-and-reconcile-single-process-matrix.sh "$RUN_ID" --direct
+          LAB_DXN_S3_ENDPOINT: ${{ vars.LAB_DXN_NIGHTLY_ENDPOINT }}
+          LAB_DXN_S3_BUCKET: ${{ vars.LAB_DXN_NIGHTLY_BUCKET }}
+          LAB_DXN_S3_ACCESS_KEY: ${{ secrets.LAB_DXN_NIGHTLY_ACCESS_KEY }}
+          LAB_DXN_S3_SECRET_KEY: ${{ secrets.LAB_DXN_NIGHTLY_SECRET_KEY }}
+        run: |
+          : "${LAB_DXN_S3_ENDPOINT:?Set the LAB_DXN_NIGHTLY_ENDPOINT repository variable}"
+          : "${LAB_DXN_S3_BUCKET:?Set the LAB_DXN_NIGHTLY_BUCKET repository variable}"
+          exec flock --no-fork --wait 10800 /tmp/terrasync-lab-tests.lock tests/lab/run-and-reconcile-single-process-matrix.sh "$RUN_ID" --hdfs-tunnel
       - name: Recover interrupted TS-SINGLE reconciliation
         id: reconcile_matrix
         if: ${{ always() && steps.single_matrix.outputs.state_created == 'true' && steps.single_matrix.outputs.reconciled != 'true' }}
@@ -87,6 +94,10 @@ jobs:
           FINALIZER_OUTCOME: ${{ steps.single_matrix.outputs.finalizer_outcome }}
           LAB_CIFS_NIGHTLY_USERNAME: ${{ secrets.LAB_CIFS_NIGHTLY_USERNAME }}
           LAB_CIFS_NIGHTLY_PASSWORD: ${{ secrets.LAB_CIFS_NIGHTLY_PASSWORD }}
+          LAB_DXN_S3_ENDPOINT: ${{ vars.LAB_DXN_NIGHTLY_ENDPOINT }}
+          LAB_DXN_S3_BUCKET: ${{ vars.LAB_DXN_NIGHTLY_BUCKET }}
+          LAB_DXN_S3_ACCESS_KEY: ${{ secrets.LAB_DXN_NIGHTLY_ACCESS_KEY }}
+          LAB_DXN_S3_SECRET_KEY: ${{ secrets.LAB_DXN_NIGHTLY_SECRET_KEY }}
         run: exec flock --no-fork --wait 60 /tmp/terrasync-lab-tests.lock tests/lab/reconcile-single-process-matrix.sh "$RUN_ID" --direct "$MATRIX_OUTCOME" "$LIFECYCLE_OUTCOME" "$FINALIZER_OUTCOME"
       - name: Finalize interrupted TS-SINGLE evidence
         if: >-

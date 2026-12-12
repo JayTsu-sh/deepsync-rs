@@ -16,6 +16,7 @@ import shlex
 import socket
 import socketserver
 import subprocess
+from rust_cases import run_cases
 import tempfile
 import threading
 import time
@@ -307,10 +308,10 @@ print(json.dumps(result))
             environment = dict(os.environ, LAB_READY_NFS_RUN=run, LAB_READY_NFS_CONTROL=address,
                                LAB_READY_NFS_CALLBACK=f"http://{address}/callback", LAB_READY_NFS_DSN=f"http://{address}",
                                LAB_READY_NFS_PROXY_PORT=str(nfs.server_address[1]))
-            subprocess.run(["cargo", "test", "--offline", "--locked", "-p", "app", "--lib",
-                            "copy_execution::ready_cleanup_nfs_tests::real_nfs_full_move_ready_window_and_combined_failure",
-                            "--", "--ignored", "--exact", "--nocapture", "--test-threads=1"],
-                           cwd=ROOT, env=environment, check=True, timeout=300)
+            run_cases(
+                'real_nfs_full_move_ready_window_and_combined_failure',
+                cwd=ROOT, env=environment, timeout=300,
+            )
             assert len(states) == 10 and all(state["observed"] and state["error"] is None for state in states.values()), states
             summaries = [report for report in reports if report["is_final"] and not report.get("diagnostics")]
             assert len(summaries) == 10 and all(report["diagnostics_complete"] for report in summaries), summaries

@@ -14,9 +14,8 @@ use tracing::{Instrument, debug, error, info, info_span, trace};
 
 // 内部模块
 use crate::config::{ConsumerConfig, JobType};
-use crate::consumer::traits::Consumer;
-use crate::copy_execution::CopyDatabaseExecution;
 use crate::error::Result;
+use crate::job_execution::CopyDatabaseExecution;
 
 mod execution;
 use execution::ConsumerExecution;
@@ -61,9 +60,7 @@ pub struct DatabaseConsumer {
     shared_execution: Option<CopyDatabaseExecution>,
 }
 
-// 为StorageEntryMessage实现Consumer trait
-#[async_trait::async_trait]
-impl Consumer for DatabaseConsumer {
+impl DatabaseConsumer {
     /// 启动数据库消费者任务
     ///
     /// 该方法会创建一个异步任务，持续从通道接收者中获取消息，并将其处理后存储到数据库。
@@ -74,7 +71,7 @@ impl Consumer for DatabaseConsumer {
     ///
     /// # 返回值
     /// 返回一个异步任务的句柄，该任务负责处理和存储扫描结果
-    async fn start(
+    pub(crate) async fn start(
         &mut self, mut receiver: mpsc::Receiver<StorageEntryMessage>,
     ) -> Result<tokio::task::JoinHandle<Result<()>>> {
         // 获取数据库引用和批量大小的克隆
@@ -275,7 +272,7 @@ impl Consumer for DatabaseConsumer {
                                 )
                                 .await;
                             }
-                            StorageEntryMessage::IntegrityChecked(_)
+                            StorageEntryMessage::IntegrityChecked { .. }
                             | StorageEntryMessage::Packaged(_)
                             | StorageEntryMessage::CopyEntryCompleted { .. }
                             | StorageEntryMessage::CopyEntryBoundary(_)
@@ -378,11 +375,6 @@ impl Consumer for DatabaseConsumer {
         info!("[DatabaseConsumer] Consumer task started successfully");
         Ok(handle)
     }
-
-    /// 返回消费者名称
-    fn name(&self) -> &'static str {
-        "database_consumer"
-    }
 }
 
 impl DatabaseConsumer {
@@ -393,6 +385,7 @@ impl DatabaseConsumer {
 
     /// 将复制事实消费者接入任务取消；最终通知继续使用独立目录连接。
     #[must_use]
+    #[cfg(test)]
     pub fn with_cancellation(mut self, cancel: CancellationToken) -> Self {
         self.cancel = cancel;
         self

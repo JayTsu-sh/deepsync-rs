@@ -10,5 +10,5 @@ pub mod endpoint_repo;
 pub mod execution_repo;
 pub mod path_repo;
 pub mod progress_repo;
+pub(crate) mod task_adapter;
 pub mod task_repo;
-pub mod task_runner;

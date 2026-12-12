@@ -1,14 +1,14 @@
 //! 永久清理逐版本诊断沿用现有交付机制，数字仅由任务汇总累计一次。
 use super::*;
 use crate::error::{CopyStep, StorageError};
-use crate::source_cleanup;
+use crate::migration::source_cleanup;
 use data_mover::model::{EntryOperationFailure, FailureClass, Operation, SourceVersion, StoragePath, Transience};
 use data_mover::storage::{PurgeFailure, StorageRoleFailure};
 use std::path::Path;
 
 fn manager() -> ConsumerManager {
     ConsumerManager {
-        consumers: vec![],
+        database_consumer: None,
         stats_consumer: Some(Arc::new(Mutex::new(StatisticConsumer {
             stats: StatsKind::Full(FullStats::new(
                 JobType::Copy,
@@ -16,8 +16,7 @@ fn manager() -> ConsumerManager {
                 String::new(),
                 String::new(),
             )),
-            progress_bar: ProgressBar::new(JobType::Copy),
-            job_dir: String::new(),
+            progress_bar: ProgressBar::new(),
             callback_url: None,
             generation_commit_result: None,
             migration: None,

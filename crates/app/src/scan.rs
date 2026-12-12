@@ -57,12 +57,11 @@ pub struct ScanRequest<'a> {
     pub concurrency: Option<usize>,
 }
 
-pub async fn scan(request: ScanRequest<'_>) -> Result<()> {
+pub async fn scan(request: ScanRequest<'_>, mut config: AppConfig) -> Result<()> {
     #[cfg(feature = "license")]
     if let Ok(license) = get_global_license() {
         quick_verify(license)?;
     }
-    let mut config = AppConfig::fetch()?;
     if request.resume && !config.database.enabled {
         return Err(AppError::ConfigError("扫描 --resume 需要启用 ClickHouse".into()));
     }
@@ -95,13 +94,101 @@ fn walk_options(depth: u32, include: Option<&str>, exclude: Option<&str>, config
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
+    use crate::consumer::stats::delivery::tests::{Reply, server};
+    #[cfg(unix)]
+    use std::{ffi::OsStr, os::unix::ffi::OsStrExt};
     use std::{fs, time::Duration};
+    #[cfg(unix)]
+    use task_model::report::{ProgressDetail, ProgressReport, ScanRuntimePhase};
     use tokio::time::timeout;
+
+    fn initialize_config() -> utils::error::Result<()> {
+        if AppConfig::fetch().is_err() {
+            AppConfig::init(Some(include_str!("../../cli/src/resources/default_config.toml")), None)?;
+        }
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn standalone_scan_reports_each_undecodable_name_and_keeps_other_files()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        initialize_config()?;
+        let database_enabled = AppConfig::fetch()?.database.enabled;
+        AppConfig::override_with(|config| config.database.enabled = false)?;
+        let source = tempfile::tempdir()?;
+        let job = tempfile::tempdir()?;
+        fs::write(source.path().join(OsStr::from_bytes(b"invalid-\xfe")), b"one")?;
+        fs::write(source.path().join(OsStr::from_bytes(b"invalid-\xff")), b"two")?;
+        fs::create_dir(source.path().join("readable"))?;
+        fs::write(source.path().join("before.txt"), b"three")?;
+        fs::write(source.path().join("readable/after.txt"), b"four")?;
+        let callback = server(vec![Reply::NoContent; 3]).await;
+        let result = scan(
+            ScanRequest {
+                resume: false,
+                job_id: "unnamedchildren",
+                job_dir: &job.path().to_string_lossy(),
+                path: &source.path().to_string_lossy(),
+                depth: 0,
+                include: &None,
+                exclude: &None,
+                command: "scan fixture".into(),
+                cancel: CancellationToken::new(),
+                callback_url: Some(callback.endpoint.clone()),
+                concurrency: Some(1),
+            },
+            AppConfig::fetch()?,
+        )
+        .await;
+        AppConfig::override_with(|config| config.database.enabled = database_enabled)?;
+        assert!(
+            matches!(result, Err(AppError::ObservationScanIncomplete { entry_failures: 2 })),
+            "{result:?}"
+        );
+        let reports = callback
+            .bodies
+            .lock()
+            .await
+            .iter()
+            .map(|report| serde_json::from_str::<ProgressReport>(report))
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        let Some(report) = reports.last() else {
+            panic!("missing final scan report")
+        };
+        assert!(report.is_final && report.diagnostics_complete);
+        assert_eq!(report.task_error_count, 0);
+        assert!(
+            report
+                .scan_runtime
+                .as_ref()
+                .is_some_and(|runtime| runtime.state == ScanRuntimePhase::Failed)
+        );
+        assert!(matches!(
+            report.detail,
+            ProgressDetail::Full {
+                scanned_files: 2,
+                error_count: 2,
+                ..
+            }
+        ));
+        let diagnostics: Vec<_> = reports
+            .iter()
+            .filter_map(|report| report.diagnostics.as_ref())
+            .flat_map(|batch| &batch.events)
+            .collect();
+        assert_eq!(diagnostics.len(), 2);
+        assert!(diagnostics.iter().any(|event| event.message.contains(r"invalid-\xfe")));
+        assert!(diagnostics.iter().any(|event| event.message.contains(r"invalid-\xff")));
+        Ok(())
+    }
 
     #[tokio::test]
     #[serial_test::serial]
     async fn public_gateway_repeats_streaming_scans_and_never_falls_back_from_a_database_error() -> Result<()> {
-        AppConfig::init(Some(include_str!("../../cli/src/resources/default_config.toml")), None)?;
+        initialize_config()?;
         AppConfig::override_with(|config| config.database.enabled = false)?;
         let directory = tempfile::tempdir()?;
         let source = directory.path().join("source");
@@ -112,19 +199,22 @@ mod tests {
         let source = source.to_string_lossy();
         let job = job.to_string_lossy();
         for _ in 0..2 {
-            scan(ScanRequest {
-                resume: false,
-                job_id: "gateway",
-                job_dir: &job,
-                path: &source,
-                depth: 0,
-                include: &None,
-                exclude: &None,
-                command: "fixture".into(),
-                cancel: CancellationToken::new(),
-                callback_url: None,
-                concurrency: Some(2),
-            })
+            scan(
+                ScanRequest {
+                    resume: false,
+                    job_id: "gateway",
+                    job_dir: &job,
+                    path: &source,
+                    depth: 0,
+                    include: &None,
+                    exclude: &None,
+                    command: "fixture".into(),
+                    cancel: CancellationToken::new(),
+                    callback_url: None,
+                    concurrency: Some(2),
+                },
+                AppConfig::fetch()?,
+            )
             .await?;
         }
         assert!(!directory.path().join("job/job.lock").exists());
@@ -136,19 +226,22 @@ mod tests {
         })?;
         let persisted = timeout(
             Duration::from_secs(5),
-            scan(ScanRequest {
-                resume: false,
-                job_id: "gateway",
-                job_dir: &job,
-                path: &source,
-                depth: 0,
-                include: &None,
-                exclude: &None,
-                command: "fixture".into(),
-                cancel: CancellationToken::new(),
-                callback_url: None,
-                concurrency: None,
-            }),
+            scan(
+                ScanRequest {
+                    resume: false,
+                    job_id: "gateway",
+                    job_dir: &job,
+                    path: &source,
+                    depth: 0,
+                    include: &None,
+                    exclude: &None,
+                    command: "fixture".into(),
+                    cancel: CancellationToken::new(),
+                    callback_url: None,
+                    concurrency: None,
+                },
+                AppConfig::fetch()?,
+            ),
         )
         .await;
         assert!(matches!(persisted, Ok(Err(AppError::DatabaseError(_)))));

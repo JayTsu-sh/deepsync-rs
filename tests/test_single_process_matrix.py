@@ -63,9 +63,10 @@ class SingleProcessMatrixTest(unittest.TestCase):
                     })
         run_id = "release-matrix-test"
         return {
-            "schema_version": 2,
+            "schema_version": 3,
+            "phases": {"execution": 0, "cleanup": 0},
             "source_state": "clean",
-            "repository": "JayTsu-sh/terrasync-rs",
+            "repository": "JayTsu-sh/deepsync-rs",
             "exact_commit": "a" * 40,
             "dependency_commits": {"data-mover-rs": "b" * 40},
             "run_id": run_id,
@@ -113,6 +114,15 @@ class SingleProcessMatrixTest(unittest.TestCase):
 
     def test_complete_64_cell_report_passes(self):
         self.validator.validate_report(self.report())
+
+    def test_aggregate_requires_both_original_phases(self):
+        for phase in ("execution", "cleanup"):
+            for code in (None, False, 1, 143):
+                with self.subTest(phase=phase, code=code):
+                    report = self.report()
+                    report["phases"][phase] = code
+                    with self.assertRaisesRegex(ValueError, "both finish successfully"):
+                        self.validator.validate_report(report)
 
     def test_passing_cells_require_matching_attempts_for_each_phase(self):
         for phase in ("preload", "copy", "readback"):
@@ -307,8 +317,11 @@ class SingleProcessMatrixTest(unittest.TestCase):
         self.assertIn("printf '%s/%s/%s?%s'", runner)
         self.assertIn("TS_SINGLE_DEFER_CIFS", runner)
         self.assertIn("deferred_profiles", runner)
+        self.assertIn("TS-SINGLE 64-cell matrix", release)
+        self.assertIn('TS_SINGLE_DEFER_CIFS: "false"', release)
         self.assertIn("TS-SINGLE 64-cell matrix", workflow)
-        self.assertNotIn('TS_SINGLE_DEFER_CIFS: "true"', workflow)
+        self.assertIn('TS_SINGLE_DEFER_CIFS: "false"', workflow)
+        self.assertNotIn("/var/lib/data-mover-lab/", release)
         for workflow_text in (workflow, release):
             matrix = workflow_text.index("id: single_matrix")
             reconcile = workflow_text.index("id: reconcile_matrix", matrix)
@@ -316,6 +329,7 @@ class SingleProcessMatrixTest(unittest.TestCase):
             upload = workflow_text.index("Upload TS-SINGLE matrix evidence", finalize)
             self.assertIn("if: ${{ always()", workflow_text[:matrix])
             self.assertIn(f'/tmp/terrasync-lab-tests.lock tests/lab/{LIFECYCLE_PATH.name}', workflow_text[matrix:reconcile])
+            self.assertIn('"$RUN_ID" --hdfs-tunnel', workflow_text[matrix:reconcile])
             self.assertIn("always()", workflow_text[reconcile:finalize])
             for step in (reconcile, workflow_text.index("Finalize interrupted TS-SINGLE evidence", reconcile), upload):
                 condition = workflow_text[step:].split("        if:", 1)[1].split("}}", 1)[0]
@@ -328,7 +342,8 @@ class SingleProcessMatrixTest(unittest.TestCase):
             self.assertEqual(workflow_text[reconcile:upload].count("TS_SINGLE_WORKFLOW_CANCELLED: ${{ job.status == 'cancelled' }}"), 2)
             self.assertIn("always()", workflow_text[upload:])
             self.assertIn("~/.local/state/terrasync-single-matrix/", workflow_text[upload:])
-        for secret in ("LAB_CIFS_NIGHTLY_USERNAME", "LAB_CIFS_NIGHTLY_PASSWORD"):
+        for secret in ("LAB_CIFS_NIGHTLY_USERNAME", "LAB_CIFS_NIGHTLY_PASSWORD",
+                       "LAB_DXN_NIGHTLY_ACCESS_KEY", "LAB_DXN_NIGHTLY_SECRET_KEY"):
             self.assertIn(f"${{{{ secrets.{secret} }}}}", workflow)
             self.assertIn(f"${{{{ secrets.{secret} }}}}", release)
         self.assertTrue(VALIDATOR_PATH.stat().st_mode & 0o111)
@@ -345,23 +360,26 @@ class SingleProcessMatrixTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             lab = pathlib.Path(directory) / "tests" / "lab"
             lab.mkdir(parents=True)
-            (lab / "run-single-process-matrix.sh").touch(mode=0o700)
-            (lab / "reconcile-single-process-matrix.sh").touch(mode=0o700)
-            (lab / VALIDATOR_PATH.name).touch(mode=0o700)
-            for version, has_supervisor, expected in ((1, True, 2), (2, True, 2), (3, True, 2), (4, True, 2), (5, False, 2), (5, True, 0)):
-                with self.subTest(version=version, has_supervisor=has_supervisor):
-                    lifecycle = lab / LIFECYCLE_PATH.name
-                    lifecycle.write_text(f"#!/bin/bash\n# TS-SINGLE lifecycle contract v{version}\n")
-                    lifecycle.chmod(0o700)
-                    supervisor = lab / OPERATION_PATH.name
-                    if has_supervisor:
-                        supervisor.touch()
-                    else:
-                        supervisor.unlink(missing_ok=True)
+            for filename in (
+                "run-single-process-matrix.sh", "with-hdfs-tunnel.sh", "reconcile-single-process-matrix.sh",
+                "single-matrix-evidence.py", "single-process-matrix-common.sh", "common.sh",
+                LIFECYCLE_PATH.name, VALIDATOR_PATH.name, OPERATION_PATH.name,
+            ):
+                shutil.copy2(ROOT / "tests/lab" / filename, lab)
+            subprocess.run(["bash", "-ec", command], cwd=directory, check=True)
+            for script in lab.iterdir():
+                with self.subTest(missing=script.name):
+                    script.unlink()
                     result = subprocess.run(["bash", "-ec", command], cwd=directory, capture_output=True, text=True)
-                    self.assertEqual(result.returncode, expected, result.stdout + result.stderr)
-                    if expected != 0:
-                        self.assertIn("The selected release ref does not support", result.stdout)
+                    self.assertEqual(result.returncode, 2)
+                    shutil.copy2(ROOT / "tests/lab" / script.name, lab)
+            for name in (LIFECYCLE_PATH.name, "with-hdfs-tunnel.sh", "run-single-process-matrix.sh",
+                         "single-matrix-evidence.py", VALIDATOR_PATH.name):
+                with self.subTest(obsolete=name):
+                    (lab / name).write_text("# obsolete")
+                    result = subprocess.run(["bash", "-ec", command], cwd=directory, capture_output=True, text=True)
+                    self.assertEqual(result.returncode, 2)
+                    shutil.copy2(ROOT / "tests/lab" / name, lab)
 
     @unittest.skipUnless(sys.platform.startswith("linux"), "lab locking uses Linux flock")
     def test_producer_and_reconciler_share_the_lock_and_preserve_producer_status(self):
@@ -412,7 +430,7 @@ class SingleProcessMatrixTest(unittest.TestCase):
         evidence = state / "evidence"
         evidence.mkdir(parents=True)
         report = self.report()
-        run = {key: report[key] for key in ("schema_version", "repository", "exact_commit", "dependency_commits", "source_state", "run_id", "mode")}
+        run = {key: report[key] for key in ("schema_version", "phases", "repository", "exact_commit", "dependency_commits", "source_state", "run_id", "mode")}
         run.update(run_id="nightly-fixture", profiles=self.profiles, deferred_profiles=[], producer=producer, touched=["hdfs", "dxn"])
         (state / "run.json").write_text(json.dumps(run))
         (state / "cifs-receipt.json").write_text(json.dumps({"run_id": "nightly-fixture", "scope": "fixture"}))
@@ -526,6 +544,13 @@ class SingleProcessMatrixTest(unittest.TestCase):
                         self.assertEqual(report["producer_outcome"], "success")
                         self.assertEqual(report["lifecycle_outcome"], "failure")
 
+    def test_dxn_defaults_target_the_private_matrix_resources(self):
+        result = subprocess.run(
+            ["bash", "-ec", 'source tests/lab/common.sh; echo "$LAB_NFS40_EXPORT $LAB_DXN_S3_BUCKET"'],
+            cwd=ROOT, env={"PATH": "/usr/bin:/bin"}, capture_output=True, text=True, check=True,
+        )
+        self.assertEqual(result.stdout.strip(), "/deepsync_nightly deepsync-rs-nightly-dxn")
+
     def test_hdfs_run_root_preserves_nameservice_case(self):
         command = (
             'source tests/lab/common.sh; '
@@ -536,15 +561,15 @@ class SingleProcessMatrixTest(unittest.TestCase):
         self.assertIn("@HdfsCluster/", result.stdout)
 
     def test_hdfs_defaults_use_the_kerberos_ha_nameservice(self):
-        common = (ROOT / "tests" / "lab" / "common.sh").read_text(encoding="utf-8")
-        self.assertIn(
-            "hdfs://hdfs%2Fterrasync-runner%40HDFS.LOCAL@hdfs-ha/",
-            common,
+        result = subprocess.run(
+            ["bash", "-ec", "source tests/lab/common.sh; hdfs_run_root release-defaults"],
+            cwd=ROOT, env={"PATH": "/usr/bin:/bin"}, capture_output=True, text=True, check=True,
         )
-        self.assertIn("hdfs/terrasync-runner@HDFS.LOCAL", common)
-        self.assertNotIn("hdfs://root@10.131.9.30:9000/", common)
-
-
+        self.assertEqual(
+            result.stdout.strip(),
+            "hdfs://terrasync-lab-ci%40HDFS.INTERNAL@hdfscluster/"
+            "tmp/terrasync-nightly/terrasync-lab-ci/release-defaults/hdfs",
+        )
 
 MOCK_CARGO = """
 import json, os, sys
@@ -591,7 +616,7 @@ def record(event):
 
 def emit(phase, role, cause_class, write_outcome, cause=None):
     print("MATRIX_DIAGNOSTIC=" + json.dumps({
-        "phase": phase, "role": role, "endpoint": "10.128.61.200" if role == "source" else "10.128.61.201",
+        "phase": phase, "role": role, "endpoint": "10.128.61.102" if role == "source" else "10.128.61.103",
         "class": cause_class, "operation": "Namespace", "provenance": "adapter_diagnostic" if cause else "typed",
         "cause": cause, "write_outcome": write_outcome,
     }), file=sys.stderr)
@@ -762,7 +787,7 @@ class MatrixRunnerTest(unittest.TestCase):
             "LAB_DXN_S3_BUCKET": "dxn-fixture",
             "LAB_DXN_S3_ACCESS_KEY": "mock",
             "LAB_DXN_S3_SECRET_KEY": "mock",
-            "LAB_CIFS_NIGHTLY_USERNAME": r"LIZYAD\tsnightly",
+            "LAB_CIFS_NIGHTLY_USERNAME": r"USMP_TEST\dsnightly",
             "LAB_CIFS_NIGHTLY_PASSWORD": "redact-this-password",
         }
 
@@ -828,6 +853,7 @@ class MatrixRunnerTest(unittest.TestCase):
             report, events, stdout, stderr = self.finish(process)
         self.assertEqual(process.returncode, 0, stderr)
         self.assertIn("64 independent cells", stdout)
+        self.assertEqual(report["phases"], {"execution": 0, "cleanup": 0})
         self.assertEqual((self.root / "workflow-output").read_text(), "state_created=true\nproducer_outcome=success\nfinalizer_outcome=success\nreconciled=true\n")
         self.assertEqual(report["initial_finalizer_outcome"], "success")
         load_validator().validate_report(report)
@@ -848,6 +874,18 @@ class MatrixRunnerTest(unittest.TestCase):
         self.assertLess(events.index(hdfs_delete[0]), next(i for i, event in enumerate(events) if event[0] == "--delete-cifs-run"))
         self.assertTrue(self.receipt.exists())
         self.assertFalse(self.lab_root.exists() and (self.lab_root / "single-process-matrix").exists())
+
+    def test_deferred_cifs_runs_and_reconciles_without_cifs_credentials(self):
+        self.env["TS_SINGLE_DEFER_CIFS"] = "true"
+        del self.env["LAB_CIFS_NIGHTLY_USERNAME"]
+        del self.env["LAB_CIFS_NIGHTLY_PASSWORD"]
+        with self.start("", lifecycle=True) as process:
+            report, _, stdout, stderr = self.finish(process)
+        self.assertEqual(process.returncode, 0, stderr)
+        self.assertIn("49 independent cells, deferred=cifs_fas2750", stdout)
+        self.assertEqual(report["deferred_profiles"], ["cifs_fas2750"])
+        load_validator().validate_report(report)
+        self.assertFalse(self.receipt.exists())
 
     def test_legacy_credentials_do_not_satisfy_the_full_gate(self):
         self.env["LAB_CIFS_USERNAME"] = self.env.pop("LAB_CIFS_NIGHTLY_USERNAME")
@@ -896,7 +934,7 @@ class MatrixRunnerTest(unittest.TestCase):
         diagnostic = next(op["diagnostics"][0] for op in report["operations"] if op["operation"] == "cifs.verify.destination")
         self.assertEqual(
             (diagnostic["endpoint"], diagnostic["phase"], diagnostic["class"], diagnostic["write_outcome"]),
-            ("10.128.61.201", "observe_marker", "PermissionDenied", "not_indicated"),
+            ("10.128.61.103", "observe_marker", "PermissionDenied", "not_indicated"),
         )
 
     def test_marker_failure_preserves_the_acknowledged_scope_create(self):
@@ -918,6 +956,7 @@ class MatrixRunnerTest(unittest.TestCase):
         self.assertIn("Connectivity", stderr)
         self.assertEqual(report["cifs"]["cleanup"], {"source": "failed", "destination": "passed"})
         self.assertEqual(report["status"], "failed")
+        self.assertEqual(report["phases"], {"execution": 0, "cleanup": 1})
         run_path = self.state / "run.json"
         initial = json.loads(run_path.read_text())
 
@@ -926,6 +965,7 @@ class MatrixRunnerTest(unittest.TestCase):
         self.assertEqual(retry.returncode, 0, stderr)
         self.assertEqual(report["cleanup"], {"hdfs": "passed", "s3_dxn": "passed", "cifs": "passed"})
         self.assertEqual(report["status"], "failed")
+        self.assertEqual(report["phases"], {"execution": 0, "cleanup": 1})
         for state in (initial, json.loads(run_path.read_text()), report):
             self.assertEqual(state["producer_outcome"], "success")
             self.assertEqual(state["initial_finalizer_outcome"], "failure")
@@ -969,6 +1009,7 @@ class MatrixRunnerTest(unittest.TestCase):
             report, events, _, stderr = self.finish(producer)
         self.assertNotEqual(producer.returncode, 0)
         self.assertIn("hdfs.delete failed: PermissionDenied", stderr)
+        self.assertEqual(report["phases"], {"execution": 0, "cleanup": 1})
         self.assertEqual(report["cleanup"], {"hdfs": "failed", "s3_dxn": "passed", "cifs": "passed"})
         self.assertEqual(sum(event[0] == "--delete-hdfs-run" for event in events), 1)
         with self.start("", reconcile=True) as retry:
@@ -983,6 +1024,7 @@ class MatrixRunnerTest(unittest.TestCase):
             report, events, _, _ = self.finish(retry)
         self.assertEqual(retry.returncode, 0)
         self.assertEqual(report["status"], "cancelled")
+        self.assertEqual(report["phases"], {"execution": None, "cleanup": None})
         self.assertEqual(report["cleanup"], {"hdfs": "not_attempted", "s3_dxn": "passed", "cifs": "passed"})
         self.assertNotIn("--delete-hdfs-run", [event[0] for event in events])
 
@@ -993,6 +1035,7 @@ class MatrixRunnerTest(unittest.TestCase):
         with self.start("", reconcile=True, producer_outcome="cancelled") as retry:
             report, events, _, _ = self.finish(retry)
         self.assertEqual(retry.returncode, 0)
+        self.assertEqual(report["phases"], {"execution": 143, "cleanup": None})
         self.assertEqual(report["status"], "cancelled")
         self.assertEqual(report["cleanup"], {"hdfs": "passed", "s3_dxn": "passed", "cifs": "passed"})
         self.assertEqual(sum(event[0] == "--delete-hdfs-run" for event in events), 1)
@@ -1055,6 +1098,7 @@ class MatrixRunnerTest(unittest.TestCase):
         process, report, _, _, stderr = self.run_mock("transfer_failure")
         self.assertNotEqual(process.returncode, 0, stderr)
         self.assertEqual(report["status"], "failed", stderr)
+        self.assertEqual(report["phases"]["execution"], 1)
         operation = next(op for op in report["operations"] if op["operation"] == "local__cifs_fas2750.copy")
         self.assertEqual(operation["write_outcome"], "unknown")
         self.assertEqual(operation["diagnostics"][0]["phase"], "Publish")

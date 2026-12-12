@@ -13,9 +13,9 @@ use data_mover::{
     DslTraversalFilter,
     model::ObservedEntry,
     traversal::{
-        Checkpoint, DirectoryStatistics, Resumable, ScanFailureSignal, TraversalItem, TraversalOrder, TraversalOutcome,
-        TraversalRecoveryResume, TraversalRecoveryStatus, TraversalRequest, TraversalResume, TraversalSession,
-        TraversalSource, TraversalTerminalFailure,
+        Checkpoint, DirectoryStatistics, FailureScope, Resumable, ScanFailure, ScanFailureSignal, TraversalItem,
+        TraversalOrder, TraversalOutcome, TraversalRecoveryResume, TraversalRecoveryStatus, TraversalRequest,
+        TraversalResume, TraversalSession, TraversalSource, TraversalTerminalFailure,
     },
 };
 use std::{
@@ -367,6 +367,7 @@ pub enum ResumableScanItem {
     Resumed(Box<TraversalResume>),
     Entry(Box<ObservedEntry>),
     Statistics(Box<DirectoryStatistics>),
+    UnnamedChildFailure(Box<ScanFailure>),
     Checkpoint(Vec<u8>),
 }
 
@@ -431,6 +432,13 @@ impl ResumableScan {
                 }
                 TraversalItem::Checkpoint(checkpoint) if self.history.is_none() => {
                     return Some(Ok(ResumableScanItem::Checkpoint(checkpoint.as_bytes().to_vec())));
+                }
+                TraversalItem::Failure(failure)
+                    if self.history.is_none()
+                        && failure.scope == FailureScope::Child
+                        && failure.failure.identity().is_some() =>
+                {
+                    return Some(Ok(ResumableScanItem::UnnamedChildFailure(failure)));
                 }
                 TraversalItem::Failure(failure) => {
                     return Some(Err(StorageError::TraversalEntry {

@@ -984,19 +984,22 @@ async fn scan_generation_callback_entrypoint() -> Result {
         Some(include_str!("../../cli/src/resources/default_config.toml")),
         Some(Path::new(&config)),
     )?;
-    let result = scan(ScanRequest {
-        resume: std::env::var_os("LAB_SCAN_CALLBACK_RESUME").is_some(),
-        job_id: "scan_result",
-        job_dir: &job_dir,
-        path: &root,
-        depth: 0,
-        include: &None,
-        exclude: &None,
-        command: "scan callback lab".into(),
-        cancel: CancellationToken::new(),
-        callback_url: Some(endpoint),
-        concurrency: None,
-    })
+    let result = scan(
+        ScanRequest {
+            resume: std::env::var_os("LAB_SCAN_CALLBACK_RESUME").is_some(),
+            job_id: "scan_result",
+            job_dir: &job_dir,
+            path: &root,
+            depth: 0,
+            include: &None,
+            exclude: &None,
+            command: "scan callback lab".into(),
+            cancel: CancellationToken::new(),
+            callback_url: Some(endpoint),
+            concurrency: None,
+        },
+        AppConfig::fetch()?,
+    )
     .await;
     result.map_err(Into::into)
 }

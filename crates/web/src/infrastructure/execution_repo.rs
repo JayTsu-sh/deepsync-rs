@@ -1,5 +1,6 @@
 use crate::domain::storage_failure::StorageFailureDetail;
 use async_trait::async_trait;
+use chrono::Utc;
 use sqlx::SqlitePool;
 
 use crate::domain::execution::{ExecutionStats, ExecutionType, LogLevel, TaskExecution, TaskLog};
@@ -20,28 +21,44 @@ impl SqliteExecutionRepo {
 
 #[async_trait]
 impl ExecutionRepository for SqliteExecutionRepo {
-    async fn save(&self, execution: &TaskExecution) -> Result<()> {
-        let execution_type = execution.execution_type.to_string();
-        let status = execution.status.to_string();
-        let started_at = execution.started_at.to_rfc3339();
-        let finished_at = execution.finished_at.map(|t| t.to_rfc3339());
-        let stats_json = execution.stats.as_ref().map(serde_json::to_string).transpose()?;
-
+    async fn start(&self, execution: &TaskExecution) -> Result<()> {
+        let started = execution.started_at.to_rfc3339();
+        let mut tx = self.pool.begin().await?;
         sqlx::query(
-            "INSERT INTO task_executions (id, task_id, execution_type, status, started_at, finished_at, stats_json, error_message, storage_error_json) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "INSERT INTO task_executions (id,task_id,execution_type,status,started_at) VALUES (?,?,?,'running',?)",
         )
         .bind(&execution.id)
         .bind(&execution.task_id)
-        .bind(&execution_type)
-        .bind(&status)
-        .bind(&started_at)
-        .bind(&finished_at)
-        .bind(&stats_json)
-        .bind(&execution.error_message)
-        .bind(execution.storage_error.as_ref().map(serde_json::to_string).transpose()?)
+        .bind(execution.execution_type.as_ref().map(ToString::to_string))
+        .bind(&started)
+        .execute(&mut *tx)
+        .await?;
+        let updated = sqlx::query("UPDATE migration_tasks SET status='running', started_at=?, finished_at=NULL, error_message=NULL, storage_error_json=NULL WHERE id=? AND status!='running'")
+            .bind(started).bind(&execution.task_id).execute(&mut *tx).await?;
+        if updated.rows_affected() != 1 {
+            return Err(WebError::InvalidTaskState {
+                status: "running or missing".into(),
+                operation: "start".into(),
+            });
+        }
+        tx.commit().await?;
+        Ok(())
+    }
+
+    async fn record_plan(&self, id: &str, mode: ExecutionType) -> Result<()> {
+        let updated = sqlx::query(
+            "UPDATE task_executions SET execution_type=? WHERE id=? AND status='running' AND execution_type IS NULL",
+        )
+        .bind(mode.to_string())
+        .bind(id)
         .execute(&self.pool)
         .await?;
-
+        if updated.rows_affected() == 0 {
+            return Err(WebError::InvalidTaskState {
+                status: "plan unavailable or already recorded".into(),
+                operation: "record plan".into(),
+            });
+        }
         Ok(())
     }
 
@@ -67,33 +84,35 @@ impl ExecutionRepository for SqliteExecutionRepo {
         row.map(TryInto::try_into).transpose()
     }
 
-    #[allow(clippy::similar_names)]
-    async fn update_status(
-        &self, id: &str, status: TaskStatus, stats: Option<&ExecutionStats>, error_msg: Option<&str>,
+    async fn finish(
+        &self, task_id: &str, id: &str, status: TaskStatus, error_msg: Option<&str>,
         storage_error: Option<&StorageFailureDetail>,
     ) -> Result<()> {
-        let status_str = status.to_string();
-        let finished_at = match status {
-            TaskStatus::Completed | TaskStatus::Failed | TaskStatus::Cancelled => Some(chrono::Utc::now().to_rfc3339()),
-            _ => None,
-        };
-        let stats_json = stats.map(serde_json::to_string).transpose()?;
-
-        let result = sqlx::query(
-            "UPDATE task_executions SET status = ?, finished_at = COALESCE(?, finished_at), stats_json = COALESCE(?, stats_json), error_message = COALESCE(?, error_message), storage_error_json = COALESCE(?, storage_error_json) WHERE id = ?",
-        )
-        .bind(&status_str)
-        .bind(&finished_at)
-        .bind(&stats_json)
-        .bind(error_msg)
-        .bind(storage_error.map(serde_json::to_string).transpose()?)
-        .bind(id)
-        .execute(&self.pool)
-        .await?;
-
-        if result.rows_affected() == 0 {
-            return Err(WebError::ExecutionNotFound(id.to_string()));
+        if matches!(status, TaskStatus::Pending | TaskStatus::Running) {
+            return Err(WebError::InvalidTaskState {
+                status: status.to_string(),
+                operation: "finish".into(),
+            });
         }
+        let status = status.to_string();
+        let finished = Utc::now().to_rfc3339();
+        let detail = storage_error.map(serde_json::to_string).transpose()?;
+        let mut tx = self.pool.begin().await?;
+        let task = sqlx::query("UPDATE migration_tasks SET status=?, finished_at=?, error_message=?, storage_error_json=? WHERE id=? AND status='running'")
+            .bind(&status).bind(&finished).bind(error_msg).bind(&detail).bind(task_id).execute(&mut *tx).await?;
+        if task.rows_affected() != 1 {
+            return Err(WebError::InvalidTaskState {
+                status: "not running".into(),
+                operation: "finish".into(),
+            });
+        }
+        // 不覆盖回调写入的 stats_json。迟到的旧执行必须回滚上面的任务更新。
+        let execution = sqlx::query("UPDATE task_executions SET status=?, finished_at=?, error_message=?, storage_error_json=? WHERE id=? AND task_id=? AND status='running'")
+            .bind(status).bind(finished).bind(error_msg).bind(detail).bind(id).bind(task_id).execute(&mut *tx).await?;
+        if execution.rows_affected() != 1 {
+            return Err(WebError::ExecutionNotFound(id.to_owned()));
+        }
+        tx.commit().await?;
         Ok(())
     }
 
@@ -194,7 +213,7 @@ impl ExecutionRepository for SqliteExecutionRepo {
 struct ExecutionRow {
     id: String,
     task_id: String,
-    execution_type: String,
+    execution_type: Option<String>,
     status: String,
     started_at: String,
     finished_at: Option<String>,
@@ -208,7 +227,12 @@ impl TryFrom<ExecutionRow> for TaskExecution {
 
     #[allow(clippy::similar_names)]
     fn try_from(row: ExecutionRow) -> Result<Self> {
-        let execution_type: ExecutionType = row.execution_type.parse().map_err(WebError::ValidationError)?;
+        let execution_type = row
+            .execution_type
+            .as_deref()
+            .map(str::parse)
+            .transpose()
+            .map_err(WebError::ValidationError)?;
         let status: TaskStatus = row.status.parse().map_err(WebError::ValidationError)?;
         let started_at = parse_rfc3339(&row.started_at)?;
         let finished_at = row.finished_at.as_deref().map(parse_rfc3339).transpose()?;
@@ -257,5 +281,86 @@ impl TryFrom<LogRow> for TaskLog {
             file_path: row.file_path,
             created_at,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::domain::repository::TaskRepository;
+    use crate::infrastructure::task_repo::SqliteTaskRepo;
+    use sqlx::sqlite::SqlitePoolOptions;
+
+    #[tokio::test]
+    async fn execution_transition_rolls_back_both_rows_and_rejects_late_completion() -> Result<()> {
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await?;
+        sqlx::raw_sql(include_str!("../migrations/001_init.sql"))
+            .execute(&pool)
+            .await?;
+        sqlx::raw_sql("INSERT INTO endpoints(id,name,endpoint_type,config_json) VALUES('e','local','local','{}');
+          INSERT INTO migration_tasks(id,name,task_type,source_endpoint_id,config_json,created_at) VALUES('t','scan','scan','e','{}','2026-11-02T00:00:00Z');
+          CREATE TRIGGER fail_start BEFORE UPDATE ON migration_tasks BEGIN SELECT RAISE(ABORT,'start'); END;").execute(&pool).await?;
+        let tasks = SqliteTaskRepo::new(pool.clone());
+        let executions = SqliteExecutionRepo::new(pool.clone());
+        let task = tasks
+            .find_by_id("t")
+            .await?
+            .ok_or_else(|| WebError::TaskNotFound("t".into()))?;
+        let first = TaskExecution::start(&task, Some(ExecutionType::Full));
+        assert!(executions.start(&first).await.is_err());
+        assert!(executions.find_by_id(&first.id).await?.is_none());
+        sqlx::query("DROP TRIGGER fail_start").execute(&pool).await?;
+        executions.start(&first).await?;
+        sqlx::query(
+            "CREATE TRIGGER fail_finish BEFORE UPDATE ON task_executions BEGIN SELECT RAISE(ABORT,'finish'); END",
+        )
+        .execute(&pool)
+        .await?;
+        assert!(
+            executions
+                .finish("t", &first.id, TaskStatus::Completed, None, None)
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            tasks.find_by_id("t").await?.map(|t| t.status),
+            Some(TaskStatus::Running)
+        );
+        assert_eq!(
+            executions.find_by_id(&first.id).await?.map(|e| e.status),
+            Some(TaskStatus::Running)
+        );
+        sqlx::query("DROP TRIGGER fail_finish").execute(&pool).await?;
+        executions
+            .finish("t", &first.id, TaskStatus::Completed, None, None)
+            .await?;
+        let second = TaskExecution::start(&task, None);
+        executions.start(&second).await?;
+        assert!(
+            executions
+                .find_by_id(&second.id)
+                .await?
+                .is_some_and(|e| e.execution_type.is_none())
+        );
+        executions.record_plan(&second.id, ExecutionType::Incremental).await?;
+        assert!(executions.record_plan(&second.id, ExecutionType::Full).await.is_err());
+        assert_eq!(
+            executions.find_by_id(&second.id).await?.and_then(|e| e.execution_type),
+            Some(ExecutionType::Incremental)
+        );
+        assert!(
+            executions
+                .finish("t", &first.id, TaskStatus::Failed, None, None)
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            tasks.find_by_id("t").await?.map(|t| t.status),
+            Some(TaskStatus::Running)
+        );
+        Ok(())
     }
 }

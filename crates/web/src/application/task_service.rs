@@ -1,18 +1,18 @@
 use std::sync::Arc;
 
-use app::report::{ProgressDetail, ProgressReport};
 use serde::Deserialize;
 use task_model::diagnostics::{CallbackAck, safe_diagnostic_text};
+use task_model::report::ProgressReport;
 use tracing::info;
 
+use super::task_runner::TaskRunner;
 use crate::domain::execution::{ExecutionStats, LogLevel, TaskExecution, TaskLog};
 use crate::domain::progress::{DiagnosticPage, ProgressSubmission, TaskProgress};
 use crate::domain::repository::{
     EndpointRepository, ExecutionRepository, PathRepository, ProgressRepository, TaskRepository,
 };
-use crate::domain::task::{MigrationTask, TaskConfig, TaskFilter, TaskStatus, TaskType};
+use crate::domain::task::{MigrationTask, TaskConfig, TaskEdit, TaskFilter, TaskStatus, TaskType};
 use crate::error::{Result, WebError};
-use crate::infrastructure::task_runner::TaskRunner;
 
 pub struct TaskService {
     task_repo: Arc<dyn TaskRepository>,
@@ -21,14 +21,6 @@ pub struct TaskService {
     path_repo: Arc<dyn PathRepository>,
     progress_repo: Arc<dyn ProgressRepository>,
     task_runner: Arc<TaskRunner>,
-}
-
-#[derive(Debug, Deserialize)]
-pub struct UpdateTaskRequest {
-    pub name: Option<String>,
-    pub source_endpoint_id: Option<String>,
-    pub source_path_id: Option<String>,
-    pub config: Option<TaskConfig>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -60,9 +52,7 @@ impl TaskService {
     }
 
     pub async fn create_task(&self, req: CreateTaskRequest) -> Result<MigrationTask> {
-        if req.name.trim().is_empty() {
-            return Err(WebError::ValidationError("Task name cannot be empty".to_string()));
-        }
+        validate_task_name(&req.name)?;
 
         // 校验源端点存在
         self.endpoint_repo
@@ -116,62 +106,35 @@ impl TaskService {
         Ok(task)
     }
 
-    pub async fn update_task(&self, id: &str, req: UpdateTaskRequest) -> Result<MigrationTask> {
+    pub async fn update_task(&self, id: &str, req: TaskEdit) -> Result<MigrationTask> {
         let mut task = self.get_task(id).await?;
 
-        if matches!(task.status, TaskStatus::Running) {
+        if !task.status.can_edit() {
             return Err(WebError::InvalidTaskState {
                 status: task.status.to_string(),
                 operation: "update".to_string(),
             });
         }
 
-        let old = task.clone();
-        if let Some(name) = req.name {
-            if name.trim().is_empty() {
-                return Err(WebError::ValidationError("Task name cannot be empty".to_string()));
-            }
-            task.name = name;
+        if let Some(name) = &req.name {
+            validate_task_name(name)?;
         }
-
-        if let Some(source_endpoint_id) = req.source_endpoint_id {
+        if let Some(id) = &req.source_endpoint_id {
             self.endpoint_repo
-                .find_by_id(&source_endpoint_id)
+                .find_by_id(id)
                 .await?
-                .ok_or_else(|| WebError::EndpointNotFound(source_endpoint_id.clone()))?;
-            if task.source_endpoint_id != source_endpoint_id {
-                task.source_path_id = None;
-            }
-            task.source_endpoint_id = source_endpoint_id;
+                .ok_or_else(|| WebError::EndpointNotFound(id.clone()))?;
         }
-
-        if let Some(source_path_id) = req.source_path_id {
-            if source_path_id.is_empty() {
-                task.source_path_id = None;
-            } else {
-                self.path_repo
-                    .find_by_id(&source_path_id)
-                    .await?
-                    .ok_or_else(|| WebError::PathNotFound(source_path_id.clone()))?;
-                task.source_path_id = Some(source_path_id);
-            }
+        if let Some(id) = req.source_path_id.as_ref().filter(|id| !id.is_empty()) {
+            self.path_repo
+                .find_by_id(id)
+                .await?
+                .ok_or_else(|| WebError::PathNotFound(id.clone()))?;
         }
-
-        if let Some(mut config) = req.config {
-            validate_task_config(&config)?;
-            config.reset_scan_on_start = old.config.reset_scan_on_start;
-            task.config = config;
+        if let Some(config) = &req.config {
+            validate_task_config(config)?;
         }
-        if task.task_type == TaskType::Scan
-            && (old.source_endpoint_id != task.source_endpoint_id
-                || old.source_path_id != task.source_path_id
-                || old.config.scan_resume != task.config.scan_resume
-                || old.config.depth != task.config.depth
-                || old.config.match_expr != task.config.match_expr
-                || old.config.exclude_expr != task.config.exclude_expr)
-        {
-            task.config.reset_scan_on_start = true;
-        }
+        task.apply_edit(req);
 
         self.task_repo.update(&task).await?;
         Ok(task)
@@ -263,7 +226,7 @@ impl TaskService {
             is_final: report.is_final,
             updated_at: chrono::Utc::now(),
         };
-        let stats = report.is_final.then(|| execution_stats_from_report(&report));
+        let stats = report.is_final.then(|| ExecutionStats::from(&report));
         let receipt = self
             .progress_repo
             .receive(ProgressSubmission {
@@ -292,57 +255,18 @@ impl TaskService {
     }
 }
 
+fn validate_task_name(name: &str) -> Result<()> {
+    if name.trim().is_empty() {
+        return Err(WebError::ValidationError("Task name cannot be empty".to_string()));
+    }
+    Ok(())
+}
+
 fn validate_task_config(config: &TaskConfig) -> Result<()> {
     if config.concurrency.is_some_and(|value| !(1..=128).contains(&value)) {
         return Err(WebError::ValidationError("并发度必须为 1 到 128".into()));
     }
     Ok(())
-}
-
-/// 从 `ProgressReport` 提取 `ExecutionStats`，供写入执行记录
-fn execution_stats_from_report(report: &ProgressReport) -> ExecutionStats {
-    match &report.detail {
-        ProgressDetail::Full {
-            scanned_files,
-            scanned_dirs,
-            total_bytes,
-            transferred_bytes,
-            error_count,
-        } => ExecutionStats {
-            skipped_count: report.skipped_count,
-            scanned_files: *scanned_files,
-            scanned_dirs: *scanned_dirs,
-            total_bytes: *total_bytes,
-            transferred_bytes: *transferred_bytes,
-            error_count: *error_count,
-            duration_secs: report.elapsed_secs,
-            avg_speed_bytes_per_sec: report.speed_bytes_per_sec,
-            scan: report.scan.clone(),
-            scan_runtime: report.scan_runtime.clone(),
-            generation_commit_result: report.generation_commit_result,
-        },
-        ProgressDetail::Incremental {
-            scanned_files,
-            scanned_symlinks,
-            scanned_dirs,
-            scanned_size,
-            transferred_bytes,
-            error_count,
-            ..
-        } => ExecutionStats {
-            skipped_count: report.skipped_count,
-            scanned_files: scanned_files.saturating_add(*scanned_symlinks),
-            scanned_dirs: *scanned_dirs,
-            total_bytes: *scanned_size,
-            transferred_bytes: *transferred_bytes,
-            error_count: *error_count,
-            duration_secs: report.elapsed_secs,
-            avg_speed_bytes_per_sec: report.speed_bytes_per_sec,
-            scan: report.scan.clone(),
-            scan_runtime: report.scan_runtime.clone(),
-            generation_commit_result: report.generation_commit_result,
-        },
-    }
 }
 
 #[cfg(test)]
@@ -364,7 +288,7 @@ mod configuration_tests {
                 "changed_size":0, "deleted_count":0, "deleted_size":0,
                 "renamed_count":0, "renamed_size":0}
         }))?;
-        let stats = execution_stats_from_report(&report);
+        let stats = ExecutionStats::from(&report);
         assert_eq!(stats.scanned_files, 14);
         assert_eq!(stats.scanned_dirs, 2);
         assert_eq!(
@@ -410,7 +334,7 @@ mod configuration_tests {
                 },
             })
             .await?;
-        let update = |config| UpdateTaskRequest {
+        let update = |config| TaskEdit {
             name: None,
             source_endpoint_id: None,
             source_path_id: None,

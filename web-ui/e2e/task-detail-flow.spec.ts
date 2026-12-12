@@ -65,6 +65,21 @@ test.describe('任务详情页信息展示', () => {
 })
 
 test.describe('执行历史', () => {
+  test('运行中切换历史报告时只展示对应执行的状态与统计', async ({ page }) => {
+    const previous = { ...mockExecutions[0]!, task_id: runningTask.id }
+    await setupApiMocks(page, { tasks: [runningTask], executions: [previous] })
+    await page.goto('/tasks/t-running')
+    await page.getByText('运行记录').click()
+    await expect(page.getByText('已耗时', { exact: true })).toBeVisible()
+    await expect(page.getByTestId('copy-skipped-count')).toBeHidden()
+    await page.getByText('查看报告').click()
+    await expect(page.getByTestId('copy-skipped-count')).toBeVisible()
+    await expect(page.getByText('已耗时', { exact: true })).toBeHidden()
+    await expect(page.getByRole('heading', { name: '迁移分析' }).locator('..')).toContainText('已完成')
+    await page.getByText('查看报告').click()
+    await expect(page.getByText('已耗时', { exact: true })).toBeVisible()
+  })
+
   test('迁移报告分别显示目录数量与跳过数量', async ({ page }) => {
     const task = makeTask({ ...completedTask, id: 't-skip', name: 'skipped-objects', task_type: 'sync', dest_endpoint_id: 'ep-local-1' })
     const execution = mockExecutions[0]!

@@ -7,7 +7,7 @@ CLI / Web → app 任务契约与编排
   ├→ data-mover typed roles → 各 backend
   ├→ 原生 Arc<ObservedEntry> + 逐版本索引 → task-model 任务事件
   ├→ transport InProcess / QUIC → 接收端任务
-  ├→ sync-delta → 块级匹配与重建
+  ├→ migration::remote::file_diff → 块级匹配与重建
   └→ ConsumerManager
        ├→ DatabaseConsumer → db ClickHouse catalogue / scan
        └→ StatisticConsumer → 统计与任务通知

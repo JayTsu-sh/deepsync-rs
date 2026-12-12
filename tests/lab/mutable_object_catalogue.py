@@ -4,7 +4,7 @@ import http.client
 import http.server
 import json
 import re
-import subprocess
+from rust_cases import run_cases
 import threading
 import time
 import urllib.parse
@@ -117,11 +117,10 @@ def run(root, environment):
     environment["LAB_MUTABLE_CATALOGUE_CONTROL"] = f"127.0.0.1:{control.server_port}"
     environment["LAB_MUTABLE_CATALOGUE_CALLBACK"] = f"http://127.0.0.1:{control.server_port}/callback"
     try:
-        subprocess.run([
-            "cargo", "test", "--offline", "--locked", "-p", "app", "--lib",
-            "copy_execution::mutable_tests::real_mutable_object_identities_are_compared_even_with_equal_size_time_and_version",
-            "--", "--ignored", "--exact", "--nocapture",
-        ], cwd=root, env=environment, check=True)
+        run_cases(
+            'real_mutable_object_identities_are_compared_even_with_equal_size_time_and_version',
+            cwd=root, env=environment,
+        )
         for deployment, kind, history in cases:
             key = f"{deployment}/{kind}/{str(history).lower()}/payload"
             target = buckets["history" if history else "latest"]

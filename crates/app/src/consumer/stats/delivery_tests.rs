@@ -4,12 +4,12 @@ use super::super::callback_state::errors;
 use super::super::{FullStats, ProgressBar, StatsKind};
 use super::*;
 use crate::config::JobType;
-use crate::report::ProgressReport;
 use clickhouse::Client as DatabaseClient;
 use db::ClickHouseConfig;
 use std::time::SystemTime;
 use std::{env, thread};
 use task_model::diagnostics::{CallbackAck, DiagnosticBatch};
+use task_model::report::ProgressReport;
 use task_model::{ErrorEvent, StorageEntryMessage};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
@@ -81,12 +81,14 @@ impl Drop for Server {
     }
 }
 
-async fn body(stream: &mut TcpStream) -> String {
+async fn body(stream: &mut TcpStream) -> Option<String> {
     let mut bytes = Vec::new();
     loop {
         let mut chunk = [0; 4096];
         let count = stream.read(&mut chunk).await.unwrap();
-        assert!(count > 0);
+        if count == 0 {
+            return None;
+        }
         bytes.extend_from_slice(&chunk[..count]);
         if let Some(end) = bytes.windows(4).position(|bytes| bytes == b"\r\n\r\n") {
             let header = String::from_utf8_lossy(&bytes[..end]);
@@ -99,7 +101,7 @@ async fn body(stream: &mut TcpStream) -> String {
                 })
                 .unwrap();
             if bytes.len() >= end + 4 + length {
-                return String::from_utf8(bytes[end + 4..end + 4 + length].to_vec()).unwrap();
+                return Some(String::from_utf8(bytes[end + 4..end + 4 + length].to_vec()).unwrap());
             }
         }
     }
@@ -126,8 +128,13 @@ pub(crate) async fn server(mut replies: Vec<Reply>) -> Server {
         // 每个连接独立处理，静默连接不能阻塞后续重试的 accept。
         let mut connections = Vec::new();
         for reply in replies {
-            let (mut stream, _) = listener.accept().await.unwrap();
-            let raw = body(&mut stream).await;
+            // 周期回调取消时可能留下尚未发出请求的连接。
+            let (mut stream, raw) = loop {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                if let Some(raw) = body(&mut stream).await {
+                    break (stream, raw);
+                }
+            };
             timestamps.lock().await.push(SystemTime::now());
             let report: ProgressReport = serde_json::from_str(&raw).unwrap();
             recorded.lock().await.push(raw);
@@ -180,8 +187,7 @@ pub(crate) fn consumer(endpoint: &CallbackEndpoint) -> Arc<Mutex<StatisticConsum
             String::new(),
             String::new(),
         )),
-        progress_bar: ProgressBar::new(JobType::Copy),
-        job_dir: String::new(),
+        progress_bar: ProgressBar::new(),
         callback_url: Some(endpoint.clone()),
         generation_commit_result: None,
         migration: None,

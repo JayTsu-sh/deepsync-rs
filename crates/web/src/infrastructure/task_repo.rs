@@ -1,4 +1,3 @@
-use crate::domain::storage_failure::StorageFailureDetail;
 use async_trait::async_trait;
 use sqlx::SqlitePool;
 
@@ -124,42 +123,6 @@ impl TaskRepository for SqliteTaskRepo {
 
         if result.rows_affected() == 0 {
             return Err(WebError::TaskNotFound(task.id.clone()));
-        }
-        Ok(())
-    }
-
-    async fn update_status(
-        &self, id: &str, status: TaskStatus, error_msg: Option<&str>, storage_error: Option<&StorageFailureDetail>,
-    ) -> Result<()> {
-        let status_str = status.to_string();
-        let now = chrono::Utc::now().to_rfc3339();
-
-        let (started_at_clause, finished_at_clause) = match status {
-            TaskStatus::Running => (", started_at = ?", ", finished_at = NULL"),
-            TaskStatus::Completed | TaskStatus::Failed | TaskStatus::Cancelled => ("", ", finished_at = ?"),
-            TaskStatus::Pending => ("", ""),
-        };
-
-        let sql = format!(
-            "UPDATE migration_tasks SET status = ?, error_message = ?, storage_error_json = ?{started_at_clause}{finished_at_clause} WHERE id = ?"
-        );
-
-        let mut query = sqlx::query(&sql)
-            .bind(&status_str)
-            .bind(error_msg)
-            .bind(storage_error.map(serde_json::to_string).transpose()?);
-
-        match status {
-            TaskStatus::Running | TaskStatus::Completed | TaskStatus::Failed | TaskStatus::Cancelled => {
-                query = query.bind(&now);
-            }
-            TaskStatus::Pending => {}
-        }
-
-        let result = query.bind(id).execute(&self.pool).await?;
-
-        if result.rows_affected() == 0 {
-            return Err(WebError::TaskNotFound(id.to_string()));
         }
         Ok(())
     }

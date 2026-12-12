@@ -12,13 +12,14 @@ LAB_DEST_DATA="${LAB_DEST_DATA:-10.10.1.13}"
 LAB_WORKER_DATA="${LAB_WORKER_DATA:-10.10.1.14}"
 LAB_NFS3_EXPORT="${LAB_NFS3_EXPORT:-/srv/nfs/v3}"
 LAB_NFS40_DATA="${LAB_NFS40_DATA:-10.131.7.201}"
-LAB_NFS40_EXPORT="${LAB_NFS40_EXPORT:-/jay_nfs}"
+LAB_NFS40_EXPORT="${LAB_NFS40_EXPORT:-/deepsync_nightly}"
 LAB_NFS41_EXPORT="${LAB_NFS41_EXPORT:-/srv/nfs/v4}"
 LAB_S3_BUCKET="${LAB_S3_BUCKET:-terrasync-ci}"
 LAB_DXN_S3_ENDPOINT="${LAB_DXN_S3_ENDPOINT:-http://10.131.7.201:8184}"
-LAB_DXN_S3_BUCKET="${LAB_DXN_S3_BUCKET:-test-agent-s3-bucket-202608301331}"
-LAB_HDFS_LOCATION="${LAB_HDFS_LOCATION:-hdfs://hdfs%2Fterrasync-runner%40HDFS.LOCAL@hdfs-ha/}"
-LAB_HDFS_ADMIN_USER="${LAB_HDFS_ADMIN_USER:-hdfs/terrasync-runner@HDFS.LOCAL}"
+LAB_DXN_S3_BUCKET="${LAB_DXN_S3_BUCKET:-deepsync-rs-nightly-dxn}"
+LAB_HDFS_LOCATION="${LAB_HDFS_LOCATION:-hdfs://terrasync-lab-ci%40HDFS.INTERNAL@hdfscluster/}"
+LAB_HDFS_ADMIN_USER="${LAB_HDFS_ADMIN_USER:-terrasync-lab-ci@HDFS.INTERNAL}"
+LAB_HDFS_BASE_PATH="${LAB_HDFS_BASE_PATH:-/tmp/terrasync-nightly/terrasync-lab-ci}"
 LAB_HDFS_CONFIG_DIR="${LAB_HDFS_CONFIG_DIR:-}"
 LAB_HDFS_KEYTAB="${LAB_HDFS_KEYTAB:-}"
 LAB_CLICKHOUSE_DSN="${LAB_CLICKHOUSE_DSN:-http://10.131.9.11:8123}"
@@ -32,7 +33,7 @@ LAB_FIXTURE_GID="${LAB_FIXTURE_GID:-1000}"
 # including the bucket-style hostnames constructed by run-e2e.sh.
 LAB_DXN_S3_AUTHORITY="${LAB_DXN_S3_ENDPOINT#*://}"
 LAB_DXN_S3_HOST="${LAB_DXN_S3_AUTHORITY%%:*}"
-LAB_NO_PROXY_HOSTS="${LAB_SOURCE_MGMT},${LAB_DEST_MGMT},${LAB_WORKER_MGMT},${LAB_SOURCE_DATA},${LAB_DEST_DATA},${LAB_WORKER_DATA},${LAB_NFS40_DATA},10.128.61.200,10.128.61.201,${LAB_S3_BUCKET}.${LAB_SOURCE_DATA},${LAB_S3_BUCKET}.${LAB_DEST_DATA},${LAB_S3_BUCKET}.${LAB_WORKER_DATA},${LAB_DXN_S3_HOST},${LAB_DXN_S3_BUCKET}.${LAB_DXN_S3_HOST}"
+LAB_NO_PROXY_HOSTS="${LAB_SOURCE_MGMT},${LAB_DEST_MGMT},${LAB_WORKER_MGMT},${LAB_SOURCE_DATA},${LAB_DEST_DATA},${LAB_WORKER_DATA},${LAB_NFS40_DATA},10.128.61.102,10.128.61.103,${LAB_S3_BUCKET}.${LAB_SOURCE_DATA},${LAB_S3_BUCKET}.${LAB_DEST_DATA},${LAB_S3_BUCKET}.${LAB_WORKER_DATA},${LAB_DXN_S3_HOST},${LAB_DXN_S3_BUCKET}.${LAB_DXN_S3_HOST}"
 export NO_PROXY="${NO_PROXY:+${NO_PROXY},}${LAB_NO_PROXY_HOSTS}"
 export no_proxy="$NO_PROXY"
 
@@ -87,7 +88,7 @@ require_s3_credentials() {
   : "${LAB_S3_SECRET_KEY:?LAB_S3_SECRET_KEY is required}"
 }
 
-report_hdfs_cleanup_failure() {
+hdfs_cleanup_reason() {
   local status="$1" log="$2" reason
   case "$status" in
     124|137) reason=timeout ;;
@@ -97,7 +98,12 @@ report_hdfs_cleanup_failure() {
       reason="${reason:-storage_error}"
       ;;
   esac
-  echo "HDFS cleanup failed: $reason (exit $status)" >&2
+  printf '%s\n' "$reason"
+}
+
+report_hdfs_cleanup_failure() {
+  local status="$1" log="$2"
+  echo "HDFS cleanup failed: $(hdfs_cleanup_reason "$status" "$log") (exit $status)" >&2
 }
 
 require_hdfs_credentials() {
@@ -128,7 +134,7 @@ require_single_matrix_credentials() {
 hdfs_run_root() {
   local run_id="$1"
   validate_run_id "$run_id"
-  python3 - "$LAB_HDFS_LOCATION" "$LAB_HDFS_ADMIN_USER" "$run_id" "${LAB_HDFS_BASE_PATH:-/tmp/terrasync-nightly}" <<'PY'
+  python3 - "$LAB_HDFS_LOCATION" "$LAB_HDFS_ADMIN_USER" "$run_id" "$LAB_HDFS_BASE_PATH" <<'PY'
 import re
 import sys
 import urllib.parse

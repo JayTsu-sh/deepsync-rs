@@ -77,6 +77,10 @@ impl TaskStatus {
         !matches!(self, Self::Running)
     }
 
+    pub(crate) fn can_edit(&self) -> bool {
+        !matches!(self, Self::Running)
+    }
+
     /// 该状态下是否允许取消任务
     pub fn can_cancel(&self) -> bool {
         matches!(self, Self::Running)
@@ -170,6 +174,54 @@ pub struct MigrationTask {
     pub storage_error: Option<StorageFailureDetail>,
 }
 
+/// 编辑任务。未提供的源路径保留原值，显式空字符串表示清除。
+#[derive(Debug, Default, Deserialize)]
+pub struct TaskEdit {
+    pub name: Option<String>,
+    pub source_endpoint_id: Option<String>,
+    pub source_path_id: Option<String>,
+    pub config: Option<TaskConfig>,
+}
+
+impl MigrationTask {
+    /// 端点变更时旧路径不再有效。比较编辑后的最终范围，保留尚未执行的重置请求。
+    pub(crate) fn apply_edit(&mut self, edit: TaskEdit) {
+        if let Some(name) = edit.name {
+            self.name = name;
+        }
+        let endpoint_changed = edit
+            .source_endpoint_id
+            .as_ref()
+            .is_some_and(|id| id != &self.source_endpoint_id);
+        let mut scope_changed = endpoint_changed;
+        if let Some(id) = edit.source_endpoint_id {
+            self.source_endpoint_id = id;
+        }
+        if let Some(path) = edit.source_path_id {
+            let path = (!path.is_empty()).then_some(path);
+            scope_changed |= self.source_path_id != path;
+            self.source_path_id = path;
+        } else if endpoint_changed {
+            self.source_path_id = None;
+        }
+        if let Some(mut config) = edit.config {
+            scope_changed |= self.config.scan_resume != config.scan_resume
+                || self.config.depth != config.depth
+                || self.config.match_expr != config.match_expr
+                || self.config.exclude_expr != config.exclude_expr;
+            config.reset_scan_on_start = self.config.reset_scan_on_start;
+            self.config = config;
+        }
+        if self.task_type == TaskType::Scan && scope_changed {
+            self.config.reset_scan_on_start = true;
+        }
+    }
+
+    pub(crate) fn needs_scan_reset(&self) -> bool {
+        self.task_type == TaskType::Scan && self.config.reset_scan_on_start
+    }
+}
+
 /// 任务列表过滤条件
 #[derive(Debug, Clone, Default)]
 pub struct TaskFilter {
@@ -201,5 +253,86 @@ mod config_tests {
             assert_eq!(restored.scan_resume, config.scan_resume);
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod edit_tests {
+    use super::*;
+    use chrono::Utc;
+
+    fn task(task_type: TaskType) -> MigrationTask {
+        MigrationTask {
+            id: "task".into(),
+            name: "before".into(),
+            task_type,
+            source_endpoint_id: "a".into(),
+            source_path_id: Some("dir".into()),
+            dest_endpoint_id: None,
+            dest_path_id: None,
+            config: TaskConfig::default(),
+            status: TaskStatus::Pending,
+            created_at: Utc::now(),
+            started_at: None,
+            finished_at: None,
+            error_message: None,
+            storage_error: None,
+        }
+    }
+
+    #[test]
+    fn endpoint_switch_clears_old_path_and_reset_survives_later_edits() {
+        let mut scan = task(TaskType::Scan);
+        scan.apply_edit(TaskEdit {
+            source_endpoint_id: Some("b".into()),
+            ..Default::default()
+        });
+        assert!(scan.source_path_id.is_none());
+        assert!(scan.needs_scan_reset());
+        scan.apply_edit(TaskEdit {
+            name: Some("after".into()),
+            config: Some(TaskConfig {
+                concurrency: Some(16),
+                ..Default::default()
+            }),
+            ..Default::default()
+        });
+        assert!(scan.needs_scan_reset());
+        assert_eq!(scan.name, "after");
+        assert_eq!(scan.config.concurrency, Some(16));
+    }
+
+    #[test]
+    fn explicit_path_wins_and_only_scan_tasks_reset() {
+        for kind in [TaskType::Scan, TaskType::Sync, TaskType::IntegrityCheck] {
+            let mut task = task(kind);
+            task.apply_edit(TaskEdit {
+                source_endpoint_id: Some("b".into()),
+                source_path_id: Some("new".into()),
+                ..Default::default()
+            });
+            assert_eq!(task.source_path_id.as_deref(), Some("new"));
+            assert_eq!(task.config.reset_scan_on_start, task.task_type == TaskType::Scan);
+        }
+    }
+
+    #[test]
+    fn editing_options_cannot_forge_a_reset_and_clearing_path_changes_scope() {
+        let mut scan = task(TaskType::Scan);
+        scan.apply_edit(TaskEdit {
+            config: Some(TaskConfig {
+                copy_resume: true,
+                reset_scan_on_start: true,
+                ..Default::default()
+            }),
+            ..Default::default()
+        });
+        assert!(!scan.needs_scan_reset());
+        scan.apply_edit(TaskEdit {
+            source_path_id: Some(String::new()),
+            ..Default::default()
+        });
+        assert!(scan.source_path_id.is_none());
+        assert!(scan.needs_scan_reset());
     }
 }

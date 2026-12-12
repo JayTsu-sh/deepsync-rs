@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# TS-SINGLE matrix report v3
 """Durable progress and redacted evidence for the single-process lab matrix."""
 
 import json
@@ -58,8 +59,9 @@ def sync_directory(path):
 
 def init(evidence, run_id, commit, dependency, source_state, profiles, deferred):
     durable_write(evidence.parent / "run.json", {
-        "schema_version": 2,
-        "repository": "JayTsu-sh/terrasync-rs",
+        "schema_version": 3,
+        "phases": {"execution": None, "cleanup": None},
+        "repository": "JayTsu-sh/deepsync-rs",
         "exact_commit": commit or None,
         "dependency_commits": {"data-mover-rs": dependency},
         "source_state": source_state,
@@ -108,7 +110,7 @@ def redacted_diagnostics(log):
     rules = {
         "phase": PHASES,
         "role": {"source", "destination", "orchestration"},
-        "endpoint": {None, "10.128.61.200", "10.128.61.201"},
+        "endpoint": {None, "10.128.61.102", "10.128.61.103"},
         "class": CLASSES | {None},
         "operation": OPERATIONS | {None},
         "provenance": {"typed", "classified", "adapter_diagnostic", "unclassified"},
@@ -208,6 +210,15 @@ def cifs_cleanup_allowed(evidence):
     return True
 
 
+def record_phase(evidence, name, code):
+    """A recovery may finish cleanup but cannot rewrite the initial result."""
+    path = evidence.parent / "run.json"
+    run = read(path)
+    if run["phases"][name] is None:
+        run["phases"][name] = int(code)
+        durable_write(path, run)
+
+
 def phase_status(run):
     """Return the status dictated by phase outcomes, or None if evidence decides."""
     lifecycle = run.get("lifecycle_outcome")
@@ -292,6 +303,7 @@ def publish(evidence):
         cifs_ready = report["deferred_profiles"] or (ownership and report["cifs"]["setup"] == "passed")
         overall = "completed" if (
             report["source_state"] == "clean"
+            and report["phases"] == {"execution": 0, "cleanup": 0}
             and cifs_ready
             and all(cleanup[name] == "passed" for name in required_cleanup)
             and len(cells) == len(report["profiles"]) ** 2
@@ -306,6 +318,8 @@ def main(args):
     evidence = Path(root)
     if command == "init":
         init(evidence, *values)
+    elif command == "phase":
+        record_phase(evidence, *values)
     elif command == "mark":
         mark(evidence, *values)
     elif command == "begin":

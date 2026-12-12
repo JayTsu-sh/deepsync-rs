@@ -71,7 +71,7 @@ CREATE TABLE IF NOT EXISTS task_diagnostic_summary (
 CREATE TABLE IF NOT EXISTS task_executions (
     id             TEXT PRIMARY KEY,
     task_id        TEXT NOT NULL REFERENCES migration_tasks(id) ON DELETE CASCADE,
-    execution_type TEXT NOT NULL CHECK(execution_type IN ('full', 'incremental')),
+    execution_type TEXT CHECK(execution_type IN ('full', 'incremental')),
     status         TEXT NOT NULL DEFAULT 'running' CHECK(status IN ('running', 'completed', 'failed', 'cancelled')),
     started_at     TEXT NOT NULL DEFAULT (datetime('now')),
     finished_at    TEXT,

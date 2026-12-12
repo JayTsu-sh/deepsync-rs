@@ -211,8 +211,8 @@ fn kind(value: EntryKind) -> IntegrityEntryKind {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::file_copy::metadata as copy_metadata;
-    use crate::file_copy::namespace as copy_namespace;
+    use crate::migration::file_copy::metadata as copy_metadata;
+    use crate::migration::file_copy::namespace as copy_namespace;
     use crate::scan::observe_path;
     use crate::storage_factory::{CreateStorageOptions, create_storage};
     use std::path::Path;

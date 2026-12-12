@@ -1,8 +1,8 @@
-use crate::file_commit::stream as commit_stream;
-use crate::file_copy::CopyOptions;
-use crate::file_copy::namespace as copy_namespace;
-use crate::file_copy::transfer as copy_transfer;
-use crate::rm::progress as deletion;
+use crate::deletion;
+use crate::migration::file_copy::CopyOptions;
+use crate::migration::file_copy::namespace as copy_namespace;
+use crate::migration::file_copy::transfer as copy_transfer;
+use crate::migration::remote::stream as commit_stream;
 use crate::scan::observe_path;
 use crate::scan::source::{ResumableScanItem, ScanSourceMode, WalkOptions};
 use crate::storage_factory::{CreateStorageOptions, StorageContext, create_storage};
@@ -249,7 +249,16 @@ async fn namespace_symlinks_and_recursive_delete_use_storage_roles() -> TestResu
         Path::new("b/data")
     );
     let directory = observe_path(storage.storage(), Path::new("a")).await?;
-    deletion::delete_dir_all(storage.storage(), &directory).await?;
+    let mut latest = None;
+    let done = deletion::remove_tree(storage.storage(), Some(directory.get_relative_path()), 4, |counts| {
+        latest = Some(*counts)
+    })
+    .await?;
+    assert_eq!(latest, Some(done));
+    assert_eq!(
+        (done.deleted_entries, done.deleted_directories, done.entry_failures),
+        (2, 2, 0)
+    );
     assert!(!root.path().join("a").exists());
     Ok(())
 }

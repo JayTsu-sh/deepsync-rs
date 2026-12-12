@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# TS-SINGLE matrix report v3
 """Validate an independently produced terrasync single-process evidence report."""
 
 import json
@@ -89,10 +90,10 @@ def validate_operation_evidence(operations, profiles, deferred):
 
 
 def validate_report(report):
-    if report.get("schema_version") != 2:
-        raise ValueError("schema_version must be 2")
-    if report.get("repository") != "JayTsu-sh/terrasync-rs":
-        raise ValueError("repository must identify terrasync-rs")
+    if report.get("schema_version") != 3:
+        raise ValueError("schema_version must be 3")
+    if report.get("repository") != "JayTsu-sh/deepsync-rs":
+        raise ValueError("repository must identify deepsync-rs")
     if report.get("mode") != "terrasync_single_process":
         raise ValueError("mode must be terrasync_single_process")
     if report.get("source_state") != "clean":
@@ -107,6 +108,12 @@ def validate_report(report):
         raise ValueError("valid run_id is required")
     if report.get("status") != "completed":
         raise ValueError("matrix run must be completed")
+
+    phases = report.get("phases")
+    if not isinstance(phases, dict) or any(
+        type(phases.get(name)) is not int or phases[name] != 0 for name in ("execution", "cleanup")
+    ):
+        raise ValueError("execution and cleanup must both finish successfully")
 
     deferred = tuple(report.get("deferred_profiles", ()))
     profiles = tuple(report.get("profiles", PROFILES))

@@ -6,16 +6,13 @@ use crate::scan::progress::ScanProgress;
 use crate::scan::source::{ResumableScan, ResumableScanItem};
 use crate::{
     consumer::{
-        ConsumerManager, TaskStatistics,
+        TaskStatistics,
         observed::{Delivery, ObservedForwarder},
     },
     error::{AppError, Result},
 };
 use data_mover::traversal::RemoteScanFailure;
-use data_mover::{
-    model::ObservedEntry,
-    traversal::{TraversalOrder, TraversalOutcome},
-};
+use data_mover::{model::ObservedEntry, traversal::TraversalOrder};
 use db::{
     scan::ScanStore,
     scan::{FINALIZING, ScanRecovery, ScanResumeState},
@@ -71,12 +68,11 @@ impl SaveState {
 }
 
 pub(super) async fn consume(
-    source: ResumableScan, database: &mut ScanStore, state: &mut ScanResumeState, statistics: &ConsumerManager,
+    source: ResumableScan, database: &mut ScanStore, state: &mut ScanResumeState, statistics: &TaskStatistics,
     batch_size: usize, cancel: ScanCancellation, resume: bool,
 ) -> Result<()> {
     let failure = source.failure_signal();
     let initial = statistics
-        .task_statistics()
         .snapshot()
         .await
         .map_or_else(Default::default, |scan| scan.counts);
@@ -104,7 +100,7 @@ pub(super) async fn consume(
     let windows = if state.incremental || resume { 3 } else { 1 };
     let prefetch_capacity = Some(batch_size.saturating_mul(writer_workers).saturating_mul(windows));
     let mut producer_state = state.clone();
-    let producer_statistics = statistics.task_statistics();
+    let producer_statistics = statistics.clone();
     let recovery_progress = producer_statistics.watch_recovery(source.recovery_status()).await;
     let count_statistics = producer_statistics.clone();
     let producer_cancel = cancel.clone();
@@ -126,7 +122,7 @@ pub(super) async fn consume(
     let statistics_task = AbortOnDropHandle::new(tokio::spawn(async move {
         count(&count_statistics, stat_rx).await;
     }));
-    let writer_statistics = statistics.task_statistics();
+    let writer_statistics = statistics.clone();
     let writer = async {
         let result = if let Some(template) = template {
             workers::consume(
@@ -353,7 +349,10 @@ async fn produce(
         progress,
     )
     .await;
-    if result.is_err() {
+    if result
+        .as_ref()
+        .is_err_and(|error| !matches!(error, AppError::ObservationScanIncomplete { .. }))
+    {
         cancel.cancel();
         input.stop().await;
     }
@@ -398,6 +397,9 @@ async fn produce_items(
                     }
                 }
                 ResumableScanItem::Statistics(value) => cancel.interrupt(progress.push(*value, statistics)).await??,
+                ResumableScanItem::UnnamedChildFailure(failure) => {
+                    cancel.interrupt(statistics.record_unnamed_child(&failure)).await?;
+                }
                 ResumableScanItem::Checkpoint(checkpoint) => {
                     cancel.interrupt(deliver(&forwarder, &mut pending)).await??;
                     let before = source.prefetched_batches();
@@ -446,14 +448,7 @@ async fn produce_items(
     cancel.interrupt(forwarder.barrier()).await??;
 
     let outcome = cancel.interrupt(source.finish()).await??;
-    if !matches!(outcome,TraversalOutcome::Completed(ref completion) if completion.totals.failed_children==0 && completion.totals.listing_failures==0)
-    {
-        return Err(AppError::ScanError(
-            "Scan paused or incomplete; checkpoint retained, generation not committed".into(),
-        ));
-    }
-    progress.finish()?;
-    statistics.complete_scan().await;
+    progress.finish_scan(outcome, statistics).await?;
     state.phase = FINALIZING;
     state.observed_entries = statistics.scanned_entries().await;
     state.advance()?;
