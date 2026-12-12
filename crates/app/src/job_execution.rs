@@ -15,6 +15,8 @@ use std::{
 };
 use utils::{app_config::ClickhouseConfig, sanitize_job_id};
 
+mod copy_database;
+pub(crate) use copy_database::CopyDatabaseExecution;
 /// 数据库作业锁与工作目录无关；目录锁另保护同一目录中的本地恢复文件。
 pub(crate) struct JobLease {
     _file: File,

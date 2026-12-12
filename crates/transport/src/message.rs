@@ -444,7 +444,7 @@ pub enum HashAlgorithm {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[allow(clippy::struct_excessive_bools)]
 pub struct FeatureFlags {
-    /// chunk 级增量传输（`sync-delta`）
+    /// chunk 级增量传输（文件差分）
     pub delta: bool,
     /// ACL 跨进程传输
     pub acl: bool,

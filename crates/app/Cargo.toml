@@ -30,7 +30,6 @@ serde         = { workspace = true }
 serde_json    = { workspace = true }
 tracing       = { workspace = true }
 data-mover    = { workspace = true }
-sync-delta    = { workspace = true }
 thiserror     = { workspace = true }
 tokio         = { workspace = true }
 rustls        = { workspace = true, optional = true }

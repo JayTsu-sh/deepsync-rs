@@ -1,6 +1,5 @@
 use std::net::SocketAddr;
 
-use app::report::{ProgressDetail, ProgressReport};
 use axum::Json;
 use axum::extract::ConnectInfo;
 use axum::extract::rejection::JsonRejection;
@@ -8,12 +7,14 @@ use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::response::IntoResponse;
 use serde::Deserialize;
+use task_model::report::ProgressReport;
 use tracing::warn;
 
 use crate::api::state::AppState;
-use crate::application::task_service::{CreateTaskRequest, UpdateTaskRequest};
-use crate::domain::execution::{LogLevel, TaskExecution, TaskLog};
+use crate::application::task_service::CreateTaskRequest;
+use crate::domain::execution::{ChangeCounts, LogLevel, TaskExecution, TaskLog};
 use crate::domain::progress::DiagnosticPage;
+use crate::domain::task::TaskEdit;
 use crate::domain::task::{MigrationTask, TaskFilter, TaskStatus, TaskType};
 use crate::error::Result;
 
@@ -67,8 +68,7 @@ pub async fn create_task(
 }
 
 pub async fn update_task(
-    State(state): State<AppState>, Path(id): Path<String>,
-    req: std::result::Result<Json<UpdateTaskRequest>, JsonRejection>,
+    State(state): State<AppState>, Path(id): Path<String>, req: std::result::Result<Json<TaskEdit>, JsonRejection>,
 ) -> Result<Json<MigrationTask>> {
     let Json(req) = req.map_err(crate::error::WebError::from)?;
     let task = state.task_service.update_task(&id, req).await?;
@@ -136,42 +136,23 @@ pub async fn get_progress(State(state): State<AppState>, Path(id): Path<String>)
 
 /// 将 `ProgressReport` 转换为前端 `TaskProgressSnapshot` 期望的扁平结构
 fn progress_report_to_snapshot(report: &ProgressReport) -> Result<serde_json::Value> {
-    let mut snapshot = match &report.detail {
-        ProgressDetail::Full {
-            scanned_files,
-            scanned_dirs,
-            total_bytes,
-            transferred_bytes,
-            error_count,
-            ..
-        } => serde_json::json!({
-            "scanned_files": scanned_files,
-            "scanned_dirs": scanned_dirs,
-            "total_bytes": total_bytes,
-            "transferred_bytes": transferred_bytes,
-            "error_count": error_count,
-            "elapsed_secs": report.elapsed_secs,
-            "speed_bytes_per_sec": report.speed_bytes_per_sec,
-        }),
-        ProgressDetail::Incremental {
-            scanned_files,
-            scanned_symlinks,
-            scanned_dirs,
-            scanned_size,
-            transferred_bytes,
-            error_count,
-            ..
-        } => serde_json::json!({
-            "scanned_files": scanned_files.saturating_add(*scanned_symlinks),
-            "scanned_dirs": scanned_dirs,
-            "total_bytes": scanned_size,
-            "transferred_bytes": transferred_bytes,
-            "error_count": error_count,
-            "elapsed_secs": report.elapsed_secs,
-            "speed_bytes_per_sec": report.speed_bytes_per_sec,
-        }),
-    };
-    snapshot["in_flight_bytes"] = serde_json::to_value(report.in_flight_bytes)?;
+    let totals = report.detail.totals();
+    let mut snapshot = serde_json::json!({
+        "scanned_files": totals.scanned_files,
+        "scanned_dirs": totals.scanned_dirs,
+        "total_bytes": totals.total_bytes,
+        "transferred_bytes": totals.transferred_bytes,
+        "target_preserved_count": report.target_preserved_count,
+        "error_count": totals.error_count,
+        "elapsed_secs": report.elapsed_secs,
+        "speed_bytes_per_sec": report.speed_bytes_per_sec,
+    });
+    if let Some(changes) = ChangeCounts::from_report(report) {
+        snapshot["changes"] = serde_json::to_value(changes)?;
+    }
+    if let Some(summary) = report.final_stats.as_ref().and_then(|stats| stats.integrity) {
+        snapshot["integrity"] = serde_json::to_value(summary)?;
+    }
     snapshot["skipped_count"] = serde_json::to_value(report.skipped_count)?;
     snapshot["task_error_count"] = serde_json::to_value(report.task_error_count)?;
     snapshot["diagnostics_complete"] = serde_json::to_value(report.diagnostics_complete)?;
@@ -184,6 +165,7 @@ fn progress_report_to_snapshot(report: &ProgressReport) -> Result<serde_json::Va
     if let Some(runtime) = &report.scan_runtime {
         snapshot["scan_runtime"] = serde_json::to_value(runtime)?;
     }
+    snapshot["in_flight_bytes"] = serde_json::to_value(report.in_flight_bytes)?;
     if let Some(outcome) = report.generation_commit_result {
         snapshot["generation_commit_result"] = serde_json::to_value(outcome)?;
     }
@@ -228,7 +210,7 @@ mod progress_tests {
             "target_preserved_count":0, "job_id":"links", "job_type":"IncrementalScan", "elapsed_secs":1.0,
             "speed_bytes_per_sec":0.0, "is_final":true,
             "detail":{"kind":"Incremental", "scanned_files":10, "scanned_dirs":2,
-                "scanned_symlinks":4, "scanned_size":0, "transferred_bytes":0,
+                "scanned_symlinks":4, "scanned_size":100, "transferred_bytes":17,
                 "error_count":0, "new_count":0, "new_size":0, "changed_count":0,
                 "changed_size":0, "deleted_count":0, "deleted_size":0,
                 "renamed_count":0, "renamed_size":0}
@@ -236,6 +218,9 @@ mod progress_tests {
         let snapshot = progress_report_to_snapshot(&report)?;
         assert_eq!(snapshot["scanned_files"], 14);
         assert_eq!(snapshot["scanned_dirs"], 2);
+        assert_eq!(snapshot["total_bytes"], 100);
+        assert_eq!(snapshot["transferred_bytes"], 17);
+        assert_eq!(snapshot["changes"]["renamed"], 0);
         Ok(())
     }
 

@@ -1,9 +1,9 @@
 //! watch 只通知当前状态；累计数字直接读取恢复生产方，结束前再采样一次。
 use super::consumer::StatisticConsumer;
-use crate::report::ScanRuntimePhase;
 use data_mover::traversal::{TraversalRecoveryCounters, TraversalRecoveryState, TraversalRecoveryStatus};
 use std::sync::Arc;
 use task_model::diagnostics::safe_diagnostic_text;
+use task_model::report::ScanRuntimePhase;
 use tokio::sync::Mutex;
 use tokio_util::task::AbortOnDropHandle;
 use tracing::warn;
@@ -128,8 +128,7 @@ mod tests {
                 String::new(),
                 String::new(),
             )),
-            progress_bar: ProgressBar::new(JobType::Scan),
-            job_dir: String::new(),
+            progress_bar: ProgressBar::new(),
             callback_url: None,
             generation_commit_result: None,
             migration: None,

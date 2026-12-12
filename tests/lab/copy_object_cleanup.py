@@ -6,7 +6,7 @@ import json
 import os
 from pathlib import Path
 import socket
-import subprocess
+from rust_cases import run_cases
 import tempfile
 import threading
 import time
@@ -535,10 +535,10 @@ def run(repository, environment, *, versioned_source=False):
         for role, bucket in buckets.items():
             environment["LAB_OBJECT_CLEANUP_" + role.upper()] = f"s3://migration-test:migration-test-isolated-only@{bucket}.127.0.0.1:{relay.server_port}"
         try:
-            subprocess.run(["cargo", "test", "--offline", "--locked", "-p", "app", "--lib",
-                            "copy_execution::object_cleanup_tests::real_unversioned_object_source_cleanup_and_failures",
-                            "--", "--ignored", "--exact", "--nocapture", "--test-threads=1"],
-                           cwd=repository, env=environment, check=True, timeout=360)
+            run_cases(
+                'real_unversioned_object_source_cleanup_and_failures',
+                cwd=repository, env=environment, timeout=360,
+            )
             if environment.get("LAB_OBJECT_COMBINED_ONLY") == "true":
                 summaries = [report for report in reports if report["is_final"] and not report.get("diagnostics")]
                 assert len(states) == 2 and len(summaries) == 4 and all(report["diagnostics_complete"] for report in summaries)

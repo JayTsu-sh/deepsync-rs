@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
-use app::report::{FinalStats, ProgressReport};
 use serde::Serialize;
+use task_model::report::{FinalStats, ProgressReport};
 use tracing::{debug, warn};
 
 use crate::domain::repository::ProgressRepository;

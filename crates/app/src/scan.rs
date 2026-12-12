@@ -57,12 +57,11 @@ pub struct ScanRequest<'a> {
     pub concurrency: Option<usize>,
 }
 
-pub async fn scan(request: ScanRequest<'_>) -> Result<()> {
+pub async fn scan(request: ScanRequest<'_>, mut config: AppConfig) -> Result<()> {
     #[cfg(feature = "license")]
     if let Ok(license) = get_global_license() {
         quick_verify(license)?;
     }
-    let mut config = AppConfig::fetch()?;
     if request.resume && !config.database.enabled {
         return Err(AppError::ConfigError("扫描 --resume 需要启用 ClickHouse".into()));
     }
@@ -96,13 +95,12 @@ fn walk_options(depth: u32, include: Option<&str>, exclude: Option<&str>, config
 mod tests {
     use super::*;
     #[cfg(unix)]
-    use crate::{
-        consumer::stats::delivery::tests::{Reply, server},
-        report::{ProgressDetail, ProgressReport, ScanRuntimePhase},
-    };
+    use crate::consumer::stats::delivery::tests::{Reply, server};
     #[cfg(unix)]
     use std::{ffi::OsStr, os::unix::ffi::OsStrExt};
     use std::{fs, time::Duration};
+    #[cfg(unix)]
+    use task_model::report::{ProgressDetail, ProgressReport, ScanRuntimePhase};
     use tokio::time::timeout;
 
     fn initialize_config() -> utils::error::Result<()> {
@@ -128,19 +126,22 @@ mod tests {
         fs::write(source.path().join("before.txt"), b"three")?;
         fs::write(source.path().join("readable/after.txt"), b"four")?;
         let callback = server(vec![Reply::NoContent; 3]).await;
-        let result = scan(ScanRequest {
-            resume: false,
-            job_id: "unnamedchildren",
-            job_dir: &job.path().to_string_lossy(),
-            path: &source.path().to_string_lossy(),
-            depth: 0,
-            include: &None,
-            exclude: &None,
-            command: "scan fixture".into(),
-            cancel: CancellationToken::new(),
-            callback_url: Some(callback.endpoint.clone()),
-            concurrency: Some(1),
-        })
+        let result = scan(
+            ScanRequest {
+                resume: false,
+                job_id: "unnamedchildren",
+                job_dir: &job.path().to_string_lossy(),
+                path: &source.path().to_string_lossy(),
+                depth: 0,
+                include: &None,
+                exclude: &None,
+                command: "scan fixture".into(),
+                cancel: CancellationToken::new(),
+                callback_url: Some(callback.endpoint.clone()),
+                concurrency: Some(1),
+            },
+            AppConfig::fetch()?,
+        )
         .await;
         AppConfig::override_with(|config| config.database.enabled = database_enabled)?;
         assert!(
@@ -198,19 +199,22 @@ mod tests {
         let source = source.to_string_lossy();
         let job = job.to_string_lossy();
         for _ in 0..2 {
-            scan(ScanRequest {
-                resume: false,
-                job_id: "gateway",
-                job_dir: &job,
-                path: &source,
-                depth: 0,
-                include: &None,
-                exclude: &None,
-                command: "fixture".into(),
-                cancel: CancellationToken::new(),
-                callback_url: None,
-                concurrency: Some(2),
-            })
+            scan(
+                ScanRequest {
+                    resume: false,
+                    job_id: "gateway",
+                    job_dir: &job,
+                    path: &source,
+                    depth: 0,
+                    include: &None,
+                    exclude: &None,
+                    command: "fixture".into(),
+                    cancel: CancellationToken::new(),
+                    callback_url: None,
+                    concurrency: Some(2),
+                },
+                AppConfig::fetch()?,
+            )
             .await?;
         }
         assert!(!directory.path().join("job/job.lock").exists());
@@ -222,19 +226,22 @@ mod tests {
         })?;
         let persisted = timeout(
             Duration::from_secs(5),
-            scan(ScanRequest {
-                resume: false,
-                job_id: "gateway",
-                job_dir: &job,
-                path: &source,
-                depth: 0,
-                include: &None,
-                exclude: &None,
-                command: "fixture".into(),
-                cancel: CancellationToken::new(),
-                callback_url: None,
-                concurrency: None,
-            }),
+            scan(
+                ScanRequest {
+                    resume: false,
+                    job_id: "gateway",
+                    job_dir: &job,
+                    path: &source,
+                    depth: 0,
+                    include: &None,
+                    exclude: &None,
+                    command: "fixture".into(),
+                    cancel: CancellationToken::new(),
+                    callback_url: None,
+                    concurrency: None,
+                },
+                AppConfig::fetch()?,
+            ),
         )
         .await;
         assert!(matches!(persisted, Ok(Err(AppError::DatabaseError(_)))));

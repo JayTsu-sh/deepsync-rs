@@ -330,6 +330,15 @@ impl AppConfig {
     /// 调用后通过 `override_with()` 设置 CLI 参数覆盖（最高优先级），
     /// 最终通过 `fetch()` 获取配置快照。
     pub fn init(default_config: Option<&str>, config_file: Option<&Path>) -> Result<()> {
+        let app_config = Self::load(default_config, config_file)?;
+        CONFIG
+            .set(RwLock::new(app_config))
+            .map_err(|_| UtilsError::ConfigConversionError("Config already initialized".to_string()))?;
+        Ok(())
+    }
+
+    /// 只构建当前调用所需的配置，不修改进程默认值。
+    pub fn load(default_config: Option<&str>, config_file: Option<&Path>) -> Result<Self> {
         let mut builder = Config::builder();
 
         // 1. 默认配置（最低优先级）
@@ -350,12 +359,7 @@ impl AppConfig {
 
         // 校验配置值合理性
         app_config.validate()?;
-
-        CONFIG
-            .set(RwLock::new(app_config))
-            .map_err(|_| UtilsError::ConfigConversionError("Config already initialized".to_string()))?;
-
-        Ok(())
+        Ok(app_config)
     }
 
     /// CLI 参数覆盖配置值（最高优先级）

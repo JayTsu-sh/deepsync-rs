@@ -44,13 +44,8 @@ const {
   sourceEndpoint,
   destEndpoint,
   executions,
-  liveProgress,
-  isRunning,
-  analyticsData,
-  loadingAnalytics,
-  scanStats,
+  report,
   activeTab,
-  expandedExecutionId,
   selectedExecutionId,
   logLevelFilter,
   logs,
@@ -149,14 +144,9 @@ onMounted(loadData)
 
           <!-- 展开报告 -->
           <ScanAnalysis
-            v-if="expandedExecutionId || isRunning"
+            v-if="report"
             :task-type="task.task_type"
-            :status="task.status"
-            :is-running="isRunning"
-            :live-progress="liveProgress"
-            :scan-stats="scanStats"
-            :analytics-data="analyticsData"
-            :loading-analytics="loadingAnalytics"
+            v-bind="report"
             pending-message="任务尚未执行，启动后可查看分析"
           />
         </NTabPane>

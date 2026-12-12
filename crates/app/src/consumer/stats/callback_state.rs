@@ -1,15 +1,12 @@
 //! 回调状态独立于可回退的扫描游标；ACK 只清明细，不清累计错误或恢复状态。
 use super::journal::{self, DiagnosticJournal};
-use super::{
-    accumulator::{ErrorStats, StatsKind},
-    diagnostics::DiagnosticOutbox,
-};
+use super::{accumulator::StatsKind, diagnostics::DiagnosticOutbox};
 use crate::error::{AppError, Result};
-use crate::report::{ProgressReport, ScanRuntimePhase, ScanRuntimeState};
 use db::{ClickHouseDatabase, NotificationRecord};
 use serde::{Deserialize, Serialize};
 use std::time::{SystemTime, UNIX_EPOCH};
 use task_model::diagnostics::{CallbackIdentity, MAX_DIAGNOSTIC_BATCH_EVENTS};
+use task_model::report::{ErrorStats, ProgressReport, ScanRuntimePhase, ScanRuntimeState};
 use uuid::Uuid;
 
 #[derive(Deserialize, Serialize)]

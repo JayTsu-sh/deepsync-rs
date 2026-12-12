@@ -2,7 +2,7 @@
 import http.client
 import http.server
 import json
-import subprocess
+from rust_cases import run_cases
 import threading
 import urllib.parse
 
@@ -88,11 +88,10 @@ def run(root, environment, client, buckets):
     environment["LAB_TARGET_METADATA_URL"] = f"s3://migration-test:migration-test-isolated-only@{buckets['history']}.127.0.0.1:{target.server_port}/target-metadata-failure"
     environment["LAB_TARGET_METADATA_CALLBACK"] = f"http://127.0.0.1:{callback.server_port}/progress"
     try:
-        subprocess.run([
-            "cargo", "test", "--offline", "--locked", "-p", "app", "--lib",
-            "storage_tests::s3_versions::target_metadata::target_metadata_failure_keeps_every_data_version_and_reports_one_failed_entry",
-            "--", "--ignored", "--exact", "--nocapture",
-        ], cwd=root, env=environment, check=True)
+        run_cases(
+            'target_metadata_failure_keeps_every_data_version_and_reports_one_failed_entry',
+            cwd=root, env=environment,
+        )
         for suffix in ("whole-false", "whole-true", "segments-1", "segments-7"):
             key = "target-metadata-failure/" + suffix + "/payload"
             listed = client.list_object_versions(Bucket=buckets["history"], Prefix=key)

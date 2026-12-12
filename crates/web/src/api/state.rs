@@ -8,6 +8,7 @@ use crate::application::endpoint_service::EndpointService;
 use crate::application::path_service::PathService;
 use crate::application::storage_analysis_service::StorageAnalysisService;
 use crate::application::storage_browser_service::StorageBrowserService;
+use crate::application::task_runner::TaskRunner;
 use crate::application::task_service::TaskService;
 use crate::infrastructure::analysis_repo::ClickHouseAnalysisRepo;
 use crate::infrastructure::config_repo::SqliteConfigRepo;
@@ -16,7 +17,6 @@ use crate::infrastructure::execution_repo::SqliteExecutionRepo;
 use crate::infrastructure::path_repo::SqlitePathRepo;
 use crate::infrastructure::progress_repo::SqliteProgressRepo;
 use crate::infrastructure::task_repo::SqliteTaskRepo;
-use crate::infrastructure::task_runner::TaskRunner;
 
 /// Axum 应用共享状态
 #[derive(Clone)]
