@@ -208,6 +208,19 @@ class SingleProcessMatrixTest(unittest.TestCase):
                 (lab / name).touch(mode=0o700)
             obsolete = subprocess.run(["bash", "-ec", preflight], cwd=root, capture_output=True, check=False)
             self.assertNotEqual(obsolete.returncode, 0)
+            tunnel = lab / "with-hdfs-tunnel.sh"
+            tunnel.write_bytes((ROOT / "tests/lab" / tunnel.name).read_bytes())
+            runner = lab / "run-single-process-matrix.sh"
+            validator = lab / "validate-single-process-matrix.py"
+            for script in (validator, runner):
+                script.write_bytes((ROOT / "tests/lab" / script.name).read_bytes())
+                other = runner if script == validator else validator
+                other.write_text("# obsolete matrix v1")
+                rejected = subprocess.run(["bash", "-ec", preflight], cwd=root, capture_output=True, check=False)
+                self.assertNotEqual(rejected.returncode, 0, other.name)
+            validator.unlink()
+            missing = subprocess.run(["bash", "-ec", preflight], cwd=root, capture_output=True, check=False)
+            self.assertNotEqual(missing.returncode, 0)
             subprocess.run(["bash", "-ec", preflight], cwd=ROOT, check=True)
 
 

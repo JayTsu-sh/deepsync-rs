@@ -461,8 +461,8 @@ boundary.
 The HDFS connector currently does not expose a typed cause for every
 connection-stage failure, so cleanup reports `connection_unknown` when that
 cause is unavailable; operation-stage failures retain their typed class.
-Release checks that the selected ref includes the v2 tunnel and matrix
-runner before preparing fixtures. Both workflows hold the same lock through
+Release checks that the selected ref includes the v2 tunnel, matrix
+runner and matching report validator before preparing fixtures. Both workflows hold the same lock through
 matrix cleanup. Direct callers can set their own HDFS location, principal,
 configuration directory, keytab, `LAB_HDFS_BASE_PATH` and routing fingerprint.
 The default principal and base path match the isolated CI directory.

@@ -32,10 +32,11 @@ jobs:
           ref: ${{ inputs.ref }}
       - name: Check HDFS matrix prerequisites
         run: |
-          if [[ ! -x tests/lab/with-hdfs-tunnel.sh || ! -x tests/lab/run-single-process-matrix.sh ||
-                ! -f tests/lab/with-hdfs-tunnel.sh ]] ||
-             ! grep -Fxq '# HDFS matrix tunnel v2' tests/lab/with-hdfs-tunnel.sh; then
-            echo '::error::Select a release ref containing the HDFS v2 tunnel and matrix runner.'
+          if [[ ! -x tests/lab/with-hdfs-tunnel.sh || ! -x tests/lab/run-single-process-matrix.sh ]] ||
+             ! grep -Fxq '# HDFS matrix tunnel v2' tests/lab/with-hdfs-tunnel.sh ||
+             ! grep -Fxq '# TS-SINGLE matrix report v2' tests/lab/run-single-process-matrix.sh ||
+             ! grep -Fxq '# TS-SINGLE matrix report v2' tests/lab/validate-single-process-matrix.py; then
+            echo '::error::Select a ref with the HDFS v2 tunnel and matching v2 matrix runner and validator.'
             exit 2
           fi
       - uses: dtolnay/rust-toolchain@stable
