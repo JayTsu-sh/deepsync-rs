@@ -269,27 +269,27 @@ mod mount_concurrency_tests {
     use super::{NFS_MOUNT_CONCURRENCY, NON_NFS_MOUNT_CONCURRENCY, mount_concurrency_for, mount_concurrency_for_pair};
 
     #[tokio::test]
-    async fn startup_counts_dropped_cancelled_and_ready_attempts_once() {
+    async fn startup_counts_dropped_cancelled_and_ready_attempts_once() -> super::Result<()> {
         use super::{Arc, CancellationToken, MountProgress, Ordering, Semaphore};
         let pool = Arc::new(MountProgress::default());
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().to_str().unwrap();
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().to_string_lossy();
         let sem = Semaphore::new(1);
         drop(pool.attempt());
         let cancelled = CancellationToken::new();
         cancelled.cancel();
         assert!(
             pool.attempt()
-                .initialize(&sem, path, path, None, "cancelled", Some(&cancelled))
+                .initialize(&sem, &path, &path, None, "cancelled", Some(&cancelled))
                 .await
                 .is_err()
         );
         pool.attempt()
-            .initialize(&sem, path, path, None, "ready", None)
-            .await
-            .unwrap();
+            .initialize(&sem, &path, &path, None, "ready", None)
+            .await?;
         assert_eq!(pool.done.load(Ordering::Acquire), 3);
         assert_eq!(pool.started.load(Ordering::Acquire), 1);
+        Ok(())
     }
 
     #[test]

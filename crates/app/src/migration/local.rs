@@ -83,30 +83,21 @@ impl LocalMigration {
     }
 
     pub(super) async fn run_with_config(
-        &self,
-        app_config: &AppConfig,
-        plan: Option<oneshot::Sender<MigrationMode>>,
+        &self, app_config: &AppConfig, plan: Option<oneshot::Sender<MigrationMode>>,
     ) -> Result<()> {
         let mut notifications = self.notifications(app_config, JobType::Copy)?;
         // 此时尚未连接存储或改变基线；准入失败也使用同一最终报告通道。
-        let (mut consumers, initialization_error) =
-            match ConsumerManager::statistics_only(&notifications) {
-                Ok(consumers) => (consumers, None),
-                Err(error) => {
-                    // 数据库配置无效时仍通知外部；原错误返回，不把无数据库当成迁移降级。
-                    notifications.db_config.enabled = false;
-                    (
-                        ConsumerManager::statistics_only(&notifications)?,
-                        Some(error),
-                    )
-                }
-            };
+        let (mut consumers, initialization_error) = match ConsumerManager::statistics_only(&notifications) {
+            Ok(consumers) => (consumers, None),
+            Err(error) => {
+                // 数据库配置无效时仍通知外部；原错误返回，不把无数据库当成迁移降级。
+                notifications.db_config.enabled = false;
+                (ConsumerManager::statistics_only(&notifications)?, Some(error))
+            }
+        };
         let result = match initialization_error {
             Some(error) => Err(error),
-            None => {
-                self.run_local_prepared(app_config, &mut consumers, plan)
-                    .await
-            }
+            None => self.run_local_prepared(app_config, &mut consumers, plan).await,
         };
         let result = source_cleanup::report_failure(result, &consumers).await;
         consumers
@@ -129,12 +120,8 @@ impl LocalMigration {
     /// 之前 `active_tasks` 必然小于 `copy_concurrency`（worker 还在握手中），
     /// 不构成异常，仅打 INFO 避免把 "Processed 0 entries in 10s" 误报为 WARN。
     fn spawn_stats_reporter(
-        active_entry_counter: Arc<AtomicUsize>,
-        entry_counter: Arc<AtomicUsize>,
-        size_counter: Arc<AtomicU64>,
-        active_tokio_task_counter: Arc<AtomicUsize>,
-        copy_concurrency: usize,
-        mount_completed: Arc<AtomicBool>,
+        active_entry_counter: Arc<AtomicUsize>, entry_counter: Arc<AtomicUsize>, size_counter: Arc<AtomicU64>,
+        active_tokio_task_counter: Arc<AtomicUsize>, copy_concurrency: usize, mount_completed: Arc<AtomicBool>,
     ) -> JoinHandle<()> {
         let span = info_span!("stats_reporter");
         tokio::spawn(
