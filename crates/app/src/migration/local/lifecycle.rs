@@ -1,13 +1,12 @@
 //! 本地迁移的准入、代次选择和持久化收尾。
 
-use std::{sync::Arc, time::Duration};
+use std::sync::Arc;
 
-use data_mover::storage::NamespaceReadPolicy;
+use super::pipeline::read_policy;
 use db::ClickHouseDatabase;
 use futures::FutureExt;
 use task_model::migration::{
-    CopyGenerationPhase, CopyGenerationPlan, CopyRequestDescriptor, MigrationMode, MigrationReason, MigrationReport,
-    TargetCleanupPolicy,
+    CopyGenerationPhase, CopyGenerationPlan, CopyRequestDescriptor, MigrationMode, MigrationReport,
 };
 use task_model::{TargetRetentionReason, TransferMode};
 use tokio_util::sync::CancellationToken;
@@ -70,7 +69,7 @@ impl LocalMigration {
                 consumers.copy_attempt_id().await?,
             )
             .await?;
-            (Some(plan), request, source, destination)
+            (plan, request, source, destination)
         };
 
         // 模式选择与代次准备共用独占权，避免读取旧策略后被另一执行切换代次。
@@ -100,16 +99,9 @@ impl LocalMigration {
         let root_metadata = CopyRootMetadata::new(
             root_source,
             root_destination,
-            observation_plan.as_ref().is_some_and(|plan| plan.root_metadata),
-            observation_plan
-                .as_ref()
-                .map(|plan| plan.observation)
-                .unwrap_or_default(),
-            NamespaceReadPolicy {
-                operation_timeout: Duration::from_secs(app_config.scan.operation_timeout_secs),
-                recovery_window: Duration::from_secs(app_config.scan.recovery_window_secs),
-                retry_interval: Duration::from_millis(100),
-            },
+            observation_plan.root_metadata,
+            observation_plan.observation,
+            read_policy(app_config),
             execution
                 .as_ref()
                 .map(|execution| execution.token().clone())
@@ -119,7 +111,7 @@ impl LocalMigration {
         // 任务边界堆存 future，避免编排状态机与数据库恢复层的 poll 栈叠加。
         let work = self
             .run_planned_local(
-                observation_plan,
+                Some(observation_plan),
                 &request,
                 app_config,
                 consumers,
@@ -127,59 +119,14 @@ impl LocalMigration {
                 &root_metadata,
             )
             .boxed_local();
-        let mut result = match execution {
+        let result = match execution {
             Some(execution) => execution.run(work).await,
             None => work.await,
         };
-        if let Some(database) = db_instance {
-            let phase = if result.is_ok() {
-                CopyGenerationPhase::Completed
-            } else {
-                CopyGenerationPhase::Failed
-            };
-            let finalization = match root_metadata.snapshot() {
-                Ok(snapshot) => database.finish_copy_generation(phase, snapshot).await,
-                Err(error) => {
-                    // 原值编码错误也必须交付；仍尝试保存失败终态，不伪造根事实。
-                    result = match result {
-                        Ok(()) => Err(error),
-                        Err(source) => Err(AppError::MigrationAndRootMetadataFailed {
-                            source: Box::new(source),
-                            metadata: Box::new(error),
-                        }),
-                    };
-                    database.finish_copy_generation(CopyGenerationPhase::Failed, None).await
-                }
-            };
-            if let Ok(generation) = database.current_copy_generation().await {
-                consumers.set_migration_report(generation.report()).await;
-                if let Err(source) = result {
-                    result = match consumers
-                        .record_target_retention_range(
-                            TargetRetentionReason::IncompleteEnumeration,
-                            "本轮迁移未完整收尾，未展开的旧目标范围全部保留，未逐项确认源缺失".into(),
-                        )
-                        .await
-                    {
-                        Ok(()) => Err(source),
-                        Err(reporting) => Err(AppError::MigrationReportingFailed {
-                            source: Box::new(source),
-                            reporting: Box::new(reporting),
-                        }),
-                    };
-                }
-            }
-            return match (result, finalization) {
-                (Ok(()), Ok(())) => Ok(()),
-                (Err(source), Ok(())) => Err(source),
-                (Ok(()), Err(source)) => Err(source.into()),
-                (Err(source), Err(finalization)) => Err(AppError::MigrationFinalizationFailed {
-                    source: Box::new(source),
-                    finalization,
-                }),
-            };
+        match db_instance {
+            Some(database) => finish_generation(&database, &root_metadata, consumers, result).await,
+            None => result,
         }
-        result
     }
 
     pub(super) async fn run_planned_local(
@@ -206,19 +153,7 @@ impl LocalMigration {
         consumers.set_migration_report(report.clone()).await;
         root_metadata.capture().await?;
         let result = async {
-            if report.plan.target_cleanup == TargetCleanupPolicy::Preserve {
-                let reason = if !request.source_cleanup.retains_source()
-                    || report.plan.reasons.contains(&MigrationReason::PreviousSourceDeleted)
-                {
-                    TargetRetentionReason::SourceCleanupPolicy
-                } else if request.selection.is_filtered()
-                    || request.selection.relative_time
-                    || report.plan.reasons.contains(&MigrationReason::SelectionChanged)
-                {
-                    TargetRetentionReason::FilteredSelection
-                } else {
-                    TargetRetentionReason::BaselineUnavailable
-                };
+            if let Some(reason) = report.plan.retention_reason(request) {
                 consumers
                     .record_target_retention_range(
                         reason,
@@ -279,5 +214,58 @@ impl LocalMigration {
             remove_confirmed_sources(database.clone(), source, destination, cleanup.check).await?;
         }
         Ok(())
+    }
+}
+
+/// 编码根事实失败时仍提交失败终态，同时保留迁移和最终提交各自的错误。
+async fn finish_generation(
+    database: &ClickHouseDatabase, root_metadata: &CopyRootMetadata, consumers: &mut ConsumerManager,
+    mut result: Result<()>,
+) -> Result<()> {
+    let phase = if result.is_ok() {
+        CopyGenerationPhase::Completed
+    } else {
+        CopyGenerationPhase::Failed
+    };
+    let finalization = match root_metadata.snapshot() {
+        Ok(snapshot) => database.finish_copy_generation(phase, snapshot).await,
+        Err(error) => {
+            // 原值编码错误也必须交付；仍尝试保存失败终态，不伪造根事实。
+            result = match result {
+                Ok(()) => Err(error),
+                Err(source) => Err(AppError::MigrationAndRootMetadataFailed {
+                    source: Box::new(source),
+                    metadata: Box::new(error),
+                }),
+            };
+            database.finish_copy_generation(CopyGenerationPhase::Failed, None).await
+        }
+    };
+    if let Ok(generation) = database.current_copy_generation().await {
+        consumers.set_migration_report(generation.report()).await;
+        if let Err(source) = result {
+            result = match consumers
+                .record_target_retention_range(
+                    TargetRetentionReason::IncompleteEnumeration,
+                    "本轮迁移未完整收尾，未展开的旧目标范围全部保留，未逐项确认源缺失".into(),
+                )
+                .await
+            {
+                Ok(()) => Err(source),
+                Err(reporting) => Err(AppError::MigrationReportingFailed {
+                    source: Box::new(source),
+                    reporting: Box::new(reporting),
+                }),
+            };
+        }
+    }
+    match (result, finalization) {
+        (Ok(()), Ok(())) => Ok(()),
+        (Err(source), Ok(())) => Err(source),
+        (Ok(()), Err(source)) => Err(source.into()),
+        (Err(source), Err(finalization)) => Err(AppError::MigrationFinalizationFailed {
+            source: Box::new(source),
+            finalization,
+        }),
     }
 }

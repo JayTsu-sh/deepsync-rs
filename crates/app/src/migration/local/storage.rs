@@ -1,7 +1,10 @@
 //! 单进程工作线程的存储连接、挂载限流、重试与平台准入。
-use crate::error::StorageError;
-use crate::error::{AppError, Result};
+use crate::error::{AppError, Result, StorageError};
+#[cfg(windows)]
+use crate::storage_factory::backend_kind_from_location;
 use crate::storage_factory::{StorageContext, StorageRole, create_storage_for_role};
+#[cfg(windows)]
+use data_mover::model::BackendKind;
 use std::sync::Arc;
 use std::{
     sync::atomic::{AtomicUsize, Ordering},
@@ -51,7 +54,23 @@ impl StoragePair {
     }
 }
 #[cfg(windows)]
-pub(crate) fn check_admin_privileges() -> Result<bool> {
+pub(super) fn report_local_privileges(source: &str, destination: &str) {
+    if matches!(backend_kind_from_location(source), BackendKind::Local)
+        && matches!(backend_kind_from_location(destination), BackendKind::Local)
+    {
+        match check_admin_privileges() {
+            Ok(true) => println!("✓ Running with administrator privileges\n"),
+            Ok(false) => {
+                eprintln!("⚠ Warning: Not running with administrator privileges");
+                eprintln!("   It is recommended to rerun this program as an administrator\n");
+            }
+            Err(e) => eprintln!("⚠ Unable to check privilege status: {}", e),
+        }
+    }
+}
+
+#[cfg(windows)]
+fn check_admin_privileges() -> Result<bool> {
     #[allow(unsafe_code)]
     unsafe {
         let mut token_handle = std::ptr::null_mut();

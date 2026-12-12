@@ -1,7 +1,7 @@
 //! 迁移代次的纯策略；不访问配置、数据库或存储。
 use serde::{Deserialize, Serialize};
 
-use crate::{Result, SourceCleanupPolicy, TaskModelError, TransferMode};
+use crate::{Result, SourceCleanupPolicy, TargetRetentionReason, TaskModelError, TransferMode};
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct NamespaceBinding {
@@ -195,6 +195,27 @@ impl CopyGeneration {
 }
 
 impl CopyGenerationPlan {
+    /// 解释未展开的旧目标为何整段保留。删源约束优先于过滤范围和基线状态。
+    pub fn retention_reason(&self, request: &CopyRequestDescriptor) -> Option<TargetRetentionReason> {
+        if self.target_cleanup != TargetCleanupPolicy::Preserve {
+            return None;
+        }
+        Some(
+            if !request.source_cleanup.retains_source()
+                || self.reasons.contains(&MigrationReason::PreviousSourceDeleted)
+            {
+                TargetRetentionReason::SourceCleanupPolicy
+            } else if request.selection.is_filtered()
+                || request.selection.relative_time
+                || self.reasons.contains(&MigrationReason::SelectionChanged)
+            {
+                TargetRetentionReason::FilteredSelection
+            } else {
+                TargetRetentionReason::BaselineUnavailable
+            },
+        )
+    }
+
     pub fn decide(
         request: &CopyRequestDescriptor, previous: Option<&CopyGeneration>, baseline_available: bool,
     ) -> Result<Self> {

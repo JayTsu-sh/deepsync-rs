@@ -8,40 +8,33 @@ use std::{
     time::Duration,
 };
 
-#[cfg(windows)]
-use data_mover::model::BackendKind;
-use data_mover::storage::NamespaceReadPolicy;
+use super::pipeline::{PipelineConfig, read_policy};
 use db::ClickHouseDatabase;
+use task_model::migration::MigrationMode;
 use tokio::sync::Semaphore;
 use tracing::{Instrument, error, info, info_span};
 use utils::app_config::AppConfig;
 
+#[cfg(windows)]
+use super::storage::report_local_privileges;
 use super::{
     LocalMigration,
     lifecycle::RemainingSourceCleanup,
     storage::{create_storage_pair_with_retry, mount_concurrency_for_pair, wait_for_mount_init},
 };
 use crate::broadcast::{BroadcastForwarder, DEFAULT_CHANNEL_CAPACITY};
-use crate::config::{JobType, initialize_consumer_config, initialize_scan_config};
 use crate::consumer::ConsumerManager;
 use crate::dir_walker::DirectoryWalker;
 use crate::error::{AppError, Result};
-#[cfg(feature = "license")]
-use crate::integrity_check::verify_storage_time;
 use crate::migration::execution::CopyDatabaseExecution;
 use crate::migration::local::dispatch::partition_scan;
 use crate::migration::local::receiver::{LocalCopyExecutor, LocalCopyReceiver, ReceiverConfig};
 use crate::migration::local::sender::copy_queue::{CopyCommandSink, copy_queue};
 use crate::migration::local::sender::{SenderWorkerConfig, sender_worker};
-#[cfg(windows)]
-use crate::migration::local::storage::check_admin_privileges;
 use crate::migration::plan::MigrationPlan;
 use crate::migration::root::CopyRootMetadata;
-use crate::migration::settings::{create_qos_manager, parse_size};
+use crate::migration::settings::create_qos_manager;
 use crate::migration::source_cleanup::{EarlyCleanup, FullCleanupStage, SourceCleanupCheck};
-use crate::scan::ScanType;
-#[cfg(windows)]
-use crate::storage_factory::backend_kind_from_location;
 use crate::storage_factory::{StorageRole, create_storage_for_role};
 use crate::task_stream::finish_phase;
 
@@ -56,60 +49,16 @@ impl LocalMigration {
     ) -> Result<()> {
         let c = &self.config;
 
-        // ── License 校验 ──
-        #[cfg(feature = "license")]
-        {
-            if let Ok(license) = licensing::get_global_license() {
-                licensing::verify::quick_verify(license)?;
-            }
-            verify_storage_time(&c.dest_path).await?;
-        }
-
-        info!(
-            "Starting sync via orchestrator: job_id({}), src({}), dest({})",
-            c.job_id,
-            data_mover::redact_storage_url(&c.src_path),
-            data_mover::redact_storage_url(&c.dest_path)
-        );
-
-        // ── 1. 加载配置 ──
-        let is_source_reserved = c.source_cleanup.retains_source();
-        let copy_concurrency = c.concurrency.unwrap_or(app_config.sync.concurrency);
-
-        let block_size = match &c.block_size {
-            Some(s) => Some(parse_size(s)?),
-            None => None,
-        };
-
-        // ── 2. 初始化扫描配置 ──
-        let mut scan_config = initialize_scan_config(
-            &c.job_id,
-            &c.src_path,
-            0,
-            ScanType::Full,
-            &c.r#match,
-            &c.exclude,
-            c.concurrency.unwrap_or(app_config.scan.concurrency),
-            false,
-            &c.file_list,
-            c.packaged,
-            c.package_depth,
-        )?;
-
-        scan_config.filter_time_anchor = observation_plan.as_ref().map(|plan| plan.filter_time_anchor);
-        scan_config.observation_plan = observation_plan.as_ref().map(|plan| plan.observation);
         let target_history = observation_plan.as_ref().map(|plan| !plan.scope.latest_version_only);
-        scan_config.metadata_scope = observation_plan.map(|plan| plan.scope).unwrap_or_default();
-
-        // ── 3. 初始化消费者配置 + 数据库 ──
-        let consumer_config = Arc::new(initialize_consumer_config(
-            &c.job_id,
-            &c.job_dir,
-            JobType::Copy,
-            c.raw_command_line.clone(),
-            app_config,
-            c.progress_callback_url.clone(),
-        )?);
+        let is_source_reserved = c.source_cleanup.retains_source();
+        let PipelineConfig {
+            scan: scan_config,
+            consumer: consumer_config,
+            block_size,
+            copy_concurrency,
+        } = self
+            .prepare_pipeline(MigrationMode::Full, observation_plan, app_config)
+            .await?;
 
         // 先建立枚举，再启动后台消费者；连接失败时没有待收尾的 worker。
         let walkdir_iter = DirectoryWalker::new(scan_config)
@@ -118,18 +67,14 @@ impl LocalMigration {
                     .copy_database_execution()
                     .map(|execution| execution.token().clone()),
             )
-            .with_file_list_read_policy(NamespaceReadPolicy {
-                operation_timeout: Duration::from_secs(app_config.scan.operation_timeout_secs),
-                recovery_window: Duration::from_secs(app_config.scan.recovery_window_secs),
-                retry_interval: Duration::from_millis(100),
-            })
+            .with_file_list_read_policy(read_policy(app_config))
             .walk()
             .await?;
 
-        // ── 4. 广播器 + 消费者 ──
+        // ── 广播器 + 消费者 ──
         let mut broadcaster = BroadcastForwarder::new(DEFAULT_CHANNEL_CAPACITY);
         consumer_manager
-            .prepare_copy_consumers(consumer_config.as_ref(), database.clone())
+            .prepare_copy_consumers(&consumer_config, database.clone())
             .await?;
         consumer_manager.begin_lifecycle().await;
         let consumer_handles = consumer_manager.start_consumers(&mut broadcaster).await?;
@@ -155,28 +100,13 @@ impl LocalMigration {
         };
         let bytes_tracker = consumer_manager.get_bytes_tracker().await;
 
-        // ── 5. 解析 block_size + QoS ──
-
         // Windows 管理员权限检查
         #[cfg(windows)]
-        {
-            if matches!(backend_kind_from_location(&c.src_path), BackendKind::Local)
-                && matches!(backend_kind_from_location(&c.dest_path), BackendKind::Local)
-            {
-                match check_admin_privileges() {
-                    Ok(true) => println!("✓ Running with administrator privileges\n"),
-                    Ok(false) => {
-                        eprintln!("⚠ Warning: Not running with administrator privileges");
-                        eprintln!("   It is recommended to rerun this program as an administrator\n");
-                    }
-                    Err(e) => eprintln!("⚠ Unable to check privilege status: {}", e),
-                }
-            }
-        }
+        report_local_privileges(&c.src_path, &c.dest_path);
 
         let qos_manager = create_qos_manager(c.qos.as_ref(), c.peak_qos_rate, c.iops);
 
-        // ── 6. 原子计数器 + 统计 reporter ──
+        // ── 原子计数器 + 统计 reporter ──
         let active_entry_counter = Arc::new(AtomicUsize::new(0));
         let entry_counter = Arc::new(AtomicUsize::new(0));
         let size_counter = Arc::new(AtomicU64::new(0));
@@ -193,7 +123,7 @@ impl LocalMigration {
             mount_completed.clone(),
         );
 
-        // ── 8. 创建本地工作队列 ──
+        // ── 创建本地工作队列 ──
         let (command_sender, command_receiver) = copy_queue();
         let command_sender: Arc<dyn CopyCommandSink> = Arc::new(command_sender);
 
@@ -207,7 +137,7 @@ impl LocalMigration {
                 .map(|execution| execution.token().clone()),
         });
 
-        // ── 8.5. 创建 mount 限流信号量 + countdown latch 计数器（Sender + Receiver 共享） ──
+        // ── 创建 mount 限流信号量 + countdown latch 计数器（Sender + Receiver 共享） ──
         // 容量按 storage 类型选择：仅 NFS 因 portmapper / 特权端口冲突需要限速，
         // CIFS/SMB / S3 / 本地放开到 NON_NFS_MOUNT_CONCURRENCY 让 16 个握手并行完成。
         let mount_semaphore = Arc::new(Semaphore::new(mount_concurrency_for_pair(&c.src_path, &c.dest_path)));
@@ -216,7 +146,7 @@ impl LocalMigration {
         let mount_done_senders = Arc::new(AtomicUsize::new(0));
         let mount_done_receivers = Arc::new(AtomicUsize::new(0));
 
-        // ── 9. 启动 N 个 Receiver worker（每个创建自己的 StoragePair，和原始 sync_inner 一致） ──
+        // ── 启动 N 个 Receiver worker（每个创建自己的 StoragePair，和原始 sync_inner 一致） ──
         let mut receiver_handles = Vec::new();
         for recv_id in 0..copy_concurrency {
             let commands = command_receiver.clone();
@@ -292,7 +222,7 @@ impl LocalMigration {
         // 只有实际 worker 持有接收端；全部挂载失败时生产端能收到关闭错误。
         drop(command_receiver);
 
-        // ── 10. 启动 N 个 Sender worker（S1） ──
+        // ── 启动 N 个 Sender worker（S1） ──
         let sender_config = Arc::new(SenderWorkerConfig {
             target_history,
             is_source_reserved,
@@ -361,7 +291,7 @@ impl LocalMigration {
             sender_handles.push(handle);
         }
 
-        // ── 10.5. 等待所有 worker 完成 mount 初始化，输出存活汇总 ──
+        // ── 等待所有 worker 完成 mount 初始化，输出存活汇总 ──
         wait_for_mount_init(
             &[
                 (&mount_done_senders, &alive_senders, "Sender"),
@@ -373,13 +303,13 @@ impl LocalMigration {
         // 通知 stats_reporter：mount 期已结束，后续 active_tasks 不足才视为异常。
         mount_completed.store(true, Ordering::Release);
 
-        // ── 11. 等待 Sender workers 完成 ──
+        // ── 等待 Sender workers 完成 ──
         let senders_result = finish_phase(sender_handles).await;
         walkdir_iter.close();
         let source_dispatch_result = finish_phase(vec![source_dispatch]).await;
         walkdir_iter.wait_for_producer().await;
 
-        // ── 12. 关闭管线（和原始 sync_inner 一致） ──
+        // ── 关闭管线（和原始 sync_inner 一致） ──
         // Sender workers 全部完成 → 不再发 CopyEntry
         // 释放最后一个发送端后，Receiver 排空队列并退出
         drop(command_sender);
@@ -387,7 +317,7 @@ impl LocalMigration {
         // 等所有 Receiver worker 退出（退出时 broadcaster clone 也 drop）
         let receivers_result = finish_phase(receiver_handles).await;
 
-        // ── 13. Cleanup ──
+        // ── Cleanup ──
         stats_handle.abort();
         let _ = stats_handle.await;
 

@@ -15,7 +15,7 @@ use tokio::task::JoinHandle;
 use tracing::{Instrument, info, info_span, warn};
 use utils::app_config::AppConfig;
 
-use crate::config::{JobType, SyncJobConfig, initialize_consumer_config};
+use crate::config::{JobType, SyncJobConfig};
 use crate::consumer::ConsumerManager;
 use crate::error::Result;
 use crate::migration::source_cleanup;
@@ -24,6 +24,7 @@ mod dispatch;
 mod full;
 mod incremental;
 mod lifecycle;
+mod pipeline;
 pub(crate) mod receiver;
 pub(crate) mod sender;
 mod storage;
@@ -70,15 +71,7 @@ impl LocalMigration {
     /// 按数据库基线和复制策略执行本地迁移。
     pub(crate) async fn run(&self) -> Result<()> {
         let app_config = AppConfig::fetch()?;
-        let c = &self.config;
-        let mut notifications = initialize_consumer_config(
-            &c.job_id,
-            &c.job_dir,
-            JobType::Copy,
-            c.raw_command_line.clone(),
-            &app_config,
-            c.progress_callback_url.clone(),
-        )?;
+        let mut notifications = self.notifications(&app_config, JobType::Copy)?;
         // 此时尚未连接存储或改变基线；准入失败也使用同一最终报告通道。
         let (mut consumers, initialization_error) = match ConsumerManager::statistics_only(&notifications) {
             Ok(consumers) => (consumers, None),

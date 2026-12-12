@@ -2,41 +2,34 @@
 
 use std::{sync::Arc, time::Duration};
 
-#[cfg(windows)]
-use data_mover::model::BackendKind;
-use data_mover::storage::NamespaceReadPolicy;
+use super::pipeline::{PipelineConfig, read_policy};
 use db::{ClickHouseDatabase, INCREMENTAL_SCAN_TABLE_BASE_NAME};
 use task_model::StorageEntryMessage;
+use task_model::migration::MigrationMode;
 use task_model::migration::TargetCleanupPolicy;
 use tokio::task::JoinHandle;
 use tracing::{Instrument, error, info, info_span, trace};
 use utils::app_config::AppConfig;
 
+#[cfg(windows)]
+use super::storage::report_local_privileges;
 use super::target_reconciliation::apply_deletions_and_renames;
 use super::{LocalMigration, incremental_worker, lifecycle::RemainingSourceCleanup};
 use crate::broadcast::{BroadcastForwarder, DEFAULT_CHANNEL_CAPACITY};
-use crate::config::{JobType, initialize_consumer_config, initialize_scan_config};
 use crate::consumer::ConsumerManager;
 use crate::dir_walker::DirectoryWalker;
 use crate::error::{AppError, Result, StorageError};
-#[cfg(feature = "license")]
-use crate::integrity_check::verify_storage_time;
 use crate::migration::catalogue::batch_processing_to_generate_message;
 use crate::migration::entry::EntryCopy;
 use crate::migration::execution::CopyDatabaseExecution;
 use crate::migration::file_copy::CopyOptions;
 use crate::migration::history::{HistoryCompletion, HistoryCopyPolicy};
 use crate::migration::local::dispatch::{CopyQueues, partition_scan};
-#[cfg(windows)]
-use crate::migration::local::storage::check_admin_privileges;
 use crate::migration::plan::MigrationPlan;
 use crate::migration::root::CopyRootMetadata;
-use crate::migration::settings::{create_qos_manager, parse_size};
+use crate::migration::settings::create_qos_manager;
 use crate::migration::source_cleanup::SourceCleanupCheck;
 use crate::migration::target_absence::SourceAbsenceCheck;
-use crate::scan::ScanType;
-#[cfg(windows)]
-use crate::storage_factory::backend_kind_from_location;
 use crate::storage_factory::{StorageContext, StorageRole, create_storage_for_role};
 use crate::task_stream::finish_phase;
 
@@ -52,59 +45,15 @@ impl LocalMigration {
     ) -> Result<()> {
         let c = &self.config;
 
-        // ── License 校验 ──
-        #[cfg(feature = "license")]
-        {
-            if let Ok(license) = licensing::get_global_license() {
-                licensing::verify::quick_verify(license)?;
-            }
-            verify_storage_time(&c.dest_path).await?;
-        }
-
-        info!(
-            "Starting incremental sync via orchestrator: job_id({}), src({}), dest({})",
-            c.job_id,
-            data_mover::redact_storage_url(&c.src_path),
-            data_mover::redact_storage_url(&c.dest_path)
-        );
-
-        // ── 1. 加载配置 ──
         let is_source_reserved = c.source_cleanup.retains_source();
-        let copy_concurrency = c.concurrency.unwrap_or(app_config.sync.concurrency);
-
-        let block_size = match &c.block_size {
-            Some(s) => Some(parse_size(s)?),
-            None => None,
-        };
-
-        // ── 2. 初始化扫描配置（增量不支持 file_list） ──
-        let mut scan_config = initialize_scan_config(
-            &c.job_id,
-            &c.src_path,
-            0,
-            ScanType::Incremental,
-            &c.r#match,
-            &c.exclude,
-            c.concurrency.unwrap_or(app_config.scan.concurrency),
-            false,
-            &c.file_list,
-            c.packaged,
-            c.package_depth,
-        )?;
-
-        scan_config.filter_time_anchor = observation_plan.as_ref().map(|plan| plan.filter_time_anchor);
-        scan_config.observation_plan = observation_plan.as_ref().map(|plan| plan.observation);
-        scan_config.metadata_scope = observation_plan.map(|plan| plan.scope).unwrap_or_default();
-
-        // ── 3. 初始化消费者配置 + 数据库 ──
-        let consumer_config = Arc::new(initialize_consumer_config(
-            &c.job_id,
-            &c.job_dir,
-            JobType::IncrementalCopy,
-            c.raw_command_line.clone(),
-            app_config,
-            c.progress_callback_url.clone(),
-        )?);
+        let PipelineConfig {
+            scan: scan_config,
+            consumer: consumer_config,
+            block_size,
+            copy_concurrency,
+        } = self
+            .prepare_pipeline(MigrationMode::Incremental, observation_plan, app_config)
+            .await?;
 
         database.create_table(INCREMENTAL_SCAN_TABLE_BASE_NAME).await?;
         let generation = database.current_copy_generation().await?;
@@ -114,67 +63,50 @@ impl LocalMigration {
         let batch_size = consumer_config.db_config.batch_size as usize;
 
         // 枚举初始化失败时尚未启动 Phase A 的后台任务。
+        let incremental_scan_concurrency = scan_config.concurrency;
         let walkdir_iter = DirectoryWalker::new(scan_config)
             .with_cancellation(
                 consumer_manager
                     .copy_database_execution()
                     .map(|execution| execution.token().clone()),
             )
-            .with_file_list_read_policy(NamespaceReadPolicy {
-                operation_timeout: Duration::from_secs(app_config.scan.operation_timeout_secs),
-                recovery_window: Duration::from_secs(app_config.scan.recovery_window_secs),
-                retry_interval: Duration::from_millis(100),
-            })
+            .with_file_list_read_policy(read_policy(app_config))
             .walk()
             .await?;
 
-        // ── 4. 消费者管理器 + 共享生命周期（跨 Phase A/B 共用同一份统计累积） ──
+        // ── 消费者管理器 + 共享生命周期（跨 Phase A/B 共用同一份统计累积） ──
         consumer_manager
-            .prepare_copy_consumers(consumer_config.as_ref(), Some(database.clone()))
+            .prepare_copy_consumers(&consumer_config, Some(database.clone()))
             .await?;
         consumer_manager.begin_lifecycle().await;
         let bytes_tracker = consumer_manager.get_bytes_tracker().await;
 
-        // ── 4.1. Phase A 广播器 + 消费者任务 ──
+        // ── Phase A 广播器 + 消费者任务 ──
         let mut broadcaster = BroadcastForwarder::new(DEFAULT_CHANNEL_CAPACITY);
         let consumer_handles = consumer_manager.start_consumers(&mut broadcaster).await?;
 
-        // ── 5. 检测广播器 + MPMC 通道 ──
+        // ── 检测广播器 + MPMC 通道 ──
         // scan workers → detect_broadcaster → dispatch_task → async_channel(MPMC) → N handler workers → broadcaster
         let mut detect_broadcaster = BroadcastForwarder::<StorageEntryMessage>::new(DEFAULT_CHANNEL_CAPACITY);
         let mut file_op_rx = detect_broadcaster.subscribe();
         let (work_queues, handler_inputs) =
             CopyQueues::new(copy_concurrency, DEFAULT_CHANNEL_CAPACITY / copy_concurrency.max(1));
 
-        // ── 6. 并发度 + block_size ──
-        let incremental_scan_concurrency = c.concurrency.unwrap_or(app_config.scan.concurrency);
+        // ── 并发度 + block_size ──
 
         info!(
             "Using scan concurrency: {}, copy concurrency: {}, block_size: {:?}",
             incremental_scan_concurrency, copy_concurrency, block_size
         );
 
-        // ── 7. Windows 管理员权限检查 ──
+        // ── Windows 管理员权限检查 ──
         #[cfg(windows)]
-        {
-            if matches!(backend_kind_from_location(&c.src_path), BackendKind::Local)
-                && matches!(backend_kind_from_location(&c.dest_path), BackendKind::Local)
-            {
-                match check_admin_privileges() {
-                    Ok(true) => println!("✓ Running with administrator privileges\n"),
-                    Ok(false) => {
-                        eprintln!("⚠ Warning: Not running with administrator privileges");
-                        eprintln!("   It is recommended to rerun this program as an administrator\n");
-                    }
-                    Err(e) => eprintln!("⚠ Unable to check privilege status: {}", e),
-                }
-            }
-        }
+        report_local_privileges(&c.src_path, &c.dest_path);
 
-        // ── 8. QoS + 版本化对象缓冲 ──
+        // ── QoS + 版本化对象缓冲 ──
         let qos_manager = create_qos_manager(c.qos.as_ref(), c.peak_qos_rate, c.iops);
 
-        // ── 10. 启动 dispatch task：detect_broadcaster → async_channel（MPMC） ──
+        // ── 启动 dispatch task：detect_broadcaster → async_channel（MPMC） ──
         let dispatch_span = info_span!("inc_dispatch");
         let dispatch_handle: JoinHandle<Result<()>> = tokio::spawn(
             async move {
@@ -214,7 +146,7 @@ impl LocalMigration {
         )
         .await;
 
-        // ── 13. 启动 N 个 scan worker（walkdir → batch → DB compare → detect_broadcaster） ──
+        // ── 启动 N 个 scan worker（walkdir → batch → DB compare → detect_broadcaster） ──
         let database_clone = database.clone();
         let mut scan_worker_handles = Vec::new();
 
@@ -299,18 +231,18 @@ impl LocalMigration {
             scan_worker_handles.push(handle);
         }
 
-        // ── 14. 等待 scan workers 完成 ──
+        // ── 等待 scan workers 完成 ──
         let scan_result = finish_phase(scan_worker_handles).await;
         walkdir_iter.close();
         let scan_dispatch_result = finish_phase(vec![scan_dispatch]).await;
         walkdir_iter.wait_for_producer().await;
 
-        // ── 15. 关闭 detect_broadcaster → dispatch task 的 file_op_rx 耗尽 ──
+        // ── 关闭 detect_broadcaster → dispatch task 的 file_op_rx 耗尽 ──
         // scan workers 已全部退出，其 detect_broadcaster clone 均已 drop；
         // 主 detect_broadcaster clone drop 触发 dispatch task EOF。
         drop(detect_broadcaster);
 
-        // ── 16. 等待 dispatch 与 handler 全部结束，再检查阶段结果 ──
+        // ── 等待 dispatch 与 handler 全部结束，再检查阶段结果 ──
         let dispatch_result = match dispatch_handle.await {
             Ok(result) => result,
             Err(error) => Err(error.into()),
@@ -318,7 +250,7 @@ impl LocalMigration {
         let handler_result = finish_phase(handler_handles).await;
         info!("All handler workers completed");
 
-        // ── 18. 关闭 Phase A 广播器 → 等待 Phase A 消费者完成（同步屏障） ──
+        // ── 关闭 Phase A 广播器 → 等待 Phase A 消费者完成（同步屏障） ──
         // handler workers 已全部退出（其 bc clone 均已 drop）；
         // 主 broadcaster clone drop → 消费者通道 EOF → DatabaseConsumer 刷入所有
         // Phase A 的 New/Changed 条目 → base 表完整，detect_deleted_items 才有完整依据。
@@ -351,7 +283,7 @@ impl LocalMigration {
         }
         info!("Phase A complete; base table ready for delete/rename detection");
 
-        // ── 19. Phase B：在 Phase A 屏障之后，起一轮新的 broadcaster + 同一组 consumer 任务 ──
+        // ── Phase B：在 Phase A 屏障之后，起一轮新的 broadcaster + 同一组 consumer 任务 ──
         // `apply_deletions_and_renames` 只负责「检测 + 执行物理操作 + 广播结果消息」，
         // DatabaseConsumer 走 Deleted/Renamed 分支自动完成 base/incremental 表的批量写入。
         let mut broadcaster_b = BroadcastForwarder::new(DEFAULT_CHANNEL_CAPACITY);
@@ -406,7 +338,7 @@ impl LocalMigration {
         }
         .await;
 
-        // ── 21. 关闭 Phase B 广播器 → 等待 Phase B 消费者完成（incremental 表冲刷完毕） ──
+        // ── 关闭 Phase B 广播器 → 等待 Phase B 消费者完成（incremental 表冲刷完毕） ──
         drop(broadcaster_b);
         let phase_b_consumers = finish_phase(phase_b_handles).await;
 
