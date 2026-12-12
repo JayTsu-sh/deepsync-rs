@@ -76,9 +76,13 @@ impl LocalMigration {
     }
 
     /// 按数据库基线和复制策略执行本地迁移。
+    #[cfg(test)]
     pub(crate) async fn run(&self) -> Result<()> {
-        let app_config = AppConfig::fetch()?;
-        let mut notifications = self.notifications(&app_config, JobType::Copy)?;
+        self.run_with_config(&AppConfig::fetch()?).await
+    }
+
+    pub(super) async fn run_with_config(&self, app_config: &AppConfig) -> Result<()> {
+        let mut notifications = self.notifications(app_config, JobType::Copy)?;
         // 此时尚未连接存储或改变基线；准入失败也使用同一最终报告通道。
         let (mut consumers, initialization_error) = match ConsumerManager::statistics_only(&notifications) {
             Ok(consumers) => (consumers, None),
@@ -90,7 +94,7 @@ impl LocalMigration {
         };
         let result = match initialization_error {
             Some(error) => Err(error),
-            None => self.run_local_prepared(&app_config, &mut consumers).await,
+            None => self.run_local_prepared(app_config, &mut consumers).await,
         };
         let result = source_cleanup::report_failure(result, &consumers).await;
         consumers

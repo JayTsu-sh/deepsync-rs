@@ -19,9 +19,10 @@ use crate::domain::repository::{
 use crate::domain::storage_failure::StorageFailureDetail;
 use crate::domain::task::{MigrationTask, TaskStatus, TaskType};
 use crate::error::{Result, WebError};
-use crate::infrastructure::clickhouse_config::apply_db_config_from_sqlite;
+use crate::infrastructure::clickhouse_config::execution_config;
 use crate::infrastructure::db::sanitize_job_id;
 use crate::infrastructure::task_adapter::TaskRun;
+use utils::app_config::DatabaseConfig;
 
 /// 最大并发任务数。`app::scan`/`sync` 内部使用了非 `Send` 的 `dyn Consumer`，
 /// 每个任务需要独立线程+独立 runtime，因此必须限制并发数以控制资源消耗。
@@ -163,10 +164,11 @@ impl TaskRunner {
     }
 
     /// Web 执行历史的显示类型。实际迁移代次由应用任务入口选择。
-    async fn execution_type(&self, task: &MigrationTask, job_id: &str, job_dir: &str) -> Result<ExecutionType> {
+    async fn execution_type(
+        &self, task: &MigrationTask, job_id: &str, job_dir: &str, database: &DatabaseConfig,
+    ) -> Result<ExecutionType> {
         let incremental = if task.task_type == TaskType::Scan {
-            apply_db_config_from_sqlite(self.config_repo.as_ref()).await?;
-            !task.needs_scan_reset() && scan_execution_is_incremental(job_id).await?
+            !task.needs_scan_reset() && scan_execution_is_incremental(job_id, database).await?
         } else {
             Path::new(job_dir).exists()
         };
@@ -206,7 +208,8 @@ impl TaskRunner {
         // 扫描从检查点读取本轮类型；迁移任务沿用原来的目录判定。
         let job_id = sanitize_job_id(&task.id);
         let job_dir = format!("jobs/{job_id}");
-        let execution_type = self.execution_type(task, &job_id, &job_dir).await?;
+        let config = execution_config(self.config_repo.as_ref()).await?;
+        let execution_type = self.execution_type(task, &job_id, &job_dir, &config.database).await?;
         let execution = TaskExecution::start(task, execution_type);
         self.execution_repo.start(&execution).await?;
 
@@ -220,7 +223,6 @@ impl TaskRunner {
 
         let task_repo = self.task_repo.clone();
         let execution_repo = self.execution_repo.clone();
-        let config_repo = self.config_repo.clone();
 
         // 外层持有运行槽并负责写回，独立 runtime 创建失败或执行线程 panic 也会收尾。
         tokio::spawn(async move {
@@ -235,8 +237,7 @@ impl TaskRunner {
                         return Err(AppError::ObservationScanCancelled.into());
                     }
                     if task_for_run.needs_scan_reset() {
-                        apply_db_config_from_sqlite(config_repo.as_ref()).await?;
-                        clear_scan(&job_id).await?;
+                        clear_scan(&job_id, &config.database).await?;
                         task_for_run.config.reset_scan_on_start = false;
                         task_repo.update(&task_for_run).await?;
                     }
@@ -248,7 +249,7 @@ impl TaskRunner {
                         source_url: &source_url,
                         dest_url: dest_url.as_deref(),
                     }
-                    .execute(worker_cancel, config_repo.as_ref())
+                    .execute(worker_cancel, config)
                     .await
                 })
             });
@@ -284,7 +285,12 @@ impl TaskRunner {
             Err(e) => error!("[TaskRunner] Failed to remove job dir {}: {e}", job_dir),
         }
 
-        if let Err(error) = clear_scan(&job_id).await {
+        let result: Result<()> = async {
+            let config = execution_config(self.config_repo.as_ref()).await?;
+            Ok(clear_scan(&job_id, &config.database).await?)
+        }
+        .await;
+        if let Err(error) = result {
             error!(%error, "Failed to remove scan data");
         }
     }

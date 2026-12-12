@@ -54,6 +54,7 @@ use crate::scan::ScanType;
 use crate::storage_factory::{StorageRole, create_storage_for_role};
 use crate::task_stream::finish_phase;
 use tokio_util::sync::CancellationToken;
+use utils::app_config::AppConfig;
 
 // ─────────────────────────────────────────────────
 // Integrity Check 数据模型
@@ -370,7 +371,7 @@ impl CheckContext {
 pub async fn integrity_check(
     job_id: String, job_dir: String, src_path: &str, dest_path: &str, quick: bool, auto_fix: bool,
     raw_command_line: String, progress_callback_url: Option<CallbackEndpoint>, concurrency: Option<usize>,
-    cancel: CancellationToken,
+    cancel: CancellationToken, mut app_config: AppConfig,
 ) -> Result<()> {
     if cancel.is_cancelled() {
         return Err(StorageError::Cancelled.into());
@@ -381,7 +382,6 @@ pub async fn integrity_check(
         redact_storage_url(dest_path)
     );
 
-    let mut app_config = utils::app_config::AppConfig::fetch()?;
     if let Some(value) = concurrency {
         app_config.scan.concurrency = value;
         app_config.integrity_check.concurrency = value;
@@ -642,7 +642,7 @@ mod tests {
     use super::*;
 
     #[tokio::test]
-    async fn cancelled_check_does_not_open_either_endpoint() {
+    async fn cancelled_check_does_not_open_either_endpoint() -> Result<()> {
         let cancel = CancellationToken::new();
         cancel.cancel();
         let result = integrity_check(
@@ -656,9 +656,11 @@ mod tests {
             None,
             None,
             cancel,
+            AppConfig::load(Some(include_str!("../../cli/src/resources/default_config.toml")), None)?,
         )
         .await;
         assert!(matches!(result, Err(AppError::StorageError(StorageError::Cancelled))));
+        Ok(())
     }
 
     #[test]

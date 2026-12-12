@@ -187,19 +187,22 @@ pub async fn scan_cmd(
             signal_cancel.cancel();
         }
     });
-    let result = scan(ScanRequest {
-        resume,
-        job_id,
-        job_dir: &job_dir,
-        path,
-        depth: effective_depth,
-        include: &effective_match,
-        exclude: &effective_exclude,
-        command: raw_command_line,
-        cancel,
-        callback_url: None,
-        concurrency: None,
-    })
+    let result = scan(
+        ScanRequest {
+            resume,
+            job_id,
+            job_dir: &job_dir,
+            path,
+            depth: effective_depth,
+            include: &effective_match,
+            exclude: &effective_exclude,
+            command: raw_command_line,
+            cancel,
+            callback_url: None,
+            concurrency: None,
+        },
+        config,
+    )
     .await;
     signal.abort();
     result.map_err(Into::into)
@@ -256,7 +259,7 @@ pub async fn sync_cmd(
         .ok_or_else(|| CliError::InvalidParameter("dest_path is required".to_string()))?
         .as_str();
 
-    let config = SyncJobConfig {
+    let job = SyncJobConfig {
         job_id: job_id.to_string(),
         job_dir,
         job_dir_pre_existing,
@@ -307,13 +310,13 @@ pub async fn sync_cmd(
             None => None,
         };
 
-        return send(&config, remote_addr, tls_cert_bytes.as_deref(), token.as_deref())
+        return send(&job, remote_addr, tls_cert_bytes.as_deref(), token.as_deref())
             .await
             .map_err(CliError::AppError);
     }
 
     // ScanType 由 app 层自动判定（查数据库 base 表，fallback 文件系统）
-    sync(config, CancellationToken::new()).await?;
+    sync(job, CancellationToken::new(), &config).await?;
 
     Ok(())
 }
@@ -401,6 +404,7 @@ pub async fn integrity_check_cmd(
         None,
         None,
         CancellationToken::new(),
+        AppConfig::fetch()?,
     )
     .await?;
 

@@ -13,8 +13,6 @@ use tokio_util::sync::CancellationToken;
 use utils::app_config::AppConfig;
 
 use super::clickhouse_client;
-use super::clickhouse_config::apply_db_config_from_sqlite;
-use crate::domain::repository::ConfigRepository;
 use crate::domain::task::MigrationTask;
 use crate::domain::task::TaskType;
 use crate::error::{Result, WebError};
@@ -56,9 +54,7 @@ pub(crate) struct TaskRun<'a> {
 }
 
 impl TaskRun<'_> {
-    pub(crate) async fn execute(
-        self, cancel_token: CancellationToken, config_repo: &dyn ConfigRepository,
-    ) -> Result<()> {
+    pub(crate) async fn execute(self, cancel_token: CancellationToken, app_config: AppConfig) -> Result<()> {
         let Self {
             task,
             execution_id,
@@ -70,17 +66,11 @@ impl TaskRun<'_> {
         let task_id = &task.id;
         let task_config = &task.config;
         let task_type = &task.task_type;
-        // 从 SQLite 读取 ClickHouse 配置，覆盖 AppConfig 全局配置并校验连通性
-        let ch_cfg = select! {
-            biased;
-            _=cancel_token.cancelled()=>return Err(AppError::ObservationScanCancelled.into()),
-            config=apply_db_config_from_sqlite(config_repo)=>config?,
-        }
-        .ok_or_else(|| WebError::ConnectionTestFailed("ClickHouse 未配置".to_string()))?;
+        let ch_cfg = &app_config.database.clickhouse;
         select! {
             biased;
             _=cancel_token.cancelled()=>return Err(AppError::ObservationScanCancelled.into()),
-            result=clickhouse_client::test_connectivity(&ch_cfg.connection.dsn, &ch_cfg.connection.username, ch_cfg.connection.password.as_deref().unwrap_or(""), &ch_cfg.connection.database)=>
+            result=clickhouse_client::test_connectivity(&ch_cfg.dsn, &ch_cfg.username, ch_cfg.password.as_deref().unwrap_or(""), &ch_cfg.database)=>
                 result.map_err(|_| WebError::ConnectionTestFailed("请先在设置中检查 ClickHouse 数据库配置".to_string()))?,
         }
 
@@ -88,19 +78,22 @@ impl TaskRun<'_> {
 
         match task_type {
             TaskType::Scan => {
-                scan(ScanRequest {
-                    resume: task_config.scan_resume,
-                    job_id,
-                    job_dir,
-                    path: source_url,
-                    depth: task_config.depth,
-                    include: &task_config.match_expr,
-                    exclude: &task_config.exclude_expr,
-                    command: format!("gui:scan {source_url}"),
-                    cancel: cancel_token,
-                    callback_url,
-                    concurrency: task_config.concurrency,
-                })
+                scan(
+                    ScanRequest {
+                        resume: task_config.scan_resume,
+                        job_id,
+                        job_dir,
+                        path: source_url,
+                        depth: task_config.depth,
+                        include: &task_config.match_expr,
+                        exclude: &task_config.exclude_expr,
+                        command: format!("gui:scan {source_url}"),
+                        cancel: cancel_token,
+                        callback_url,
+                        concurrency: task_config.concurrency,
+                    },
+                    app_config,
+                )
                 .await?;
                 Ok(())
             }
@@ -118,7 +111,7 @@ impl TaskRun<'_> {
                     job_dir_pre_existing,
                     src_path: source_url.to_string(),
                     dest_path: dest.to_string(),
-                    source_cleanup: SourceCleanupPolicy::from_reserved(AppConfig::fetch()?.sync.is_source_reserved),
+                    source_cleanup: SourceCleanupPolicy::from_reserved(app_config.sync.is_source_reserved),
                     enable_integrity_check: task_config.enable_integrity_check,
                     enable_acl: task_config.enable_acl,
                     r#match: task_config.match_expr.clone(),
@@ -137,7 +130,7 @@ impl TaskRun<'_> {
                     delete_target: false,
                     concurrency: task_config.concurrency,
                 };
-                sync(config, cancel_token).await?;
+                sync(config, cancel_token, &app_config).await?;
                 Ok(())
             }
             TaskType::IntegrityCheck => {
@@ -156,6 +149,7 @@ impl TaskRun<'_> {
                     callback_url,
                     task_config.concurrency,
                     cancel_token,
+                    app_config,
                 )
                 .await?;
                 Ok(())

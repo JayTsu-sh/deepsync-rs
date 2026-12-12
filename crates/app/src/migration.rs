@@ -29,11 +29,13 @@ mod target_absence;
     src = %redact_storage_url(&config.src_path),
     dest = %redact_storage_url(&config.dest_path),
 ))]
-pub async fn sync(config: SyncJobConfig, cancel: CancellationToken) -> Result<()> {
+pub async fn sync(config: SyncJobConfig, cancel: CancellationToken, app_config: &AppConfig) -> Result<()> {
     if cancel.is_cancelled() {
         return Err(StorageError::Cancelled.into());
     }
-    LocalMigration::for_execution(config, cancel).run().await
+    LocalMigration::for_execution(config, cancel)
+        .run_with_config(app_config)
+        .await
 }
 
 /// 按任务及执行身份读取已归档的增量复制明细。

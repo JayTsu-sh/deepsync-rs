@@ -178,7 +178,11 @@ mod tests {
         let directory = tempfile::tempdir()?;
         let token = CancellationToken::new();
         token.cancel();
-        let result = sync(job(directory.path()), token).await;
+        let config = AppConfig::load(
+            Some(include_str!("../../../cli/src/resources/default_config.toml")),
+            None,
+        )?;
+        let result = sync(job(directory.path()), token, &config).await;
         assert!(matches!(result, Err(AppError::StorageError(StorageError::Cancelled))));
         Ok(())
     }
