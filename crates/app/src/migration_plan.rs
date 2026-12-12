@@ -71,6 +71,37 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn hdfs_configured_root_is_outside_the_copy_metadata_scope() -> Result<()> {
+        use data_mover::model::BackendIdentity;
+        use data_mover::storage::StorageBuilder;
+
+        use crate::error::{AppError, StorageError};
+
+        let directory = tempfile::tempdir()?;
+        let local = create_storage(&directory.path().to_string_lossy(), CreateStorageOptions::default()).await?;
+        let roles = local.storage();
+        let identity = BackendIdentity::new(BackendKind::Hdfs, "protected-hdfs-root").map_err(StorageError::from)?;
+        let storage = StorageBuilder::new(identity, roles.capabilities().clone())
+            .namespace(roles.namespace()?)
+            .read_source(roles.read_source()?)
+            .staged_destination(roles.staged_destination()?)
+            .metadata(roles.metadata()?)
+            .build()
+            .map_err(|error| AppError::ConfigError(error.to_string()))?;
+        let hdfs = StorageContext {
+            roles: storage,
+            block_size: local.block_size,
+            reconnect_config: None,
+        };
+
+        let to_hdfs = MigrationPlan::compile(&local, &hdfs, false).await?;
+        assert!(!to_hdfs.root_metadata);
+        assert_ne!(to_hdfs.observation.timestamps(), ObservationMode::Omit);
+        assert!(MigrationPlan::compile(&hdfs, &local, false).await?.root_metadata);
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn filesystem_destination_selects_latest_version_and_omits_content_directory_object_attributes() -> Result<()>
     {
         let source_root = tempfile::tempdir()?;
@@ -97,7 +128,7 @@ pub(crate) struct MetadataRead {
 
 impl MigrationPlan {
     pub async fn compile(source: &StorageContext, destination: &StorageContext, acl: bool) -> Result<Self> {
-        // HDFS 的路径身份包含会随子项写入而变化的目录 mtime，无法用于跨阶段绑定目标根。
+        // HDFS 保护配置的目标根目录，其路径身份也会随子项写入改变。
         let root_metadata = destination.storage().kind() != BackendKind::Hdfs
             && !source.storage().holds_directory_objects()
             && !destination.storage().holds_directory_objects();
