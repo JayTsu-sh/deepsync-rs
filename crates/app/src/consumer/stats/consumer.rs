@@ -33,10 +33,10 @@ use super::progress_bar::ProgressBar;
 use crate::callback::CallbackEndpoint;
 use crate::config::JobType;
 use crate::error::{AppError, Result};
-use crate::report::{ProgressDetail, ProgressReport, ScanRuntimePhase};
-use crate::scan::statistics::{ScanCounts, ScanSnapshot};
 use db::ClickHouseDatabase;
 use task_model::diagnostics::{MAX_DIAGNOSTIC_BATCH_EVENTS, safe_diagnostic_text};
+use task_model::report::{ProgressDetail, ProgressReport, ScanRuntimePhase};
+use task_model::report::{ScanCounts, ScanSnapshot};
 
 /// HTTP 进度回调间隔（秒）
 const CALLBACK_INTERVAL_SECS: u64 = 2;
@@ -265,11 +265,7 @@ impl StatisticConsumer {
     pub(crate) fn to_report_for_scan_prefix(&self, counts: &ScanCounts) -> ProgressReport {
         let mut snapshot = self.scan_snapshot.clone();
         if let Some(scan) = &mut snapshot {
-            scan.counts = counts.clone();
-            scan.scanned_entries = counts.scanned.total();
-            scan.filtered_entries = counts.filtered.total();
-            scan.retained_entries = counts.retained.total();
-            scan.distributions_complete = counts.retained.total() == 0;
+            scan.set_prefix(counts.clone());
         }
         self.report_for_scan(false, snapshot.as_ref())
     }
@@ -283,66 +279,27 @@ impl StatisticConsumer {
         report.migration = self.migration.clone();
         report.scan = snapshot.cloned();
         report.callback_identity = Some(self.callback.identity.clone());
-        if snapshot.is_some() {
+        if let Some(scan) = snapshot {
             report.scan_runtime = Some(self.callback.runtime.clone());
-            if let Some(scan) = snapshot {
-                let counts = scan.counts.retained;
-                match &mut report.detail {
-                    ProgressDetail::Full {
-                        scanned_files,
-                        scanned_dirs,
-                        total_bytes,
-                        error_count,
-                        ..
-                    } => {
-                        *scanned_files = counts.regular_files + counts.symlinks;
-                        *scanned_dirs = counts.directories;
-                        *total_bytes = scan.counts.regular_file_bytes;
-                        *error_count = errors(&self.stats).total() as u64;
-                    }
-                    ProgressDetail::Incremental {
-                        scanned_files,
-                        scanned_dirs,
-                        scanned_symlinks,
-                        scanned_size,
-                        error_count,
-                        ..
-                    } => {
-                        *scanned_files = counts.regular_files;
-                        *scanned_dirs = counts.directories;
-                        *scanned_symlinks = counts.symlinks;
-                        *scanned_size = scan.counts.regular_file_bytes;
-                        *error_count = errors(&self.stats).total() as u64;
-                    }
+            let retained = scan.counts.retained;
+            report.detail.set_scanned(
+                retained.regular_files,
+                retained.symlinks,
+                retained.directories,
+                scan.counts.regular_file_bytes,
+            );
+            match &mut report.detail {
+                ProgressDetail::Full { error_count, .. } | ProgressDetail::Incremental { error_count, .. } => {
+                    *error_count = errors(&self.stats).total() as u64
                 }
             }
         }
         if is_final {
-            report.final_stats = Some(self.stats.to_final_stats());
-            if let (Some(scan), Some(final_stats)) = (snapshot, &mut report.final_stats) {
-                final_stats.dirs = scan.counts.retained.directories as usize;
-                final_stats.regular_files = scan.counts.retained.regular_files as usize;
-                final_stats.symlinks = scan.counts.retained.symlinks as usize;
-                final_stats.regular_file_size = scan.counts.regular_file_bytes as i64;
-                if !scan.distributions_reconciled || scan.counts.versions > 0 || scan.counts.delete_markers > 0 {
-                    final_stats.dir_size = None;
-                    final_stats.symlink_size = None;
-                }
-                let ordinary = scan.counts.retained.directories
-                    + scan.counts.retained.regular_files
-                    + scan.counts.retained.symlinks;
-                if !scan.complete
-                    || scan.counts.versions > 0
-                    || scan.counts.delete_markers > 0
-                    || ordinary != scan.counts.retained.total()
-                    || (!scan.distributions_complete && !scan.distributions_reconciled)
-                {
-                    // 旧分布按版本/交付流累积，不能冒充去重后的逻辑 entry 分布。
-                    final_stats.extension_stats = None;
-                    final_stats.time_range_stats = None;
-                    final_stats.file_size_range_stats = None;
-                }
+            let mut stats = self.stats.to_final_stats();
+            if let Some(scan) = snapshot {
+                stats.apply_scan_snapshot(scan);
             }
+            report.final_stats = Some(stats);
         }
         report
     }

@@ -42,9 +42,6 @@ pub mod config;
 /// 负责管理不同类型的消费者，如存储条目消费者和统计消费者
 pub mod consumer;
 
-/// 任务进度、回调与最终结果的公开报告契约。
-pub mod report;
-
 mod copy_completion;
 mod copy_execution;
 mod copy_root;

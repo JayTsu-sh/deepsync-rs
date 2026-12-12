@@ -1,8 +1,8 @@
 use std::sync::Arc;
 
-use app::report::{ProgressDetail, ProgressReport};
 use serde::Deserialize;
 use task_model::diagnostics::{CallbackAck, safe_diagnostic_text};
+use task_model::report::ProgressReport;
 use tracing::info;
 
 use crate::domain::execution::{ExecutionStats, LogLevel, TaskExecution, TaskLog};
@@ -263,7 +263,7 @@ impl TaskService {
             is_final: report.is_final,
             updated_at: chrono::Utc::now(),
         };
-        let stats = report.is_final.then(|| execution_stats_from_report(&report));
+        let stats = report.is_final.then(|| ExecutionStats::from(&report));
         let receipt = self
             .progress_repo
             .receive(ProgressSubmission {
@@ -299,50 +299,6 @@ fn validate_task_config(config: &TaskConfig) -> Result<()> {
     Ok(())
 }
 
-/// 从 `ProgressReport` 提取 `ExecutionStats`，供写入执行记录
-fn execution_stats_from_report(report: &ProgressReport) -> ExecutionStats {
-    match &report.detail {
-        ProgressDetail::Full {
-            scanned_files,
-            scanned_dirs,
-            total_bytes,
-            transferred_bytes,
-            error_count,
-        } => ExecutionStats {
-            skipped_count: report.skipped_count,
-            scanned_files: *scanned_files,
-            scanned_dirs: *scanned_dirs,
-            total_bytes: *total_bytes,
-            transferred_bytes: *transferred_bytes,
-            error_count: *error_count,
-            duration_secs: report.elapsed_secs,
-            avg_speed_bytes_per_sec: report.speed_bytes_per_sec,
-            scan: report.scan.clone(),
-            scan_runtime: report.scan_runtime.clone(),
-        },
-        ProgressDetail::Incremental {
-            scanned_files,
-            scanned_symlinks,
-            scanned_dirs,
-            scanned_size,
-            transferred_bytes,
-            error_count,
-            ..
-        } => ExecutionStats {
-            skipped_count: report.skipped_count,
-            scanned_files: scanned_files.saturating_add(*scanned_symlinks),
-            scanned_dirs: *scanned_dirs,
-            total_bytes: *scanned_size,
-            transferred_bytes: *transferred_bytes,
-            error_count: *error_count,
-            duration_secs: report.elapsed_secs,
-            avg_speed_bytes_per_sec: report.speed_bytes_per_sec,
-            scan: report.scan.clone(),
-            scan_runtime: report.scan_runtime.clone(),
-        },
-    }
-}
-
 #[cfg(test)]
 mod configuration_tests {
     use super::*;
@@ -362,7 +318,7 @@ mod configuration_tests {
                 "changed_size":0, "deleted_count":0, "deleted_size":0,
                 "renamed_count":0, "renamed_size":0}
         }))?;
-        let stats = execution_stats_from_report(&report);
+        let stats = ExecutionStats::from(&report);
         assert_eq!(stats.scanned_files, 14);
         assert_eq!(stats.scanned_dirs, 2);
         Ok(())

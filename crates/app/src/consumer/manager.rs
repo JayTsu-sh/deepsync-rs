@@ -40,13 +40,14 @@ use crate::consumer::stats::{callback_state::CallbackState, journal};
 use crate::consumer::traits::Consumer;
 use crate::copy_execution::CopyDatabaseExecution;
 use crate::error::{AppError, Result};
-use crate::report::ProgressDetail;
-#[cfg(test)]
-use crate::report::ProgressReport;
-use crate::scan::statistics::{ScanCapabilities, ScanCounts, ScanSnapshot};
+use crate::scan::statistics::scan_capabilities;
 use data_mover::traversal::TraversalRecoveryStatus;
 use db::scan::ScanFinalEvent;
 use db::scan::ScanResumeStatistics;
+use task_model::report::ProgressDetail;
+#[cfg(test)]
+use task_model::report::ProgressReport;
+use task_model::report::{ScanCounts, ScanSnapshot};
 
 /// 消费者管理器 - 负责创建、启动和管理多个消费者实例
 pub struct ConsumerManager {
@@ -83,14 +84,7 @@ impl TaskStatistics {
         if let Some(sc) = &self.inner {
             let mut sc = sc.lock().await;
             if let Some(snapshot) = &mut sc.scan_snapshot {
-                snapshot.distributions_complete = counts.retained.total() == 0;
-                snapshot.counts = counts;
-                snapshot.scanned_entries = snapshot.counts.scanned.total();
-                snapshot.filtered_entries = snapshot.counts.filtered.total();
-                snapshot.retained_entries = snapshot.counts.retained.total();
-                snapshot.restarts = snapshot.restarts.saturating_add(1);
-                snapshot.complete = false;
-                snapshot.distributions_reconciled = false;
+                snapshot.restart_from(counts);
             }
             sc.clear_scan_distributions();
             sc.sync_scan_progress();
@@ -298,7 +292,7 @@ impl ConsumerManager {
             callback.initialize_scan(&job_id, round)?;
             sc.callback = callback;
             if sc.scan_snapshot.is_none() {
-                sc.scan_snapshot = Some(ScanSnapshot::new(ScanCapabilities::from_storage(storage, tags)));
+                sc.scan_snapshot = Some(ScanSnapshot::new(scan_capabilities(storage, tags)));
             }
             sc.sync_scan_progress();
         }
@@ -429,30 +423,12 @@ impl ConsumerManager {
                 .filter_map(|(key, size, count)| sizes.get(key as usize).map(|range| (*range, (size, count as usize))))
                 .collect();
             let mut report = sc.to_report(false);
-            match &mut report.detail {
-                ProgressDetail::Full {
-                    scanned_files,
-                    scanned_dirs,
-                    total_bytes,
-                    ..
-                } => {
-                    *scanned_files = s.files + s.links;
-                    *scanned_dirs = s.dirs;
-                    *total_bytes = (s.file_bytes + s.dir_bytes + s.link_bytes) as u64;
-                }
-                ProgressDetail::Incremental {
-                    scanned_files,
-                    scanned_dirs,
-                    scanned_symlinks,
-                    scanned_size,
-                    ..
-                } => {
-                    *scanned_files = s.files;
-                    *scanned_dirs = s.dirs;
-                    *scanned_symlinks = s.links;
-                    *scanned_size = (s.file_bytes + s.dir_bytes + s.link_bytes) as u64;
-                }
-            }
+            report.detail.set_scanned(
+                s.files,
+                s.links,
+                s.dirs,
+                (s.file_bytes + s.dir_bytes + s.link_bytes) as u64,
+            );
             if let (
                 Some((new, changed, deleted, renamed)),
                 ProgressDetail::Incremental {

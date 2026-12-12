@@ -1,6 +1,5 @@
 use std::net::SocketAddr;
 
-use app::report::{ProgressDetail, ProgressReport};
 use axum::Json;
 use axum::extract::ConnectInfo;
 use axum::extract::rejection::JsonRejection;
@@ -8,6 +7,7 @@ use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::response::IntoResponse;
 use serde::Deserialize;
+use task_model::report::ProgressReport;
 use tracing::warn;
 
 use crate::api::state::AppState;
@@ -136,37 +136,15 @@ pub async fn get_progress(State(state): State<AppState>, Path(id): Path<String>)
 
 /// 将 `ProgressReport` 转换为前端 `TaskProgressSnapshot` 期望的扁平结构
 fn progress_report_to_snapshot(report: &ProgressReport) -> Result<serde_json::Value> {
-    let mut snapshot = match &report.detail {
-        ProgressDetail::Full {
-            scanned_files,
-            scanned_dirs,
-            total_bytes,
-            error_count,
-            ..
-        } => serde_json::json!({
-            "scanned_files": scanned_files,
-            "scanned_dirs": scanned_dirs,
-            "total_bytes": total_bytes,
-            "error_count": error_count,
-            "elapsed_secs": report.elapsed_secs,
-            "speed_bytes_per_sec": report.speed_bytes_per_sec,
-        }),
-        ProgressDetail::Incremental {
-            scanned_files,
-            scanned_symlinks,
-            scanned_dirs,
-            scanned_size,
-            error_count,
-            ..
-        } => serde_json::json!({
-            "scanned_files": scanned_files.saturating_add(*scanned_symlinks),
-            "scanned_dirs": scanned_dirs,
-            "total_bytes": scanned_size,
-            "error_count": error_count,
-            "elapsed_secs": report.elapsed_secs,
-            "speed_bytes_per_sec": report.speed_bytes_per_sec,
-        }),
-    };
+    let totals = report.detail.totals();
+    let mut snapshot = serde_json::json!({
+        "scanned_files": totals.scanned_files,
+        "scanned_dirs": totals.scanned_dirs,
+        "total_bytes": totals.total_bytes,
+        "error_count": totals.error_count,
+        "elapsed_secs": report.elapsed_secs,
+        "speed_bytes_per_sec": report.speed_bytes_per_sec,
+    });
     snapshot["skipped_count"] = serde_json::to_value(report.skipped_count)?;
     snapshot["task_error_count"] = serde_json::to_value(report.task_error_count)?;
     snapshot["diagnostics_complete"] = serde_json::to_value(report.diagnostics_complete)?;

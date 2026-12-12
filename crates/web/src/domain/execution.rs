@@ -1,6 +1,6 @@
 use super::storage_failure::StorageFailureDetail;
-use app::report::{ScanRuntimeState, ScanSnapshot};
 use serde::{Deserialize, Serialize};
+use task_model::report::{ProgressReport, ScanRuntimeState, ScanSnapshot};
 
 use super::task::TaskStatus;
 
@@ -20,6 +20,24 @@ pub struct ExecutionStats {
     pub scan: Option<ScanSnapshot>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scan_runtime: Option<ScanRuntimeState>,
+}
+
+impl From<&ProgressReport> for ExecutionStats {
+    fn from(report: &ProgressReport) -> Self {
+        let totals = report.detail.totals();
+        Self {
+            skipped_count: report.skipped_count,
+            scanned_files: totals.scanned_files,
+            scanned_dirs: totals.scanned_dirs,
+            total_bytes: totals.total_bytes,
+            transferred_bytes: totals.transferred_bytes,
+            error_count: totals.error_count,
+            duration_secs: report.elapsed_secs,
+            avg_speed_bytes_per_sec: report.speed_bytes_per_sec,
+            scan: report.scan.clone(),
+            scan_runtime: report.scan_runtime.clone(),
+        }
+    }
 }
 
 /// 执行类型

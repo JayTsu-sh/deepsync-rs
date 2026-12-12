@@ -1,20 +1,14 @@
-//! 可序列化的报告/输出类型
-//!
-//! 核心输出类型，职责正交：
-//! - `ProgressReport` — 实时进度 + HTTP 回调 envelope（统一快照与回调）
-//! - `JobResult` — 任务完成后的最终返回值（scan/sync/ic 统一）
-//! - `FinalStats` — 最终分布统计（附加到 `ProgressReport` 的 final 回调）
-
+//! 任务进度、终态结果和分布统计。扫描检查点与回调使用同一份逻辑快照。
+use crate::diagnostics::{CallbackIdentity, DiagnosticBatch};
+use crate::migration::MigrationReport;
 use serde::{Deserialize, Serialize};
-use task_model::migration::MigrationReport;
 
-pub use crate::consumer::stats::{DeltaCounts, ErrorStats};
-pub use crate::scan::statistics::ScanSnapshot;
-use task_model::diagnostics::{CallbackIdentity, DiagnosticBatch};
-
-// ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-// (1) ProgressDetail — Full / Incremental 进度明细
-// ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+mod counts;
+mod scan;
+pub use counts::{DeltaCounts, ErrorStats};
+pub use scan::{
+    EntryKindCounts, MetadataStatisticCapability, ScanCapabilities, ScanCounts, ScanSnapshot, StatisticSupport,
+};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "kind")]
@@ -44,10 +38,78 @@ pub enum ProgressDetail {
     },
 }
 
-// ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-// (2) ProgressReport — 实时进度 + HTTP 回调 envelope
-//     合并原 ProgressSnapshot + ProgressReport
-// ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+/// 按统一口径展示进度与执行历史。全量的文件数已经包含软链接。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ProgressTotals {
+    pub scanned_files: u64,
+    pub scanned_dirs: u64,
+    pub total_bytes: u64,
+    pub transferred_bytes: u64,
+    pub error_count: u64,
+}
+
+impl ProgressDetail {
+    /// 全量合计普通文件和软链接，增量保留两类明细。字节口径由统计来源决定。
+    pub fn set_scanned(&mut self, files: u64, links: u64, dirs: u64, bytes: u64) {
+        match self {
+            Self::Full {
+                scanned_files,
+                scanned_dirs,
+                total_bytes,
+                ..
+            } => {
+                *scanned_files = files + links;
+                *scanned_dirs = dirs;
+                *total_bytes = bytes;
+            }
+            Self::Incremental {
+                scanned_files,
+                scanned_dirs,
+                scanned_symlinks,
+                scanned_size,
+                ..
+            } => {
+                *scanned_files = files;
+                *scanned_dirs = dirs;
+                *scanned_symlinks = links;
+                *scanned_size = bytes;
+            }
+        }
+    }
+
+    pub fn totals(&self) -> ProgressTotals {
+        match *self {
+            Self::Full {
+                scanned_files,
+                scanned_dirs,
+                total_bytes,
+                transferred_bytes,
+                error_count,
+            } => ProgressTotals {
+                scanned_files,
+                scanned_dirs,
+                total_bytes,
+                transferred_bytes,
+                error_count,
+            },
+            Self::Incremental {
+                scanned_files,
+                scanned_symlinks,
+                scanned_dirs,
+                scanned_size,
+                transferred_bytes,
+                error_count,
+                ..
+            } => ProgressTotals {
+                scanned_files: scanned_files.saturating_add(scanned_symlinks),
+                scanned_dirs,
+                total_bytes: scanned_size,
+                transferred_bytes,
+                error_count,
+            },
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -98,11 +160,6 @@ pub struct ProgressReport {
     pub final_stats: Option<FinalStats>,
 }
 
-// ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-// (3) JobResult — 任务完成后的最终返回值
-//     替代: StatisticJobStats
-// ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct JobResult {
     pub skipped_count: u64,
@@ -136,10 +193,6 @@ pub enum JobSummary {
         renamed: DeltaCounts,
     },
 }
-
-// ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-// (4) FinalStats — 最终分布统计
-// ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FinalStats {
@@ -191,4 +244,31 @@ pub struct FileSizeRangeStatEntry {
     pub range: String,
     pub total_size: i64,
     pub count: usize,
+}
+
+impl FinalStats {
+    /// 用已去重的逻辑条目数收尾；仅保留与当前快照一致的分布。
+    pub fn apply_scan_snapshot(&mut self, scan: &ScanSnapshot) {
+        self.dirs = scan.counts.retained.directories as usize;
+        self.regular_files = scan.counts.retained.regular_files as usize;
+        self.symlinks = scan.counts.retained.symlinks as usize;
+        self.regular_file_size = scan.counts.regular_file_bytes as i64;
+        if !scan.distributions_reconciled || scan.counts.versions > 0 || scan.counts.delete_markers > 0 {
+            self.dir_size = None;
+            self.symlink_size = None;
+        }
+        let ordinary =
+            scan.counts.retained.directories + scan.counts.retained.regular_files + scan.counts.retained.symlinks;
+        if !scan.complete
+            || scan.counts.versions > 0
+            || scan.counts.delete_markers > 0
+            || ordinary != scan.counts.retained.total()
+            || (!scan.distributions_complete && !scan.distributions_reconciled)
+        {
+            // 旧分布按版本/交付流累积，不能冒充去重后的逻辑 entry 分布。
+            self.extension_stats = None;
+            self.time_range_stats = None;
+            self.file_size_range_stats = None;
+        }
+    }
 }

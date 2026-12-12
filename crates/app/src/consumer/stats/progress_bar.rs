@@ -16,8 +16,8 @@ use tracing::info;
 use super::accumulator::{IncrementalStats, fmt_elapsed, format_bytes};
 use crate::config::JobType;
 use crate::error::{AppError, Result};
-use crate::report::{ProgressDetail, ProgressReport};
-use crate::scan::statistics::ScanSnapshot;
+use task_model::report::ScanSnapshot;
+use task_model::report::{ProgressDetail, ProgressReport};
 
 /// 进度条 display 线程刷新间隔（秒）
 const DISPLAY_INTERVAL_SECS: u64 = 2;

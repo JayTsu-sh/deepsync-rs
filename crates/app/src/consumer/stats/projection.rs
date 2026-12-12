@@ -3,7 +3,7 @@ use std::collections::HashMap;
 
 use super::accumulator::{FileSizeRange, StatsKind, TimeRange};
 use crate::config::JobType;
-use crate::report::{
+use task_model::report::{
     ExtensionStatEntry, FileSizeRangeStatEntry, FinalStats, IncrementalDeltaStats, JobResult, JobSummary,
     TimeRangeStatEntry,
 };
