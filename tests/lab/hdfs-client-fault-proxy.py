@@ -24,23 +24,27 @@ class RunProxy:
         self.blocked = {}
         self.hits = Counter()
 
-    async def pump(self, stalled, reader, writer):
-        while data := await reader.read(65536):
-            # 静默故障保留已建立的连接，但不转发或缓存在途数据。
+    async def pump(self, stalled, reader, writer, *, to_client):
+        while True:
+            try:
+                data = await reader.read(65536)
+            except (OSError, EOFError):
+                if to_client and stalled.is_set():
+                    return
+                raise
+            if not data:
+                if not stalled.is_set():
+                    writer.write_eof()
+                return
             if stalled.is_set():
                 continue
-            writer.write(data)
-            await writer.drain()
-        if not stalled.is_set():
-            writer.write_eof()
-
-    async def forward_response(self, stalled, reader, writer):
-        try:
-            await self.pump(stalled, reader, writer)
-        except (OSError, EOFError):
-            # 上游断开时仍由客户端超时或 clear 结束静默连接。
-            if not stalled.is_set():
-                raise
+            try:
+                writer.write(data)
+                await writer.drain()
+            except OSError:
+                # 背压期间进入静默后，即使上游断开也继续丢弃客户端数据。
+                if to_client or not stalled.is_set():
+                    raise
 
     async def bridge(self, name, reader, writer):
         task = asyncio.current_task()
@@ -63,8 +67,8 @@ class RunProxy:
                 if (await response.readexactly(8))[:2] != b"\x00\x5a":
                     raise OSError("HDFS forwarding target refused connection")
             pumps = [
-                asyncio.create_task(self.pump(stalled, reader, upstream)),
-                asyncio.create_task(self.forward_response(stalled, response, writer)),
+                asyncio.create_task(self.pump(stalled, reader, upstream, to_client=False)),
+                asyncio.create_task(self.pump(stalled, response, writer, to_client=True)),
             ]
             await asyncio.wait(pumps, return_when=asyncio.FIRST_EXCEPTION)
         except (OSError, EOFError, TimeoutError):

@@ -25,12 +25,22 @@ class FaultProxyTests(unittest.IsolatedAsyncioTestCase):
         })
 
     async def test_stall_masks_upstream_close_until_clear(self):
+        await self.check_upstream_close(backpressure=False)
+
+    async def test_stall_masks_reset_during_backpressure(self):
+        await self.check_upstream_close(backpressure=True)
+
+    async def check_upstream_close(self, *, backpressure):
         close = asyncio.Event()
+        received = asyncio.Event()
 
         async def upstream(reader, writer):
             await reader.readexactly(9)
             writer.write(bytes([0, 90]) + bytes(6) + b"ok")
             await writer.drain()
+            if backpressure:
+                await reader.readexactly(1)
+                received.set()
             await close.wait()
             writer.close()
             await writer.wait_closed()
@@ -46,10 +56,15 @@ class FaultProxyTests(unittest.IsolatedAsyncioTestCase):
                 reader, writer = await asyncio.open_connection(*server.sockets[0].getsockname())
                 try:
                     self.assertEqual(await reader.readexactly(2), b"ok")
+                    if backpressure:
+                        writer.write(b"x" * (8 * 1024 * 1024))
+                        await received.wait()
+                        await asyncio.sleep(0.05)
                     await relay.command(["stall", "dn1"])
                     close.set()
                     with self.assertRaises(TimeoutError):
                         await asyncio.wait_for(reader.read(1), 0.1)
+                    await writer.drain()
                     await relay.command(["clear"])
                     self.assertEqual(await reader.read(), b"")
                 finally:
