@@ -15,10 +15,23 @@
 ## 从调用入口跟踪业务
 
 - **扫描**从 [app::scan::scan](../crates/app/src/scan.rs) 进入。[统计适配](../crates/app/src/scan/statistics.rs) 把存储遍历结果转换成任务模型，[消费者](../crates/app/src/consumer/stats/) 汇总事件。[报告模型](../crates/task-model/src/report.rs) 统一进度和执行历史的计数。全量文件数已包含软链接，增量分别保存两类数量，展示时使用 `ProgressDetail::totals`。
-- **单进程迁移**从 [app::migration::sync](../crates/app/src/migration.rs) 进入，[本地编排](../crates/app/src/migration/local/lifecycle.rs) 协调[复制执行](../crates/app/src/migration/execution.rs)。普通增量条目由 [EntryCopy](../crates/app/src/migration/entry.rs) 区分内容写入和仅更新元数据，重命名需要回退时复用内容写入。历史版本经过[有序复制](../crates/app/src/migration/history.rs)。[文件发布](../crates/app/src/migration/file_copy.rs)和[源端清理](../crates/app/src/migration/source_cleanup.rs)各自负责发布证据与删源检查。
-- **双进程迁移**从 [app::migration::remote](../crates/app/src/migration/remote.rs) 的 `send` 和 `serve` 进入。会话决定清单、请求、写入确认和收尾。[transport](../crates/transport/src/) 负责协议协商、消息、编解码与 QUIC 流控。[sync-delta](../crates/sync-delta/src/) 提供差分计算。单进程队列及其收发逻辑位于 `migration::local`。
+- **单进程迁移**从 [app::migration::sync](../crates/app/src/migration.rs) 进入。[LocalMigration](../crates/app/src/migration/local.rs) 管理通知和执行生命周期，[代次编排](../crates/app/src/migration/local/lifecycle.rs) 持有作业租约，选择全量或增量并收尾。
+- **双进程迁移**从 [app::migration::remote](../crates/app/src/migration/remote.rs) 的 `send` 和 `serve` 进入。会话决定清单、请求、写入确认和收尾。[transport](../crates/transport/src/) 负责协议协商、消息、编解码与 QUIC 流控。[sync-delta](../crates/sync-delta/src/) 提供差分计算。
 - **Web 任务执行**由 [TaskRunner](../crates/web/src/application/task_runner.rs) 管理并发准入、取消和终态写回。[TaskRun](../crates/web/src/infrastructure/task_adapter.rs) 把任务和端点转换为 CLI 共用的 `ScanRequest` 或 `SyncJobConfig`。Web 的任务与执行记录通过仓储保存在 SQLite。
 - **Web 目录分析**由 [Web 仓储](../crates/web/src/infrastructure/analysis_repo.rs) 发起请求并解析结果。[db::scan::analysis](../crates/db/src/scan/analysis.rs) 根据部署方式选择表和任务范围，生成列探测与聚合查询。目录前缀使用绑定参数。
+
+## 单进程迁移的修改入口
+
+| 业务问题 | 查阅位置 | 需要保持的约束 |
+| --- | --- | --- |
+| 哪些文件和元数据属于本次任务 | [观察计划](../crates/app/src/migration/plan.rs)、[复制请求](../crates/app/src/migration/execution.rs)、[管线配置](../crates/app/src/migration/local/pipeline.rs) | 全量和增量共用过滤时间、元数据范围、并发和扫描配置的生成逻辑。扫描类型和消费者任务类型按同一种迁移模式配对。 |
+| 本轮如何执行 | [全量](../crates/app/src/migration/local/full.rs)、[增量](../crates/app/src/migration/local/incremental.rs)、[本地存储连接](../crates/app/src/migration/local/storage.rs) | 全量协调本地工作队列和早期清理。增量先收束扫描与写入阶段，再处理目标删除或重命名。 |
+| 旧目标可以移动或删除吗 | [代次策略](../crates/task-model/src/migration.rs)、[源端缺失确认](../crates/app/src/migration/target_absence.rs)、[目标处理](../crates/app/src/migration/local/target_reconciliation.rs) | `retention_reason` 解释整段保留策略。即使允许清理目标，仍要逐项确认源端缺失。父目录移动成功后，才能跳过随之移动的子项。 |
+| 移动后文件也发生了变化 | [EntryCopy](../crates/app/src/migration/entry.rs)、[本地写入](../crates/app/src/migration/file_copy/local.rs) | 仅属性变化不重传数据。内容变化共用作业写入和 HDFS 提交回调。旧路径缺失时从当前源复制，避免把未知内容当成已移动的内容。 |
+| 一个历史版本失败后还能否继续 | [历史分段与顺序](../crates/app/src/migration/history.rs)、[逐版本发布](../crates/app/src/migration/file_copy/versions.rs)、[失败分类](../crates/app/src/migration/file_copy/version_failure.rs) | 元数据失败允许后续数据继续。数据失败阻断后续版本，报告实际阻断原因。仅数据已发布和完整就绪分别记录。 |
+| 何时允许删源 | [早期清理](../crates/app/src/migration/source_cleanup/ready_window.rs)、[剩余清理](../crates/app/src/migration/source_cleanup.rs)、[单项检查](../crates/app/src/migration/source_cleanup/removal.rs) | 普通文件逐项清理的证明只覆盖无历史的普通文件。有界窗口按路径与源身份匹配。剩余项在[目标元数据与目录提交](../crates/app/src/migration/completion.rs)后处理，增量跳过项仍按所选策略校验。 |
+
+本地迁移与远端会话共用[块大小与限速配置](../crates/app/src/migration/settings.rs)。本地 sender 和 receiver 的工作队列位于 `migration::local`，远端协议入口位于 `migration::remote`。按精确名称运行实验室测试时，使用[实验室说明](../tests/lab/README.md)中的完整模块路径。
 
 ## 为什么保留这些 crate
 
