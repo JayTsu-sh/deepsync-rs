@@ -461,7 +461,7 @@ reconciliation; an unavailable phase outcome is omitted rather than inferred.
 
 Dispatch Release validation from `main`. It defaults to the dispatch commit.
 A supplied branch, commit or tag must resolve to a commit reachable from
-`main` and include `TS-SINGLE lifecycle contract v4`. The job checks the
+`main` and include `TS-SINGLE lifecycle contract v5`. The job checks the
 selected checkout before starting lab checks or fixture setup.
 
 Enforcing the dispatch ref at runner admission requires GitHub runner-group
@@ -509,8 +509,12 @@ deletion of the private marker and empty scope.
 The receipt, exact driver and incrementally written evidence live in the
 self-hosted runner account's persistent
 `~/.local/state/terrasync-single-matrix/<run-id>/` directory.
-`TS_SINGLE_STATE_ROOT` overrides the parent directory for manual runs. The
-run's temporary payloads and Kerberos caches are separate. Both workflows hold
+`TS_SINGLE_STATE_ROOT` overrides the parent directory for manual runs. Each
+new run requires a fresh ID. A duplicate start fails and leaves the existing
+state untouched. Automatic recovery, report publication and artifact upload
+require confirmation that this attempt created the state directory. Use the
+manual reconciliation command below to recover an existing run.
+The run's temporary payloads and Kerberos caches are separate. Both workflows hold
 the shared lab lock from production through reconciliation. A bounded
 `always()` step tries to recover unfinished reconciliation. The workflows upload
 the `evidence/` subdirectory on failure and cancellation. It includes operation

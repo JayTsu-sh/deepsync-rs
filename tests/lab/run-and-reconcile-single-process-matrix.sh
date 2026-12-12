@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# TS-SINGLE lifecycle contract v4
+# TS-SINGLE lifecycle contract v5
 # The caller holds the shared lab lock until this command exits.
 set -euo pipefail
 run_id="${1:?run id required}"
@@ -32,6 +32,10 @@ run_phase() {
   return "$status"
 }
 
+# 只认本次生产进程成功创建状态目录的回执，不能凭 run ID 接管旧目录。
+TS_SINGLE_CLAIM_FILE="$(mktemp "${RUNNER_TEMP:-/tmp}/terrasync-matrix-claim.XXXXXXXX")"
+export TS_SINGLE_CLAIM_FILE
+trap 'rm -f -- "$TS_SINGLE_CLAIM_FILE"' EXIT
 producer_status=0
 run_phase "${producer[@]}" || producer_status=$?
 case "$producer_status" in
@@ -43,6 +47,10 @@ if [[ -n "${GITHUB_OUTPUT:-}" ]]; then
   printf 'producer_outcome=%s\n' "$outcome" >> "$GITHUB_OUTPUT"
 fi
 [[ "$cancelled" == false ]] || exit 143
+if [[ ! -s "$TS_SINGLE_CLAIM_FILE" || "$(< "$TS_SINGLE_CLAIM_FILE")" != "$run_id" ]]; then
+  (( producer_status == 0 )) || exit "$producer_status"
+  exit 1
+fi
 
 reconcile_status=0
 run_phase "$script_dir/reconcile-single-process-matrix.sh" "$run_id" --direct "$outcome" || reconcile_status=$?

@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       ref:
-        description: Branch, commit, or tag with TS-SINGLE lifecycle contract v4 (defaults to the dispatch commit)
+        description: Branch, commit, or tag with TS-SINGLE lifecycle contract v5 (defaults to the dispatch commit)
         required: false
 
 permissions:
@@ -49,8 +49,8 @@ jobs:
           if [[ ! -x "$lifecycle" || ! -x tests/lab/run-single-process-matrix.sh ||
                 ! -x tests/lab/reconcile-single-process-matrix.sh || ! -x tests/lab/validate-single-process-matrix.py ||
                 ! -r tests/lab/run-single-matrix-operation.py ]] ||
-             ! grep -Fxq '# TS-SINGLE lifecycle contract v4' "$lifecycle"; then
-            echo '::error::The selected release ref does not support TS-SINGLE lifecycle contract v4. Select a ref containing the current matrix producer and reconciler.'
+             ! grep -Fxq '# TS-SINGLE lifecycle contract v5' "$lifecycle"; then
+            echo '::error::The selected release ref does not support TS-SINGLE lifecycle contract v5. Select a ref containing the current matrix producer and reconciler.'
             exit 2
           fi
       - uses: dtolnay/rust-toolchain@stable
@@ -78,7 +78,7 @@ jobs:
         run: exec flock --no-fork --wait 10800 /tmp/terrasync-lab-tests.lock tests/lab/run-and-reconcile-single-process-matrix.sh "$RUN_ID" --direct
       - name: Recover interrupted TS-SINGLE reconciliation
         id: reconcile_matrix
-        if: ${{ always() && steps.single_matrix.outputs.reconciled != 'true' && steps.single_matrix.outcome != 'skipped' && steps.single_matrix.outcome != '' }}
+        if: ${{ always() && steps.single_matrix.outputs.state_created == 'true' && steps.single_matrix.outputs.reconciled != 'true' }}
         timeout-minutes: 9
         env:
           MATRIX_OUTCOME: ${{ steps.single_matrix.outputs.producer_outcome }}
@@ -90,7 +90,7 @@ jobs:
         run: exec flock --no-fork --wait 60 /tmp/terrasync-lab-tests.lock tests/lab/reconcile-single-process-matrix.sh "$RUN_ID" --direct "$MATRIX_OUTCOME" "$LIFECYCLE_OUTCOME" "$FINALIZER_OUTCOME"
       - name: Finalize interrupted TS-SINGLE evidence
         if: >-
-          ${{ always() && steps.single_matrix.outcome != 'skipped' && steps.single_matrix.outcome != '' &&
+          ${{ always() && steps.single_matrix.outputs.state_created == 'true' &&
               (cancelled() || (steps.reconcile_matrix.outcome != 'success' &&
                                steps.reconcile_matrix.outcome != 'skipped' && steps.reconcile_matrix.outcome != '')) }}
         timeout-minutes: 1
@@ -101,7 +101,7 @@ jobs:
           FINALIZER_OUTCOME: ${{ steps.single_matrix.outputs.finalizer_outcome }}
         run: tests/lab/reconcile-single-process-matrix.sh "$RUN_ID" --report-only "$MATRIX_OUTCOME" "$LIFECYCLE_OUTCOME" "$FINALIZER_OUTCOME"
       - name: Upload TS-SINGLE matrix evidence
-        if: ${{ always() && steps.single_matrix.outcome != 'skipped' && steps.single_matrix.outcome != '' }}
+        if: ${{ always() && steps.single_matrix.outputs.state_created == 'true' }}
         uses: actions/upload-artifact@v4
         with:
           name: single-process-matrix-${{ env.RUN_ID }}

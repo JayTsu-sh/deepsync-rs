@@ -61,12 +61,20 @@ clean_source() {
   [[ -z "$changes" && "$head" == "$source_commit" ]]
 }
 
-mkdir -p "$state_home" "${lab_root%/*}"
+mkdir -p "$state_home"
 # 同一 run ID 不覆盖证据或回执。锁跨越所有可能改变存储的子进程。
 mkdir "$state_root"
+if [[ -n "${TS_SINGLE_CLAIM_FILE:-}" ]]; then
+  printf '%s\n' "$run_id" > "$TS_SINGLE_CLAIM_FILE"
+  # 在任何远端操作之前通知工作流，即使包装脚本被强杀也可恢复。
+  if [[ -n "${GITHUB_OUTPUT:-}" ]]; then
+    printf 'state_created=true\n' >> "$GITHUB_OUTPUT"
+  fi
+fi
 exec 9>"$state_root/run.lock"
 flock --exclusive 9
 mkdir "$results_root"
+mkdir -p "${lab_root%/*}"
 mkdir "$lab_root" "$runtime_root"
 trap cleanup EXIT
 source_commit="$(git rev-parse HEAD)"

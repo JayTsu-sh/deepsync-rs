@@ -317,6 +317,9 @@ class SingleProcessMatrixTest(unittest.TestCase):
             self.assertIn("if: ${{ always()", workflow_text[:matrix])
             self.assertIn(f'/tmp/terrasync-lab-tests.lock tests/lab/{LIFECYCLE_PATH.name}', workflow_text[matrix:reconcile])
             self.assertIn("always()", workflow_text[reconcile:finalize])
+            for step in (reconcile, workflow_text.index("Finalize interrupted TS-SINGLE evidence", reconcile), upload):
+                condition = workflow_text[step:].split("        if:", 1)[1].split("}}", 1)[0]
+                self.assertIn("steps.single_matrix.outputs.state_created == 'true'", condition)
             self.assertIn("steps.single_matrix.outputs.reconciled != 'true'", workflow_text[reconcile:finalize])
             self.assertNotIn("--hdfs-tunnel", workflow_text[reconcile:upload])
             self.assertEqual(workflow_text[reconcile:upload].count("steps.single_matrix.outputs.producer_outcome"), 2)
@@ -345,7 +348,7 @@ class SingleProcessMatrixTest(unittest.TestCase):
             (lab / "run-single-process-matrix.sh").touch(mode=0o700)
             (lab / "reconcile-single-process-matrix.sh").touch(mode=0o700)
             (lab / VALIDATOR_PATH.name).touch(mode=0o700)
-            for version, has_supervisor, expected in ((1, True, 2), (2, True, 2), (3, True, 2), (4, False, 2), (4, True, 0)):
+            for version, has_supervisor, expected in ((1, True, 2), (2, True, 2), (3, True, 2), (4, True, 2), (5, False, 2), (5, True, 0)):
                 with self.subTest(version=version, has_supervisor=has_supervisor):
                     lifecycle = lab / LIFECYCLE_PATH.name
                     lifecycle.write_text(f"#!/bin/bash\n# TS-SINGLE lifecycle contract v{version}\n")
@@ -367,7 +370,7 @@ class SingleProcessMatrixTest(unittest.TestCase):
             lifecycle = pathlib.Path(shutil.copy2(LIFECYCLE_PATH, root))
             producer = root / "run-single-process-matrix.sh"
             reconcile = root / "reconcile-single-process-matrix.sh"
-            producer.write_text('#!/bin/bash\nexit "$PRODUCER_STATUS"\n')
+            producer.write_text('#!/bin/bash\necho "$1" > "$TS_SINGLE_CLAIM_FILE"\nexit "$PRODUCER_STATUS"\n')
             reconcile.write_text(textwrap.dedent('''\
                 #!/bin/bash
                 if flock --nonblock "$LOCK_FILE" true; then exit 10; fi
@@ -404,6 +407,51 @@ class SingleProcessMatrixTest(unittest.TestCase):
                     expected.append("reconciled=true")
                 self.assertEqual(output.read_text().splitlines()[-len(expected):], expected)
 
+    def write_run_fixture(self, directory, producer):
+        state = pathlib.Path(directory) / "nightly-fixture"
+        evidence = state / "evidence"
+        evidence.mkdir(parents=True)
+        report = self.report()
+        run = {key: report[key] for key in ("schema_version", "repository", "exact_commit", "dependency_commits", "source_state", "run_id", "mode")}
+        run.update(run_id="nightly-fixture", profiles=self.profiles, deferred_profiles=[], producer=producer, touched=["hdfs", "dxn"])
+        (state / "run.json").write_text(json.dumps(run))
+        (state / "cifs-receipt.json").write_text(json.dumps({"run_id": "nightly-fixture", "scope": "fixture"}))
+        for cell in report["cells"]:
+            (evidence / f'{cell["source_profile"]}__{cell["destination_profile"]}.json').write_text(json.dumps(cell))
+        for operation in report["operations"]:
+            (evidence / f'{operation["operation"]}.0001.json').write_text(json.dumps(operation))
+        return state
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "lab locking uses Linux flock")
+    def test_duplicate_lifecycle_preserves_completed_run(self):
+        with tempfile.TemporaryDirectory() as directory:
+            state = self.write_run_fixture(directory, "finished")
+            output = pathlib.Path(directory) / "workflow-output"
+            output.touch()
+            env = {**os.environ, "TS_SINGLE_STATE_ROOT": directory, "GITHUB_OUTPUT": str(output)}
+            subprocess.run(
+                [str(ROOT / "tests/lab/reconcile-single-process-matrix.sh"), state.name, "--report-only",
+                 "success", "success", "success"],
+                env=env, check=True, capture_output=True, timeout=15,
+            )
+            report = state / "evidence" / "matrix.json"
+            self.validator.validate(report)
+            (state / "driver").write_bytes(b"retained driver")
+            (state / "run.lock").write_bytes(b"previous lock")
+
+            def snapshot():
+                return {p.relative_to(state): p.read_bytes() if p.is_file() else None for p in state.rglob("*")}
+
+            before = snapshot()
+            result = subprocess.run(
+                [str(LIFECYCLE_PATH), state.name], env=env, capture_output=True, text=True, timeout=15,
+            )
+            self.assertNotEqual(result.returncode, 0)
+            self.assertEqual(json.loads(report.read_bytes())["status"], "completed")
+            self.assertEqual(snapshot(), before)
+            self.assertNotIn("state_created=true", output.read_text())
+            self.assertNotIn("reconciled=true", output.read_text())
+
     def test_recovery_reports_producer_and_lifecycle_outcomes_separately(self):
         for mode in ("--direct", "--report-only"):
             for producer, producer_outcome, lifecycle_outcome, finalizer, expected in (
@@ -418,18 +466,8 @@ class SingleProcessMatrixTest(unittest.TestCase):
                 ("cancelled", "success", "success", "", "cancelled"),
             ):
                 with self.subTest(mode=mode, producer=producer, lifecycle=lifecycle_outcome), tempfile.TemporaryDirectory() as directory:
-                    state = pathlib.Path(directory) / "nightly-fixture"
+                    state = self.write_run_fixture(directory, producer)
                     evidence = state / "evidence"
-                    evidence.mkdir(parents=True)
-                    report = self.report()
-                    run = {key: report[key] for key in ("schema_version", "repository", "exact_commit", "dependency_commits", "source_state", "run_id", "mode")}
-                    run.update(run_id="nightly-fixture", profiles=self.profiles, deferred_profiles=[], producer=producer, touched=["hdfs", "dxn"])
-                    (state / "run.json").write_text(json.dumps(run))
-                    (state / "cifs-receipt.json").write_text(json.dumps({"run_id": "nightly-fixture", "scope": "fixture"}))
-                    for cell in report["cells"]:
-                        (evidence / f'{cell["source_profile"]}__{cell["destination_profile"]}.json').write_text(json.dumps(cell))
-                    for operation in report["operations"]:
-                        (evidence / f'{operation["operation"]}.0001.json').write_text(json.dumps(operation))
                     if producer_outcome == "success" and lifecycle_outcome == "failure":
                         unreadable_attempt = evidence / "cifs.delete.source.0002.json"
                         unreadable_attempt.write_text("{")
@@ -776,7 +814,7 @@ class MatrixRunnerTest(unittest.TestCase):
             report, events, stdout, stderr = self.finish(process)
         self.assertEqual(process.returncode, 0, stderr)
         self.assertIn("64 independent cells", stdout)
-        self.assertEqual((self.root / "workflow-output").read_text(), "producer_outcome=success\nfinalizer_outcome=success\nreconciled=true\n")
+        self.assertEqual((self.root / "workflow-output").read_text(), "state_created=true\nproducer_outcome=success\nfinalizer_outcome=success\nreconciled=true\n")
         self.assertEqual(report["initial_finalizer_outcome"], "success")
         load_validator().validate_report(report)
         self.assertEqual(report["cifs"]["run_id"], self.run_id)
@@ -999,7 +1037,7 @@ class MatrixRunnerTest(unittest.TestCase):
         with self.start("cancel", lifecycle=True) as producer:
             self.stop_when_ready(producer, signal.SIGTERM)
         self.assertEqual(producer.returncode, 143)
-        self.assertEqual((self.root / "workflow-output").read_text(), "producer_outcome=cancelled\n")
+        self.assertEqual((self.root / "workflow-output").read_text(), "state_created=true\nproducer_outcome=cancelled\n")
         with self.start("", reconcile=True, producer_outcome="cancelled") as process:
             report, events, _, stderr = self.finish(process)
         self.assertEqual(process.returncode, 0, stderr)
@@ -1051,8 +1089,9 @@ class MatrixRunnerTest(unittest.TestCase):
         self.assertFalse(pathlib.Path(f"/proc/{worker_path.read_text()}").exists())
 
     def test_kill_during_claim_recovers_from_durable_receipt_after_runtime_loss(self):
-        with self.start("kill_claim") as producer:
+        with self.start("kill_claim", lifecycle=True) as producer:
             self.stop_when_ready(producer, signal.SIGKILL)
+        self.assertEqual((self.root / "workflow-output").read_text(), "state_created=true\n")
         self.assertTrue(self.receipt.exists())
         shutil.rmtree(self.lab_root)
         with self.start("", reconcile=True, producer_outcome="cancelled") as process:
