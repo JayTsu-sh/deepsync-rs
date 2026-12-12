@@ -2,7 +2,7 @@
 
 use std::{sync::Arc, time::Duration};
 
-use super::pipeline::{PipelineConfig, read_policy};
+use super::pipeline::{PipelineConfig, cleanup_check, read_policy};
 use db::{ClickHouseDatabase, INCREMENTAL_SCAN_TABLE_BASE_NAME};
 use task_model::StorageEntryMessage;
 use task_model::migration::MigrationMode;
@@ -14,7 +14,7 @@ use utils::app_config::AppConfig;
 #[cfg(windows)]
 use super::storage::report_local_privileges;
 use super::target_reconciliation::apply_deletions_and_renames;
-use super::{LocalMigration, incremental_worker, lifecycle::RemainingSourceCleanup};
+use super::{LocalMigration, incremental_worker};
 use crate::broadcast::{BroadcastForwarder, DEFAULT_CHANNEL_CAPACITY};
 use crate::consumer::ConsumerManager;
 use crate::dir_walker::DirectoryWalker;
@@ -28,7 +28,7 @@ use crate::migration::local::dispatch::{CopyQueues, partition_scan};
 use crate::migration::plan::MigrationPlan;
 use crate::migration::root::CopyRootMetadata;
 use crate::migration::settings::create_qos_manager;
-use crate::migration::source_cleanup::SourceCleanupCheck;
+use crate::migration::source_cleanup::RemainingSourceCleanup;
 use crate::migration::target_absence::SourceAbsenceCheck;
 use crate::storage_factory::{StorageContext, StorageRole, create_storage_for_role};
 use crate::task_stream::finish_phase;
@@ -347,29 +347,17 @@ impl LocalMigration {
             qos_mgr.shutdown();
         }
 
-        let result: Result<()> = async {
-            let destination = phase_b_dest_storage?;
-            phase_b_consumers?;
-            // 增量跳过项由清理阶段补齐所选的数据校验。
-            let cleanup = (!is_source_reserved).then(|| RemainingSourceCleanup {
-                source: None,
+        let destination = phase_b_dest_storage?;
+        phase_b_consumers?;
+        let cleanup = (!is_source_reserved).then(|| {
+            RemainingSourceCleanup::incremental(
+                cleanup_check(app_config, consumer_manager),
                 block_size,
-                check: SourceCleanupCheck::new(
-                    Duration::from_secs(app_config.scan.operation_timeout_secs),
-                    Duration::from_secs(app_config.scan.recovery_window_secs),
-                    consumer_manager
-                        .copy_database_execution()
-                        .map(|execution| execution.token().clone())
-                        .unwrap_or_default(),
-                )
-                .with_content_verification(c.enable_integrity_check),
-            });
-            self.complete_persisted(&database, destination, consumer_manager, root_metadata, cleanup)
-                .await?;
-            Ok(())
-        }
-        .await;
-        result?;
+                c.enable_integrity_check,
+            )
+        });
+        self.complete_persisted(&database, destination, consumer_manager, root_metadata, cleanup)
+            .await?;
 
         info!(
             "Incremental sync job {} completed successfully via orchestrator",

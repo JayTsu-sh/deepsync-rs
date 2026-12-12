@@ -1,14 +1,11 @@
 //! 全量迁移的复制管线和早期源端清理。
 
-use std::{
-    sync::{
-        Arc,
-        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
-    },
-    time::Duration,
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
 };
 
-use super::pipeline::{PipelineConfig, read_policy};
+use super::pipeline::{PipelineConfig, cleanup_check, read_policy};
 use db::ClickHouseDatabase;
 use task_model::migration::MigrationMode;
 use tokio::sync::Semaphore;
@@ -19,7 +16,6 @@ use utils::app_config::AppConfig;
 use super::storage::report_local_privileges;
 use super::{
     LocalMigration,
-    lifecycle::RemainingSourceCleanup,
     storage::{create_storage_pair_with_retry, mount_concurrency_for_pair, wait_for_mount_init},
 };
 use crate::broadcast::{BroadcastForwarder, DEFAULT_CHANNEL_CAPACITY};
@@ -34,7 +30,7 @@ use crate::migration::local::sender::{SenderWorkerConfig, sender_worker};
 use crate::migration::plan::MigrationPlan;
 use crate::migration::root::CopyRootMetadata;
 use crate::migration::settings::create_qos_manager;
-use crate::migration::source_cleanup::{EarlyCleanup, FullCleanupStage, SourceCleanupCheck};
+use crate::migration::source_cleanup::{EarlyCleanup, FullCleanupStage};
 use crate::storage_factory::{StorageRole, create_storage_for_role};
 use crate::task_stream::finish_phase;
 
@@ -78,14 +74,7 @@ impl LocalMigration {
             .await?;
         consumer_manager.begin_lifecycle().await;
         let consumer_handles = consumer_manager.start_consumers(&mut broadcaster).await?;
-        let cleanup_check = SourceCleanupCheck::new(
-            Duration::from_secs(app_config.scan.operation_timeout_secs),
-            Duration::from_secs(app_config.scan.recovery_window_secs),
-            consumer_manager
-                .copy_database_execution()
-                .map(|execution| execution.token().clone())
-                .unwrap_or_default(),
-        );
+        let cleanup_check = cleanup_check(app_config, consumer_manager);
         let early_cleanup = if !is_source_reserved && database.is_some() {
             let streaming = if c.packaged || c.file_list.is_some() {
                 None
@@ -344,49 +333,39 @@ impl LocalMigration {
         };
         // 就绪窗口不等待数据库冲刷；两条链路均收束，失败时保留两类原始原因。
         let (consumers_result, early_result) = tokio::join!(finish_phase(consumer_handles), early);
-        let result: Result<()> = async {
-            // 消费者关闭会使 worker 返回广播错误；优先保留导致关闭的真实原因。
-            let early = match (consumers_result.and(pipeline_result), early_result) {
-                (Ok(()), Ok(completed)) => completed,
-                (Err(source), Err(cleanup)) => {
-                    return Err(AppError::MigrationAndSourceCleanupFailed {
-                        source: Box::new(source),
-                        cleanup: Box::new(cleanup),
-                    });
-                }
-                (Err(error), Ok(_)) | (Ok(()), Err(error)) => return Err(error),
-            };
-            if let Some(database) = &database {
-                let destination = if let Some((_, destination)) = &early.connections {
-                    destination.clone()
-                } else {
-                    Arc::new(
-                        create_storage_for_role(
-                            &c.dest_path,
-                            block_size.map(|size| size as u64),
-                            false,
-                            StorageRole::Destination,
-                        )
-                        .await?,
-                    )
-                };
-                // 全量已在传输时校验；沿用早期清理的连接和就绪证明。
-                let cleanup = (!is_source_reserved).then(|| RemainingSourceCleanup {
-                    source: early.connections.map(|(source, _)| source),
-                    block_size,
-                    check: cleanup_check.with_prechecked(early.checked, early.streamed_files),
+        // 消费者关闭会使 worker 返回广播错误；优先保留导致关闭的真实原因。
+        let early = match (consumers_result.and(pipeline_result), early_result) {
+            (Ok(()), Ok(completed)) => completed,
+            (Err(source), Err(cleanup)) => {
+                return Err(AppError::MigrationAndSourceCleanupFailed {
+                    source: Box::new(source),
+                    cleanup: Box::new(cleanup),
                 });
-                self.complete_persisted(database, destination, consumer_manager, root_metadata, cleanup)
-                    .await?;
-            } else if root_metadata.enabled() {
-                let destination = create_storage_for_role(&c.dest_path, None, false, StorageRole::Destination).await?;
-                root_metadata.finish(&destination).await?;
             }
-            Ok(())
+            (Err(error), Ok(_)) | (Ok(()), Err(error)) => return Err(error),
+        };
+        if let Some(database) = &database {
+            let destination = if let Some(destination) = early.destination() {
+                destination
+            } else {
+                Arc::new(
+                    create_storage_for_role(
+                        &c.dest_path,
+                        block_size.map(|size| size as u64),
+                        false,
+                        StorageRole::Destination,
+                    )
+                    .await?,
+                )
+            };
+            // 全量已在传输时校验；沿用早期清理的连接和就绪证明。
+            let cleanup = (!is_source_reserved).then(|| early.remaining(cleanup_check, block_size));
+            self.complete_persisted(database, destination, consumer_manager, root_metadata, cleanup)
+                .await?;
+        } else if root_metadata.enabled() {
+            let destination = create_storage_for_role(&c.dest_path, None, false, StorageRole::Destination).await?;
+            root_metadata.finish(&destination).await?;
         }
-        .await;
-        result?;
-
         info!("Copy job {} completed successfully via orchestrator", c.job_id);
         Ok(())
     }

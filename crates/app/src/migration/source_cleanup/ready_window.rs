@@ -10,7 +10,9 @@ use task_model::StorageEntryMessage;
 use tokio_util::task::AbortOnDropHandle;
 
 use super::ready_files::can_stream_files;
-use super::{CompletedChecks, ReadyFileCleanup, SourceCleanupCheck, remove_entry};
+use super::{
+    CleanupCoverage, CompletedChecks, ReadyFileCleanup, RemainingSourceCleanup, SourceCleanupCheck, remove_entry,
+};
 use crate::broadcast::BroadcastForwarder;
 use crate::error::{AppError, CopyStep, Result, StorageError};
 use crate::migration::execution::CopyDatabaseExecution;
@@ -31,10 +33,27 @@ pub(crate) struct FullCleanupStage {
 }
 
 #[derive(Default)]
-pub(crate) struct EarlyCleanup {
-    pub(crate) connections: Option<ConnectedStorages>,
-    pub(crate) checked: CompletedChecks,
-    pub(crate) streamed_files: bool,
+pub(in crate::migration) struct EarlyCleanup {
+    connections: Option<ConnectedStorages>,
+    coverage: CleanupCoverage,
+}
+
+impl EarlyCleanup {
+    pub(in crate::migration) fn destination(&self) -> Option<Arc<StorageContext>> {
+        self.connections.as_ref().map(|(_, target)| target.clone())
+    }
+
+    /// 已检查范围只能来自成功收束的窗口或逐项清理，不能由编排器自行指定。
+    pub(in crate::migration) fn remaining(
+        self, mut check: SourceCleanupCheck, block_size: Option<usize>,
+    ) -> RemainingSourceCleanup {
+        check.coverage = self.coverage;
+        RemainingSourceCleanup {
+            source: self.connections.map(|(source, _)| source),
+            block_size,
+            check,
+        }
+    }
 }
 
 impl FullCleanupStage {
@@ -100,8 +119,7 @@ impl FullCleanupStage {
             // 全部普通文件 ACK 已经过同一个就绪清理入口；无需按总量常驻记录已完成路径。
             return Ok(EarlyCleanup {
                 connections: Some((source.clone(), target.clone())),
-                streamed_files: true,
-                ..Default::default()
+                coverage: CleanupCoverage::StreamedFiles,
             });
         }
         if !copy_ready || window.disabled || window.entries.is_empty() {
@@ -116,10 +134,7 @@ impl FullCleanupStage {
         if let Some(root) = root {
             root.finish(target).await?;
         }
-        let mut completed = EarlyCleanup {
-            connections: Some((source.clone(), target.clone())),
-            ..Default::default()
-        };
+        let mut checked = CompletedChecks::new();
         for (entry, _) in window.entries {
             if entry.path().as_str().is_empty() || unrepresentable_object(&entry, target).is_some() {
                 continue;
@@ -130,9 +145,16 @@ impl FullCleanupStage {
                 .map_err(|source| {
                     AppError::copy_entry_failure(CopyStep::SourceCleanup, Path::new(entry.path().as_str()), source)
                 })?;
-            completed.checked.insert(entry.path().clone(), entry.identity_key());
+            checked.insert(entry.path().clone(), entry.identity_key());
         }
-        Ok(completed)
+        Ok(EarlyCleanup {
+            connections: Some((source.clone(), target.clone())),
+            coverage: if checked.is_empty() {
+                CleanupCoverage::None
+            } else {
+                CleanupCoverage::Window(Arc::new(checked))
+            },
+        })
     }
 }
 

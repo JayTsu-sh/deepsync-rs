@@ -9,7 +9,7 @@ use data_mover::model::{
 use task_model::StorageEntryMessage;
 use tokio_util::sync::CancellationToken;
 
-use super::{FullCleanupStage, MAX_BYTES, MAX_ENTRIES, ReadyWindow, observation_weight};
+use super::{CleanupCoverage, EarlyCleanup, FullCleanupStage, MAX_BYTES, MAX_ENTRIES, ReadyWindow, observation_weight};
 use crate::broadcast::BroadcastForwarder;
 use crate::error::{AppError, CopyStep, Result, StorageError};
 use crate::migration::file_copy::{CopyOptions, copy_file};
@@ -125,7 +125,11 @@ fn prechecked_facts_are_bound_to_both_path_and_source_identity() {
     );
     let mut completed = CompletedChecks::new();
     completed.insert(original.path().clone(), original.identity_key());
-    let check = check().with_prechecked(completed, false);
+    let early = EarlyCleanup {
+        connections: None,
+        coverage: CleanupCoverage::Window(Arc::new(completed)),
+    };
+    let check = early.remaining(check(), None).check;
     assert!(check.is_prechecked(&original));
     assert!(!check.is_prechecked(&other_path));
     assert!(!check.is_prechecked(&replacement));
@@ -150,7 +154,14 @@ async fn cleanup_runs_only_after_full_copy_gate_and_does_not_require_a_database(
         assert!(source_root.path().join("file").exists());
         drop(broadcaster);
         let done = stage.complete(copy_ready, check(), None).await?;
-        assert_eq!(done.checked.len(), usize::from(copy_ready));
+        match done.coverage {
+            CleanupCoverage::None => assert!(!copy_ready),
+            CleanupCoverage::Window(checked) => {
+                assert!(copy_ready);
+                assert_eq!(checked.len(), 1);
+            }
+            CleanupCoverage::StreamedFiles => panic!("local files must use the bounded window"),
+        }
         assert_eq!(source_root.path().join("file").exists(), !copy_ready);
         assert_eq!(std::fs::read(target_root.path().join("file"))?, b"verified");
     }
@@ -245,7 +256,7 @@ async fn early_file_cleanup_finishes_root_metadata_once_without_a_database_recei
     broadcaster.broadcast(StorageEntryMessage::New(entry.into())).await?;
     drop(broadcaster);
     let done = stage.complete(true, check(), Some(&metadata)).await?;
-    assert_eq!(done.checked.len(), 1);
+    assert!(matches!(done.coverage, CleanupCoverage::Window(checked) if checked.len() == 1));
     assert!(!source_root.path().join("file").exists());
     assert_eq!(std::fs::read(target_root.path().join("file"))?, b"root and file ready");
     assert_eq!(std::fs::metadata(target_root.path())?.modified()?, expected);
@@ -258,4 +269,16 @@ async fn early_file_cleanup_finishes_root_metadata_once_without_a_database_recei
         "根已确认后不能重复写属性"
     );
     Ok(())
+}
+
+#[test]
+fn streamed_cleanup_never_skips_directory_or_link_verification() {
+    let early = EarlyCleanup {
+        connections: None,
+        coverage: CleanupCoverage::StreamedFiles,
+    };
+    let check = early.remaining(check(), None).check;
+    assert!(check.is_prechecked(&entry("object", EntryKind::File)));
+    assert!(!check.is_prechecked(&entry("folder", EntryKind::Directory)));
+    assert!(!check.is_prechecked(&entry("link", EntryKind::Symlink)));
 }

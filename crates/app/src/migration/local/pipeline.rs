@@ -9,11 +9,13 @@ use utils::app_config::AppConfig;
 
 use super::LocalMigration;
 use crate::config::{ConsumerConfig, JobType, ScanConfig, initialize_consumer_config, initialize_scan_config};
+use crate::consumer::ConsumerManager;
 use crate::error::Result;
 #[cfg(feature = "license")]
 use crate::integrity_check::verify_storage_time;
 use crate::migration::plan::MigrationPlan;
 use crate::migration::settings::parse_size;
+use crate::migration::source_cleanup::SourceCleanupCheck;
 use crate::scan::ScanType;
 
 pub(super) struct PipelineConfig {
@@ -29,6 +31,17 @@ pub(super) fn read_policy(app: &AppConfig) -> NamespaceReadPolicy {
         recovery_window: Duration::from_secs(app.scan.recovery_window_secs),
         retry_interval: Duration::from_millis(100),
     }
+}
+
+pub(super) fn cleanup_check(app: &AppConfig, consumers: &ConsumerManager) -> SourceCleanupCheck {
+    SourceCleanupCheck::new(
+        Duration::from_secs(app.scan.operation_timeout_secs),
+        Duration::from_secs(app.scan.recovery_window_secs),
+        consumers
+            .copy_database_execution()
+            .map(|execution| execution.token().clone())
+            .unwrap_or_default(),
+    )
 }
 
 impl LocalMigration {

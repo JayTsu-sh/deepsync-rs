@@ -22,14 +22,8 @@ use crate::migration::execution::{CopyDatabaseExecution, begin_copy_catalogue, c
 use crate::migration::file_copy::transfer as copy_transfer;
 use crate::migration::plan::MigrationPlan;
 use crate::migration::root::CopyRootMetadata;
-use crate::migration::source_cleanup::{SourceCleanupCheck, remove_confirmed_sources};
+use crate::migration::source_cleanup::RemainingSourceCleanup;
 use crate::storage_factory::{StorageContext, StorageRole, create_storage_for_role};
-
-pub(super) struct RemainingSourceCleanup {
-    pub(super) source: Option<Arc<StorageContext>>,
-    pub(super) block_size: Option<usize>,
-    pub(super) check: SourceCleanupCheck,
-}
 
 impl LocalMigration {
     pub(super) async fn run_local_prepared(
@@ -199,19 +193,7 @@ impl LocalMigration {
         )
         .await?;
         if let Some(cleanup) = cleanup {
-            let source = match cleanup.source {
-                Some(source) => source,
-                None => Arc::new(
-                    create_storage_for_role(
-                        &self.config.src_path,
-                        cleanup.block_size.map(|size| size as u64),
-                        false,
-                        StorageRole::Source,
-                    )
-                    .await?,
-                ),
-            };
-            remove_confirmed_sources(database.clone(), source, destination, cleanup.check).await?;
+            cleanup.finish(database, &self.config.src_path, destination).await?;
         }
         Ok(())
     }
