@@ -18,6 +18,7 @@ use crate::migration::file_copy::metadata as copy_metadata;
 use data_mover::probes::probe_server_time;
 use task_model::metadata::MetadataScope;
 mod comparison;
+mod summary;
 #[cfg(feature = "license")]
 use crate::storage_factory::backend_kind_from_location;
 #[cfg(feature = "license")]
@@ -563,7 +564,7 @@ pub async fn integrity_check(
     result?;
 
     let total_checked = checked_file_count + checked_dir_count + checked_symlink_count;
-    crate::consumer::stats::print_integrity_check_result(
+    summary::print_integrity_check_result(
         &issues,
         total_checked,
         checked_file_count,

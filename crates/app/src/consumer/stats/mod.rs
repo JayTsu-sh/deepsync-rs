@@ -16,6 +16,7 @@ pub mod progress_bar;
 mod projection;
 pub(crate) mod recovery_progress;
 pub(super) mod task;
+mod terminal;
 
 #[cfg(test)]
 mod entry_count_tests;
@@ -25,10 +26,11 @@ mod entry_count_tests;
 pub use accumulator::FullStats;
 #[cfg(any(feature = "remote", test))]
 pub use accumulator::IncrementalStats;
-#[cfg(feature = "remote")]
-pub(crate) use accumulator::format_bytes;
-pub use accumulator::{FileSizeRange, StatsKind, TimeRange, print_integrity_check_result};
+pub use accumulator::{FileSizeRange, StatsKind, TimeRange};
 pub use consumer::StatisticConsumer;
 pub use progress_bar::{DirectoryMetadataProgressBar, ProgressBar};
 #[cfg(test)]
 pub(crate) use task_model::report::{ProgressDetail, ProgressReport};
+pub(crate) use terminal::fmt_pct;
+#[cfg(feature = "remote")]
+pub(crate) use terminal::format_bytes;

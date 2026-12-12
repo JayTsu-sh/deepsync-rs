@@ -8,8 +8,8 @@ use indicatif::{ProgressBar as IndicatifBar, ProgressStyle};
 use task_model::report::ProgressDetail;
 use tracing::info;
 
-use super::accumulator::{fmt_elapsed, format_bytes};
 use super::projection::ProgressSnapshot;
+use super::terminal::{fmt_elapsed, format_bytes};
 use crate::config::JobType;
 
 /// 进度条 display 线程刷新间隔（秒）
