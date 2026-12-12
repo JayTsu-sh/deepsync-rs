@@ -82,20 +82,23 @@ elif [[ "$(evidence status cifs.claim.source)" != not_attempted ]]; then
   echo "CIFS reconciliation requires the private receipt for $run_id" >&2
   status=1
 fi
-if evidence touched dxn && [[ "$(evidence status dxn.abort):$(evidence status dxn.delete):$(evidence status dxn.verify)" != passed:passed:passed ]]; then
+if evidence touched dxn && [[ "$(evidence status dxn.recheck):$(evidence status dxn.abort):$(evidence status dxn.delete):$(evidence status dxn.verify)" != passed:passed:passed:passed ]]; then
   if [[ "$LAB_DXN_S3_ENDPOINT/$LAB_DXN_S3_BUCKET" != "$(evidence field dxn_target)" ]]; then
     echo "DXN reconciliation target differs from the recorded run" >&2
     status=1
   else
-    for pair in abort:abort-multipart-prefix delete:delete-prefix verify:verify-clean-prefix; do
+    for pair in recheck:assert-unversioned abort:abort-multipart-prefix delete:delete-prefix verify:verify-clean-prefix; do
       operation="${pair%%:*}"
       mutates=true
-      if [[ "$operation" == verify ]]; then mutates=false; fi
+      if [[ "$operation" == recheck || "$operation" == verify ]]; then mutates=false; fi
+      status_dxn=0
       LAB_S3_ACCESS_KEY="$LAB_DXN_S3_ACCESS_KEY" LAB_S3_SECRET_KEY="$LAB_DXN_S3_SECRET_KEY" \
         record_operation "dxn.$operation" "$mutates" 30s s3_dxn -- \
         python3 "$repo_root/tests/lab/s3_helper.py" "${pair#*:}" \
-          --endpoint "$LAB_DXN_S3_ENDPOINT" --bucket "$LAB_DXN_S3_BUCKET" --prefix "$matrix_prefix/" || status=1
+          --endpoint "$LAB_DXN_S3_ENDPOINT" --bucket "$LAB_DXN_S3_BUCKET" --prefix "$matrix_prefix/" || status_dxn=$?
+      if (( status_dxn != 0 )); then status=1; fi
       check_cancelled
+      if [[ "$operation" == recheck && "$status_dxn" != 0 ]]; then break; fi
     done
   fi
 fi

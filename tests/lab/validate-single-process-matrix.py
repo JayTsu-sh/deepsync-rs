@@ -50,6 +50,7 @@ def validate_operation_evidence(operations, profiles, deferred):
 
     required = {
         "hdfs.delete": {"acknowledged"},
+        "dxn.recheck": {"not_indicated"},
         "dxn.abort": {"acknowledged"},
         "dxn.delete": {"acknowledged"},
         "dxn.verify": {"not_indicated"},
@@ -109,6 +110,10 @@ def validate_report(report):
     if report.get("status") != "completed":
         raise ValueError("matrix run must be completed")
 
+    if report.get("producer_outcome") != "success" or any(
+        report.get(field, "success") != "success" for field in ("lifecycle_outcome", "initial_finalizer_outcome")
+    ):
+        raise ValueError("completed report contradicts phase outcomes")
     phases = report.get("phases")
     if not isinstance(phases, dict) or any(
         type(phases.get(name)) is not int or phases[name] != 0 for name in ("execution", "cleanup")

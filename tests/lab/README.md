@@ -543,8 +543,10 @@ and the lifecycle step outcome separately when known. The wrapper records the
 initial finalizer's exit outcome before releasing the lab lock. A finished,
 successful producer with a failed lifecycle or initial finalizer reports
 `failed`, even if cleanup eventually passes.
-A failed or interrupted producer remains `incomplete`; cancellation takes
-precedence. Known phase outcomes are persisted and cannot be downgraded by later
+A producer that stops before finishing the matrix reports `incomplete`.
+A completed collection with failed cells reports `failed` and a nonzero
+execution code. An unexpected tunnel exit reports failure even when its
+child receives TERM. Explicit workflow cancellation takes precedence. Known phase outcomes are persisted and cannot be downgraded by later
 reconciliation; unknown outcomes are omitted and unconfirmed exit codes remain null.
 
 Dispatch Release validation from `main`. It defaults to the dispatch commit.
@@ -664,6 +666,7 @@ The DXN test identity is supplied through `LAB_DXN_NIGHTLY_ACCESS_KEY` and
 `LAB_DXN_NIGHTLY_SECRET_KEY` Actions secrets. Its RGW HTTP endpoint must be
 reachable from the runner. The matrix cleans up objects and unfinished uploads
 under its own DXN prefix and records the configured endpoint in the evidence.
+Each cleanup attempt rechecks bucket versioning before any DXN mutation.
 If a transfer cell fails, the matrix records that failure and continues to
 collect results. The validator requires every active cell and both run phases
 to pass. The v3 `matrix.json` records execution and initial cleanup exit codes

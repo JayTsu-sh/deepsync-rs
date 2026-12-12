@@ -71,6 +71,7 @@ class SingleProcessMatrixTest(unittest.TestCase):
             "dependency_commits": {"data-mover-rs": "b" * 40},
             "run_id": run_id,
             "status": "completed",
+            "producer_outcome": "success",
             "cifs": {
                 "scope": "opaque-cifs-scope",
                 "run_id": run_id,
@@ -83,6 +84,7 @@ class SingleProcessMatrixTest(unittest.TestCase):
                 {"operation": name, "status": "passed", "exit_code": 0, "write_outcome": outcome}
                 for name, outcome in (
                     ("hdfs.delete", "acknowledged"),
+                    ("dxn.recheck", "not_indicated"),
                     ("dxn.abort", "acknowledged"),
                     ("dxn.delete", "acknowledged"),
                     ("dxn.verify", "not_indicated"),
@@ -122,6 +124,15 @@ class SingleProcessMatrixTest(unittest.TestCase):
                     report = self.report()
                     report["phases"][phase] = code
                     with self.assertRaisesRegex(ValueError, "both finish successfully"):
+                        self.validator.validate_report(report)
+
+    def test_completed_report_cannot_contradict_observed_outcomes(self):
+        for field in ("producer_outcome", "initial_finalizer_outcome", "lifecycle_outcome"):
+            for outcome in ("failure", "cancelled"):
+                with self.subTest(field=field, outcome=outcome):
+                    report = self.report()
+                    report[field] = outcome
+                    with self.assertRaisesRegex(ValueError, "outcome"):
                         self.validator.validate_report(report)
 
     def test_passing_cells_require_matching_attempts_for_each_phase(self):
@@ -482,6 +493,7 @@ class SingleProcessMatrixTest(unittest.TestCase):
                 ("running", "failure", "failure", "", "incomplete"),
                 ("finished", "success", "cancelled", "", "cancelled"),
                 ("cancelled", "success", "success", "", "cancelled"),
+                ("cancelled", "failure", "failure", "", "failed"),
             ):
                 with self.subTest(mode=mode, producer=producer, lifecycle=lifecycle_outcome), tempfile.TemporaryDirectory() as directory:
                     state = self.write_run_fixture(directory, producer)
@@ -585,6 +597,8 @@ else:
 MOCK_PYTHON = """
 import os, sys
 if len(sys.argv) > 1 and sys.argv[1].endswith("/s3_helper.py"):
+    if os.environ.get("MOCK_MODE") == "versioned" and sys.argv[2] == "assert-unversioned":
+        sys.exit(1)
     sys.exit(0)
 os.execv(REAL_PYTHON, [REAL_PYTHON, *sys.argv[1:]])
 """
@@ -1025,8 +1039,19 @@ class MatrixRunnerTest(unittest.TestCase):
         self.assertEqual(retry.returncode, 0)
         self.assertEqual(report["status"], "cancelled")
         self.assertEqual(report["phases"], {"execution": None, "cleanup": None})
-        self.assertEqual(report["cleanup"], {"hdfs": "not_attempted", "s3_dxn": "passed", "cifs": "passed"})
+        self.assertEqual(report["cleanup"], {"hdfs": "unknown", "s3_dxn": "passed", "cifs": "passed"})
         self.assertNotIn("--delete-hdfs-run", [event[0] for event in events])
+
+    def test_recovery_rechecks_dxn_versioning_before_any_mutation(self):
+        with self.start("pause_hdfs") as producer:
+            self.stop_when_ready(producer, signal.SIGKILL)
+        with self.start("versioned", reconcile=True, producer_outcome="cancelled") as retry:
+            report, _, _, stderr = self.finish(retry)
+        self.assertNotEqual(retry.returncode, 0, stderr)
+        attempts = {op["operation"]: op["status"] for op in report["operations"]}
+        self.assertEqual(attempts["dxn.recheck"], "failed")
+        self.assertTrue(attempts.keys().isdisjoint({"dxn.abort", "dxn.delete"}))
+        self.assertEqual(report["cleanup"]["s3_dxn"], "failed")
 
     def test_graceful_cancel_after_hdfs_was_touched_cleans_up_in_producer(self):
         with self.start("pause_hdfs", lifecycle=True) as producer:
@@ -1095,7 +1120,11 @@ class MatrixRunnerTest(unittest.TestCase):
         self.assert_cleanup_blocked("cleanup_blocked_receipt", ["source"])
 
     def test_failed_transfer_carries_phase_and_unknown_write_to_evidence(self):
-        process, report, _, _, stderr = self.run_mock("transfer_failure")
+        with self.start("transfer_failure", lifecycle=True) as process:
+            report, _, _, stderr = self.finish(process)
+        self.assertEqual(report["producer_outcome"], "failure")
+        self.assertEqual(report["initial_finalizer_outcome"], "success")
+        self.assertEqual(report["phases"]["cleanup"], 0)
         self.assertNotEqual(process.returncode, 0, stderr)
         self.assertEqual(report["status"], "failed", stderr)
         self.assertEqual(report["phases"]["execution"], 1)

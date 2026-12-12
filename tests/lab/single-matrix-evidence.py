@@ -89,6 +89,8 @@ def mark(evidence, field, value):
     if field == "source_state" and value != "clean":
         run["exact_commit"] = None
     durable_write(path, run)
+    if field == "touched":
+        publish(evidence)
 
 
 def begin(evidence, operation, mutates, *endpoints):
@@ -225,8 +227,13 @@ def phase_status(run):
     finalizer = run.get("initial_finalizer_outcome")
     producer = run["producer"]
     producer_outcome = run.get("producer_outcome")
-    if "cancelled" in (run.get("workflow_outcome"), producer, producer_outcome, lifecycle, finalizer):
+    if "cancelled" in (run.get("workflow_outcome"), producer_outcome, lifecycle, finalizer):
         return "cancelled"
+    # 隧道意外中止会向子进程发送 TERM，外层明确报告失败时保留该原因。
+    if producer == "cancelled":
+        return "failed" if producer_outcome == "failure" else "cancelled"
+    if producer == "finished" and run["phases"]["execution"] not in (None, 0):
+        return "failed"
     if producer != "finished" or producer_outcome != "success":
         return "incomplete"
     if "failure" in (lifecycle, finalizer):
@@ -292,9 +299,16 @@ def publish(evidence):
         "setup": combined(("cifs.prepare.source", "cifs.claim.source", "cifs.verify.destination")),
         "cleanup": cifs_roles,
     }
+
+    def cleanup_result(backend, *operations):
+        if backend not in touched:
+            return "not_attempted"
+        result = combined(operations)
+        return "unknown" if result == "not_attempted" else result
+
     cleanup = {
-        "hdfs": status("hdfs.delete") if "hdfs" in touched else "not_attempted",
-        "s3_dxn": combined(("dxn.abort", "dxn.delete", "dxn.verify")) if "dxn" in touched else "not_attempted",
+        "hdfs": cleanup_result("hdfs", "hdfs.delete"),
+        "s3_dxn": cleanup_result("dxn", "dxn.recheck", "dxn.abort", "dxn.delete", "dxn.verify"),
         "cifs": combined(("cifs.delete.source", "cifs.delete.destination")),
     }
     cells = [read(path) for path in sorted(path for path in evidence.glob("*__*.json") if path.name.count(".") == 1)]

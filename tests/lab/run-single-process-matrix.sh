@@ -45,7 +45,10 @@ cleanup() {
     if [[ "$cancelled" == true ]]; then execution=143; fi
     if (( execution == 0 )); then execution="$cell_status"; fi
     evidence phase execution "$execution" || status=1
-    if [[ "$hdfs_touched" == true ]] && ! cleanup_hdfs; then
+    local cleanup_failed=false
+    if [[ "$hdfs_touched" == true ]] && ! cleanup_hdfs; then cleanup_failed=true; fi
+    if ! rm -rf -- "$lab_root"; then cleanup_failed=true; fi
+    if [[ "$cleanup_failed" == true ]]; then
       evidence phase cleanup 1 || true
       status=1
     fi
@@ -56,8 +59,11 @@ cleanup() {
       evidence mark producer failed || true
     fi
     evidence publish || { if (( status == 0 )); then status=1; fi; }
+  else
+    rm -rf -- "$lab_root"
   fi
-  rm -rf -- "$lab_root"
+  # 全部格子采集结束后，将传输失败归还给生产阶段。
+  if (( status == 0 )); then status="$cell_status"; fi
   exit "$status"
 }
 
