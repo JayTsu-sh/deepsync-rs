@@ -120,13 +120,13 @@ CLI 对同一目标重新执行，独立核验 SHA-256、大小、inode 和 mode
 | Source | 10.131.9.12 | 10.10.1.12 | NFSv3, NFSv4.1, RustFS |
 | Destination | 10.131.9.13 | 10.10.1.13 | NFSv3, NFSv4.1, RustFS |
 | Worker | 10.131.9.14 | 10.10.1.14 | RustFS, fault injection |
-| HDFS NameNodes | 10.131.9.30, 10.131.9.33 | - | HDFS HA, Kerberos |
-| HDFS DataNodes | 10.131.9.31, 10.131.9.32 | - | HDFS data plane |
+| HDFS NameNodes | 10.128.135.160, .162 | 10.30.3.160, .162 | HDFS HA, RPC 8020 |
+| HDFS DataNodes | 10.128.135.161, .163, .164 | 10.30.3.161, .163, .164 | HDFS data 9866, KDC 88 on .164 and .161 |
 
 Every run must call `prepare-run.sh` with a unique `nightly-*` or `release-*`
 identifier and call `cleanup-run.sh` from an `always()` step.
 
-Management traffic uses `10.131.9.0/20`. Test data uses `10.10.1.0/24`.
+Outside the HDFS cluster, management traffic uses `10.131.9.0/20`. Test data uses `10.10.1.0/24`.
 Credentials are provisioned on the self-hosted runner and must not be committed.
 
 `python3 tests/lab/run-version-entry-count-local.py` provides an isolated real S3 check for
@@ -407,7 +407,7 @@ same-backend incremental synchronization and the local filter contract. The
 nightly workflow separately runs the real two-process QUIC tests. Each run uses
 an isolated ClickHouse database that is created and dropped for every run.
 
-Nightly reaches the five-node `hdfscluster` through `with-hdfs-tunnel.sh`:
+Nightly and Release reach the five-node `hdfscluster` through `with-hdfs-tunnel.sh`:
 NameNodes `10.30.3.160/162`, DataNodes `10.30.3.161/163/164`, and the
 primary and replica KDCs on `.164/161`. Both HDFS gates hold the shared lab
 lock while the wrapper opens loopback-only forwards and installs per-process
@@ -446,8 +446,11 @@ boundary.
 The HDFS connector currently does not expose a typed cause for every
 connection-stage failure, so cleanup reports `connection_unknown` when that
 cause is unavailable; operation-stage failures retain their typed class.
-The wrapper is Nightly-specific. Callers of the underlying scripts can still
-supply their own HDFS environment and `LAB_HDFS_BASE_PATH`.
+Release checks that the selected ref includes the tunnel, probe and matrix
+runner before preparing fixtures. Both workflows hold the same lock through
+matrix cleanup. Direct callers can set their own HDFS location, principal,
+configuration directory, keytab, `LAB_HDFS_BASE_PATH` and routing fingerprint.
+The default principal and base path match the isolated CI directory.
 
 The HDFS certification runs the pinned `data-mover` revision against the
 lab's Kerberos HDFS cluster. It exercises single-process and separate QUIC

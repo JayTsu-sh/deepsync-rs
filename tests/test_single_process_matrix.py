@@ -173,13 +173,40 @@ class SingleProcessMatrixTest(unittest.TestCase):
         self.assertIn("@HdfsCluster/", result.stdout)
 
     def test_hdfs_defaults_use_the_kerberos_ha_nameservice(self):
-        common = (ROOT / "tests" / "lab" / "common.sh").read_text(encoding="utf-8")
-        self.assertIn(
-            "hdfs://hdfs%2Fterrasync-runner%40HDFS.LOCAL@hdfs-ha/",
-            common,
+        result = subprocess.run(
+            ["bash", "-ec", "source tests/lab/common.sh; hdfs_run_root release-defaults"],
+            cwd=ROOT, env={"PATH": "/usr/bin:/bin"}, capture_output=True, text=True, check=True,
         )
-        self.assertIn("hdfs/terrasync-runner@HDFS.LOCAL", common)
-        self.assertNotIn("hdfs://root@10.131.9.30:9000/", common)
+        self.assertEqual(
+            result.stdout.strip(),
+            "hdfs://terrasync-lab-ci%40HDFS.INTERNAL@hdfscluster/"
+            "tmp/terrasync-nightly/terrasync-lab-ci/release-defaults/hdfs",
+        )
+
+    def test_release_and_nightly_use_the_same_locked_hdfs_tunnel(self):
+        workflows = ROOT / ".github/workflows"
+        for name in ("nightly", "release-validation"):
+            workflow = (workflows / f"{name}.yml").read_text()
+            self.assertIn(
+                'flock --no-fork --wait 10800 /tmp/terrasync-lab-tests.lock '
+                'tests/lab/with-hdfs-tunnel.sh tests/lab/run-single-process-matrix.sh "$RUN_ID"',
+                workflow,
+            )
+            self.assertNotIn("LAB_HDFS_LOCATION:", workflow)
+            self.assertNotIn("LAB_HDFS_KEYTAB:", workflow)
+
+    def test_release_preflight_rejects_an_incomplete_checkout_before_lab_setup(self):
+        workflow = (ROOT / ".github/workflows/release-validation.yml").read_text()
+        preflight = workflow.split("Check HDFS matrix prerequisites", 1)[1].split("run: |", 1)[1].split("      - ", 1)[0]
+        self.assertLess(workflow.index("Check HDFS matrix prerequisites"), workflow.index("tests/lab/health-check.sh"))
+        with tempfile.TemporaryDirectory() as root:
+            lab = pathlib.Path(root) / "tests/lab"
+            lab.mkdir(parents=True)
+            for name in ("with-hdfs-tunnel.sh", "run-single-process-matrix.sh", "probe-hdfs-forwards.py"):
+                result = subprocess.run(["bash", "-ec", preflight], cwd=root, capture_output=True, text=True, check=False)
+                self.assertNotEqual(result.returncode, 0)
+                (lab / name).touch(mode=0o700)
+            subprocess.run(["bash", "-ec", preflight], cwd=root, check=True)
 
 
 class MatrixRunnerTest(unittest.TestCase):

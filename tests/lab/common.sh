@@ -21,8 +21,9 @@ LAB_CIFS_SHARE="${LAB_CIFS_SHARE:-ontap_lisaauto_cifs}"
 LAB_CIFS_WRITABLE_ROOT="${LAB_CIFS_WRITABLE_ROOT:-ci/terrasync-data-mover}"
 LAB_DXN_S3_ENDPOINT="${LAB_DXN_S3_ENDPOINT:-http://10.131.7.201:8184}"
 LAB_DXN_S3_BUCKET="${LAB_DXN_S3_BUCKET:-test-agent-s3-bucket-202608301331}"
-LAB_HDFS_LOCATION="${LAB_HDFS_LOCATION:-hdfs://hdfs%2Fterrasync-runner%40HDFS.LOCAL@hdfs-ha/}"
-LAB_HDFS_ADMIN_USER="${LAB_HDFS_ADMIN_USER:-hdfs/terrasync-runner@HDFS.LOCAL}"
+LAB_HDFS_LOCATION="${LAB_HDFS_LOCATION:-hdfs://terrasync-lab-ci%40HDFS.INTERNAL@hdfscluster/}"
+LAB_HDFS_ADMIN_USER="${LAB_HDFS_ADMIN_USER:-terrasync-lab-ci@HDFS.INTERNAL}"
+LAB_HDFS_BASE_PATH="${LAB_HDFS_BASE_PATH:-/tmp/terrasync-nightly/terrasync-lab-ci}"
 LAB_HDFS_CONFIG_DIR="${LAB_HDFS_CONFIG_DIR:-}"
 LAB_HDFS_KEYTAB="${LAB_HDFS_KEYTAB:-}"
 LAB_CLICKHOUSE_DSN="${LAB_CLICKHOUSE_DSN:-http://10.131.9.11:8123}"
@@ -137,7 +138,7 @@ require_single_matrix_credentials() {
 hdfs_run_root() {
   local run_id="$1"
   validate_run_id "$run_id"
-  python3 - "$LAB_HDFS_LOCATION" "$LAB_HDFS_ADMIN_USER" "$run_id" "${LAB_HDFS_BASE_PATH:-/tmp/terrasync-nightly}" <<'PY'
+  python3 - "$LAB_HDFS_LOCATION" "$LAB_HDFS_ADMIN_USER" "$run_id" "$LAB_HDFS_BASE_PATH" <<'PY'
 import re
 import sys
 import urllib.parse
