@@ -10,6 +10,7 @@ import http.server
 import json
 from pathlib import Path
 import subprocess
+from rust_cases import run_cases
 import sys
 import time
 import threading
@@ -72,21 +73,18 @@ def run_inside():
     environment = dict(os.environ)
     for kind, variable in (("source", "LAB_MIGRATION_SOURCE_URL"), ("latest", "LAB_MIGRATION_LATEST_URL"), ("history", "LAB_MIGRATION_HISTORY_URL")):
         environment[variable] = f"s3://migration-test:migration-test-isolated-only@{buckets[kind]}.127.0.0.1:9000"
-    subprocess.run([
-        "cargo", "test", "--offline", "--locked", "-p", "app", "--lib",
-        "storage_tests::s3_versions::full_copy_counts_versioned_source_by_delivered_entry",
-        "--", "--ignored", "--exact", "--nocapture",
-    ], cwd=ROOT, env=environment, check=True)
-    subprocess.run([
-        "cargo", "test", "--offline", "--locked", "-p", "app", "--lib",
-        "storage_tests::s3_versions::required_consumer_failure_stops_history_worker_before_next_version_or_entry",
-        "--", "--ignored", "--exact", "--nocapture",
-    ], cwd=ROOT, env=environment, check=True)
-    subprocess.run([
-        "cargo", "test", "--offline", "--locked", "-p", "app", "--lib",
-        "storage_tests::s3_versions::segmented_full_copy_counts_one_logical_entry_and_keeps_every_version",
-        "--", "--ignored", "--exact", "--nocapture",
-    ], cwd=ROOT, env=environment, check=True)
+    run_cases(
+        'full_copy_counts_versioned_source_by_delivered_entry',
+        cwd=ROOT, env=environment,
+    )
+    run_cases(
+        'required_consumer_failure_stops_history_worker_before_next_version_or_entry',
+        cwd=ROOT, env=environment,
+    )
+    run_cases(
+        'segmented_full_copy_counts_one_logical_entry_and_keeps_every_version',
+        cwd=ROOT, env=environment,
+    )
     for cap in (1, 7):
         key = f"segment-success-{cap}/payload"
         versions = client.list_object_versions(Bucket=buckets["history"], Prefix=key)
@@ -164,11 +162,10 @@ def run_inside():
         environment["LAB_MIGRATION_CALLBACK_URL"] = f"http://127.0.0.1:{callback.server_port}/progress"
         environment["LAB_MIGRATION_DENIED_SOURCE_URL"] = f"s3://migration-test:migration-test-isolated-only@{buckets['source']}.127.0.0.1:{proxy.server_port}"
         environment["LAB_MIGRATION_FAILED_URL"] = environment["LAB_MIGRATION_HISTORY_URL"] + "/metadata-failure"
-        subprocess.run([
-            "cargo", "test", "--offline", "--locked", "-p", "app", "--lib",
-            "storage_tests::s3_versions::metadata_failures_copy_every_version_but_count_one_failed_entry",
-            "--", "--ignored", "--exact", "--nocapture",
-        ], cwd=ROOT, env=environment, check=True)
+        run_cases(
+            'metadata_failures_copy_every_version_but_count_one_failed_entry',
+            cwd=ROOT, env=environment,
+        )
         assert tag_refusals == 20, tag_refusals
         assert len(callback_reports) == 2, callback_reports
         report = callback_reports[-1]
@@ -188,11 +185,10 @@ def run_inside():
             assert client.get_object(Bucket=buckets["history"], Key=key)["Body"].read() == b"payload"
         print("independent S3 inspection segmented_metadata caps=1,7 failed_entries=1 target_data_versions=20 extra_tag_reads=0", flush=True)
         fault = "data"
-        subprocess.run([
-            "cargo", "test", "--offline", "--locked", "-p", "app", "--lib",
-            "storage_tests::s3_versions::data_failure_blocks_later_versions_and_counts_each_delivered_entry_once",
-            "--", "--ignored", "--exact", "--nocapture",
-        ], cwd=ROOT, env=environment, check=True)
+        run_cases(
+            'data_failure_blocks_later_versions_and_counts_each_delivered_entry_once',
+            cwd=ROOT, env=environment,
+        )
         assert data_refusals == 2, data_refusals
         for cap in (20, 10):
             listed = client.list_object_versions(Bucket=buckets["history"], Prefix=f"data-failure-{cap}/payload")
@@ -225,11 +221,10 @@ def run_inside():
     threading.Thread(target=callback.serve_forever, daemon=True).start()
     environment["LAB_MIGRATION_CALLBACK_URL"] = f"http://127.0.0.1:{callback.server_port}/progress"
     try:
-        subprocess.run([
-            "cargo", "test", "--offline", "--locked", "-p", "app", "--lib",
-            "storage_tests::s3_versions::nonempty_slash_objects_skip_filesystems_but_copy_complete_keys_and_history_to_objects",
-            "--", "--ignored", "--exact", "--nocapture",
-        ], cwd=ROOT, env=environment, check=True)
+        run_cases(
+            'nonempty_slash_objects_skip_filesystems_but_copy_complete_keys_and_history_to_objects',
+            cwd=ROOT, env=environment,
+        )
         assert len(callback_reports) == 2, callback_reports
         assert all(report["skipped_count"] == 1 and report["detail"]["error_count"] == 0 for report in callback_reports)
         events = [event for report in callback_reports for event in (report.get("diagnostics") or {}).get("events", [])]
@@ -304,11 +299,10 @@ def run_inside():
         ):
             metadata_requests.clear()
             environment["LAB_METADATA_SCOPE_SOURCE_URL"] = f"{scope_root}/{prefix}"
-            subprocess.run([
-                "cargo", "test", "--offline", "--locked", "-p", "app", "--lib",
-                f"storage_tests::s3_metadata_scope::{test_name}",
-                "--", "--ignored", "--exact", "--nocapture",
-            ], cwd=ROOT, env=environment, check=True)
+            run_cases(
+                test_name,
+                cwd=ROOT, env=environment,
+            )
             assert len(metadata_requests) == expected_reads, metadata_requests
             assert not denied_metadata, denied_metadata
             print(f"independent S3 metadata inspection prefix={prefix} tag_requests={expected_reads} unnecessary_reads=0", flush=True)

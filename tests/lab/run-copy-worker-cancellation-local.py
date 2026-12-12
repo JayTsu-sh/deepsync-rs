@@ -19,11 +19,13 @@ import time
 import urllib.parse
 import uuid
 
+from rust_cases import binary_case
+
 import boto3
 from botocore.config import Config
 
 
-TEST = "migration::local::cancellation_tests::real_storage_initialization_observes_cancellation_without_source_or_object_mutation"
+TEST = "real_storage_initialization_observes_cancellation_without_source_or_object_mutation"
 
 
 def docker(*arguments):
@@ -32,8 +34,7 @@ def docker(*arguments):
 
 def isolated(arguments):
     binary = str(Path(arguments.binary).resolve())
-    listed = subprocess.check_output(["timeout", "10", binary, "--list"], text=True)
-    assert f"{TEST}: test" in listed.splitlines(), "the exact ignored test must exist"
+    binary_case(binary, TEST)
     name = f"data-mover-worker-cancel-{uuid.uuid4().hex[:12]}"
     image = os.environ.get("WORKER_CANCELLATION_S3_IMAGE", "rustfs/rustfs:latest")
     container = docker(
@@ -150,7 +151,7 @@ def inside(arguments):
                     LAB_WORKER_REQUEST_SEEN=str(seen),
                     LAB_WORKER_TARGET_URL=f"s3://worker-test:worker-test-isolated-only@{bucket}.127.0.0.1:{server.server_port}/target",
                 )
-                subprocess.run(["timeout", "20", arguments.binary, TEST, "--ignored", "--exact", "--nocapture"],
+                subprocess.run(["timeout", "20", arguments.binary, binary_case(arguments.binary, TEST), "--ignored", "--exact", "--nocapture"],
                                env=environment, check=True)
                 deadline = time.monotonic() + 2
                 while state["active"] and time.monotonic() < deadline:

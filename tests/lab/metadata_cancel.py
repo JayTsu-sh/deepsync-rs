@@ -2,7 +2,7 @@
 import http.client
 import http.server
 import json
-import subprocess
+from rust_cases import run_cases
 import threading
 import time
 import urllib.parse
@@ -145,10 +145,10 @@ def run(repository, environment):
     environment = dict(environment, LAB_METADATA_CANCEL_CASES=json.dumps(definitions),
                        LAB_METADATA_CANCEL_CONTROL=f"127.0.0.1:{control.server_port}")
     try:
-        subprocess.run(["cargo", "test", "--offline", "--locked", "-p", "app", "--lib",
-                        "migration::file_copy::verification_cancel_tests::real_metadata_only_cancellation_preserves_data_and_target_versions",
-                        "--", "--ignored", "--exact", "--nocapture", "--test-threads=1"],
-                       cwd=repository, env=environment, check=True, timeout=120)
+        run_cases(
+            'real_metadata_only_cancellation_preserves_data_and_target_versions',
+            cwd=repository, env=environment, timeout=120,
+        )
         for name, state in cases.items():
             assert state["held"] == 1 and state["observed"], (name, state)
             assert state["data_reads"] == state["data_writes"] == state["deletes"] == 0, (name, state)

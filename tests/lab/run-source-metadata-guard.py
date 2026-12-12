@@ -12,6 +12,7 @@ import shlex
 import socket
 import socketserver
 import subprocess
+from rust_cases import run_cases
 import sys
 import threading
 
@@ -112,9 +113,14 @@ def run():
     try:
         if file_list:
             file_list_fixture()
-        selected = "dir_walker::file_list_real_tests::" if file_list else "migration::source_cleanup::real_tests::"
-        subprocess.run(["cargo", "test", "-p", "app", "--lib", selected, "--locked", "--", "--ignored", "--nocapture", "--test-threads=1"],
-            cwd=Path(__file__).resolve().parents[2], env=environment, check=True, timeout=240)
+        cases = ("file_list_nfs_read_recovers_stops_and_cancels",) if file_list else (
+            "real_nfs_source_observation_faults_do_not_attempt_purge_without_facts",
+            "real_nfs_mode_change_after_copy_retains_source_and_unchanged_mode_can_be_deleted",
+        )
+        run_cases(
+            *cases,
+            cwd=Path(__file__).resolve().parents[2], env=environment, timeout=240, offline=False,
+        )
         if file_list:
             file_list_fixture(verify=True)
             print("independent NFS file-list source inspection retained_files=4 payloads_unchanged=true", flush=True)

@@ -1,5 +1,11 @@
 # Terrasync integration lab
 
+Python fixtures use [rust_cases.py](rust_cases.py) to resolve each scenario by
+its function name against the selected binary's ignored tests. An absent or
+ambiguous name stops the run. Cargo fixtures use the same package and build
+options for discovery and execution. Run the selector tests with
+`python3 -m unittest discover -s tests/lab -p test_rust_cases.py`.
+
 The lab is shared by `nfs-rs`, `data-mover-rs`, and `terrasync-rs`.
 
 Evidence availability, November 16: the older `/tmp` artifacts cited below did

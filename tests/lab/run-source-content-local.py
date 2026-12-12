@@ -19,11 +19,13 @@ import time
 import urllib.parse
 import uuid
 
+from rust_cases import binary_case
+
 import boto3
 from botocore.config import Config
 
 
-TEST = "migration::source_cleanup::content_tests::real_existing_s3_content_verification_gates_source_removal"
+TEST = "real_existing_s3_content_verification_gates_source_removal"
 PAYLOAD = b"verified payload"
 
 
@@ -33,8 +35,7 @@ def docker(*arguments):
 
 def isolated(arguments):
     binary = str(Path(arguments.binary).resolve())
-    listed = subprocess.check_output(["timeout", "10", binary, "--list"], text=True)
-    assert f"{TEST}: test" in listed.splitlines(), "the exact ignored test must exist"
+    binary_case(binary, TEST)
     name = f"terrasync-content-{uuid.uuid4().hex[:12]}"
     image = os.environ.get("CONTENT_TEST_S3_IMAGE", "rustfs/rustfs:latest")
     container = docker(
@@ -168,7 +169,7 @@ def inside(arguments):
                     LAB_CONTENT_CONTROL=str(control),
                     LAB_CONTENT_TARGET=f"s3://content-test:content-test-isolated-only@{bucket}.127.0.0.1:{server.server_port}/{prefix}",
                 )
-                subprocess.run(["timeout", "15", arguments.binary, TEST, "--ignored", "--exact", "--nocapture"],
+                subprocess.run(["timeout", "15", arguments.binary, binary_case(arguments.binary, TEST), "--ignored", "--exact", "--nocapture"],
                                env=environment, check=True)
                 deadline = time.monotonic() + 2
                 while state["active"] and time.monotonic() < deadline:

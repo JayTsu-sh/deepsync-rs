@@ -8,7 +8,7 @@ import os
 from pathlib import Path
 import socket
 import socketserver
-import subprocess
+from rust_cases import run_cases
 import struct
 import tempfile
 import threading
@@ -351,9 +351,12 @@ print(json.dumps({{'target_payloads':3,'source_payloads':0 if recovered else 3,'
             threading.Thread(target=relay.serve_forever, daemon=True).start()
             environment = dict(os.environ, LAB_DIRECTORY_CANCEL_RUN=run,
                 LAB_DIRECTORY_CANCEL_CONTROL=f'127.0.0.1:{relay.server_port}', LAB_DIRECTORY_CANCEL_NFS_PORT=str(nfs.server_address[1]), LAB_DIRECTORY_CANCEL_SOURCE_PORT=str(source_nfs.server_address[1]))
-            subprocess.run(['cargo', 'test', '--offline', '--locked', '-p', 'app', '--lib',
-                ('migration::execution::directory_cancel_tests::real_root_metadata_acquisition_failure_copies_data_and_preserves_sources' if source_capture else 'migration::execution::directory_cancel_tests::real_root_metadata_cancellation_keeps_sources_and_recovers' if root_only else 'migration::execution::directory_cancel_tests::real_directory_metadata_cancellation_keeps_sources_and_recovers'),
-                '--', '--ignored', '--exact', '--nocapture', '--test-threads=1'], cwd=ROOT, env=environment, check=True, timeout=300)
+            run_cases(
+                'real_root_metadata_acquisition_failure_copies_data_and_preserves_sources' if source_capture else
+                'real_root_metadata_cancellation_keeps_sources_and_recovers' if root_only else
+                'real_directory_metadata_cancellation_keeps_sources_and_recovers',
+                cwd=ROOT, env=environment, timeout=300,
+            )
             assert len(states) == 4 and all(state['recovered'] for state in states.values()), states
             summaries = [r for r in reports if r['is_final'] and not r.get('diagnostics')]
             assert len(summaries) == 10 and all(r['diagnostics_complete'] for r in summaries), summaries
