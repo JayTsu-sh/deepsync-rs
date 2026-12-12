@@ -18,10 +18,10 @@ use crate::config::SyncJobConfig;
 use crate::consumer::stats::delivery::FinalCallbackReport;
 use crate::consumer::stats::{ProgressDetail, ProgressReport};
 use crate::error::{AppError, Result};
+#[cfg(feature = "remote")]
+use crate::migration::remote::send;
 use crate::migration_plan::MigrationPlan;
 use crate::orchestrator::SyncOrchestrator;
-#[cfg(feature = "remote")]
-use crate::remote_sync::send;
 use crate::scan::observe_path;
 use crate::storage_factory::{StorageRole, create_storage_for_role};
 

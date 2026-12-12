@@ -3,7 +3,7 @@
 //! 接收完成后先校验长度及源摘要，再由引擎读回校验并发布；目录和符号链接即时完成。
 //! delta token 经 Reconstructor 重建，basis 区间通过源角色读取。
 
-use crate::file_commit::stream as commit_stream;
+use super::file_commit::stream as commit_stream;
 use crate::scan::observe_path;
 pub mod stream;
 use data_mover::storage::{PositionedChunk, read_current_range};
@@ -16,9 +16,9 @@ use std::sync::atomic::Ordering;
 use task_model::ObservedEntryExt;
 
 // 外部 crate
+use super::file_commit::stream::{StreamChunk, StreamHandle};
 use crate::error::StorageError;
 use crate::error::storage::Result as StorageResult;
-use crate::file_commit::stream::{StreamChunk, StreamHandle};
 use crate::storage_factory::StorageContext;
 use bytes::{Bytes, BytesMut};
 use data_mover::model::ObservedEntry;
@@ -32,9 +32,9 @@ use tracing::{debug, error, warn};
 use transport::message::SessionConfig;
 
 // 内部模块
-use crate::disk_commit::{DcAck, FileOutcome};
+use super::disk_commit::{DcAck, FileOutcome};
+use super::receiver::{ReceiverProgress, validate_relative_path};
 use crate::error::{AppError, Result};
-use crate::remote_receiver_session::{ReceiverProgress, validate_relative_path};
 
 /// 当前正在流式写入的文件上下文。
 struct ActiveFile {

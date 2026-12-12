@@ -15,9 +15,9 @@ use tokio_util::sync::CancellationToken;
 use transport::chunk::DataChunk;
 use transport::message::SessionConfig;
 
+use super::file_commit::{FileCommitter, FileTransferMode};
+use super::receiver::ReceiverProgress;
 use crate::error::{Result, StorageError};
-use crate::file_commit::{FileCommitter, FileTransferMode};
-use crate::remote_receiver_session::ReceiverProgress;
 use crate::storage_factory::StorageContext;
 
 /// SPSC channel 消息，用于 Receiver 主 task 与 disk-commit task 之间的通信

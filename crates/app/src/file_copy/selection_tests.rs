@@ -16,8 +16,8 @@ use crate::config::JobType;
 use crate::consumer::stats::callback_state::CallbackState;
 use crate::consumer::stats::{FullStats, IncrementalStats, ProgressBar, ProgressDetail, StatisticConsumer, StatsKind};
 use crate::file_copy::{CopyOptions, VersionCopyScope, copy_versions, prepare_directory};
+use crate::migration::remote::RemoteSessionState;
 use crate::observed_fixtures::{directory_marker, observation};
-use crate::remote_receiver_session::RemoteSessionState;
 use crate::storage_factory::{CreateStorageOptions, create_storage};
 
 type TestResult = StdResult<(), Box<dyn std::error::Error>>;

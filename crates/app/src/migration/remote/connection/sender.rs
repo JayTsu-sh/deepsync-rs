@@ -19,9 +19,9 @@ use task_model::observation::ObservedItem;
 use transport::acl::encode_acl;
 use transport::chunk::DataChunk;
 
+use super::super::inventory::{DirectoryPages, NdxEvent, NdxTable};
 use crate::error::StorageError;
 use crate::error::storage::Result as StorageResult;
-use crate::remote_inventory::{DirectoryPages, NdxEvent, NdxTable};
 use crate::storage_factory::StorageContext;
 use data_mover::model::ObservedEntry;
 use data_mover::qos::QosManager;

@@ -1,7 +1,7 @@
 #![allow(clippy::unwrap_used)]
 
+use super::super::stream as commit_stream;
 use super::*;
-use crate::file_commit::stream as commit_stream;
 use crate::file_copy::CopyOptions;
 use crate::file_copy::metadata as copy_metadata;
 use crate::file_copy::transfer as copy_transfer;
