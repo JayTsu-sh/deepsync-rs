@@ -2,7 +2,7 @@
 import http.client
 import http.server
 import json
-import subprocess
+from rust_cases import run_cases
 import threading
 import time
 import urllib.parse
@@ -158,11 +158,10 @@ def run(root, environment):
         "LAB_VERSION_METADATA_CATALOGUE_CALLBACK": f"http://127.0.0.1:{control.server_port}/progress",
     })
     try:
-        subprocess.run([
-            "cargo", "test", "--offline", "--locked", "-p", "app", "--lib",
-            "copy_execution::version_metadata_tests::historical_metadata_repair_preserves_versions_and_data_after_repeated_failures",
-            "--", "--ignored", "--exact", "--nocapture",
-        ], cwd=root, env=environment, check=True)
+        run_cases(
+            'historical_metadata_repair_preserves_versions_and_data_after_repeated_failures',
+            cwd=root, env=environment,
+        )
         for prefix in cases:
             history = "/history/" in prefix
             versions = client.list_object_versions(Bucket=buckets["history" if history else "latest"], Prefix=prefix + "/payload")

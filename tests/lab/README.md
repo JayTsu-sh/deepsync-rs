@@ -1,5 +1,11 @@
 # Terrasync integration lab
 
+Python fixtures use [rust_cases.py](rust_cases.py) to resolve each scenario by
+its function name against the selected binary's ignored tests. An absent or
+ambiguous name stops the run. Cargo fixtures use the same package and build
+options for discovery and execution. Run the selector tests with
+`python3 -m unittest discover -s tests/lab -p test_rust_cases.py`.
+
 The lab is shared by `nfs-rs`, `data-mover-rs`, and `terrasync-rs`.
 
 Evidence availability, November 16: the older `/tmp` artifacts cited below did
@@ -521,7 +527,7 @@ collect results. The evidence validator still requires every active cell to pass
 prefix already held by a `prepare-run.sh` / `cleanup-run.sh` lifecycle and
 `LAB_SOURCE_GUARD_RUN_ID`, `LAB_SSH_KEY` plus root fixture control. It connects a
 private TCP relay to the source NFS v4.1 data interface, then runs the ignored
-`source_cleanup::real_tests` cases. It independently checks actual server files
+`migration::source_cleanup::real_tests` cases. It independently checks actual server files
 and target bytes: unchanged source removal, post-copy source mode changes,
 idempotence, recovered disconnect, continuous loss, silent loss and cancellation.
 A counting namespace delegates to the real NFS role and requires zero purge calls
@@ -536,7 +542,7 @@ not power-cut, network-target persistence/ownership, task-wide deadlines,
 ClickHouse/callback outages or full migration performance.
 
 Ordinary file-copy requests explicitly opt in to data-mover's owned Direct failure
-cleanup. The four `file_copy::transfer_contract_tests` verify removal of created
+cleanup. The four `migration::file_copy::transfer_contract_tests` verify removal of created
 and overwritten Local bad output, source retention, typed diagnostic preservation,
 and metadata-failure data retention and byte accounting. Native coverage adds
 eight backend and five engine real-file tests, including cancellation with settled
@@ -687,7 +693,7 @@ and task error classification in the application. No new outward Native API was 
 
 ## NFS 目标持久化与删源原语
 
-`source_cleanup::real_tests::target_nfs::real_target_nfs_persistence_gates_source_removal`
+`migration::source_cleanup::real_tests::target_nfs::real_target_nfs_persistence_gates_source_removal`
 是 app lib 的 ignored 真实回归，需准备独占的 NFSv4.1 目标前缀和 COMMIT 感知的私有代理。
 使用 data-mover 实验室的 RPC framing／XID 代理，通过 `LAB_NFS_DIRECT_PROXY_URL`
 配置目标、`LAB_SOURCE_GUARD_CONTROL` 配置该代理的 HTTP 控制地址。只影响本次测试连接。
@@ -702,7 +708,7 @@ TargetPersistenceUnconfirmed 类型。独立读取检查七个目标内容正确
 
 ### NFS 目录与符号链接目标
 
-`source_cleanup::real_tests::target_nfs::real_target_nfs_nonfile_persistence_gates_source_removal`
+`migration::source_cleanup::real_tests::target_nfs::real_target_nfs_nonfile_persistence_gates_source_removal`
 使用同一个 app lib ignored 真实测试入口和独占目标前缀，代理选择 `--contract nonfile`
 并触发实际 `lookup_path`。每种类型覆盖正常、闪断、持续断连、静默超时、取消和丢回复：
 6 个正常／恢复场景确认后删除 Local 源，6 个未确认场景保留源，返回准确的
@@ -716,7 +722,7 @@ TargetPersistenceUnconfirmed 分类；服务端独立检查 12 个目标类型�
 
 ### NFS 源端受保护清理接入
 
-`source_cleanup::real_tests::source_nfs::real_source_nfs_purge_uses_target_ready_and_original_source_facts`
+`migration::source_cleanup::real_tests::source_nfs::real_source_nfs_purge_uses_target_ready_and_original_source_facts`
 是 app lib ignored 真实用例，需独立准备 `LAB_SOURCE_PURGE_NFS_URL` 和
 `LAB_SOURCE_PURGE_TARGET_URL` 两个独占 NFS 子前缀。用例自行从临时 Local 源准备数据，
 通过生产复制和删源原语验证 quick/full、重复清理、恢复 mtime 的等长改写、源端／目标端
@@ -740,7 +746,7 @@ CLI／ClickHouse／callback、NFSv4.0／4.2／pNFS、掉电及吞吐／RSS 仍�
 
 ### NFS 元数据计划的实际请求审计
 
-`migration_plan::nfs_real_tests::real_nfs_metadata_plan_controls_acl_reads_and_preserves_data_on_failure`
+`migration::plan::nfs_real_tests::real_nfs_metadata_plan_controls_acl_reads_and_preserves_data_on_failure`
 是 app lib ignored 真实用例，使用原生 `run-nfs-direct-contract.py --contract metadata-plan
 --test-name <该用例名>` 及独占源前缀，通过 `LAB_METADATA_PLAN_TARGET_URL` 指定独立目标子前缀。
 对象目标计划使用 S3 能力投影，实际复制目标为 NFS；该用例不宣称已运行 S3 服务。
@@ -762,7 +768,7 @@ SourceMetadataAcquisitionFailed 的 ACL／PermissionDenied 原因；目标数据
 
 ### S3 目标持久化与已复制项删源
 
-`source_cleanup::real_tests::target_s3::real_target_s3_persistence_gates_unchanged_source_removal`
+`migration::source_cleanup::real_tests::target_s3::real_target_s3_persistence_gates_unchanged_source_removal`
 是 app lib ignored 真实用例，使用 data-mover 的隔离 RustFS runner：
 `tests/lab/run-source-purge-local.py --namespace-persistence`，并以
 `LAB_S3_PURGE_TEST_BINARY` 指定编译好的 app lib 测试程序，`LAB_S3_PURGE_TEST_NAME` 指定上述精确名称。
@@ -785,7 +791,7 @@ NAS 桶持久化、掉电、全历史永久删除、统一网络预算或整轮�
 
 ### 全量 worker 的共享失败与初始化取消
 
-`sender::cancellation_tests` 在旧实现中分别复现预取消仍发请求、等待扫描输入不退出、
+`migration::local::sender::cancellation_tests` 在旧实现中分别复现预取消仍发请求、等待扫描输入不退出、
 发送背压无法取消三个 500 ms 超时；修复后与原有三个 Sender 回归一起通过。
 作用域复用 CopyDatabaseExecution，模拟一个 worker 的原始 TimedOut 终态错误后，
 等待发送的 worker 及时退出；两个结果持有同一个原始错误，活动计数归零、发送 future 释放。
@@ -794,7 +800,7 @@ NAS 桶持久化、掉电、全历史永久删除、统一网络预算或整轮�
 
 `python3 tests/lab/run-copy-worker-cancellation-local.py --binary <app-lib-test-binary>`
 运行精确 ignored 用例
-`orchestrator::cancellation_tests::real_storage_initialization_observes_cancellation_without_source_or_object_mutation`。
+`migration::local::cancellation_tests::real_storage_initialization_observes_cancellation_without_source_or_object_mutation`。
 runner 先用 --list 确认测试存在，然后创建独占 RustFS 容器、桶、哨兵版本和 Local 源文件。
 正常初始化发送一次真实 S3 请求；取消场景在请求抵达代理后等待 250 ms 再取消，
 未返回响应的初始化总计约 301 ms，取消发出后不到一秒返回 Cancelled。
@@ -812,7 +818,7 @@ runner 先用 --list 确认测试存在，然后创建独占 RustFS 容器、桶
 
 ### 增量搬迁跳过项的数据全量校验
 
-`source_cleanup::content_tests` 在旧实现复现相同长度、相同 mtime 的坏目标被放行并删源。
+`migration::source_cleanup::content_tests` 在旧实现复现相同长度、相同 mtime 的坏目标被放行并删源。
 修复后，显式全量校验复用原生完整性比较，绑定原始源观察及已确认目标身份，
 检查实际源读取量和两端 BLAKE3；源／目标读取失败保留原始类型、出错侧与诊断。
 新增 5 项确定性测试覆盖内容损坏、quick 零内容读取、空／非空文件的 full 双端读取、
@@ -822,7 +828,7 @@ runner 先用 --list 确认测试存在，然后创建独占 RustFS 容器、桶
 
 `python3 tests/lab/run-source-content-local.py --binary <app-lib-test-binary>`
 运行精确 ignored 用例
-`source_cleanup::content_tests::real_existing_s3_content_verification_gates_source_removal`。
+`migration::source_cleanup::content_tests::real_existing_s3_content_verification_gates_source_removal`。
 独占 RustFS 的 9 类验证包括 quick、full、相同大小的错误内容、403、持续断连、
 静默超时、取消、闪断后显式重试及超时后显式重试。quick 零数据 GET，正常 full 一次
 固定最新版本 ID 的 GET；断连约 15 ms、配置的静默检测约 1 秒、取消约 270 ms。
@@ -865,7 +871,7 @@ Single／双副本的 12 轮迁移及 HTTP 204／报告归档再验证通过。
 
 `python3 tests/lab/run-notification-archive-local.py --copy-ready-cleanup`
 运行精确 ignored 用例
-`copy_execution::ready_cleanup_tests::real_full_move_ready_window_does_not_wait_for_fact_receipts`。
+`migration::execution::ready_cleanup_tests::real_full_move_ready_window_does_not_wait_for_fact_receipts`。
 真实 Local＋Single／双副本 ClickHouse 共 12 轮，覆盖成功、INSERT 转发前 403、
 目录退回原流程、窗口外条目、数据读取失败、元数据写入失败。
 父进程在真实事实 INSERT 尚未转发时核验窗口内源已删除、目标数据正确；
@@ -904,7 +910,7 @@ Direct、Checkpointed 和迟到状态场景均覆盖单机及集群各分片，�
 该实验覆盖同一 Linux 网络命名空间中使用同一 ClickHouse DSN 的多个进程。
 
 `python3 tests/lab/run-source-ready-nfs.py` 运行精确 ignored 用例
-`copy_execution::ready_cleanup_nfs_tests::real_nfs_full_move_ready_window_and_combined_failure`。
+`migration::execution::ready_cleanup_nfs_tests::real_nfs_full_move_ready_window_and_combined_failure`。
 复用实验室授权的 PVE SSH／qm guest exec 通道，仅创建随机独占 NFS 前缀；
 两个隔离 ClickHouse 容器使用 localhost 随机端口，不修改共享服务、导出或防火墙。
 真实 v3／v4.1、quick／full、Single／双副本的 8 轮正常用例，在 INSERT 转发前通过
@@ -945,7 +951,7 @@ NFS 协议继续由 backend／SDK 负责；未增加公开存储入口，也未�
 
 `python3 tests/lab/run-notification-archive-local.py --copy-object-cleanup`
 运行精确 ignored 用例
-`copy_execution::object_cleanup_tests::real_unversioned_object_source_cleanup_and_failures`。
+`migration::execution::object_cleanup_tests::real_unversioned_object_source_cleanup_and_failures`。
 使用已有隔离 RustFS 与 Single／双副本 ClickHouse 夹具，只访问独占桶／前缀和本机 HTTP 204 callback。
 先在旧代码复现未开版本的 `tree/file` 被 PermanentVersionCleanupUnavailable 拒绝清理，
 再发现并修复 Native 对 LIST 毫秒／HEAD 秒直接比较的误判；最终固定 data-mover `cd1ede0b`。

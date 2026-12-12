@@ -25,10 +25,9 @@ use utils::app_config::{AppConfig, ClickHouseMode, DatabaseConfig};
 use uuid::Uuid;
 
 use super::DatabaseConsumer;
-use crate::{callback::CallbackEndpoint, orchestrator::SyncOrchestrator};
+use crate::{callback::CallbackEndpoint, migration::local::LocalMigration};
 use crate::{
     config::{ConsoleConfig, ConsumerConfig, JobType, SyncJobConfig},
-    consumer::traits::Consumer,
     error::{AppError, Result},
     migration_fixtures::request,
     observed_fixtures::observation,
@@ -313,7 +312,6 @@ async fn pipeline_case(fixture: &Fixture, incremental: bool) -> Result<()> {
     let command = SyncJobConfig {
         job_id: format!("consumer_pipeline_{incremental}"),
         job_dir: directory.path().to_string_lossy().into_owned(),
-        job_dir_pre_existing: false,
         src_path: source.path().to_string_lossy().into_owned(),
         dest_path: target.path().to_string_lossy().into_owned(),
         source_cleanup: SourceCleanupPolicy::Retain,
@@ -342,13 +340,13 @@ async fn pipeline_case(fixture: &Fixture, incremental: bool) -> Result<()> {
     })?;
     if incremental {
         std::fs::write(source.path().join("previous"), b"retained previous data")?;
-        SyncOrchestrator::new_local(command.clone()).run().await?;
+        LocalMigration::new(command.clone()).run().await?;
     }
     for index in 0..64 {
         std::fs::write(source.path().join(format!("payload-{index}")), b"owned data")?;
     }
     fixture.control("batch_reject").await?;
-    let result = SyncOrchestrator::new_local(command).run().await;
+    let result = LocalMigration::new(command).run().await;
     fixture.control("normal").await?;
     let error = result
         .err()

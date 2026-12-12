@@ -13,7 +13,7 @@
 | `crates/db/` | `src/catalogue/`, `src/scan/`, `src/execution/`, `src/schema/` | 唯一 ClickHouse 实现；Single／Cluster 布局在内部处理 |
 | `crates/transport/` | `src/message.rs`, `src/directory.rs`, `src/chunk.rs` | 进程内／QUIC 消息、NDX、快照 wire 编码和块所有权 |
 | `crates/storage-adapter/` | `src/connected.rs`, `src/scanning.rs`, `src/streaming.rs` | 重构中尚待归位的产品配置、观察投影与存储调用；db 和 transport 已不依赖它 |
-| `crates/sync-delta/` | `src/lib.rs` | 块级签名与 delta 算法 |
+| `crates/app/src/migration/remote/` | `file_diff.rs` | 块级签名与 delta 算法 |
 | `crates/utils/` | `src/app_config.rs` | 应用配置及公共工具 |
 | `crates/web/` | `src/api/`, `src/application/`, `src/domain/`, `src/infrastructure/` | Web 入口与应用契约 |
 

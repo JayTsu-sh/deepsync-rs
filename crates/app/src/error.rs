@@ -446,6 +446,17 @@ impl AppError {
             _ => false,
         }
     }
+    /// 仅识别执行层确认的取消。调用方还需核实取消来自用户请求。
+    pub fn is_confirmed_cancellation(&self) -> bool {
+        match self {
+            Self::ObservationScanCancelled => true,
+            Self::StorageError(error) => error.is_cancelled(),
+            Self::DatabaseError(error) => error.is_confirmed_scan_cancellation(),
+            Self::CopyExecutionStopped { source, .. } => source.is_confirmed_cancellation(),
+            Self::CopyPhaseFailure { source, .. } => source.is_confirmed_cancellation(),
+            _ => false,
+        }
+    }
 
     /// 同一次根观察由 Arc 身份标识；组合错误的另一分支也可能已携带该失败。
     pub(crate) fn contains_copy_root_failure(&self, observed: &Arc<StorageError>) -> bool {

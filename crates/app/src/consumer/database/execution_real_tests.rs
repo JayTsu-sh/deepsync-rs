@@ -11,7 +11,7 @@ use super::{Fixture, has_database_cause};
 use crate::callback::CallbackEndpoint;
 use crate::config::SyncJobConfig;
 use crate::error::{AppError, Result};
-use crate::orchestrator::SyncOrchestrator;
+use crate::migration::local::LocalMigration;
 
 #[derive(Deserialize)]
 struct FaultStats {
@@ -28,7 +28,6 @@ async fn case(fixture: &Fixture, mode: &str) -> Result<()> {
     let command = SyncJobConfig {
         job_id: format!("task_execution_{mode}"),
         job_dir: directory.path().to_string_lossy().into_owned(),
-        job_dir_pre_existing: false,
         src_path: source.path().to_string_lossy().into_owned(),
         dest_path: target.path().to_string_lossy().into_owned(),
         source_cleanup: SourceCleanupPolicy::Retain,
@@ -56,17 +55,13 @@ async fn case(fixture: &Fixture, mode: &str) -> Result<()> {
         global.database.clickhouse = fixture.config.clone();
     })?;
     std::fs::write(source.path().join("previous"), b"unchanged previous payload")?;
-    SyncOrchestrator::new_local(command.clone()).run().await?;
+    LocalMigration::new(command.clone()).run().await?;
     for index in 0..4 {
         std::fs::write(source.path().join(format!("payload-{index}")), b"new payload")?;
     }
     fixture.control(mode).await?;
     let start = Instant::now();
-    let result = timeout(
-        Duration::from_secs(8),
-        SyncOrchestrator::new_local(command.clone()).run(),
-    )
-    .await;
+    let result = timeout(Duration::from_secs(8), LocalMigration::new(command.clone()).run()).await;
     let elapsed = start.elapsed();
     let observed: FaultStats = serde_json::from_slice(&fixture.control("compare_stats").await?)?;
     let fault_ms = observed

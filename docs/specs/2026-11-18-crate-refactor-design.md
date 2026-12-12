@@ -1,5 +1,7 @@
 # TerraSync crate 重构实施方案
 
+> 本文保留各阶段的设计背景和验收计划。当前代码的入口和职责见[领域与代码导航](../architecture.md)。
+
 ## 当前单文件复制重构范围（2026-11-25）
 
 针对当前锁定的 data-mover `3988745`，首个可独立验收的切片为单进程复制一个无历史版本的普通文件，覆盖直接写入、断点续传和迁移模式下的删源判定。单进程指同一 TerraSync 进程访问源端和目标端，存储可以是远程服务。
@@ -42,11 +44,11 @@
 
 本轮将远端入口收至 `app::remote_sync`，发送与接收会话分别由 `remote_sender_session` 和 `remote_receiver_session` 负责。Sender 使用本项目的源端观察、过滤和统计，Receiver 使用目标端元数据、校验、发布及错误类型。将来出现独立发布 Receiver 或第二个真实调用方，且会话可以通过少量输入、事件和结果独立运行时，再评估拆 crate。
 
-有一处明确的范围边界。Web 的目录聚合查询会根据 ClickHouse 部署选择 `base_<job>` 或 `base`，并在集群模式追加过滤。目前 db 没有对应的聚合查询接口。本轮将这项布局知识限制在现有分析仓储；将来扩大 db 范围时，再让 Web 按任务、路径和统计维度查询。[分析查询实现](../../crates/web/src/infrastructure/analysis_repo.rs) · [复制代次决策](../../crates/db/src/catalogue/copy_generation.rs)
+后续实现已将目录聚合的表选择和任务范围移至 [db 的分析查询](../../crates/db/src/scan/analysis.rs)。[Web 分析仓储](../../crates/web/src/infrastructure/analysis_repo.rs) 负责请求与结果解析。
 
 ## 双进程与 NDX 的处理决定
 
-候选提交的调用链是 `sync --remote → remote_sync::send → directory_pages → RemoteSenderSession`。对端通过 `serve → remote_sync::serve → remote_receiver_session::receive → RemoteReceiverSession::run` 进入消息循环。Sender 在发页前登记可请求条目，一边发清单一边处理请求和确认。Receiver 用自己的目标存储比较条目，选择跳过、全量或差分，等待写入结果并通知 Sender。可选的目标多余项删除由 Receiver 执行。远端 checkpoint 保存已完成路径，扫描 checkpoint 保存遍历恢复位置，两者分别验证。[远端入口](../../crates/app/src/remote_sync.rs) · [Sender 会话](../../crates/app/src/remote_sync/remote_sender_session.rs) · [Receiver 会话](../../crates/app/src/remote_receiver_session.rs)
+当前生产调用链是 `sync --remote → migration::remote::send → directory_pages → RemoteSenderSession`。对端通过 `serve → migration::remote::serve → RemoteReceiverSession::run` 进入消息循环。Sender 在发页前登记可请求条目，一边发清单一边处理请求和确认。Receiver 用自己的目标存储比较条目，选择跳过、全量或差分，等待写入结果并通知 Sender。可选的目标多余项删除由 Receiver 执行。远端 checkpoint 保存已完成路径，扫描 checkpoint 保存遍历恢复位置，两者分别验证。[Sender 入口](../../crates/app/src/migration/remote/connection.rs) · [Sender 会话](../../crates/app/src/migration/remote/connection/sender.rs) · [Receiver 入口](../../crates/app/src/migration/remote/connection.rs) · [Receiver 会话](../../crates/app/src/migration/remote/receiver.rs)
 
 | 机制 | 回答的问题 | 处置 |
 | --- | --- | --- |
@@ -55,7 +57,7 @@
 | `ndx_start`、`gap_ndx` | 现有目录页携带的编号范围和预留位置 | 当前生产路径有写入，未发现业务读取。结构迁移期间保留 v14 编码；日后修改协议时一并核实所有读写点、调整版本与两端测试 |
 | 在途条目窗口 | Sender 和 Receiver 何时能释放一项的明细 | 独立性能项目。先定义“对端不再请求或重试，迟到消息可判定，终态已记账”的条件，再设计释放。覆盖无需传输的条目、重传、重复 ACK、慢 Receiver、单个超大目录和断连重跑，测两端峰值 RSS 与随条目数增长的曲线 |
 
-**Blocks 已经解决目录枚举分组；逐项 NDX 仍是双进程会话的关联依据。** 当前一页可含整个目录，页队列有界也限制不了单页大小。Sender 的 NDX 表、已完成路径集合和 Receiver 的终态记录要分别量测。`TransferDone` 在控制流上可能先于数据到达，不能用它或 `DirectoryListed` 驱逐仍可被引用的项。[清单生成](../../crates/app/src/remote_inventory.rs) · [Blocks 入口](../../crates/app/src/scan/source.rs) · [现行协议与索引](../../crates/transport/src/message.rs)
+**Blocks 已经解决目录枚举分组；逐项 NDX 仍是双进程会话的关联依据。** 当前一页可含整个目录，页队列有界也限制不了单页大小。Sender 的 NDX 表、已完成路径集合和 Receiver 的终态记录要分别量测。`TransferDone` 在控制流上可能先于数据到达，不能用它或 `DirectoryListed` 驱逐仍可被引用的项。[清单生成](../../crates/app/src/migration/remote/inventory.rs) · [Blocks 入口](../../crates/app/src/scan/source.rs) · [现行协议与索引](../../crates/transport/src/message.rs)
 
 仓库另有 opaque advertisement 和 expert transfer 实现及测试。对应设计记录的是当时的 v6、v8。候选提交的协议版本和最低版本均为 v14，入口仍走上述目录页链路。合入审查时 GitHub `main` 的 `60775af` 使用 v12。切换清单格式、启用新的传输流程或调整 NDX 生命周期都应作为独立行为变更，分别给出两端失败和恢复证据。[候选协议](../../crates/transport/src/message.rs) · [Advertisement 设计](2026-09-01-remote-advertisement-design.md) · [Expert transfer 设计](2026-09-02-remote-expert-transfer-design.md)
 
@@ -66,27 +68,27 @@
 ### A　收窄任务入口和共享报告契约
 
 1. **先迁诊断值类型。** 从 `app/consumer/stats/diagnostics.rs` 将 `CallbackIdentity`、`DiagnosticEvent`、`DiagnosticBatch`、`CallbackAck`、双方校验用的限制和纯脱敏／校验逻辑迁入 `task-model`。将现有 crate 私有的 `DiagnosticEvent::is_bounded` 作为模型校验入口提供给 app，再同步更新发送端、Web 接收端和测试。`DiagnosticOutbox` 的队列、修订号、重试、归档留在 app。用同一组 JSON 样本对迁移前后序列化、缺省字段、重试批次 ID、重复投递、终态序号和累计数做对照。[诊断实现](../../crates/app/src/consumer/stats/diagnostics.rs) · [Web 回执事务测试](../../crates/web/src/infrastructure/callback_receipt_tests.rs)
-2. **整理 Web 使用的进度报告入口。** 将 `ProgressReport`、`FinalStats` 等实际使用类型通过 app 的报告模块提供，逐个消除 Web 对 `app::consumer::stats` 的导入。`ScanSnapshot` 间接使用 data-mover 遍历计数，先由既有统计实现生成唯一快照，再导出报告。验收 Web 端的进度、终态和扫描分类数，同时检查 `task-model` 的正常依赖图。[报告定义](../../crates/app/src/report.rs) · [扫描统计](../../crates/app/src/scan/statistics.rs)
-3. **合并本地迁移入口。** `sync` 和 `incremental_sync` 都调用 `new_local(config).run()`。统一到 `sync(SyncJobConfig)`，检索并迁移 CLI、Web、prelude、examples 和测试。扫描沿用 `scan(ScanRequest)`。保留 CLI 配置覆盖顺序、Web 重置语义和 app 的代次选择，对照有效请求与最终报告。远端 Sender 的配置和连接参数由远端用例接收。[同步入口](../../crates/app/src/sync.rs) · [CLI 参数组装](../../crates/cli/src/commands.rs) · [Web 任务执行](../../crates/web/src/infrastructure/task_runner.rs)
+2. **整理 Web 使用的进度报告入口。** 将 `ProgressReport`、`FinalStats` 等实际使用类型通过 app 的报告模块提供，逐个消除 Web 对 `app::consumer::stats` 的导入。`ScanSnapshot` 间接使用 data-mover 遍历计数，先由既有统计实现生成唯一快照，再导出报告。验收 Web 端的进度、终态和扫描分类数，同时检查 `task-model` 的正常依赖图。[报告定义](../../crates/task-model/src/report.rs) · [扫描统计](../../crates/app/src/scan/statistics.rs)
+3. **合并本地迁移入口。** `sync` 和 `incremental_sync` 都调用 `new_local(config).run()`。统一到 `sync(SyncJobConfig)`，检索并迁移 CLI、Web、prelude、examples 和测试。扫描沿用 `scan(ScanRequest)`。保留 CLI 配置覆盖顺序、Web 重置语义和 app 的代次选择，对照有效请求与最终报告。远端 Sender 的配置和连接参数由远端用例接收。[同步入口](../../crates/app/src/migration.rs) · [CLI 参数组装](../../crates/cli/src/commands.rs) · [Web 任务执行](../../crates/web/src/application/task_runner.rs)
 
 ### B　让 transport 只承担跨进程通信
 
-1. **移出存储 SDK 转换。** `DataChunk` 保留在 transport，在 app 的 `file_commit` 消费端构造 `PositionedChunk { offset, data }`，直接移动 `Bytes`。不能把原有 `From<DataChunk> for PositionedChunk` 原样搬进 app，Rust 的孤儿规则不允许。将 transport 中其余模型引用改到已锁定的 `data-mover-model`，共享测试夹具需要完整 SDK 时放在 dev-dependencies。验收正常依赖树中没有完整 `data-mover`，且大文件分块和偏移读写通过。[wire 数据块](../../crates/transport/src/chunk.rs) · [存储消费点](../../crates/app/src/file_commit.rs)
+1. **移出存储 SDK 转换。** `DataChunk` 保留在 transport，在 app 的 `file_commit` 消费端构造 `PositionedChunk { offset, data }`，直接移动 `Bytes`。不能把原有 `From<DataChunk> for PositionedChunk` 原样搬进 app，Rust 的孤儿规则不允许。将 transport 中其余模型引用改到已锁定的 `data-mover-model`，共享测试夹具需要完整 SDK 时放在 dev-dependencies。验收正常依赖树中没有完整 `data-mover`，且大文件分块和偏移读写通过。[wire 数据块](../../crates/transport/src/chunk.rs) · [存储消费点](../../crates/app/src/migration/remote/file_commit.rs)
 2. **移动会话状态。** 将 `NdxTable` 移入 app 远端 Sender，将 `DestIndex` 及目标分类移入 Receiver；`DirPageResult`、`NdxEntry`、`TransferDecision` 等实际在线上传输的类型留在 transport。同步移动索引测试。验收同一页的差分选择、源端失败、重试和 ACK 去重结果。[消息与索引实现](../../crates/transport/src/message.rs)
-3. **移动落盘任务消息。** 将 `DiskCommitMsg`、`DcAck`、`FileOutcome` 移至 app 的远端落盘模块，保留向 wire ACK 的现有映射。`dual_process_streaming` 里直接驱动内部消息的用例可随模块迁入，保留断言；根包的真实双进程测试套件继续走公开命令。验收偏移、哈希错误、空文件、abort、重复 commit、清理及唯一完成结果。[落盘实现](../../crates/app/src/disk_commit.rs) · [流式落盘测试](../../crates/app/src/disk_commit/tests.rs)
+3. **移动落盘任务消息。** 将 `DiskCommitMsg`、`DcAck`、`FileOutcome` 移至 app 的远端落盘模块，保留向 wire ACK 的现有映射。`dual_process_streaming` 里直接驱动内部消息的用例可随模块迁入，保留断言；根包的真实双进程测试套件继续走公开命令。验收偏移、哈希错误、空文件、abort、重复 commit、清理及唯一完成结果。[落盘实现](../../crates/app/src/migration/remote/disk_commit.rs) · [流式落盘测试](../../crates/app/src/migration/remote/disk_commit/tests.rs)
 
 B 批次先从改动前的 v14 编码记录代表性固定字节样本，包含 `CopyEntry`、`TarPacked` 之后仍在线上使用的枚举变体。序列化枚举顺序变化会改变 bincode 字节。迁移后应能解出原样本，并为同一消息编码出相同字节。该对照用于发现本轮结构变更引入的线协议变化。[QUIC 帧实现](../../crates/transport/src/quic/framing.rs) · [QUIC 往返测试](../../crates/transport/tests/quic_roundtrip.rs)
 
 ### C　收拢双进程会话并隔离本地队列
 
-1. **合并 Receiver 会话入口和主循环。** 将 `receiver.rs` 中的 `recv_file_list_and_data_phase` 归入 `RemoteReceiverSession`，让同一会话拥有唯一读取循环、在途请求和落盘结果。保留容量 16 的落盘命令队列以及由主循环并发排空的无界 ACK 通道，避免两侧互等待，下游接纳数据后才归还额度。验证控制流先到 `TransferDone`、数据迟到、关闭中仍有磁盘任务等情况。最终进度和 `AllDone` 应在已请求项取得终态、落盘任务收束后发出。[会话实现与顺序测试](../../crates/app/src/remote_receiver_session.rs)
+1. **合并 Receiver 会话入口和主循环。** 将 `receiver.rs` 中的 `recv_file_list_and_data_phase` 归入 `RemoteReceiverSession`，让同一会话拥有唯一读取循环、在途请求和落盘结果。保留容量 16 的落盘命令队列以及由主循环并发排空的无界 ACK 通道，避免两侧互等待，下游接纳数据后才归还额度。验证控制流先到 `TransferDone`、数据迟到、关闭中仍有磁盘任务等情况。最终进度和 `AllDone` 应在已请求项取得终态、落盘任务收束后发出。[Receiver 实现](../../crates/app/src/migration/remote/receiver.rs) · [会话测试](../../crates/app/src/migration/remote/receiver/)
 2. **让 CLI 调用两个远端用例。** 将 `serve_cmd` 中的目标存储创建、bind、证书写出、accept、单次接收和成功后的 `wait_idle` 收入 app 接收用例。CLI 保留参数解析；Sender 同步改为通过 app 远端发送入口启动。保留证书先于 accept 写出、写证书失败告警、版本和 token 校验、连接错误的类型及退出语义。远端仍拒绝源端删除和打包；逐项失败计入报告，会话失败通过调用结果返回。验收默认 CLI 启动两进程、证书与鉴权、断连退出、最终文件和报告。[CLI 现有时序](../../crates/cli/src/commands.rs) · [真实子进程测试](../../tests/remote_process_e2e.rs)
-3. **替换普通本地全量路径上的消息队列。** 在 app 本地迁移模块内用现有有界 MPMC 通道表示条目、打包结果及错误。同步迁移 sender worker、`LocalCopyReceiver` 和 `AppError` 的相关分支。逐条核对容量 128、多个 worker 竞争领取、队列满时取消、生产者关闭后的排空和故障来源。复用 `LocalCopyExecutor`。远端协议测试仍可在内存 transport 上驱动。[本地队列与测试](../../crates/app/src/sender/copy_queue.rs) · [本地执行器](../../crates/app/src/receiver/in_process.rs) · [全量路径分派](../../crates/app/src/orchestrator/full.rs)
+3. **替换普通本地全量路径上的消息队列。** 在 app 本地迁移模块内用现有有界 MPMC 通道表示条目、打包结果及错误。同步迁移 sender worker、`LocalCopyReceiver` 和 `AppError` 的相关分支。逐条核对容量 128、多个 worker 竞争领取、队列满时取消、生产者关闭后的排空和故障来源。继续复用 `LocalCopyExecutor`；工作树中的受控遍历路径单独覆盖。远端协议测试仍可在内存 transport 上驱动。[现有队列](../../crates/transport/src/in_process.rs) · [本地执行器](../../crates/app/src/migration/local/receiver/in_process.rs) · [受控路径分派](../../crates/app/src/migration/local.rs)
 4. **最后接 Cargo feature。** 建立 `terrasync-rs/remote → cli/remote → app/remote → transport/quic`，由默认根构建启用。Web 的 app 依赖使用本地功能；若 cli 有默认 remote，根依赖 cli 时须关闭其默认 feature 并显式转发。删除 CLI 的直接 transport 依赖并迁移其错误转换；对 app 的远端模块、测试、examples 及相应错误分支按需加 feature 条件。分别检查独立 Web、本地根二进制、默认根二进制和 GUI 构建。目标是前两者的正常依赖图不启用 `transport/quic`，默认二进制仍提供两种远端角色。[根 features](../../Cargo.toml) · [app 依赖](../../crates/app/Cargo.toml) · [直接使用 QUIC 的 lab 测试](../../crates/app/tests/direct_cancel_real.rs)
 
 ### D　收拢本地迁移、扫描与执行配置
 
-1. **按执行阶段拆本地编排。** 将 `run_local_prepared`、`run_planned_local`、全量与增量执行体依次迁入 local，沿用 `JobLease`、`CopyDatabaseExecution`、`copy_completion`、`source_cleanup`。先让全量和增量调用同一套已有收尾逻辑，再调整文件布局。普通文件取得目标就绪证据、复核源与身份后可清理源，和数据库批量冲刷并行。目录及根元数据有自己的提交条件。增量必须等待阶段 A 的扫描、复制和消费者冲刷成功后，才进入阶段 B 的删除／重命名。统计生命周期跨两阶段只开始和结束一次。[本地编排](../../crates/app/src/orchestrator.rs) · [提交收尾](../../crates/app/src/copy_completion.rs) · [迁移代次场景](../../tests/scenarios/migration-generations.md)
+1. **按执行阶段拆本地编排。** 将 `run_local_prepared`、`run_planned_local`、全量与增量执行体依次迁入 local，沿用 `JobLease`、`CopyDatabaseExecution`、`copy_completion`、`source_cleanup`。先让全量和增量调用同一套已有收尾逻辑，再调整文件布局。普通文件取得目标就绪证据、复核源与身份后可清理源，和数据库批量冲刷并行。目录及根元数据有自己的提交条件。增量必须等待阶段 A 的扫描、复制和消费者冲刷成功后，才进入阶段 B 的删除／重命名。统计生命周期跨两阶段只开始和结束一次。[本地编排](../../crates/app/src/migration/local.rs) · [提交收尾](../../crates/app/src/migration/completion.rs) · [迁移代次场景](../../tests/scenarios/migration-generations.md)
 2. **以 scan 入口整合扫描实现。** 保留无数据库流式扫描和启用数据库时的持久化扫描路由。普通扫描用 Unordered，显式续扫用 Blocks；远端清单的 Blocks 选择独立于此。复用同一观察与过滤配置，持久化路径单独拥有确认游标、统计快照及重放去重。生产 checkpoint 至少间隔 60 秒且等完整目录块完成。验证大平铺目录中断、恢复后精确计数、用户取消与内部故障区分、在途数据库写结果未知的情况。[扫描入口](../../crates/app/src/scan.rs) · [持久化扫描](../../crates/app/src/scan/persisted.rs)
 3. **最后调整配置读取。** 枚举 Web 写入全局 `AppConfig` 和 app 运行中再次读取的地点。先用一次“任务启动后更新配置”的对照记录当前行为。能在任务开始时确定的参数，通过已有请求或执行上下文传入有效配置；HDFS 角色配置继续在每次挂载时读取，作业查询和清理也读取当前数据库配置。这些调用只复制所需的配置段。任何改变进行中任务行为的决定单独提案。保留 db 使用的配置类型路径、CLI 覆盖优先级和许可检查时机。[全局配置](../../crates/utils/src/app_config.rs) · [Web 配置更新](../../crates/web/src/infrastructure/clickhouse_config.rs)
 

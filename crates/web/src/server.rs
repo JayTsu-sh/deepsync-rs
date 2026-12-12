@@ -7,7 +7,7 @@ use crate::api::router::build_router;
 use crate::api::state::AppState;
 use crate::error::{Result, WebError};
 use crate::infrastructure::db::{init_database, lock_database, recover_interrupted_tasks};
-use crate::infrastructure::task_runner::set_progress_callback_base_url;
+use crate::infrastructure::task_adapter::set_progress_callback_base_url;
 
 /// 启动 Web GUI 服务器
 ///
@@ -35,7 +35,7 @@ pub async fn start_web_server(host: &str, port: u16) -> Result<()> {
 
     let listener = TcpListener::bind(addr).await.map_err(WebError::IoError)?;
 
-    // 通知 task_runner 进度回调基础 URL（仅 web 层持有，不污染 app crate）
+    // 通知任务适配器 进度回调基础 URL（仅 web 层持有，不污染 app crate）
     set_progress_callback_base_url(format!("http://127.0.0.1:{port}/api/v1"));
 
     info!("TerraSync Web GUI listening on http://{}", addr);

@@ -13,49 +13,37 @@
 use crate::copy_bytes::CopyBytes;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
 
 // 外部crate
-use data_mover::model::ObservedEntry;
-use data_mover::traversal::ScanFailure;
 use db::ClickHouseDatabase;
 use task_model::TargetRetention;
 #[cfg(test)]
 use task_model::TargetRetentionReason;
-use task_model::diagnostics::safe_diagnostic_text;
+
 use task_model::migration::{CopyGenerationPhase, MigrationMode, MigrationReport};
-use task_model::observation::ObservedScanEvent;
 use task_model::{ErrorEvent, GenerationCommitResult, StorageEntryMessage};
 use tokio::sync::Mutex;
-use tracing::{Instrument, debug, error, info_span, warn};
+use tracing::{Instrument, debug, info_span, warn};
+use utils::logger::get_current_app_log_path;
 
 // 内部模块
-use super::stats::callback_state::{SavedStatistics, StatisticsCheckpoint};
-use super::stats::recovery_progress::RecoveryProgress;
-use super::{migration_reporting, purge_reporting};
+use super::{TaskStatistics, migration_reporting, purge_reporting};
 use crate::broadcast::BroadcastForwarder;
 use crate::config::{ConsumerConfig, JobType};
 use crate::consumer::DatabaseConsumer;
-use crate::consumer::stats::{FileSizeRange, TimeRange};
-use crate::consumer::stats::{
-    FullStats, IncrementalStats, ProgressBar, StatisticConsumer, StatsKind, consumer::CallbackGuard,
-};
-use crate::consumer::stats::{callback_state::CallbackState, journal};
-use crate::consumer::traits::Consumer;
-use crate::copy_execution::CopyDatabaseExecution;
-use crate::error::{AppError, Result};
-use crate::report::ProgressDetail;
 #[cfg(test)]
-use crate::report::ProgressReport;
-use crate::scan::statistics::{ScanCapabilities, ScanCounts, ScanSnapshot};
-use data_mover::traversal::TraversalRecoveryStatus;
-use db::scan::ScanFinalEvent;
-use db::scan::ScanResumeStatistics;
+use crate::consumer::stats::{FullStats, IncrementalStats};
+use crate::consumer::stats::{ProgressBar, StatisticConsumer, StatsKind, consumer::CallbackGuard};
+use crate::consumer::stats::{callback_state::CallbackState, journal};
+use crate::error::{AppError, Result};
+use crate::job_execution::CopyDatabaseExecution;
+#[cfg(test)]
+use task_model::report::ProgressDetail;
 
 /// 消费者管理器 - 负责创建、启动和管理多个消费者实例
 pub struct ConsumerManager {
-    /// 消费者列表，存储所有已注册的消费者实例
-    consumers: Vec<Box<dyn Consumer>>,
+    /// 每次执行最多有一个事实写入端，通知可以单独使用数据库。
+    database_consumer: Option<DatabaseConsumer>,
     /// 统计消费者，通过 `Arc<Mutex>` 持有以便任务完成后读取统计结果
     stats_consumer: Option<Arc<Mutex<StatisticConsumer>>>,
     /// `begin_lifecycle()` 启动的周期 HTTP 回调守卫，在 `end_lifecycle()` 中 abort + 复用 client
@@ -63,176 +51,6 @@ pub struct ConsumerManager {
     notification_database: Option<ClickHouseDatabase>,
     copy_pipeline_prepared: bool,
     copy_database_execution: Option<CopyDatabaseExecution>,
-}
-
-/// 工作任务共享统计状态，不持有生命周期守卫或其他消费者。
-#[derive(Clone)]
-pub(crate) struct TaskStatistics {
-    inner: Option<Arc<Mutex<StatisticConsumer>>>,
-}
-
-impl TaskStatistics {
-    /// 扫描条目按实际输入流更新，变更事件落盘后更新；保存游标前等待两者处理完成。
-    pub(crate) async fn record_statistics(&self, messages: impl IntoIterator<Item = StorageEntryMessage>) {
-        if let Some(sc) = &self.inner {
-            for message in messages {
-                if let Err(error) = journal::record(sc, &message).await {
-                    StatisticConsumer::diagnostic_failure(sc, error).await;
-                }
-            }
-        }
-    }
-
-    pub(crate) async fn record_unnamed_child(&self, failure: &ScanFailure) {
-        if let Some(sc) = &self.inner {
-            let reason = format!("{}; {}", failure.failure, failure.failure.diagnostic());
-            warn!(path = %safe_diagnostic_text(failure.path.as_str()), reason = %safe_diagnostic_text(&reason), "Scan skipped an entry with an unreadable name");
-            let recorded = journal::record_diagnostic(sc, None, |state| {
-                state.stats.count_scan_entry_error();
-                state.enqueue_operation_diagnostic(ErrorEvent::Scan, Some(failure.path.as_str()), &reason);
-            })
-            .await;
-            if let Err(error) = recorded {
-                StatisticConsumer::diagnostic_failure(sc, error).await;
-            }
-        }
-    }
-
-    pub(crate) async fn finish_incomplete_scan(&self, entry_failures: u64) {
-        if let Some(sc) = &self.inner {
-            sc.lock().await.finish_incomplete_scan(entry_failures);
-        }
-    }
-
-    pub(crate) async fn restore_scan_counts(&self, counts: ScanCounts) {
-        if let Some(sc) = &self.inner {
-            let mut sc = sc.lock().await;
-            sc.stats.set_scan_entry_errors(counts.failed.total());
-            if let Some(snapshot) = &mut sc.scan_snapshot {
-                snapshot.distributions_complete = counts.retained.total() == 0;
-                snapshot.counts = counts;
-                snapshot.scanned_entries = snapshot.counts.scanned.total();
-                snapshot.filtered_entries = snapshot.counts.filtered.total();
-                snapshot.retained_entries = snapshot.counts.retained.total();
-                snapshot.restarts = snapshot.restarts.saturating_add(1);
-                snapshot.complete = false;
-                snapshot.distributions_reconciled = false;
-            }
-            sc.clear_scan_distributions();
-            sc.sync_scan_progress();
-        }
-    }
-    /// 只回退可重放的事件计数；网络故障累计、诊断和回调 ACK 继续保留。
-    pub(crate) async fn restore_scan_event_counts(&self, saved: &str) -> Result<()> {
-        let saved = if saved.is_empty() {
-            None
-        } else {
-            let value: StatisticsCheckpoint = serde_json::from_str(saved)?;
-            if value.version != 2 {
-                return Err(AppError::ScanError("Unsupported scan statistics checkpoint".into()));
-            }
-            match value.stats {
-                StatsKind::Incremental(value) => Some(value),
-                StatsKind::Full(_) => None,
-            }
-        };
-        if let Some(sc) = &self.inner {
-            let mut sc = sc.lock().await;
-            if let StatsKind::Incremental(current) = &mut sc.stats {
-                (current.new, current.changed, current.deleted, current.renamed) = saved.map_or_else(
-                    || Default::default(),
-                    |value| (value.new, value.changed, value.deleted, value.renamed),
-                );
-            }
-            sc.sync_scan_progress();
-        }
-        Ok(())
-    }
-    pub(crate) async fn snapshot(&self) -> Option<ScanSnapshot> {
-        match &self.inner {
-            Some(sc) => sc.lock().await.scan_snapshot.clone(),
-            None => None,
-        }
-    }
-    pub(crate) async fn watch_recovery(&self, status: Option<&TraversalRecoveryStatus>) -> Option<RecoveryProgress> {
-        Some(RecoveryProgress::start(self.inner.clone()?, status?.clone()).await)
-    }
-    pub(crate) async fn replace_directory_contributions(&self, changes: &[(ScanCounts, ScanCounts)]) {
-        if let Some(sc) = &self.inner {
-            let mut sc = sc.lock().await;
-            if let Some(snapshot) = &mut sc.scan_snapshot {
-                for (old, new) in changes {
-                    snapshot.replace(old, new);
-                }
-            }
-            sc.sync_scan_progress();
-        }
-    }
-
-    pub(crate) async fn complete_scan(&self) {
-        if let Some(sc) = &self.inner {
-            if let Some(snapshot) = &mut sc.lock().await.scan_snapshot {
-                snapshot.complete = true;
-            }
-        }
-    }
-
-    pub(crate) async fn scanned_entries(&self) -> u64 {
-        match &self.inner {
-            Some(sc) => sc
-                .lock()
-                .await
-                .scan_snapshot
-                .as_ref()
-                .map_or(0, |scan| scan.scanned_entries),
-            None => 0,
-        }
-    }
-    pub(crate) async fn record_observed_events(&self, events: &[ObservedScanEvent]) {
-        if let Some(sc) = &self.inner {
-            let mut sc = sc.lock().await;
-            for event in events {
-                sc.update_observed_event(event);
-            }
-        }
-    }
-
-    pub(crate) async fn record_observations(&self, entries: &[Arc<ObservedEntry>]) {
-        if let Some(sc) = &self.inner {
-            let mut sc = sc.lock().await;
-            for entry in entries {
-                sc.update_observed_entry(entry);
-            }
-        }
-    }
-
-    pub(crate) async fn statistics_checkpoint(&self) -> Result<String> {
-        match &self.inner {
-            Some(sc) => {
-                let sc = sc.lock().await;
-                Ok(serde_json::to_string(&StatisticsCheckpoint {
-                    version: 2,
-                    stats: sc.stats.clone(),
-                    report: sc.to_report(false),
-                    callback: sc.callback.clone(),
-                })?)
-            }
-            None => Ok(String::new()),
-        }
-    }
-
-    pub(crate) async fn checkpoint_for_scan_prefix(&self, counts: &ScanCounts) -> Result<String> {
-        let Some(sc) = &self.inner else {
-            return Ok(String::new());
-        };
-        let sc = sc.lock().await;
-        Ok(serde_json::to_string(&StatisticsCheckpoint {
-            version: 2,
-            stats: sc.stats.scan_prefix(counts),
-            report: sc.to_report_for_scan_prefix(counts),
-            callback: sc.callback.clone(),
-        })?)
-    }
 }
 
 impl ConsumerManager {
@@ -296,264 +114,13 @@ impl ConsumerManager {
                 summary.log_path.clone(),
             ),
         };
-        state.stats = match job_type {
-            JobType::Copy => StatsKind::Full(FullStats::new(JobType::Copy, job_id, command, log_path)),
-            _ => StatsKind::Incremental(IncrementalStats::new(
-                JobType::IncrementalCopy,
-                job_id,
-                command,
-                log_path,
-            )),
-        };
-        state.progress_bar = ProgressBar::new(job_type);
-    }
-    pub(crate) async fn initialize_scan_statistics(
-        &self, storage: &crate::storage_factory::StorageContext, tags: bool, round: Option<i64>,
-    ) -> Result<()> {
-        if let Some(sc) = &self.stats_consumer {
-            let mut sc = sc.lock().await;
-            let job_id = sc.stats.job_id().to_owned();
-            let mut callback = std::mem::take(&mut sc.callback);
-            callback.initialize_scan(&job_id, round)?;
-            sc.callback = callback;
-            if sc.scan_snapshot.is_none() {
-                sc.scan_snapshot = Some(ScanSnapshot::new(ScanCapabilities::from_storage(storage, tags)));
-            }
-            sc.sync_scan_progress();
-        }
-        Ok(())
+        state.stats = StatsKind::new(job_type, job_id, command, log_path);
+        state.progress_bar = ProgressBar::new();
     }
     pub(crate) fn task_statistics(&self) -> TaskStatistics {
         TaskStatistics {
             inner: self.stats_consumer.clone(),
         }
-    }
-
-    pub async fn record_observations(&self, entries: &[Arc<ObservedEntry>]) {
-        self.task_statistics().record_observations(entries).await;
-    }
-    pub async fn record_observed_events(&self, events: &[ObservedScanEvent]) {
-        self.task_statistics().record_observed_events(events).await;
-    }
-    pub async fn record_final_events(&self, events: &[ScanFinalEvent]) {
-        if let Some(sc) = &self.stats_consumer {
-            let mut sc = sc.lock().await;
-            for event in events {
-                sc.update_recorded_event(event.operation(), event.item());
-            }
-        }
-    }
-    /// 扫描条目按实际输入流更新，变更事件落盘后更新；保存游标前等待两者处理完成。
-    pub async fn record_statistics(&self, messages: impl IntoIterator<Item = StorageEntryMessage>) {
-        self.task_statistics().record_statistics(messages).await;
-    }
-
-    /// 最终报告以持久化唯一条目为准；恢复时重放的目录不能重复计入结果统计。
-    pub async fn reconcile_scan_statistics(&self, values: ScanResumeStatistics) {
-        if let Some(sc) = &self.stats_consumer {
-            let mut sc = sc.lock().await;
-            if let Some(scan) = &mut sc.scan_snapshot {
-                scan.distributions_reconciled = true;
-            }
-            let deltas = if let StatsKind::Incremental(incremental) = &mut sc.stats {
-                incremental.new = Default::default();
-                incremental.changed = Default::default();
-                incremental.deleted = Default::default();
-                incremental.renamed = Default::default();
-                for event in values.events {
-                    let count = event.entries as usize;
-                    let size = event.bytes;
-                    let target = match event.operation_type.as_str() {
-                        "new" => &mut incremental.new,
-                        "data_changed" | "metadata_changed" | "both_changed" | "directory_marker_removed" => {
-                            &mut incremental.changed
-                        }
-                        "deleted" => &mut incremental.deleted,
-                        "rename" => &mut incremental.renamed,
-                        _ => continue,
-                    };
-                    if event.is_dir {
-                        target.dir_count += count;
-                        target.dir_size += size;
-                    } else if event.is_symlink {
-                        target.symlink_count += count;
-                        target.symlink_size += size;
-                    } else if event.is_regular_file {
-                        target.regular_file_count += count;
-                        target.regular_file_size += size;
-                    } else {
-                        target.other_entry_count += count;
-                        target.other_entry_size += size;
-                    }
-                }
-                Some((
-                    incremental.new.clone(),
-                    incremental.changed.clone(),
-                    incremental.deleted.clone(),
-                    incremental.renamed.clone(),
-                ))
-            } else {
-                None
-            };
-            let full = match &mut sc.stats {
-                StatsKind::Full(full) => full,
-                StatsKind::Incremental(incremental) => &mut incremental.scanned,
-            };
-            let s = values.summary;
-            full.dir_count = s.dirs as usize;
-            full.dir_size = s.dir_bytes;
-            full.regular_file_count = s.files as usize;
-            full.regular_file_size = s.file_bytes;
-            full.symlink_count = s.links as usize;
-            full.symlink_size = s.link_bytes;
-            full.total_dir_depth = s.total_depth;
-            full.max_dir_depth = s.max_depth as usize;
-            full.total_name_length = s.total_name_length;
-            full.max_name_length = s.max_name_length as usize;
-            full.extension_stats = values
-                .extensions
-                .into_iter()
-                .map(|(key, size, count)| (key, (size, count as usize)))
-                .collect();
-            let ages = [
-                TimeRange::WithinDay,
-                TimeRange::DayToWeek,
-                TimeRange::WeekToMonth,
-                TimeRange::MonthToHalfYear,
-                TimeRange::HalfYearToYear,
-                TimeRange::OverYear,
-            ];
-            full.time_range_stats = values
-                .ages
-                .into_iter()
-                .filter_map(|(key, size, count)| ages.get(key as usize).map(|range| (*range, (size, count as usize))))
-                .collect();
-            let sizes = [
-                FileSizeRange::LessThan4K,
-                FileSizeRange::Between4KAnd64K,
-                FileSizeRange::Between64KAnd128K,
-                FileSizeRange::Between128KAnd256K,
-                FileSizeRange::Between256KAnd512K,
-                FileSizeRange::Between512KAnd1M,
-                FileSizeRange::Between1MAnd2M,
-                FileSizeRange::Between2MAnd16M,
-                FileSizeRange::Between16MAnd64M,
-                FileSizeRange::Between64MAnd128M,
-                FileSizeRange::Between128MAnd512M,
-                FileSizeRange::Over512M,
-            ];
-            full.file_size_range_stats = values
-                .sizes
-                .into_iter()
-                .filter_map(|(key, size, count)| sizes.get(key as usize).map(|range| (*range, (size, count as usize))))
-                .collect();
-            let mut report = sc.to_report(false);
-            match &mut report.detail {
-                ProgressDetail::Full {
-                    scanned_files,
-                    scanned_dirs,
-                    total_bytes,
-                    ..
-                } => {
-                    *scanned_files = s.files + s.links;
-                    *scanned_dirs = s.dirs;
-                    *total_bytes = (s.file_bytes + s.dir_bytes + s.link_bytes) as u64;
-                }
-                ProgressDetail::Incremental {
-                    scanned_files,
-                    scanned_dirs,
-                    scanned_symlinks,
-                    scanned_size,
-                    ..
-                } => {
-                    *scanned_files = s.files;
-                    *scanned_dirs = s.dirs;
-                    *scanned_symlinks = s.links;
-                    *scanned_size = (s.file_bytes + s.dir_bytes + s.link_bytes) as u64;
-                }
-            }
-            if let (
-                Some((new, changed, deleted, renamed)),
-                ProgressDetail::Incremental {
-                    new_count,
-                    new_size,
-                    changed_count,
-                    changed_size,
-                    deleted_count,
-                    deleted_size,
-                    renamed_count,
-                    renamed_size,
-                    ..
-                },
-            ) = (deltas, &mut report.detail)
-            {
-                *new_count = new.total_count() as u64;
-                *new_size = new.total_size() as u64;
-                *changed_count = changed.total_count() as u64;
-                *changed_size = changed.total_size() as u64;
-                *deleted_count = deleted.total_count() as u64;
-                *deleted_size = deleted.total_size() as u64;
-                *renamed_count = renamed.total_count() as u64;
-                *renamed_size = renamed.total_size() as u64;
-            }
-            // report 从内部合法计数器产生，类型和时长保持不变。
-            if let Err(error) = sc.progress_bar.restore(&report) {
-                error!(%error, "Failed to reconcile scan progress");
-            }
-            sc.sync_scan_progress();
-        }
-    }
-
-    pub async fn statistics_checkpoint(&self) -> Result<String> {
-        self.task_statistics().statistics_checkpoint().await
-    }
-
-    pub async fn restore_statistics(&self, saved: &str) -> Result<()> {
-        if saved.is_empty() {
-            return Ok(());
-        }
-        let (mut stats, report, callback) = match serde_json::from_str::<SavedStatistics>(saved)? {
-            SavedStatistics::Current(saved) if saved.version == 2 => (saved.stats, saved.report, Some(saved.callback)),
-            SavedStatistics::Current(_) => {
-                return Err(AppError::ScanError(
-                    "Unsupported statistics checkpoint version; reset this scan job".into(),
-                ));
-            }
-            SavedStatistics::Previous((stats, report)) => (stats, report, None),
-        };
-        let duration = Duration::try_from_secs_f64(report.elapsed_secs)
-            .map_err(|_| AppError::ConfigError("Invalid saved scan duration".into()))?;
-        let start = Instant::now().checked_sub(duration).unwrap_or_else(Instant::now);
-        if let Some(sc) = &self.stats_consumer {
-            let mut sc = sc.lock().await;
-            if stats.job_id() != sc.stats.job_id() || stats.job_type() != sc.stats.job_type() {
-                return Err(AppError::ConfigError(
-                    "Saved scan statistics belong to another job".into(),
-                ));
-            }
-            match (&mut stats, &sc.stats) {
-                (StatsKind::Full(saved), StatsKind::Full(current)) => {
-                    saved.command.clone_from(&current.command);
-                    saved.log_path.clone_from(&current.log_path);
-                    saved.start_time = start;
-                }
-                (StatsKind::Incremental(saved), StatsKind::Incremental(current)) => {
-                    saved.command.clone_from(&current.command);
-                    saved.log_path.clone_from(&current.log_path);
-                    saved.start_time = start;
-                    saved.scanned.start_time = start;
-                }
-                _ => return Err(AppError::ConfigError("Saved scan statistics kind differs".into())),
-            }
-            sc.progress_bar.restore(&report)?;
-            sc.scan_snapshot = report.scan;
-            sc.stats = stats;
-            sc.sync_scan_progress();
-            if let Some(callback) = callback {
-                sc.callback.restore_checkpoint(callback)?;
-            }
-        }
-        Ok(())
     }
 
     /// Create a standalone consumer pipeline with its own catalogue scope.
@@ -592,7 +159,7 @@ impl ConsumerManager {
     pub(crate) async fn prepare_copy_consumers(
         &mut self, config: &ConsumerConfig, database: Option<ClickHouseDatabase>,
     ) -> Result<()> {
-        if self.copy_pipeline_prepared || self.callback_guard.is_some() || !self.consumers.is_empty() {
+        if self.copy_pipeline_prepared || self.callback_guard.is_some() || self.database_consumer.is_some() {
             return Err(AppError::ConfigError("复制消费者只能在生命周期开始前准备一次".into()));
         }
         if !matches!(config.job_type, JobType::Copy | JobType::IncrementalCopy) {
@@ -615,9 +182,7 @@ impl ConsumerManager {
             let mut state = state.lock().await;
             Self::reset_copy_statistics(&mut state, config.job_type.clone());
         }
-        if let Some(consumer) = consumer {
-            self.add_consumer(Box::new(consumer));
-        }
+        self.database_consumer = consumer;
         self.copy_pipeline_prepared = true;
         Ok(())
     }
@@ -630,68 +195,29 @@ impl ConsumerManager {
             .as_ref()
             .map(|consumer| consumer.database().clone())
             .or(notification_database);
-        let mut manager = Self {
-            consumers: Vec::new(),
-            stats_consumer: None,
+        let job_type = consumer_config.job_type.clone();
+        let job_id = consumer_config.job_id.clone();
+        let command = consumer_config.console_config.raw_command_line.clone();
+        let log_path = get_current_app_log_path();
+        let stats = StatsKind::new(job_type, job_id, command, log_path);
+        let statistics = StatisticConsumer {
+            stats,
+            progress_bar: ProgressBar::new(),
+            callback_url: consumer_config.progress_callback_url.clone(),
+            generation_commit_result: None,
+            migration: None,
+            pb_handle: None,
+            scan_snapshot: None,
+            callback: CallbackState::with_database(notification_database.clone()),
+        };
+        Self {
+            database_consumer: consumer,
+            stats_consumer: Some(Arc::new(Mutex::new(statistics))),
             callback_guard: None,
             notification_database,
             copy_pipeline_prepared: false,
             copy_database_execution: None,
-        };
-        if let Some(consumer) = consumer {
-            manager.add_consumer(Box::new(consumer));
-            debug!("Database consumer initialized successfully");
         }
-
-        // 根据 JobType 初始化对应的统计消费者
-        {
-            let job_type = consumer_config.job_type.clone();
-            let job_id = consumer_config.job_id.clone();
-            let command = consumer_config.console_config.raw_command_line.clone();
-            let log_path = utils::logger::get_current_app_log_path();
-            let job_dir = consumer_config.job_dir.clone();
-            let callback_url = consumer_config.progress_callback_url.clone();
-
-            let sc = match job_type {
-                JobType::Scan | JobType::Copy | JobType::IntegrityCheck => StatisticConsumer {
-                    stats: StatsKind::Full(FullStats::new(job_type.clone(), job_id, command, log_path)),
-                    progress_bar: ProgressBar::new(job_type),
-                    job_dir,
-                    callback_url,
-                    generation_commit_result: None,
-                    migration: None,
-                    pb_handle: None,
-                    scan_snapshot: None,
-                    callback: CallbackState::with_database(manager.notification_database.clone()),
-                },
-                JobType::IncrementalScan | JobType::IncrementalCopy => StatisticConsumer {
-                    stats: StatsKind::Incremental(IncrementalStats::new(job_type.clone(), job_id, command, log_path)),
-                    progress_bar: ProgressBar::new(job_type),
-                    job_dir,
-                    callback_url,
-                    generation_commit_result: None,
-                    migration: None,
-                    pb_handle: None,
-                    scan_snapshot: None,
-                    callback: CallbackState::with_database(manager.notification_database.clone()),
-                },
-            };
-            manager.stats_consumer = Some(Arc::new(Mutex::new(sc)));
-            debug!("Statistic consumer initialized successfully");
-        }
-
-        // 验证至少有一个消费者被成功初始化
-        if manager.consumers.is_empty() && manager.stats_consumer.is_none() {
-            warn!("No consumers were successfully initialized");
-        }
-
-        manager
-    }
-
-    /// 向消费者管理器添加一个消费者
-    pub fn add_consumer(&mut self, consumer: Box<dyn Consumer + Send + Sync>) {
-        self.consumers.push(consumer);
-        debug!("Added consumer, total consumers: {}", self.consumers.len());
     }
 
     /// 启动一次性生命周期：进度条 + HTTP 回调循环。必须与 [`end_lifecycle`](Self::end_lifecycle) 成对调用。
@@ -707,15 +233,14 @@ impl ConsumerManager {
     /// 启动所有已注册的消费者
     ///
     /// 为每个消费者通过 [`BroadcastForwarder`] 订阅独立的 mpsc 通道并启动异步任务。
-    /// 可多次调用：每次给所有 `consumers` 重新 `start()`、给 `StatisticConsumer` 订阅新 rx + 启动
+    /// 可多次调用：每次重新启动事实消费者、给 `StatisticConsumer` 订阅新 rx + 启动
     /// [`StatisticConsumer::process`] 任务，共用同一个 `Arc<Mutex<StatisticConsumer>>` 累计统计。
     pub async fn start_consumers(
         &mut self, broadcaster: &mut BroadcastForwarder<StorageEntryMessage>,
     ) -> Result<Vec<tokio::task::JoinHandle<Result<()>>>> {
-        debug!("Starting {} consumers", self.consumers.len());
         let mut handles = Vec::new();
 
-        for consumer in &mut self.consumers {
+        if let Some(consumer) = &mut self.database_consumer {
             let receiver = broadcaster.subscribe();
             let consumer_handle = consumer.start(receiver).await?;
             handles.push(consumer_handle);
@@ -746,9 +271,9 @@ impl ConsumerManager {
         }
     }
 
-    /// 获取已注册的消费者数量
-    pub fn get_consumer_count(&self) -> usize {
-        self.consumers.len()
+    #[cfg(test)]
+    pub(crate) fn has_database_consumer(&self) -> bool {
+        self.database_consumer.is_some()
     }
 
     /// 在 consumer 任务已经退出后，把任务级失败写入同一份最终统计。
@@ -812,17 +337,10 @@ impl ConsumerManager {
     ///
     /// 必须在所有 `start_consumers` 产生的任务全部 await 完成之后调用（此时不会再有并发
     /// `update_statistics` 触发锁竞争）。无 `stats_consumer` 时为 no-op。
-    pub async fn end_lifecycle(&mut self) {
+    pub(crate) async fn end_lifecycle(&mut self, cancelled: bool) {
         if let Some(sc) = self.stats_consumer.clone() {
             let callback = self.callback_guard.take();
-            StatisticConsumer::end_with_database(sc, callback, self.notification_database.as_ref(), false).await;
-        }
-    }
-
-    pub(crate) async fn end_cancelled_lifecycle(&mut self) {
-        if let Some(sc) = self.stats_consumer.clone() {
-            let callback = self.callback_guard.take();
-            StatisticConsumer::end_with_database(sc, callback, self.notification_database.as_ref(), true).await;
+            StatisticConsumer::end_with_database(sc, callback, self.notification_database.as_ref(), cancelled).await;
         }
     }
 }
@@ -841,17 +359,16 @@ impl Drop for ConsumerManager {
 #[cfg(test)]
 mod resume_tests {
     use super::*;
-    use crate::consumer::stats::ProgressDetail;
     use crate::error::{CopyStep, StorageError};
+    use crate::migration::source_cleanup;
     use crate::observed_fixtures::observation;
-    use crate::source_cleanup;
     use crate::task_stream::combine_copy_results;
     use data_mover::model::{BackendKind, EntryKind};
     use data_mover::model::{EntryOperationFailure, FailureClass, MetadataFamily, Operation, StoragePath, Transience};
     use data_mover::storage::{NamespaceReadCause, NamespaceReadFailure, StorageRoleFailure};
     use db::DatabaseError;
     use db::EntrySummary as StorageEntryRecord;
-    use db::scan::{ScanEventSummary, ScanResumeSummary};
+    use db::scan::{ScanEventSummary, ScanFinalEvent, ScanResumeStatistics, ScanResumeSummary};
     use std::path::Path;
     use task_model::{RetentionScope, SourcePresence};
 
@@ -872,8 +389,7 @@ mod resume_tests {
                     String::new(),
                     String::new(),
                 )),
-                progress_bar: ProgressBar::new(JobType::Copy),
-                job_dir: String::new(),
+                progress_bar: ProgressBar::new(),
                 callback_url: None,
                 generation_commit_result: None,
                 migration: None,
@@ -882,7 +398,7 @@ mod resume_tests {
                 callback: Default::default(),
             };
             let manager = ConsumerManager {
-                consumers: vec![],
+                database_consumer: None,
                 stats_consumer: Some(Arc::new(Mutex::new(statistics))),
                 callback_guard: None,
                 notification_database: None,
@@ -1012,8 +528,7 @@ mod resume_tests {
                 String::new(),
                 String::new(),
             )),
-            progress_bar: ProgressBar::new(JobType::Copy),
-            job_dir: String::new(),
+            progress_bar: ProgressBar::new(),
             callback_url: None,
             generation_commit_result: None,
             migration: None,
@@ -1022,7 +537,7 @@ mod resume_tests {
             callback: Default::default(),
         };
         let manager = ConsumerManager {
-            consumers: vec![],
+            database_consumer: None,
             stats_consumer: Some(Arc::new(Mutex::new(stats))),
             callback_guard: None,
             notification_database: None,
@@ -1046,6 +561,7 @@ mod resume_tests {
             Some((Some("v2".into()), true, false)),
         );
         manager
+            .task_statistics()
             .record_statistics([StorageEntryMessage::CopyVersionFailed {
                 entry: Arc::new(entry).into(),
                 phase: "Publish".into(),
@@ -1108,8 +624,7 @@ mod resume_tests {
                 String::new(),
                 String::new(),
             )),
-            progress_bar: ProgressBar::new(JobType::IncrementalScan),
-            job_dir: String::new(),
+            progress_bar: ProgressBar::new(),
             callback_url: None,
             generation_commit_result: None,
             migration: None,
@@ -1118,7 +633,7 @@ mod resume_tests {
             callback: Default::default(),
         };
         let manager = ConsumerManager {
-            consumers: vec![],
+            database_consumer: None,
             stats_consumer: Some(Arc::new(Mutex::new(stats))),
             callback_guard: None,
             notification_database: None,
@@ -1132,6 +647,7 @@ mod resume_tests {
             "version_id":"", "tags":null, "metadata_digests":[]
         }))?;
         manager
+            .task_statistics()
             .record_final_events(&[
                 ScanFinalEvent::Added(special.clone()),
                 ScanFinalEvent::Deleted(special.clone()),
@@ -1192,9 +708,9 @@ mod resume_tests {
             })
             .collect(),
         };
-        manager.reconcile_scan_statistics(values).await;
-        let checkpoint = manager.statistics_checkpoint().await?;
-        manager.restore_statistics(&checkpoint).await?;
+        manager.task_statistics().reconcile_scan_statistics(values).await;
+        let checkpoint = manager.task_statistics().statistics_checkpoint().await?;
+        manager.task_statistics().restore_statistics(&checkpoint).await?;
         let stats = manager
             .stats_consumer
             .as_ref()
@@ -1225,10 +741,10 @@ mod resume_tests {
         full.regular_file_count = 7;
         full.regular_file_size = 1234;
         full.dir_count = 2;
-        let mut stats = StatisticConsumer {
+        full.start_time -= std::time::Duration::from_secs(12);
+        let stats = StatisticConsumer {
             stats: StatsKind::Full(full),
-            progress_bar: ProgressBar::new(JobType::Scan),
-            job_dir: String::new(),
+            progress_bar: ProgressBar::new(),
             callback_url: None,
             generation_commit_result: None,
             migration: None,
@@ -1236,46 +752,20 @@ mod resume_tests {
             scan_snapshot: None,
             callback: Default::default(),
         };
-        stats.progress_bar.restore(&ProgressReport {
-            target_preserved_count: 0,
-            skipped_count: 0,
-            diagnostics_complete: false,
-            task_error_count: 0,
-            job_id: "resume".into(),
-            job_type: "scan".into(),
-            elapsed_secs: 12.0,
-            speed_bytes_per_sec: 0.0,
-            in_flight_bytes: 0,
-            detail: ProgressDetail::Full {
-                scanned_files: 7,
-                scanned_dirs: 2,
-                total_bytes: 1234,
-                transferred_bytes: 0,
-                error_count: 0,
-            },
-            is_final: false,
-            final_stats: None,
-            scan: None,
-            callback_identity: None,
-            diagnostics: None,
-            scan_runtime: None,
-            generation_commit_result: None,
-            migration: None,
-        })?;
         let manager = ConsumerManager {
-            consumers: vec![],
+            database_consumer: None,
             stats_consumer: Some(Arc::new(Mutex::new(stats))),
             callback_guard: None,
             notification_database: None,
             copy_pipeline_prepared: false,
             copy_database_execution: None,
         };
-        let json = manager.statistics_checkpoint().await?;
+        let json = manager.task_statistics().statistics_checkpoint().await?;
         assert!(
             !json.contains("redacted"),
             "runtime command must not enter durable statistics"
         );
-        manager.restore_statistics(&json).await?;
+        manager.task_statistics().restore_statistics(&json).await?;
         let restored = manager
             .stats_consumer
             .as_ref()

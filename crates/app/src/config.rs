@@ -109,9 +109,6 @@ pub struct ConsumerConfig {
 pub struct SyncJobConfig {
     pub job_id: String,
     pub job_dir: String,
-    /// `job_dir` 是否在本次调用前已经存在（由调用方 snapshot 注入）
-    /// 不作为迁移模式或数据库故障的替代依据。
-    pub job_dir_pre_existing: bool,
     pub src_path: String,
     pub dest_path: String,
     /// CLI／Web 在接受任务时固定，后续代次记录和源清理共用此值。

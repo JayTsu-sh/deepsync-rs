@@ -1,4 +1,5 @@
 //! 任务分类与观察事件；不承担数据库、网络和存储 I/O。
+use crate::integrity::IntegrityOutcome;
 use crate::{
     CopyCompletion, MetadataTargetVersion, ObservedEntryExt, SourcePresence, TargetDeletionOutcome, TargetRetention,
     observation::ObservedItem,
@@ -195,7 +196,10 @@ pub enum StorageEntryMessage {
     /// 旧目标路径已不存在，使用当前源内容恢复已识别的重命名。
     CopyRenameRecovered((Arc<ObservedEntry>, Arc<ObservedEntry>)),
     /// 文件完整性检查完成
-    IntegrityChecked(Arc<ObservedEntry>),
+    IntegrityChecked {
+        entry: Arc<ObservedEntry>,
+        outcome: IntegrityOutcome,
+    },
     /// 目录需要打包为 tar（仅在 --packaged 模式下由 walkdir 发射）
     Packaged(Arc<ObservedEntry>),
     /// 打包完成后的 manifest 数据，由 sync worker 广播，DatabaseConsumer 消费写入数据库

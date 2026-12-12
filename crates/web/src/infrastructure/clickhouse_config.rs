@@ -75,12 +75,26 @@ pub(crate) async fn apply_db_config_from_sqlite(repository: &dyn ConfigRepositor
     Ok(Some(config))
 }
 
-pub(crate) fn apply_ch_config(config: &ChConfig) -> Result<()> {
-    AppConfig::override_with(|app| {
+impl ChConfig {
+    fn apply(&self, app: &mut AppConfig) {
         app.database.enabled = true;
-        app.database.batch_size = config.batch_size;
-        app.database.clickhouse = config.connection.clone();
-    })?;
+        app.database.batch_size = self.batch_size;
+        app.database.clickhouse = self.connection.clone();
+    }
+}
+
+/// 任务一次性读取 SQLite 配置，不覆盖其他执行看到的进程快照。
+pub(crate) async fn execution_config(repository: &dyn ConfigRepository) -> Result<AppConfig> {
+    let config = load_ch_config(repository)
+        .await?
+        .ok_or_else(|| WebError::ConnectionTestFailed("ClickHouse 未配置".into()))?;
+    let mut snapshot = AppConfig::fetch()?;
+    config.apply(&mut snapshot);
+    Ok(snapshot)
+}
+
+pub(crate) fn apply_ch_config(config: &ChConfig) -> Result<()> {
+    AppConfig::override_with(|app| config.apply(app))?;
     Ok(())
 }
 
@@ -108,6 +122,26 @@ mod tests {
     use axum::{body::to_bytes, http::StatusCode, response::IntoResponse};
     use sqlx::sqlite::SqlitePoolOptions;
     use std::error::Error as StdError;
+
+    #[test]
+    fn task_config_does_not_follow_later_database_changes() -> Result<()> {
+        let mut defaults = AppConfig::load(
+            Some(include_str!("../../../cli/src/resources/default_config.toml")),
+            None,
+        )?;
+        let mut first = defaults.clone();
+        let mut config =
+            parse_ch_config(&settings("single", ""))?.ok_or_else(|| WebError::ValidationError("fixture".into()))?;
+        config.apply(&mut first);
+        config.connection.database = "next".into();
+        config.apply(&mut defaults);
+        assert_ne!(
+            first.database.clickhouse.database,
+            defaults.database.clickhouse.database
+        );
+        assert_eq!(defaults.database.clickhouse.database, "next");
+        Ok(())
+    }
 
     fn settings(mode: &str, cluster: &str) -> Vec<(String, String)> {
         [

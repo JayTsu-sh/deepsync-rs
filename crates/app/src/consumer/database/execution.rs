@@ -6,8 +6,8 @@ use task_model::StorageEntryMessage;
 use tokio::{select, sync::mpsc};
 use tokio_util::sync::CancellationToken;
 
-use crate::copy_execution::CopyDatabaseExecution;
 use crate::error::{AppError, Result};
+use crate::job_execution::CopyDatabaseExecution;
 
 pub(super) struct ConsumerExecution {
     database: Option<CopyDatabaseExecution>,

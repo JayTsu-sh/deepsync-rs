@@ -2,6 +2,8 @@
 
 Rust Terrasync 是一个高性能的文件系统同步和扫描工具，使用Rust语言开发。它提供了强大的文件扫描、过滤和同步功能，支持校验和验证和访问控制列表(ACL)同步。
 
+开发者可从[领域与代码导航](docs/architecture.md)查找任务入口、模块职责和状态边界。
+
 ## 功能特性
 
 - **快速文件扫描**：高效地扫描文件系统，支持深度限制和复杂过滤表达式
@@ -1132,12 +1134,12 @@ python tools/log_analyzer.py --app /tmp/app.json.log --error /tmp/error.log -o /
 
 ### data-mover 0.4 适配说明
 
-依赖固定到主分支提交 `4781406a7cbe1f7e8b6cc31c3f08e9c4a3bb396a`。
-`crates/storage-adapter` 持有 TerraSync 的数据库和 wire 数据投影，存储操作使用
-`connect_backend`、遍历角色及统一 transfer/expert 引擎；恢复进度由目标存储负责。
+依赖版本见 [Cargo.toml](Cargo.toml) 和 [Cargo.lock](Cargo.lock)。
+app 通过 data-mover 访问存储，db 负责数据库布局，transport 负责跨进程消息。
+恢复进度由目标存储负责。
 旧 `.terrasync-part` 和本地 offset 记录不能授权新引擎恢复。
 
-远端协议升级到 v10，Sender 和 Receiver 需同时升级。SMB URL 不再接受
+Sender 和 Receiver 需使用兼容的[远端协议版本](crates/transport/src/message.rs)，当前双方均要求 v14。SMB URL 不再接受
 `smb2_only` 查询参数。观察快照解码需要提供对应连接的 `BackendIdentity`；
 旧版本快照会返回版本错误，需要重新扫描生成。增量扫描过渡代按路径比较，
 不会把旧驱动句柄当作新的中立 identity key。

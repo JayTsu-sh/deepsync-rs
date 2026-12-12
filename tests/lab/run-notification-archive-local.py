@@ -8,6 +8,7 @@ import json
 from pathlib import Path
 import signal
 import subprocess
+from rust_cases import run_cases
 import sys
 import tempfile
 import threading
@@ -377,10 +378,10 @@ def run_copy_generations():
             run_consumer_recovery(environment)
             return
         if "--catalogue-recovery" in sys.argv:
-            subprocess.run([
-                "cargo", "test", "--offline", "--locked", "-p", "db", "--lib",
-                "real_copy_batches_recover_with_frozen_facts", "--", "--ignored", "--nocapture",
-            ], cwd=ROOT, env=environment, check=True)
+            run_cases(
+                'real_copy_batches_recover_with_frozen_facts',
+                cwd=ROOT, env=environment, package="db",
+            )
             return
         if "--scan-wire" in sys.argv:
             environment["LAB_CLICKHOUSE_DSN"] = environment["LAB_COPY_GENERATION_DSN"]
@@ -388,10 +389,10 @@ def run_copy_generations():
             for test in ("cluster_fresh_schema_includes_candidate_hash_on_every_replica",
                          "cluster_native_key_stage_replays_events_before_direct_base_write",
                          "cluster_shared_native_observations_roundtrip_merge_replay_and_deletions"):
-                subprocess.run([
-                    "cargo", "test", "--offline", "--locked", "-p", "db", "--lib",
-                    "scan::cluster::tests::" + test, "--", "--ignored", "--exact", "--nocapture",
-                ], cwd=ROOT, env=environment, check=True)
+                run_cases(
+                    test,
+                    cwd=ROOT, env=environment, package="db",
+                )
             return
         if "--version-catalogue" in sys.argv:
             run_version_catalogue(environment)
@@ -411,47 +412,54 @@ def run_copy_generations():
         if "--copy-contracts" in sys.argv:
             environment["LAB_CATALOGUE_SINGLE"] = "1"
             environment["LAB_CLICKHOUSE_DSN"] = environment["LAB_COPY_GENERATION_DSN"]
-            subprocess.run([
-                "cargo", "test", "--offline", "--locked", "-p", "db", "--lib",
-                "catalogue::catalogue_tests", "--", "--ignored", "--nocapture",
-                "--test-threads=1", "--skip", "cluster_catalogue_",
-            ], cwd=ROOT, env=environment, check=True)
+            run_cases(
+                'catalogue_clones_share_generation_and_independent_tasks_cannot_commit_it',
+                'incomplete_copy_keeps_unacknowledged_rename_pending',
+                'empty_unconfirmed_copy_remains_dirty_until_commit',
+                'history_copy_recovery_keeps_the_group_and_does_not_delete_the_replayed_path',
+                'copy_comparison_binds_new_and_changed_versions_in_source_order',
+                'copy_comparison_distinguishes_unmapped_principals_from_numeric_zero',
+                'copy_comparison_deduplicates_repeated_identical_observations',
+                'directory_marker_changes_wait_for_copy_acknowledgement',
+                'unacknowledged_marker_removal_keeps_its_intent_after_restart',
+                cwd=ROOT, env=environment, package="db",
+            )
             return
         if "--request-policy" in sys.argv:
             run_request_policy(environment)
             return
         if "--source-absence" in sys.argv:
-            subprocess.run([
-                "cargo", "test", "--offline", "--locked", "-p", "app", "--lib",
-                "orchestrator::absence_tests::real_source_absence_guards_target_mutations", "--", "--ignored", "--exact", "--nocapture",
-            ], cwd=ROOT, env=environment, check=True)
+            run_cases(
+                'real_source_absence_guards_target_mutations',
+                cwd=ROOT, env=environment,
+            )
             return
         if "--retention-events" in sys.argv:
             run_retention_events(environment)
             return
         if "--rename-generations" in sys.argv:
-            subprocess.run([
-                "cargo", "test", "--offline", "--locked", "-p", "db", "--lib",
-                "real_rename_after_failed_comparison_of_the_same_item",
-                "--", "--ignored", "--nocapture",
-            ], cwd=ROOT, env=environment, check=True)
-            subprocess.run([
-                "cargo", "test", "--offline", "--locked", "-p", "app", "--lib",
-                "real_retained_incremental_applies_confirmed_rename",
-                "--", "--ignored", "--nocapture",
-            ], cwd=ROOT, env=environment, check=True)
+            run_cases(
+                'real_rename_after_failed_comparison_of_the_same_item',
+                cwd=ROOT, env=environment, package="db",
+            )
+            run_cases(
+                'real_retained_incremental_applies_confirmed_rename',
+                cwd=ROOT, env=environment,
+            )
             return
-        for case in ("real_versioned_copy_state_reads_are_bounded", "real_source_deleted_base_retirement",
-                     "real_copy_generation_policies"):
-            subprocess.run([
-                "cargo", "test", "--offline", "--locked", "-p", "db", "--lib",
-                case, "--", "--ignored", "--nocapture",
-            ], cwd=ROOT, env=environment, check=True)
-        subprocess.run([
-            "cargo", "test", "--offline", "--locked", "-p", "app", "--lib",
-            "real_copy_source_policy_transitions_preserve_target_data",
-            "--", "--ignored", "--nocapture",
-        ], cwd=ROOT, env=environment, check=True)
+        run_cases('real_versioned_copy_state_reads_are_bounded', cwd=ROOT, env=environment, package='db')
+        run_cases(
+            'real_source_deleted_base_retirement',
+            cwd=ROOT, env=environment, package="db",
+        )
+        run_cases(
+            'real_copy_generation_policies',
+            cwd=ROOT, env=environment, package="db",
+        )
+        run_cases(
+            'real_copy_source_policy_transitions_preserve_target_data',
+            cwd=ROOT, env=environment,
+        )
     finally:
         release.set()
         proxy.shutdown()
@@ -479,11 +487,10 @@ def run_copy_content(environment):
         with tempfile.TemporaryDirectory(prefix="ts-copy-content-") as directory:
             environment["LAB_COPY_CONTENT_ROOT"] = directory
             environment["LAB_COPY_CONTENT_CALLBACK"] = f"http://127.0.0.1:{callback.server_port}/callback"
-            subprocess.run([
-                "cargo", "test", "--offline", "--locked", "-p", "app", "--lib",
-                "real_incremental_move_checks_existing_data_before_source_removal",
-                "--", "--ignored", "--nocapture", "--test-threads=1",
-            ], cwd=ROOT, env=environment, check=True)
+            run_cases(
+                'real_incremental_move_checks_existing_data_before_source_removal',
+                cwd=ROOT, env=environment,
+            )
             summaries = [report for report in reports if report["is_final"] and not report.get("diagnostics")]
             assert len(summaries) == 20 and all(report["diagnostics_complete"] for report in summaries), summaries
             byte_rounds = [report for report in summaries if report["job_id"] == "content_bytes"]
@@ -674,10 +681,10 @@ def run_version_catalogue(environment):
     environment["LAB_VERSION_CATALOGUE_CONTROL"] = f"127.0.0.1:{control.server_port}"
     environment["LAB_VERSION_CATALOGUE_CALLBACK"] = f"http://127.0.0.1:{control.server_port}/callback"
     try:
-        subprocess.run([
-            "cargo", "test", "--offline", "--locked", "-p", "app", "--lib",
-            "copy_execution::version_tests::real_versioned_copy_catalogues_follow_destination_history", "--", "--ignored", "--exact", "--nocapture",
-        ], cwd=ROOT, env=environment, check=True)
+        run_cases(
+            'real_versioned_copy_catalogues_follow_destination_history',
+            cwd=ROOT, env=environment,
+        )
         for prefix in ("single", "cluster"):
             key = prefix + "/payload"
             assert client.get_object(Bucket=buckets["latest"], Key=key)["Body"].read() == b"final-payload"
@@ -743,10 +750,11 @@ def run_copy_data_cancellation(environment, file_list=False):
     threading.Thread(target=callback.serve_forever, daemon=True).start()
     environment["LAB_COPY_DATA_CANCEL_CALLBACK"] = f"http://127.0.0.1:{callback.server_port}/callback"
     try:
-        subprocess.run([
-            "cargo", "test", "--offline", "--locked", "-p", "app", "--lib",
-            "real_database_fault_cancels_file_list_direct_and_checkpoint_data" if file_list else "real_database_fault_cancels_active_direct_and_checkpoint_data", "--", "--ignored", "--nocapture",
-        ], cwd=ROOT, env=environment, check=True)
+        run_cases(
+            'real_database_fault_cancels_file_list_direct_and_checkpoint_data' if file_list else
+            'real_database_fault_cancels_active_direct_and_checkpoint_data',
+            cwd=ROOT, env=environment,
+        )
         summaries = [report for report in reports if report["is_final"] and not report.get("diagnostics")]
         assert len(summaries) == 32 and all(report["diagnostics_complete"] for report in summaries), summaries
         failed = [report for report in summaries if report["task_error_count"] == 1]
@@ -792,10 +800,10 @@ def run_copy_execution(environment):
     threading.Thread(target=callback.serve_forever, daemon=True).start()
     environment["LAB_COPY_EXECUTION_CALLBACK"] = f"http://127.0.0.1:{callback.server_port}/callback"
     try:
-        subprocess.run([
-            "cargo", "test", "--offline", "--locked", "-p", "app", "--lib",
-            "real_copy_comparison_uses_task_database_execution", "--", "--ignored", "--nocapture",
-        ], cwd=ROOT, env=environment, check=True)
+        run_cases(
+            'real_copy_comparison_uses_task_database_execution',
+            cwd=ROOT, env=environment,
+        )
         summaries = [report for report in reports if report["is_final"] and not report.get("diagnostics")]
         assert len(summaries) == 24 and all(report["diagnostics_complete"] for report in summaries), summaries
         # 恢复未完成的独立请求可能各有一条原因。
@@ -832,10 +840,10 @@ def run_consumer_recovery(environment):
     threading.Thread(target=callback.serve_forever, daemon=True).start()
     environment["LAB_COPY_CONSUMER_CALLBACK"] = f"http://127.0.0.1:{callback.server_port}/callback"
     try:
-        subprocess.run([
-            "cargo", "test", "--offline", "--locked", "-p", "app", "--lib",
-            "real_copy_consumers_recover_and_stop_after_final_failure", "--", "--ignored", "--nocapture",
-        ], cwd=ROOT, env=environment, check=True)
+        run_cases(
+            'real_copy_consumers_recover_and_stop_after_final_failure',
+            cwd=ROOT, env=environment,
+        )
         summaries = [report for report in reports if report["is_final"] and not report.get("diagnostics")]
         assert len(summaries) == 6 and all(report["diagnostics_complete"] for report in summaries), summaries
         failed = [report for report in summaries if report["task_error_count"] > 0]
@@ -876,11 +884,10 @@ def run_request_policy(environment):
     environment = dict(environment)
     environment.setdefault("RUST_MIN_STACK", str(8 * 1024 * 1024))
     try:
-        subprocess.run([
-            "cargo", "test", "--offline", "--locked", "-p", "app", "--features", "remote", "--lib",
-            "real_copy_requests_freeze_cleanup_and_report_preflight_rejections",
-            "--", "--ignored", "--nocapture",
-        ], cwd=ROOT, env=environment, check=True)
+        run_cases(
+            'real_copy_requests_freeze_cleanup_and_report_preflight_rejections',
+            cwd=ROOT, env=environment,
+        )
         rejected = [report for report in reports if report["job_id"].startswith(("local_preflight_", "remote_policy_"))]
         final = [report for report in rejected if report["is_final"]]
         summaries = [report for report in final if not report.get("diagnostics")]
@@ -959,11 +966,10 @@ def run_retention_events(environment):
     threading.Thread(target=callback.serve_forever, daemon=True).start()
     environment["LAB_TARGET_RETENTION_CALLBACK_URL"] = f"http://127.0.0.1:{callback.server_port}/progress"
     try:
-        subprocess.run([
-            "cargo", "test", "--offline", "--locked", "-p", "app", "--lib",
-            "real_retention_events_preserve_targets_and_archive_successful_callbacks",
-            "--", "--ignored", "--nocapture",
-        ], cwd=ROOT, env=environment, check=True)
+        run_cases(
+            'real_retention_events_preserve_targets_and_archive_successful_callbacks',
+            cwd=ROOT, env=environment,
+        )
         assert len(reports) == 4, reports
         events = [event for report in reports for event in (report.get("diagnostics") or {}).get("events", [])]
         assert len(events) == 4, events
@@ -1121,21 +1127,23 @@ def run_inside():
             if mode == "cluster":
                 environment["LAB_NOTIFICATION_CLICKHOUSE_CLUSTER"] = "notification_cluster"
             print(f"notification archive deployment={mode}", flush=True)
-            subprocess.run([
-                "cargo", "test", "--offline", "--locked", "-p", "db", "--lib",
-                "catalogue::notifications::tests::real_",
-                "--", "--ignored", "--test-threads=1", "--nocapture",
-            ], cwd=ROOT, env=environment, check=True)
-            subprocess.run([
-                "cargo", "test", "--offline", "--locked", "-p", "app", "--lib",
-                "consumer::stats::delivery::tests::real_",
-                "--", "--ignored", "--test-threads=1", "--nocapture",
-            ], cwd=ROOT, env=environment, check=True)
-            subprocess.run([
-                "cargo", "test", "--offline", "--locked", "-p", "app", "--lib",
-                "consumer::stats::journal::tests::real_",
-                "--", "--ignored", "--test-threads=1", "--nocapture",
-            ], cwd=ROOT, env=environment, check=True)
+            run_cases(
+                'real_archive_pending_batches_respect_payload_bytes_without_truncation',
+                'real_archive_faults_keep_unknown_outcomes_and_replay_without_losing_events',
+                'real_archive_reopens_beyond_memory_limit_and_late_inserts_cannot_revoke_acks',
+                cwd=ROOT, env=environment, package="db",
+            )
+            run_cases(
+                'real_final_delivery_archives_exact_payload_without_delivery_error_or_duplicate_counting',
+                cwd=ROOT, env=environment,
+            )
+            run_cases(
+                'real_cancelled_archive_keeps_unconfirmed_prefix_and_can_replay_it_without_recounting',
+                'real_persistent_write_failure_stops_producer_even_while_reads_succeed',
+                'real_restored_receipts_and_stale_checkpoint_do_not_resend_accepted_details',
+                'real_journal_retains_1280_errors_with_bounded_memory_and_replays_without_recounting',
+                cwd=ROOT, env=environment,
+            )
     finally:
         release.set()
         proxy.shutdown()

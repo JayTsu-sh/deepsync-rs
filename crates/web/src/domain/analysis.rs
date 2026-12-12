@@ -3,13 +3,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::{Result, WebError};
 
-#[derive(Debug, Default, Clone, Copy, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum AnalysisMetric {
-    #[default]
-    Size,
-    Count,
-}
+use task_model::report::AnalysisMetric;
 
 #[derive(Debug, Default, Deserialize)]
 pub struct AnalysisTreeQuery {

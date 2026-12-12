@@ -553,8 +553,7 @@ fn test_remote_process_e2e_large_multi_chunk_file_mux() {
     fs::create_dir_all(&dest_dir).expect("create dest dir");
     let mut rel_paths = populate_src_dir(&src_dir);
 
-    // 追加一个 10MiB 大文件：FILE_CHUNK_SIZE 为 4MiB（见 crates/app/src/remote_sync.rs），
-    // 10MiB 确保跨越至少 3 个 FileData chunk。
+    // 用 10 MiB 文件覆盖多块数据传输。
     const LARGE_FILE_SIZE: usize = 10 * 1024 * 1024;
     let large_rel = PathBuf::from("large_multi_chunk.bin");
     fs::write(src_dir.join(&large_rel), deterministic_bytes(LARGE_FILE_SIZE)).expect("write large src file");

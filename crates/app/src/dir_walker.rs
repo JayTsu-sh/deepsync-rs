@@ -271,19 +271,9 @@ fn walkdir_from_file_list(
         .with_producer(task, cancel))
 }
 
-/// 通用的目录遍历函数 - 作为便捷的包装器
+#[cfg(windows)]
 pub async fn walkdir(config: ScanConfig) -> Result<crate::scan::source::WalkDirAsyncIterator> {
     let walker = DirectoryWalker::new(config);
-    walker.walk().await
-}
-
-/// 扫描显式选择遍历恢复预算；普通遍历由其调用方选择策略。
-pub async fn scan_walkdir(
-    config: ScanConfig, operation_timeout: std::time::Duration, recovery_window: std::time::Duration,
-) -> Result<WalkDirAsyncIterator> {
-    let mut walker = DirectoryWalker::new(config);
-    walker.operation_timeout = Some(operation_timeout);
-    walker.recovery_window = Some(recovery_window);
     walker.walk().await
 }
 
@@ -320,10 +310,11 @@ mod tests {
             false,
             0,
         )?;
-        assert!(
-            matches!(scan_walkdir(config, Duration::from_secs(1), Duration::from_secs(3)).await,
-            Err(AppError::ConfigError(reason)) if reason.contains("file_list"))
-        );
+        let mut walker = DirectoryWalker::new(config);
+        walker.operation_timeout = Some(Duration::from_secs(1));
+        walker.recovery_window = Some(Duration::from_secs(3));
+        assert!(matches!(walker.walk().await,
+            Err(AppError::ConfigError(reason)) if reason.contains("file_list")));
         Ok(())
     }
 

@@ -1,8 +1,9 @@
 //! 真实回调验收通过与 CLI 共用的单进程迁移入口。
 use std::{env, path::Path};
 
-use app::{callback::CallbackEndpoint, config::SyncJobConfig, sync::sync};
+use app::{callback::CallbackEndpoint, config::SyncJobConfig, migration::sync};
 use task_model::{SourceCleanupPolicy, TransferMode};
+use tokio_util::sync::CancellationToken;
 use utils::app_config::AppConfig;
 
 #[tokio::test]
@@ -17,7 +18,6 @@ async fn copy_generation_callback_entrypoint() -> Result<(), Box<dyn std::error:
     let config = AppConfig::fetch()?;
     let request = SyncJobConfig {
         job_id: "mig_result".into(),
-        job_dir_pre_existing: Path::new(&job_dir).exists(),
         job_dir,
         src_path: env::var("LAB_COPY_RESULT_SOURCE")?,
         dest_path: env::var("LAB_COPY_RESULT_TARGET")?,
@@ -40,6 +40,6 @@ async fn copy_generation_callback_entrypoint() -> Result<(), Box<dyn std::error:
         delete_target: false,
         concurrency: None,
     };
-    sync(request).await?;
+    sync(request, CancellationToken::new(), &config, None).await?;
     Ok(())
 }
