@@ -425,6 +425,19 @@ KDC first and includes the other for client failover. TCP readiness proves
 reachability. The existing HDFS operations prove authentication and service
 availability. Startup fallback never restarts a gate whose workload already ran.
 
+For the data-mover fault gate, `with-hdfs-tunnel.sh --client-faults <command>`
+attaches a fault proxy to the same firewall-guarded NameNode and DataNode
+listeners. It forwards through the selected gateway's private Unix socket and
+exposes a per-run control socket to the command. Faults affect only those test
+connections. Kerberos uses the existing direct forwards. Use Python 3.11+
+and hold the shared lab lock throughout the run. Inside the wrapped command,
+call `python3 "$LAB_HDFS_CLIENT_FAULT_PROXY" "$LAB_HDFS_CLIENT_FAULT_SOCKET" state`
+to inspect active connections and affected counts. Replace `state` with
+`down dn1` to disconnect a target or `stall namenodes` to drop traffic silently.
+Targets include `nn1`, `nn2`, `dn1` through `dn3`, `namenodes` and `datanodes`.
+Use `clear` before cleanup. This closes stalled streams and permits fresh
+connections without replaying dropped bytes.
+
 The runner-only directory `~/.local/share/terrasync-hdfs-ci` contains
 `tunnel_key`, pinned `known_hosts`, `client.keytab`, and the extracted Ubuntu
 `libnss-wrapper` library under `pkg/usr/lib/x86_64-linux-gnu/`. Install pins for
