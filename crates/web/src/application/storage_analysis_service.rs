@@ -159,13 +159,14 @@ mod tests {
     use super::StorageAnalysisService;
     use crate::api::state::AppState;
     use crate::application::task_service::UpdateTaskRequest;
-    use crate::domain::analysis::{AnalysisMetric, AnalysisNode, AnalysisRepository, AnalysisTreeQuery};
+    use crate::domain::analysis::{AnalysisNode, AnalysisRepository, AnalysisTreeQuery};
     use crate::error::{Result, WebError};
     use crate::infrastructure::endpoint_repo::SqliteEndpointRepo;
     use crate::infrastructure::execution_repo::SqliteExecutionRepo;
     use crate::infrastructure::path_repo::SqlitePathRepo;
     use crate::infrastructure::progress_repo::SqliteProgressRepo;
     use crate::infrastructure::task_repo::SqliteTaskRepo;
+    use task_model::report::AnalysisMetric;
 
     struct FixtureAnalysis;
 

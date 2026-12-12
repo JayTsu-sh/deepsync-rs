@@ -9,6 +9,7 @@ use data_mover::model::ObservedEntry;
 use std::sync::Arc;
 use task_model::observation::ObservedScanEvent;
 
+pub mod analysis;
 mod checkpoint;
 pub(crate) mod model;
 pub use model::*;

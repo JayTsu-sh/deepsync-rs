@@ -10,6 +10,15 @@ pub use scan::{
     EntryKindCounts, MetadataStatisticCapability, ScanCapabilities, ScanCounts, ScanSnapshot, StatisticSupport,
 };
 
+/// 扫描目录汇总的首要排序指标。
+#[derive(Debug, Default, Clone, Copy, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AnalysisMetric {
+    #[default]
+    Size,
+    Count,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "kind")]
 pub enum ProgressDetail {
