@@ -4,6 +4,8 @@ use crate::error::{Result, StorageError};
 use crate::migration::local::LocalMigration;
 use data_mover::redact_storage_url;
 use db::{ClickHouseDatabase, catalogue::CopyChangePage};
+use task_model::migration::MigrationMode;
+use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
 use tracing::instrument;
 use utils::app_config::AppConfig;
@@ -29,12 +31,15 @@ mod target_absence;
     src = %redact_storage_url(&config.src_path),
     dest = %redact_storage_url(&config.dest_path),
 ))]
-pub async fn sync(config: SyncJobConfig, cancel: CancellationToken, app_config: &AppConfig) -> Result<()> {
+pub async fn sync(
+    config: SyncJobConfig, cancel: CancellationToken, app_config: &AppConfig,
+    plan: Option<oneshot::Sender<MigrationMode>>,
+) -> Result<()> {
     if cancel.is_cancelled() {
         return Err(StorageError::Cancelled.into());
     }
     LocalMigration::for_execution(config, cancel)
-        .run_with_config(app_config)
+        .run_with_config(app_config, plan)
         .await
 }
 

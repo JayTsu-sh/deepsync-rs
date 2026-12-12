@@ -313,7 +313,6 @@ async fn pipeline_case(fixture: &Fixture, incremental: bool) -> Result<()> {
     let command = SyncJobConfig {
         job_id: format!("consumer_pipeline_{incremental}"),
         job_dir: directory.path().to_string_lossy().into_owned(),
-        job_dir_pre_existing: false,
         src_path: source.path().to_string_lossy().into_owned(),
         dest_path: target.path().to_string_lossy().into_owned(),
         source_cleanup: SourceCleanupPolicy::Retain,

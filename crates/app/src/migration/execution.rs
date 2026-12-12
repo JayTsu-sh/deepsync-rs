@@ -146,7 +146,6 @@ mod tests {
         SyncJobConfig {
             job_id: directory.to_string_lossy().into_owned(),
             job_dir: directory.to_string_lossy().into_owned(),
-            job_dir_pre_existing: false,
             src_path: String::new(),
             dest_path: String::new(),
             source_cleanup: SourceCleanupPolicy::Retain,
@@ -182,7 +181,7 @@ mod tests {
             Some(include_str!("../../../cli/src/resources/default_config.toml")),
             None,
         )?;
-        let result = sync(job(directory.path()), token, &config).await;
+        let result = sync(job(directory.path()), token, &config, None).await;
         assert!(matches!(result, Err(AppError::StorageError(StorageError::Cancelled))));
         Ok(())
     }

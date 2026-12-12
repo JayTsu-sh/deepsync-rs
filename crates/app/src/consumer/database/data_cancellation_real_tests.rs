@@ -86,7 +86,6 @@ async fn case(fixture: &Fixture, incremental: bool, mode: TransferMode, fault: &
     let mut command = SyncJobConfig {
         job_id: format!("data_cancel_{incremental}_{}_{fault}", mode == TransferMode::Checkpoint),
         job_dir: directory.path().to_string_lossy().into_owned(),
-        job_dir_pre_existing: false,
         src_path: source.path().to_string_lossy().into_owned(),
         dest_path: target.path().to_string_lossy().into_owned(),
         source_cleanup: SourceCleanupPolicy::Retain,

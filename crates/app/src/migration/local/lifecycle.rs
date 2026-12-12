@@ -9,6 +9,7 @@ use task_model::migration::{
     CopyGenerationPhase, CopyGenerationPlan, CopyRequestDescriptor, MigrationMode, MigrationReport,
 };
 use task_model::{TargetRetentionReason, TransferMode};
+use tokio::sync::oneshot;
 use tracing::info;
 use utils::app_config::AppConfig;
 
@@ -27,6 +28,7 @@ use crate::storage_factory::{StorageContext, StorageRole, create_storage_for_rol
 impl LocalMigration {
     pub(super) async fn run_local_prepared(
         &self, app_config: &AppConfig, consumers: &mut ConsumerManager,
+        selected: Option<oneshot::Sender<MigrationMode>>,
     ) -> Result<()> {
         let c = &self.config;
         if self.cancel.is_cancelled() {
@@ -116,6 +118,7 @@ impl LocalMigration {
                 consumers,
                 pipeline_database,
                 &root_metadata,
+                selected,
             )
             .boxed_local();
         let result = match execution {
@@ -128,24 +131,38 @@ impl LocalMigration {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) async fn run_planned_local(
         &self, observation_plan: Option<MigrationPlan>, request: &CopyRequestDescriptor, app_config: &AppConfig,
         consumers: &mut ConsumerManager, database: Option<ClickHouseDatabase>, root_metadata: &CopyRootMetadata,
+        selected: Option<oneshot::Sender<MigrationMode>>,
     ) -> Result<()> {
         if self.cancel.is_cancelled() {
             return Err(StorageError::Cancelled.into());
         }
         let report = if let Some(database) = &database {
-            begin_copy_catalogue(database, request).await?;
-            database.current_copy_generation().await?.report()
+            let prepared = begin_copy_catalogue(database, request).await;
+            // 开启代次后基线准备仍可能失败。只读取本次执行已选定的计划。
+            let generation = database.current_copy_generation().await;
+            if let (Some(sender), Ok(current)) = (selected, &generation)
+                && current.request.execution_id == request.execution_id
+            {
+                let _ = sender.send(current.plan.mode);
+            }
+            prepared?;
+            generation?.report()
         } else {
+            let plan = CopyGenerationPlan::decide(request, None, false)?;
+            if let Some(sender) = selected {
+                let _ = sender.send(plan.mode);
+            }
             MigrationReport {
                 generation: None,
                 execution_id: request.execution_id.clone(),
                 filter_evaluated_at: request.filter_evaluated_at,
                 source_cleanup: request.source_cleanup,
                 target_history: request.binding.target_history,
-                plan: CopyGenerationPlan::decide(request, None, false)?,
+                plan,
                 phase: CopyGenerationPhase::Prepared,
                 baseline_prepared: false,
             }

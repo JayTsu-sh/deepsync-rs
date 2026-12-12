@@ -4,6 +4,7 @@ use task_model::report::{ProgressReport, ScanRuntimeState, ScanSnapshot};
 
 use super::task::{MigrationTask, TaskStatus};
 use chrono::Utc;
+use task_model::migration::MigrationMode;
 use uuid::Uuid;
 
 /// 执行统计数据（值对象）
@@ -50,6 +51,15 @@ pub enum ExecutionType {
     Incremental,
 }
 
+impl From<MigrationMode> for ExecutionType {
+    fn from(mode: MigrationMode) -> Self {
+        match mode {
+            MigrationMode::Full => Self::Full,
+            MigrationMode::Incremental => Self::Incremental,
+        }
+    }
+}
+
 impl std::fmt::Display for ExecutionType {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -76,7 +86,7 @@ impl std::str::FromStr for ExecutionType {
 pub struct TaskExecution {
     pub id: String,
     pub task_id: String,
-    pub execution_type: ExecutionType,
+    pub execution_type: Option<ExecutionType>,
     pub status: TaskStatus,
     pub started_at: chrono::DateTime<chrono::Utc>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -90,7 +100,7 @@ pub struct TaskExecution {
 }
 
 impl TaskExecution {
-    pub(crate) fn start(task: &MigrationTask, execution_type: ExecutionType) -> Self {
+    pub(crate) fn start(task: &MigrationTask, execution_type: Option<ExecutionType>) -> Self {
         Self {
             id: Uuid::new_v4().to_string(),
             task_id: task.id.clone(),

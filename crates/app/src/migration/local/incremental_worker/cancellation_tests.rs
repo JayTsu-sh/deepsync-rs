@@ -36,7 +36,6 @@ async fn worker() -> TestResult<Worker> {
     let command = SyncJobConfig {
         job_id: "incremental-worker-cancel".into(),
         job_dir: source.path().join("job").to_string_lossy().into_owned(),
-        job_dir_pre_existing: false,
         src_path: source.path().to_string_lossy().into_owned(),
         dest_path: target.path().to_string_lossy().into_owned(),
         source_cleanup: SourceCleanupPolicy::Retain,

@@ -1,5 +1,7 @@
 //! Web 到应用任务的适配。按运行环境解析连接和回调，将任务转换为 CLI 共用的请求。
-use std::{path::Path, sync::OnceLock};
+use std::sync::OnceLock;
+use task_model::migration::MigrationMode;
+use tokio::sync::oneshot;
 
 use app::callback::CallbackEndpoint;
 use app::config::SyncJobConfig;
@@ -45,6 +47,7 @@ fn progress_callback_url_for(task_id: &str, execution_id: &str) -> Result<Option
 
 /// 本轮执行的身份、端点及作业目录在启动时确定。
 pub(crate) struct TaskRun<'a> {
+    pub plan: oneshot::Sender<MigrationMode>,
     pub task: &'a MigrationTask,
     pub execution_id: &'a str,
     pub job_id: &'a str,
@@ -56,6 +59,7 @@ pub(crate) struct TaskRun<'a> {
 impl TaskRun<'_> {
     pub(crate) async fn execute(self, cancel_token: CancellationToken, app_config: AppConfig) -> Result<()> {
         let Self {
+            plan,
             task,
             execution_id,
             job_id,
@@ -101,14 +105,10 @@ impl TaskRun<'_> {
                 let dest = dest_url
                     .ok_or_else(|| WebError::ValidationError("Sync task requires destination endpoint".to_string()))?;
 
-                // 工作目录状态与任务请求一起记录，不用它代替数据库代次事实。
-                let job_dir_pre_existing = Path::new(job_dir).exists();
-
                 // 迁移模式由 app 层读取已持久化的代次策略决定。
                 let config = SyncJobConfig {
                     job_id: job_id.to_string(),
                     job_dir: job_dir.to_string(),
-                    job_dir_pre_existing,
                     src_path: source_url.to_string(),
                     dest_path: dest.to_string(),
                     source_cleanup: SourceCleanupPolicy::from_reserved(app_config.sync.is_source_reserved),
@@ -130,7 +130,7 @@ impl TaskRun<'_> {
                     delete_target: false,
                     concurrency: task_config.concurrency,
                 };
-                sync(config, cancel_token, &app_config).await?;
+                sync(config, cancel_token, &app_config, Some(plan)).await?;
                 Ok(())
             }
             TaskType::IntegrityCheck => {

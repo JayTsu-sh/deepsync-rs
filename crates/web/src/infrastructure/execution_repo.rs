@@ -29,7 +29,7 @@ impl ExecutionRepository for SqliteExecutionRepo {
         )
         .bind(&execution.id)
         .bind(&execution.task_id)
-        .bind(execution.execution_type.to_string())
+        .bind(execution.execution_type.as_ref().map(ToString::to_string))
         .bind(&started)
         .execute(&mut *tx)
         .await?;
@@ -42,6 +42,23 @@ impl ExecutionRepository for SqliteExecutionRepo {
             });
         }
         tx.commit().await?;
+        Ok(())
+    }
+
+    async fn record_plan(&self, id: &str, mode: ExecutionType) -> Result<()> {
+        let updated = sqlx::query(
+            "UPDATE task_executions SET execution_type=? WHERE id=? AND status='running' AND execution_type IS NULL",
+        )
+        .bind(mode.to_string())
+        .bind(id)
+        .execute(&self.pool)
+        .await?;
+        if updated.rows_affected() == 0 {
+            return Err(WebError::InvalidTaskState {
+                status: "plan unavailable or already recorded".into(),
+                operation: "record plan".into(),
+            });
+        }
         Ok(())
     }
 
@@ -196,7 +213,7 @@ impl ExecutionRepository for SqliteExecutionRepo {
 struct ExecutionRow {
     id: String,
     task_id: String,
-    execution_type: String,
+    execution_type: Option<String>,
     status: String,
     started_at: String,
     finished_at: Option<String>,
@@ -210,7 +227,12 @@ impl TryFrom<ExecutionRow> for TaskExecution {
 
     #[allow(clippy::similar_names)]
     fn try_from(row: ExecutionRow) -> Result<Self> {
-        let execution_type: ExecutionType = row.execution_type.parse().map_err(WebError::ValidationError)?;
+        let execution_type = row
+            .execution_type
+            .as_deref()
+            .map(str::parse)
+            .transpose()
+            .map_err(WebError::ValidationError)?;
         let status: TaskStatus = row.status.parse().map_err(WebError::ValidationError)?;
         let started_at = parse_rfc3339(&row.started_at)?;
         let finished_at = row.finished_at.as_deref().map(parse_rfc3339).transpose()?;
@@ -287,7 +309,7 @@ mod tests {
             .find_by_id("t")
             .await?
             .ok_or_else(|| WebError::TaskNotFound("t".into()))?;
-        let first = TaskExecution::start(&task, ExecutionType::Full);
+        let first = TaskExecution::start(&task, Some(ExecutionType::Full));
         assert!(executions.start(&first).await.is_err());
         assert!(executions.find_by_id(&first.id).await?.is_none());
         sqlx::query("DROP TRIGGER fail_start").execute(&pool).await?;
@@ -315,8 +337,20 @@ mod tests {
         executions
             .finish("t", &first.id, TaskStatus::Completed, None, None)
             .await?;
-        let second = TaskExecution::start(&task, ExecutionType::Incremental);
+        let second = TaskExecution::start(&task, None);
         executions.start(&second).await?;
+        assert!(
+            executions
+                .find_by_id(&second.id)
+                .await?
+                .is_some_and(|e| e.execution_type.is_none())
+        );
+        executions.record_plan(&second.id, ExecutionType::Incremental).await?;
+        assert!(executions.record_plan(&second.id, ExecutionType::Full).await.is_err());
+        assert_eq!(
+            executions.find_by_id(&second.id).await?.and_then(|e| e.execution_type),
+            Some(ExecutionType::Incremental)
+        );
         assert!(
             executions
                 .finish("t", &first.id, TaskStatus::Failed, None, None)

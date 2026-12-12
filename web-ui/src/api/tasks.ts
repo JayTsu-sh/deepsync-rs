@@ -48,7 +48,7 @@ export interface MigrationTask {
 export interface TaskExecution {
   id: string
   task_id: string
-  execution_type: string
+  execution_type: string | null
   status: TaskStatus
   started_at: string
   finished_at?: string

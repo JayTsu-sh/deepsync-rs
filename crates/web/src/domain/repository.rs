@@ -2,7 +2,7 @@ use super::storage_failure::StorageFailureDetail;
 use async_trait::async_trait;
 
 use super::endpoint::Endpoint;
-use super::execution::{LogLevel, TaskExecution, TaskLog};
+use super::execution::{ExecutionType, LogLevel, TaskExecution, TaskLog};
 use super::path::MigrationPath;
 use super::progress::{DiagnosticPage, ProgressReceipt, ProgressSubmission, TaskProgress};
 use super::task::{MigrationTask, TaskFilter, TaskStatus};
@@ -46,6 +46,7 @@ pub trait ProgressRepository: Send + Sync {
 #[async_trait]
 pub trait ExecutionRepository: Send + Sync {
     async fn start(&self, execution: &TaskExecution) -> Result<()>;
+    async fn record_plan(&self, id: &str, mode: ExecutionType) -> Result<()>;
     async fn find_by_task_id(&self, task_id: &str) -> Result<Vec<TaskExecution>>;
     async fn find_by_id(&self, id: &str) -> Result<Option<TaskExecution>>;
     async fn finish(

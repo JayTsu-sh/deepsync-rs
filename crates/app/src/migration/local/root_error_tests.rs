@@ -82,7 +82,6 @@ fn command(path: &Path) -> SyncJobConfig {
     SyncJobConfig {
         job_id: "root-preserve-error".into(),
         job_dir: path.to_string_lossy().into_owned(),
-        job_dir_pre_existing: false,
         src_path: "pipeline-must-not-start".into(),
         dest_path: "pipeline-must-not-start".into(),
         source_cleanup: SourceCleanupPolicy::Retain,
@@ -160,9 +159,11 @@ async fn preserve_reporting_failure(deliverable: bool) -> Result<()> {
         .await;
     let mut request = request("root-preserve", true);
     request.execution_id = manager.copy_attempt_id().await?;
+    let (selected, mode) = tokio::sync::oneshot::channel();
     let result = LocalMigration::new(command(source_dir.path()))
-        .run_planned_local(None, &request, &app, &mut manager, None, &root)
+        .run_planned_local(None, &request, &app, &mut manager, None, &root, Some(selected))
         .await;
+    assert_eq!(mode.await.ok(), Some(task_model::migration::MigrationMode::Full));
     let error = result.err().ok_or(AppError::ScanWorkerStopped)?;
     let AppError::MigrationAndRootMetadataFailed { source, metadata } = &error else {
         panic!("both the reporting and captured root causes must survive: {error:?}");

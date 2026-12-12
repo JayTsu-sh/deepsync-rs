@@ -28,7 +28,6 @@ async fn case(fixture: &Fixture, mode: &str) -> Result<()> {
     let command = SyncJobConfig {
         job_id: format!("task_execution_{mode}"),
         job_dir: directory.path().to_string_lossy().into_owned(),
-        job_dir_pre_existing: false,
         src_path: source.path().to_string_lossy().into_owned(),
         dest_path: target.path().to_string_lossy().into_owned(),
         source_cleanup: SourceCleanupPolicy::Retain,

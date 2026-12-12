@@ -2,9 +2,9 @@
 use app::error::{AppError, StorageError};
 use app::scan::{clear_scan, scan_execution_is_incremental};
 use dashmap::{DashMap, mapref::entry::Entry};
-use std::{fs::remove_dir_all, io::ErrorKind, path::Path, sync::Arc, time::Duration};
+use std::{fs::remove_dir_all, io::ErrorKind, sync::Arc, time::Duration};
 use tokio::runtime::Builder;
-use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, oneshot};
 use tokio::task::spawn_blocking;
 use tokio::time::{sleep, timeout};
 use tokio_util::sync::CancellationToken;
@@ -163,20 +163,17 @@ impl TaskRunner {
         Ok((cancel_token, task_guard, permit))
     }
 
-    /// Web 执行历史的显示类型。实际迁移代次由应用任务入口选择。
+    /// 扫描读取持久化轮次，迁移等待应用实际选定计划，独立校验始终完整遍历。
     async fn execution_type(
-        &self, task: &MigrationTask, job_id: &str, job_dir: &str, database: &DatabaseConfig,
-    ) -> Result<ExecutionType> {
-        let incremental = if task.task_type == TaskType::Scan {
-            !task.needs_scan_reset() && scan_execution_is_incremental(job_id, database).await?
-        } else {
-            Path::new(job_dir).exists()
-        };
-        Ok(if incremental {
-            ExecutionType::Incremental
-        } else {
-            ExecutionType::Full
-        })
+        task: &MigrationTask, job_id: &str, database: &DatabaseConfig,
+    ) -> Result<Option<ExecutionType>> {
+        match task.task_type {
+            TaskType::Sync => Ok(None),
+            TaskType::Scan if !task.needs_scan_reset() && scan_execution_is_incremental(job_id, database).await? => {
+                Ok(Some(ExecutionType::Incremental))
+            }
+            TaskType::Scan | TaskType::IntegrityCheck => Ok(Some(ExecutionType::Full)),
+        }
     }
 
     /// 启动任务执行
@@ -205,11 +202,10 @@ impl TaskRunner {
             None
         };
 
-        // 扫描从检查点读取本轮类型；迁移任务沿用原来的目录判定。
         let job_id = sanitize_job_id(&task.id);
         let job_dir = format!("jobs/{job_id}");
         let config = execution_config(self.config_repo.as_ref()).await?;
-        let execution_type = self.execution_type(task, &job_id, &job_dir, &config.database).await?;
+        let execution_type = Self::execution_type(task, &job_id, &config.database).await?;
         let execution = TaskExecution::start(task, execution_type);
         self.execution_repo.start(&execution).await?;
 
@@ -230,6 +226,7 @@ impl TaskRunner {
             let _task_guard = task_guard;
             let worker_id = execution_id.clone();
             let worker_cancel = cancel_token.child_token();
+            let (plan, chosen) = oneshot::channel();
             let worker = spawn_blocking(move || -> Result<()> {
                 let rt = Builder::new_multi_thread().enable_all().build()?;
                 rt.block_on(async move {
@@ -242,6 +239,7 @@ impl TaskRunner {
                         task_repo.update(&task_for_run).await?;
                     }
                     TaskRun {
+                        plan,
                         task: &task_for_run,
                         execution_id: &worker_id,
                         job_id: &job_id,
@@ -253,6 +251,11 @@ impl TaskRunner {
                     .await
                 })
             });
+            if let Ok(mode) = chosen.await
+                && let Err(error) = execution_repo.record_plan(&execution_id, mode.into()).await
+            {
+                error!(%error, %execution_id, "Failed to record migration plan");
+            }
             let result = worker.await.unwrap_or_else(|error| Err(AppError::from(error).into()));
             finish_task(execution_repo.as_ref(), &task_id, &execution_id, &result, &cancel_token).await;
         });

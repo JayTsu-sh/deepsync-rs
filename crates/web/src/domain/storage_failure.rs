@@ -76,7 +76,7 @@ mod tests {
         );
         let task = tasks.find_by_id("t").await?.unwrap();
         executions
-            .start(&TaskExecution::start(&task, ExecutionType::Full))
+            .start(&TaskExecution::start(&task, Some(ExecutionType::Full)))
             .await?;
         assert!(tasks.find_by_id("t").await?.unwrap().storage_error.is_none());
         Ok(())
