@@ -170,6 +170,19 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn cancelled_migration_refuses_to_open_the_destination() -> Result<()> {
+        use crate::error::StorageError;
+        use crate::migration::sync;
+        use tokio_util::sync::CancellationToken;
+        let directory = tempfile::tempdir()?;
+        let token = CancellationToken::new();
+        token.cancel();
+        let result = sync(job(directory.path()), token).await;
+        assert!(matches!(result, Err(AppError::StorageError(StorageError::Cancelled))));
+        Ok(())
+    }
+
     fn connection() -> ClickhouseConfig {
         ClickhouseConfig {
             mode: Default::default(),

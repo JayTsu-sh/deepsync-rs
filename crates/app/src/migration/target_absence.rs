@@ -1,4 +1,5 @@
 //! 任务层授权目标清理；数据库的未见记录不是源端已删除的证据。
+#[cfg(test)]
 use std::time::Duration;
 
 use data_mover::model::ObservedEntry;
@@ -10,14 +11,17 @@ use crate::broadcast::BroadcastForwarder;
 use crate::error::{Result, StorageError};
 use crate::storage_factory::StorageContext;
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub(crate) struct SourceAbsenceCheck {
     read_policy: NamespaceReadPolicy,
+    cancel: CancellationToken,
 }
 
 impl SourceAbsenceCheck {
+    #[cfg(test)]
     pub fn new(operation_timeout: Duration, recovery_window: Duration) -> Self {
         Self {
+            cancel: CancellationToken::new(),
             read_policy: NamespaceReadPolicy {
                 operation_timeout,
                 recovery_window,
@@ -26,9 +30,20 @@ impl SourceAbsenceCheck {
         }
     }
 
+    pub(crate) fn for_execution(read_policy: NamespaceReadPolicy, cancel: CancellationToken) -> Self {
+        Self { read_policy, cancel }
+    }
+
+    pub(crate) fn check(&self) -> Result<()> {
+        if self.cancel.is_cancelled() {
+            return Err(StorageError::Cancelled.into());
+        }
+        Ok(())
+    }
+
     /// 这里只确认被查询的当前路径；历史行与虚拟目录不能升级为整 key／子树删除授权。
     pub async fn confirm(
-        self, source: &StorageContext, entry: &ObservedEntry, events: &BroadcastForwarder<StorageEntryMessage>,
+        &self, source: &StorageContext, entry: &ObservedEntry, events: &BroadcastForwarder<StorageEntryMessage>,
     ) -> Result<SourcePresence> {
         if entry.path().as_str().is_empty() || entry.history().is_some() || entry.directory_marker_object().is_some() {
             preserve(
@@ -41,15 +56,7 @@ impl SourceAbsenceCheck {
             .await?;
             return Ok(SourcePresence::Unknown);
         }
-        match read_namespace_entry(
-            source.storage(),
-            entry.path(),
-            None,
-            self.read_policy,
-            &CancellationToken::new(),
-        )
-        .await
-        {
+        match read_namespace_entry(source.storage(), entry.path(), None, self.read_policy, &self.cancel).await {
             Ok(NamespaceReadOutcome::Descriptor { descriptor: None, .. }) => Ok(SourcePresence::Absent),
             Ok(_) => {
                 preserve(

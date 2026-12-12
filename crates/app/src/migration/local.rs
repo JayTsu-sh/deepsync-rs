@@ -11,7 +11,7 @@ use std::{
 use task_model::migration::CopyGenerationPhase;
 
 use tokio::task::JoinHandle;
-
+use tokio_util::sync::CancellationToken;
 use tracing::{Instrument, info, info_span, warn};
 use utils::app_config::AppConfig;
 
@@ -49,6 +49,7 @@ const STATS_REPORT_INTERVAL: Duration = Duration::from_secs(10);
 /// 按已提交基线和复制策略编排单进程全量或增量迁移。
 pub(crate) struct LocalMigration {
     config: SyncJobConfig,
+    cancel: CancellationToken,
     #[cfg(test)]
     filter_time: Option<i64>,
 }
@@ -60,9 +61,15 @@ impl LocalMigration {
         self
     }
     /// 创建单进程模式的编排器
+    #[cfg(test)]
     pub(crate) fn new(config: SyncJobConfig) -> Self {
+        Self::for_execution(config, CancellationToken::new())
+    }
+
+    pub(super) fn for_execution(config: SyncJobConfig, cancel: CancellationToken) -> Self {
         Self {
             config,
+            cancel,
             #[cfg(test)]
             filter_time: None,
         }

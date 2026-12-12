@@ -48,11 +48,12 @@ use tracing::{Instrument, debug, error, info, info_span, instrument};
 use crate::broadcast::{BroadcastForwarder, DEFAULT_CHANNEL_CAPACITY};
 use crate::config::{JobType, ScanConfig, initialize_consumer_config};
 use crate::consumer::ConsumerManager;
-use crate::dir_walker;
+use crate::dir_walker::DirectoryWalker;
 use crate::error::{AppError, Result};
 use crate::scan::ScanType;
 use crate::storage_factory::{StorageRole, create_storage_for_role};
 use crate::task_stream::finish_phase;
+use tokio_util::sync::CancellationToken;
 
 // ─────────────────────────────────────────────────
 // Integrity Check 数据模型
@@ -242,6 +243,7 @@ fn build_lookup_issue(entry_type: &'static str, relative_path: &Path, err: &Stor
 
 /// 单个 worker 的运行时上下文（避免 16 个 Arc 在每个 helper 之间逐个传递）。
 struct CheckContext {
+    cancel: CancellationToken,
     src_storage: Arc<StorageContext>,
     dest_storage: Arc<StorageContext>,
     issues: Arc<Mutex<Vec<IntegrityIssue>>>,
@@ -265,7 +267,15 @@ impl CheckContext {
     async fn process_entry(
         &self, entry: &ObservedEntry, relative_path: &Path, entry_type: &'static str,
     ) -> Option<String> {
-        match compare_entry(&self.src_storage, &self.dest_storage, entry, self.options, None).await {
+        match compare_entry(
+            &self.src_storage,
+            &self.dest_storage,
+            entry,
+            self.options,
+            Some(&self.cancel),
+        )
+        .await
+        {
             Ok(()) => {
                 debug!("Integrity check passed for {:?}", relative_path);
                 None
@@ -359,27 +369,12 @@ impl CheckContext {
 #[allow(clippy::too_many_arguments)]
 pub async fn integrity_check(
     job_id: String, job_dir: String, src_path: &str, dest_path: &str, quick: bool, auto_fix: bool,
-    raw_command_line: String, progress_callback_url: Option<CallbackEndpoint>,
-) -> Result<()> {
-    integrity_check_with_concurrency(
-        job_id,
-        job_dir,
-        src_path,
-        dest_path,
-        quick,
-        auto_fix,
-        raw_command_line,
-        progress_callback_url,
-        None,
-    )
-    .await
-}
-
-#[allow(clippy::too_many_arguments)]
-pub async fn integrity_check_with_concurrency(
-    job_id: String, job_dir: String, src_path: &str, dest_path: &str, quick: bool, auto_fix: bool,
     raw_command_line: String, progress_callback_url: Option<CallbackEndpoint>, concurrency: Option<usize>,
+    cancel: CancellationToken,
 ) -> Result<()> {
+    if cancel.is_cancelled() {
+        return Err(StorageError::Cancelled.into());
+    }
     info!(
         "Starting integrity check between {} and {}",
         redact_storage_url(src_path),
@@ -437,7 +432,11 @@ pub async fn integrity_check_with_concurrency(
         app_config.scan.concurrency, check_concurrency, mtime_precision, app_config.integrity_check.mtime_tolerance_ms
     );
 
-    let walkdir_iter = match dir_walker::walkdir(scan_config).await {
+    let walkdir_iter = match DirectoryWalker::new(scan_config)
+        .with_cancellation(Some(cancel.clone()))
+        .walk()
+        .await
+    {
         Ok(iter) => iter,
         Err(e) => {
             error!("Failed to start directory walker: {}", e);
@@ -466,6 +465,7 @@ pub async fn integrity_check_with_concurrency(
         let checked_dirs = checked_dirs.clone();
         let checked_symlinks = checked_symlinks.clone();
 
+        let cancel = cancel.clone();
         let span = info_span!("integrity_check_worker", worker_id = worker_id);
         let handle = tokio::spawn(
             async move {
@@ -485,6 +485,7 @@ pub async fn integrity_check_with_concurrency(
                         }
                     };
                 let ctx = CheckContext {
+                    cancel: cancel.clone(),
                     src_storage,
                     dest_storage,
                     issues,
@@ -496,6 +497,9 @@ pub async fn integrity_check_with_concurrency(
                 };
 
                 while let Some(msg) = walkdir_iter.next().await {
+                    if cancel.is_cancelled() {
+                        break;
+                    }
                     match msg {
                         StorageEntryMessage::Scanned(entry) => ctx.dispatch(entry, &broadcaster).await?,
                         StorageEntryMessage::Error {
@@ -528,9 +532,10 @@ pub async fn integrity_check_with_concurrency(
     }
 
     let workers_result = finish_phase(worker_handles).await;
-    if workers_result.is_err() {
+    if workers_result.is_err() || cancel.is_cancelled() {
         walkdir_iter.close();
     }
+    walkdir_iter.wait_for_producer().await;
 
     let issues = Arc::try_unwrap(issues)
         .map_err(|_| AppError::ScanError("Failed to unwrap issues".to_string()))?
@@ -542,15 +547,20 @@ pub async fn integrity_check_with_concurrency(
 
     drop(broadcaster);
 
-    let result = workers_result.and(finish_phase(consumer_handles).await);
+    let result = workers_result.and(finish_phase(consumer_handles).await).and_then(|()| {
+        if let Some(error) = walkdir_iter.take_error() {
+            return Err(error.into());
+        }
+        if cancel.is_cancelled() {
+            return Err(StorageError::Cancelled.into());
+        }
+        Ok(())
+    });
     if let Err(error) = &result {
         consumer_manager.record_task_error(error).await;
     }
     consumer_manager.end_lifecycle().await;
     result?;
-    if let Some(error) = walkdir_iter.take_error() {
-        return Err(error.into());
-    }
 
     let total_checked = checked_file_count + checked_dir_count + checked_symlink_count;
     crate::consumer::stats::print_integrity_check_result(
@@ -630,6 +640,26 @@ mod tests {
     use data_mover::storage::StorageRoleFailure;
 
     use super::*;
+
+    #[tokio::test]
+    async fn cancelled_check_does_not_open_either_endpoint() {
+        let cancel = CancellationToken::new();
+        cancel.cancel();
+        let result = integrity_check(
+            "cancel".into(),
+            String::new(),
+            "",
+            "",
+            false,
+            false,
+            String::new(),
+            None,
+            None,
+            cancel,
+        )
+        .await;
+        assert!(matches!(result, Err(AppError::StorageError(StorageError::Cancelled))));
+    }
 
     #[test]
     fn structured_data_mismatches_map_to_stable_labels() {

@@ -4,7 +4,7 @@ use std::{path::Path, sync::OnceLock};
 use app::callback::CallbackEndpoint;
 use app::config::SyncJobConfig;
 use app::error::AppError;
-use app::integrity_check::integrity_check_with_concurrency;
+use app::integrity_check::integrity_check;
 use app::migration::sync;
 use app::scan::{ScanRequest, scan};
 use task_model::{SourceCleanupPolicy, TransferMode};
@@ -137,7 +137,7 @@ impl TaskRun<'_> {
                     delete_target: false,
                     concurrency: task_config.concurrency,
                 };
-                sync(config).await?;
+                sync(config, cancel_token).await?;
                 Ok(())
             }
             TaskType::IntegrityCheck => {
@@ -145,7 +145,7 @@ impl TaskRun<'_> {
                     WebError::ValidationError("Integrity check requires destination endpoint".to_string())
                 })?;
 
-                integrity_check_with_concurrency(
+                integrity_check(
                     job_id.to_string(),
                     job_dir.to_string(),
                     source_url,
@@ -155,6 +155,7 @@ impl TaskRun<'_> {
                     format!("gui:integrity_check {source_url} {dest}"),
                     callback_url,
                     task_config.concurrency,
+                    cancel_token,
                 )
                 .await?;
                 Ok(())

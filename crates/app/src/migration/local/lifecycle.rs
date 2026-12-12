@@ -9,13 +9,12 @@ use task_model::migration::{
     CopyGenerationPhase, CopyGenerationPlan, CopyRequestDescriptor, MigrationMode, MigrationReport,
 };
 use task_model::{TargetRetentionReason, TransferMode};
-use tokio_util::sync::CancellationToken;
 use tracing::info;
 use utils::app_config::AppConfig;
 
 use super::LocalMigration;
 use crate::consumer::ConsumerManager;
-use crate::error::{AppError, Result};
+use crate::error::{AppError, Result, StorageError};
 use crate::job_execution::JobLease;
 use crate::migration::completion;
 use crate::migration::execution::{CopyDatabaseExecution, begin_copy_catalogue, compile_copy_request};
@@ -30,6 +29,9 @@ impl LocalMigration {
         &self, app_config: &AppConfig, consumers: &mut ConsumerManager,
     ) -> Result<()> {
         let c = &self.config;
+        if self.cancel.is_cancelled() {
+            return Err(StorageError::Cancelled.into());
+        }
         info!(transfer_mode = ?c.transfer_mode, "Sync transfer mode selected");
         if c.packaged && c.transfer_mode != TransferMode::Direct {
             return Err(AppError::ConfigError(
@@ -84,10 +86,13 @@ impl LocalMigration {
         } else {
             None
         };
+        if self.cancel.is_cancelled() {
+            return Err(StorageError::Cancelled.into());
+        }
         let mut pipeline_database = db_instance.clone();
         let execution = pipeline_database
             .as_mut()
-            .map(|database| CopyDatabaseExecution::prepare(database, CancellationToken::new()))
+            .map(|database| CopyDatabaseExecution::prepare(database, self.cancel.child_token()))
             .transpose()?;
         consumers.set_copy_database_execution(execution.clone())?;
         let root_metadata = CopyRootMetadata::new(
@@ -99,7 +104,7 @@ impl LocalMigration {
             execution
                 .as_ref()
                 .map(|execution| execution.token().clone())
-                .unwrap_or_default(),
+                .unwrap_or_else(|| self.cancel.child_token()),
             !c.source_cleanup.retains_source(),
         );
         // 任务边界堆存 future，避免编排状态机与数据库恢复层的 poll 栈叠加。
@@ -127,6 +132,9 @@ impl LocalMigration {
         &self, observation_plan: Option<MigrationPlan>, request: &CopyRequestDescriptor, app_config: &AppConfig,
         consumers: &mut ConsumerManager, database: Option<ClickHouseDatabase>, root_metadata: &CopyRootMetadata,
     ) -> Result<()> {
+        if self.cancel.is_cancelled() {
+            return Err(StorageError::Cancelled.into());
+        }
         let report = if let Some(database) = &database {
             begin_copy_catalogue(database, request).await?;
             database.current_copy_generation().await?.report()

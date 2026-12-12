@@ -1,6 +1,6 @@
 //! 增量迁移，先确认观察和更新，再判定目标删除与重命名。
 
-use std::{sync::Arc, time::Duration};
+use std::sync::Arc;
 
 use super::pipeline::{PipelineConfig, cleanup_check, read_policy};
 use db::{ClickHouseDatabase, INCREMENTAL_SCAN_TABLE_BASE_NAME};
@@ -286,6 +286,9 @@ impl LocalMigration {
         // ── Phase B：在 Phase A 屏障之后，起一轮新的 broadcaster + 同一组 consumer 任务 ──
         // `apply_deletions_and_renames` 只负责「检测 + 执行物理操作 + 广播结果消息」，
         // DatabaseConsumer 走 Deleted/Renamed 分支自动完成 base/incremental 表的批量写入。
+        let cancel = consumer_manager
+            .copy_database_execution()
+            .map_or_else(|| self.cancel.child_token(), |execution| execution.token().clone());
         let mut broadcaster_b = BroadcastForwarder::new(DEFAULT_CHANNEL_CAPACITY);
         let phase_b_handles = consumer_manager.start_consumers(&mut broadcaster_b).await?;
 
@@ -315,7 +318,7 @@ impl LocalMigration {
                     options: CopyOptions {
                         enable_integrity_check: c.enable_integrity_check,
                         transfer_mode: c.transfer_mode,
-                        cancel: None,
+                        cancel: Some(cancel.clone()),
                         qos: qos_manager.clone(),
                         bytes_counter: bytes_tracker.clone(),
                     },
@@ -326,10 +329,7 @@ impl LocalMigration {
                     &dest_storage_phase_b,
                     is_source_reserved,
                     copy,
-                    SourceAbsenceCheck::new(
-                        Duration::from_secs(app_config.scan.operation_timeout_secs),
-                        Duration::from_secs(app_config.scan.recovery_window_secs),
-                    ),
+                    SourceAbsenceCheck::for_execution(read_policy(app_config), cancel),
                 )
                 .await?;
             }

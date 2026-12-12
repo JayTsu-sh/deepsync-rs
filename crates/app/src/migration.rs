@@ -1,9 +1,10 @@
 //! 文件迁移的任务入口、增量明细查询和双进程会话。
 use crate::config::SyncJobConfig;
-use crate::error::Result;
+use crate::error::{Result, StorageError};
 use crate::migration::local::LocalMigration;
 use data_mover::redact_storage_url;
 use db::{ClickHouseDatabase, catalogue::CopyChangePage};
+use tokio_util::sync::CancellationToken;
 use tracing::instrument;
 use utils::app_config::AppConfig;
 
@@ -28,8 +29,11 @@ mod target_absence;
     src = %redact_storage_url(&config.src_path),
     dest = %redact_storage_url(&config.dest_path),
 ))]
-pub async fn sync(config: SyncJobConfig) -> Result<()> {
-    LocalMigration::new(config).run().await
+pub async fn sync(config: SyncJobConfig, cancel: CancellationToken) -> Result<()> {
+    if cancel.is_cancelled() {
+        return Err(StorageError::Cancelled.into());
+    }
+    LocalMigration::for_execution(config, cancel).run().await
 }
 
 /// 按任务及执行身份读取已归档的增量复制明细。

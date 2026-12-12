@@ -40,7 +40,7 @@ async fn publish_target_deletion(
 /// 目标清理复用既有缺失证明和错误传播，逐项结果随原广播批处理。
 async fn reconcile_target_deletion(
     source: &StorageContext, destination: &StorageContext, entry: &Arc<ObservedEntry>, is_source_reserved: bool,
-    events: &BroadcastForwarder<StorageEntryMessage>, source_absence: SourceAbsenceCheck,
+    events: &BroadcastForwarder<StorageEntryMessage>, source_absence: &SourceAbsenceCheck,
 ) -> Result<Option<AppError>> {
     // 搬迁不将源缺失反向删除目标；rename 仍需推进，不能跳过整个阶段。
     if !is_source_reserved {
@@ -90,6 +90,7 @@ async fn reconcile_target_deletion(
         return Ok(None);
     }
     // 仅删除本条目或空目录；未核验的后代不能据此授权删除。
+    source_absence.check()?;
     let outcome = match copy_namespace::delete_file(destination.storage(), entry).await {
         Ok(()) => TargetDeletionOutcome::Deleted,
         Err(error) if error.is_not_found() => TargetDeletionOutcome::AlreadyAbsent,
@@ -179,6 +180,7 @@ pub(super) async fn apply_deletions_and_renames(
     let mut last_preserved_path = None;
     // 第二遍：按顺序执行物理操作
     for status in statuses {
+        source_absence.check()?;
         match status {
             DeletionStatus::Deleted(entry) => {
                 if last_preserved_path.as_ref() == Some(entry.path()) {
@@ -191,7 +193,7 @@ pub(super) async fn apply_deletions_and_renames(
                     &Arc::new(entry),
                     is_source_reserved,
                     broadcaster,
-                    source_absence,
+                    &source_absence,
                 )
                 .await?
                 {
@@ -216,6 +218,7 @@ pub(super) async fn apply_deletions_and_renames(
                     }
                 };
 
+                source_absence.check()?;
                 let dest_op_result = if !old_source_absent {
                     // 同一身份也可能是硬链接；旧源仍在或证据不足时复制新路径并保留旧事实。
                     copy.apply(&to_arc, src_storage, dest_storage, EntryScope::Content)

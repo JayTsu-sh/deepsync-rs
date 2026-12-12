@@ -313,7 +313,7 @@ pub async fn sync_cmd(
     }
 
     // ScanType 由 app 层自动判定（查数据库 base 表，fallback 文件系统）
-    sync(config).await?;
+    sync(config, CancellationToken::new()).await?;
 
     Ok(())
 }
@@ -399,6 +399,8 @@ pub async fn integrity_check_cmd(
         auto_fix,
         raw_command_line,
         None,
+        None,
+        CancellationToken::new(),
     )
     .await?;
 

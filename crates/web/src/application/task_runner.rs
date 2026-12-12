@@ -48,15 +48,29 @@ impl Drop for RunningTaskGuard {
 }
 
 fn task_outcome(result: &Result<()>, cancel: &CancellationToken) -> (TaskStatus, Option<String>) {
-    if cancel.is_cancelled() {
-        // 用户动作仍记为取消，但数据库结果不确定不能在执行记录中丢失。
-        let error = match result {
-            Err(
-                error @ WebError::AppError(AppError::DatabaseError(_) | AppError::ScanStorageAndDatabaseFailure { .. }),
-            ) => Some(error.to_string()),
-            _ => None,
-        };
-        return (TaskStatus::Cancelled, error);
+    if cancel.is_cancelled()
+        && let Err(WebError::AppError(error)) = result
+    {
+        match error {
+            AppError::ObservationScanCancelled => return (TaskStatus::Cancelled, None),
+            AppError::DatabaseError(cause) if cause.is_confirmed_scan_cancellation() => {
+                return (TaskStatus::Cancelled, None);
+            }
+            // 取消时仍保留在途数据库请求的未知结果。
+            AppError::DatabaseError(_) | AppError::ScanStorageAndDatabaseFailure { .. } => {
+                return (TaskStatus::Cancelled, Some(error.to_string()));
+            }
+            AppError::CopyExecutionStopped { source } if matches!(source.as_ref(), AppError::DatabaseError(cause) if cause.is_confirmed_scan_cancellation()) => {
+                return (TaskStatus::Cancelled, None);
+            }
+            AppError::StorageError(cause) if cause.is_cancelled() => return (TaskStatus::Cancelled, None),
+            AppError::CopyExecutionStopped { source }
+                if source.storage_error().is_some_and(StorageError::is_cancelled) =>
+            {
+                return (TaskStatus::Cancelled, None);
+            }
+            _ => {}
+        }
     }
     match result {
         Ok(()) => (TaskStatus::Completed, None),
@@ -347,13 +361,17 @@ mod resume_tests {
     use db::DatabaseError;
 
     #[test]
-    fn user_pause_cannot_be_reported_as_completed_or_failed() {
+    fn cancellation_requires_an_execution_result_and_does_not_replace_success() {
         let token = CancellationToken::new();
         token.cancel();
-        assert_eq!(task_outcome(&Ok(()), &token).0, TaskStatus::Cancelled);
-        let failure = Err(WebError::ValidationError("scan paused".into()));
-        assert_eq!(task_outcome(&failure, &token).0, TaskStatus::Cancelled);
-        assert_eq!(task_outcome(&failure, &CancellationToken::new()).0, TaskStatus::Failed);
+        assert_eq!(task_outcome(&Ok(()), &token).0, TaskStatus::Completed);
+        let failure = Err(WebError::ValidationError("invalid".into()));
+        assert_eq!(task_outcome(&failure, &token).0, TaskStatus::Failed);
+        for error in [AppError::ObservationScanCancelled, StorageError::Cancelled.into()] {
+            let stopped = Err(WebError::AppError(error));
+            assert_eq!(task_outcome(&stopped, &token).0, TaskStatus::Cancelled);
+            assert_eq!(task_outcome(&stopped, &CancellationToken::new()).0, TaskStatus::Failed);
+        }
     }
 
     #[test]
