@@ -158,8 +158,8 @@ mod tests {
 
     use super::StorageAnalysisService;
     use crate::api::state::AppState;
-    use crate::application::task_service::UpdateTaskRequest;
     use crate::domain::analysis::{AnalysisNode, AnalysisRepository, AnalysisTreeQuery};
+    use crate::domain::task::TaskEdit;
     use crate::error::{Result, WebError};
     use crate::infrastructure::endpoint_repo::SqliteEndpointRepo;
     use crate::infrastructure::execution_repo::SqliteExecutionRepo;
@@ -243,7 +243,7 @@ mod tests {
             .task_service
             .update_task(
                 "task",
-                UpdateTaskRequest {
+                TaskEdit {
                     name: None,
                     source_endpoint_id: None,
                     source_path_id: Some("new-path".into()),

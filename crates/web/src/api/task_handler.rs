@@ -11,9 +11,10 @@ use task_model::report::ProgressReport;
 use tracing::warn;
 
 use crate::api::state::AppState;
-use crate::application::task_service::{CreateTaskRequest, UpdateTaskRequest};
+use crate::application::task_service::CreateTaskRequest;
 use crate::domain::execution::{LogLevel, TaskExecution, TaskLog};
 use crate::domain::progress::DiagnosticPage;
+use crate::domain::task::TaskEdit;
 use crate::domain::task::{MigrationTask, TaskFilter, TaskStatus, TaskType};
 use crate::error::Result;
 
@@ -67,8 +68,7 @@ pub async fn create_task(
 }
 
 pub async fn update_task(
-    State(state): State<AppState>, Path(id): Path<String>,
-    req: std::result::Result<Json<UpdateTaskRequest>, JsonRejection>,
+    State(state): State<AppState>, Path(id): Path<String>, req: std::result::Result<Json<TaskEdit>, JsonRejection>,
 ) -> Result<Json<MigrationTask>> {
     let Json(req) = req.map_err(crate::error::WebError::from)?;
     let task = state.task_service.update_task(&id, req).await?;

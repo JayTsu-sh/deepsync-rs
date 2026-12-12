@@ -2,7 +2,9 @@ use super::storage_failure::StorageFailureDetail;
 use serde::{Deserialize, Serialize};
 use task_model::report::{ProgressReport, ScanRuntimeState, ScanSnapshot};
 
-use super::task::TaskStatus;
+use super::task::{MigrationTask, TaskStatus};
+use chrono::Utc;
+use uuid::Uuid;
 
 /// 执行统计数据（值对象）
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -85,6 +87,22 @@ pub struct TaskExecution {
     pub error_message: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub storage_error: Option<StorageFailureDetail>,
+}
+
+impl TaskExecution {
+    pub(crate) fn start(task: &MigrationTask, execution_type: ExecutionType) -> Self {
+        Self {
+            id: Uuid::new_v4().to_string(),
+            task_id: task.id.clone(),
+            execution_type,
+            status: TaskStatus::Running,
+            started_at: Utc::now(),
+            finished_at: None,
+            stats: None,
+            error_message: None,
+            storage_error: None,
+        }
+    }
 }
 
 /// 日志级别

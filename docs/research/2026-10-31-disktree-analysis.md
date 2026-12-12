@@ -73,7 +73,7 @@ disktree 是围绕“发现占用 → 逐层定位 → 标记 → 复核 → 清
 源码依据：
 - [前端依赖](../../web-ui/package.json)、[图表注册](../../web-ui/src/composables/useEChartsLoader.ts)、[当前分析界面](../../web-ui/src/components/ScanAnalysis.vue)、[图表选项](../../web-ui/src/composables/useAnalyticsCharts.ts)。
 - [AnalyticsService](../../crates/web/src/application/analytics_service.rs)、[分析接口](../../crates/web/src/api/analytics_handler.rs)、[FinalStats](../../crates/task-model/src/report.rs)。
-- [ClickHouse 表结构与发布机制](../../crates/db/src/clickhouse.rs)、[中立观测行](../../crates/db/src/observation_record.rs)、[GUI task runner](../../crates/web/src/infrastructure/task_runner.rs)。
+- [ClickHouse 表结构与发布机制](../../crates/db/src/clickhouse.rs)、[中立观测行](../../crates/db/src/observation_record.rs)、[GUI task runner](../../crates/web/src/application/task_runner.rs)。
 
 ### 7.1 应先解决的数据语义
 
@@ -190,7 +190,7 @@ snapshot_id 应是不会重用的结果版本；现有 scan generation 是交替
 
 新 API 的示意职责为 snapshot summary、directory children、entries、distributions 和 selection export，全部显式指定 snapshot_id。是否保留每次完整明细可分阶段：首版至少只发布已验证完成的结果；如果只保留最新明细，就明确旧执行仅有概要，不能用最新树图冒充旧树图。要支持历史下钻，再引入保留策略和空间预算。
 
-当前 `project_pure_scan` 已有 staging、完整性核验与原子发布逻辑可借鉴，但 GUI runner 尚未通过该入口。设计文档标注 Implemented 不代表当前 GUI 已获得这套保证；实际接入与失败传播必须验证。[当前原生扫描实现](../../crates/db/src/scan/mod.rs)、[相关设计](../specs/2026-08-31-pure-observation-scan-design.md)、[GUI 入口](../../crates/web/src/infrastructure/task_runner.rs)。
+当前 `project_pure_scan` 已有 staging、完整性核验与原子发布逻辑可借鉴，但 GUI runner 尚未通过该入口。设计文档标注 Implemented 不代表当前 GUI 已获得这套保证；实际接入与失败传播必须验证。[当前原生扫描实现](../../crates/db/src/scan/mod.rs)、[相关设计](../specs/2026-08-31-pure-observation-scan-design.md)、[GUI 入口](../../crates/web/src/application/task_runner.rs)。
 
 ### 10.4 选择如何进入后续任务
 
