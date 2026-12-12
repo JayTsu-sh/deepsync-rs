@@ -210,7 +210,7 @@ impl HistoryCopyWorker {
                 &self.context.broadcaster,
                 VersionCopyScope::SelectedVersion {
                     change,
-                    target_history: Some(target_history),
+                    target_history,
                     metadata_target: target,
                 },
             )

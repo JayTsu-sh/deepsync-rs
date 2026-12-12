@@ -144,7 +144,7 @@ async fn cancelled_metadata_only_copy_does_not_mutate_the_existing_target() -> T
         &broadcaster,
         VersionCopyScope::SelectedVersion {
             change: EntryChange::Changed(ChangeKind::MetadataOnly),
-            target_history: Some(false),
+            target_history: false,
             metadata_target: None,
         },
     )
@@ -231,7 +231,7 @@ async fn verify_metadata_only_cancellation(applying: bool, version_workflow: boo
                 &broadcaster,
                 VersionCopyScope::SelectedVersion {
                     change: EntryChange::Changed(ChangeKind::MetadataOnly),
-                    target_history: Some(false),
+                    target_history: false,
                     metadata_target: None,
                 },
             )
@@ -345,7 +345,7 @@ async fn real_metadata_repair(
         &broadcaster,
         VersionCopyScope::SelectedVersion {
             change: EntryChange::Changed(ChangeKind::MetadataOnly),
-            target_history: Some(binding.is_some()),
+            target_history: binding.is_some(),
             metadata_target: binding.as_ref(),
         },
     )
