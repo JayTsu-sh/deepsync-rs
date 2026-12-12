@@ -217,7 +217,10 @@ async fn incremental_reports_actual_bytes_and_paths(config: &ClickHouseConfig, d
 #[tokio::test]
 #[ignore = "requires run-notification-archive-local.py --copy-content owned ClickHouse pair and callback"]
 async fn real_incremental_move_checks_existing_data_before_source_removal() -> Result<()> {
-    AppConfig::init(Some(include_str!("../../cli/src/resources/default_config.toml")), None)?;
+    AppConfig::init(
+        Some(include_str!("../../../cli/src/resources/default_config.toml")),
+        None,
+    )?;
     let dsn = environment("LAB_COPY_GENERATION_DSN")?;
     let admin = Client::default().with_url(&dsn).with_user("default");
     for cluster in [false, true] {

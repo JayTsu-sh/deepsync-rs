@@ -25,6 +25,8 @@ use crate::error::{AppError, Result, StorageError};
 use crate::file_copy::CopyOptions;
 #[cfg(feature = "license")]
 use crate::integrity_check::verify_storage_time;
+use crate::migration::catalogue::batch_processing_to_generate_message;
+use crate::migration::target_absence::SourceAbsenceCheck;
 use crate::migration_plan::MigrationPlan;
 use crate::scan::ScanType;
 use crate::source_cleanup::SourceCleanupCheck;
@@ -34,8 +36,6 @@ use crate::storage_factory::{StorageContext, StorageRole, create_storage_for_rol
 #[cfg(windows)]
 use crate::sync::check_admin_privileges;
 use crate::sync::parse_size;
-use crate::sync_catalog::batch_processing_to_generate_message;
-use crate::target_absence::SourceAbsenceCheck;
 use crate::task_stream::finish_phase;
 
 impl SyncOrchestrator {

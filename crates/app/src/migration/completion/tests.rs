@@ -430,7 +430,6 @@ async fn query_failure_does_not_hide_already_failed_directory() -> Result<()> {
     Ok(())
 }
 
-#[path = "copy_completion_cancel_tests.rs"]
 mod cancellation_tests;
 
 #[test]

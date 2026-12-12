@@ -9,7 +9,7 @@ use std::num::NonZeroUsize;
 use std::path::PathBuf;
 
 use app::error::StorageError;
-use app::local_transfer::{LocalTransferConfig, LocalTransferSink, run_local_transfer};
+use app::migration::local_transfer::{LocalTransferConfig, LocalTransferSink, run_local_transfer};
 use async_trait::async_trait;
 use data_mover::model::{ModelValueError, ObservedEntry, StoragePath};
 use data_mover::storage::HdfsConfig;

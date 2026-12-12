@@ -101,7 +101,10 @@ async fn case(config: &ClickHouseConfig, deployment: &str, dialect: &str, name: 
 #[tokio::test]
 #[ignore = "requires run-source-ready-nfs.py owned NFS prefixes, private relay and isolated ClickHouse"]
 async fn real_nfs_full_move_ready_window_and_combined_failure() -> Result<()> {
-    AppConfig::init(Some(include_str!("../../cli/src/resources/default_config.toml")), None)?;
+    AppConfig::init(
+        Some(include_str!("../../../cli/src/resources/default_config.toml")),
+        None,
+    )?;
     let dsn = environment("LAB_READY_NFS_DSN")?;
     let admin = Client::default().with_url(&dsn).with_user("default");
     for cluster in [false, true] {

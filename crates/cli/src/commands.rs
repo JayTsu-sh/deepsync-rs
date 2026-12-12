@@ -21,10 +21,10 @@ use tokio_util::sync::CancellationToken;
 
 // 外部crate
 use app::config::SyncJobConfig;
+use app::migration::incremental_copy_changes;
 #[cfg(feature = "remote")]
 use app::migration::remote::{send, serve};
 use app::prelude::{integrity_check, parse_bandwidth_string, rm, scan, sync};
-use app::sync::incremental_copy_changes;
 use data_mover::redact_storage_url;
 use tracing::info;
 use utils::app_config::AppConfig;

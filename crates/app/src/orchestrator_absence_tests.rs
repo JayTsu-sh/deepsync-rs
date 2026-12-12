@@ -18,10 +18,10 @@ use crate::broadcast::BroadcastForwarder;
 use crate::config::{ConsoleConfig, ConsumerConfig, JobType};
 use crate::consumer::{DatabaseConsumer, traits::Consumer};
 use crate::error::{AppError, Result, StorageError};
+use crate::migration::target_absence::SourceAbsenceCheck;
 use crate::observed_fixtures::observation;
 use crate::scan::observe_path;
 use crate::storage_factory::{CreateStorageOptions, StorageContext, create_storage};
-use crate::target_absence::SourceAbsenceCheck;
 
 fn consumer_config(job: &str, config: &ClickHouseConfig) -> ConsumerConfig {
     ConsumerConfig {

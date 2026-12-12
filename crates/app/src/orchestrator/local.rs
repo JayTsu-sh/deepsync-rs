@@ -16,11 +16,12 @@ use utils::app_config::AppConfig;
 
 use super::SyncOrchestrator;
 use crate::consumer::ConsumerManager;
-use crate::copy_completion;
-use crate::copy_execution::{CopyDatabaseExecution, CopyLease, begin_copy_catalogue, compile_copy_request};
+use crate::copy_execution::{CopyDatabaseExecution, begin_copy_catalogue, compile_copy_request};
 use crate::copy_root::CopyRootMetadata;
 use crate::error::{AppError, Result};
 use crate::file_copy::transfer as copy_transfer;
+use crate::job_execution::JobLease;
+use crate::migration::completion;
 use crate::migration_plan::MigrationPlan;
 use crate::source_cleanup::{SourceCleanupCheck, remove_confirmed_sources};
 use crate::storage_factory::{StorageContext, StorageRole, create_storage_for_role};
@@ -73,7 +74,7 @@ impl SyncOrchestrator {
         };
 
         // 模式选择与代次准备共用独占权，避免读取旧策略后被另一执行切换代次。
-        let _lease = CopyLease::acquire(&app_config.database.clickhouse, c)?;
+        let _lease = JobLease::acquire(&app_config.database.clickhouse, &c.job_id, &c.job_dir)?;
         if !c.source_cleanup.retains_source() && !app_config.database.enabled {
             return Err(AppError::ConfigError(
                 "当前移动任务要求启用 ClickHouse 目录和代次记录".into(),
@@ -254,7 +255,7 @@ impl SyncOrchestrator {
         &self, database: &ClickHouseDatabase, destination: Arc<StorageContext>, consumers: &ConsumerManager,
         root_metadata: &CopyRootMetadata, cleanup: Option<RemainingSourceCleanup>,
     ) -> Result<()> {
-        copy_completion::complete(
+        completion::complete(
             database.clone(),
             destination.clone(),
             Some(consumers.task_statistics()),

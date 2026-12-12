@@ -20,9 +20,9 @@ use tokio::{
 use tokio_util::sync::CancellationToken;
 
 use super::{CopyOptions, VersionCopyScope, copy_versions, transfer};
+use crate::migration::entry::{EntryCopy, EntryScope};
 use crate::scan::observe_path;
 use crate::storage_factory::{CreateStorageOptions, StorageContext, create_storage};
-use crate::sync::process_metadata_only_entry;
 use crate::{
     broadcast::BroadcastForwarder,
     error::{AppError, Result as AppResult, StorageError},
@@ -237,15 +237,18 @@ async fn verify_metadata_only_cancellation(applying: bool, version_workflow: boo
             )
             .await
         } else {
-            process_metadata_only_entry(
-                &entry,
-                source.clone(),
-                target.clone(),
-                false,
-                true,
-                &broadcaster,
-                Some(cancel.clone()),
-            )
+            EntryCopy {
+                job_id: "",
+                job_dir: "",
+                enable_acl: false,
+                is_source_reserved: true,
+                events: &broadcaster,
+                options: CopyOptions {
+                    cancel: Some(cancel.clone()),
+                    ..Default::default()
+                },
+            }
+            .apply(&entry, &source, &target, EntryScope::MetadataOnly)
             .await
         }
     };
@@ -315,7 +318,19 @@ async fn real_metadata_repair(
 ) -> AppResult<()> {
     let broadcaster = BroadcastForwarder::new(8);
     if case.workflow == "ordinary" {
-        return process_metadata_only_entry(&entry, source, target, false, true, &broadcaster, cancel).await;
+        return EntryCopy {
+            job_id: "",
+            job_dir: "",
+            enable_acl: false,
+            is_source_reserved: true,
+            events: &broadcaster,
+            options: CopyOptions {
+                cancel,
+                ..Default::default()
+            },
+        }
+        .apply(&entry, &source, &target, EntryScope::MetadataOnly)
+        .await;
     }
     let binding = case.target_version.clone().map(MetadataTargetVersion::Bound);
     copy_versions(

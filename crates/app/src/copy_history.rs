@@ -365,5 +365,4 @@ fn merge_change(previous: Option<EntryChange>, next: EntryChange) -> EntryChange
 }
 
 #[cfg(test)]
-#[path = "copy_history_tests.rs"]
 mod tests;

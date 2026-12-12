@@ -7,7 +7,7 @@ use crate::{
     error::{AppError, Result, StorageError},
     file_copy::CopyOptions,
     file_copy::selection::SkipTracker,
-    sync::{ResumeOpts, process_entry, process_metadata_only_entry},
+    migration::entry::{EntryCopy, EntryScope},
     tar_pack,
     task_stream::AsyncReceiver,
 };
@@ -16,7 +16,7 @@ use std::sync::{
     atomic::{AtomicUsize, Ordering},
 };
 use task_model::{
-    ChangeKind, ErrorEvent, ObservedEntryExt, StorageEntryMessage, TargetRetention, TargetRetentionReason,
+    ChangeKind, EntryChange, ErrorEvent, ObservedEntryExt, StorageEntryMessage, TargetRetention, TargetRetentionReason,
 };
 use tokio::{sync::Semaphore, task::JoinHandle};
 use tracing::{Instrument, error, info, info_span};
@@ -47,17 +47,10 @@ pub(super) async fn spawn_handlers(
         let src_path_c = src_path_str.clone();
         let dest_path_c = dest_path_str.clone();
         let bc = broadcaster.clone();
-        let qos = options.qos.clone();
-        let bt = options.bytes_counter.clone();
         let transfer_options = options.clone();
-        let enable_integrity_check = options.enable_integrity_check;
         let enable_acl = c.enable_acl;
-        let resume_opts = ResumeOpts {
-            job_id: c.job_id.clone(),
-            job_dir: c.job_dir.clone(),
-            transfer_mode: options.transfer_mode,
-            cancel: options.cancel.clone(),
-        };
+        let job_id = c.job_id.clone();
+        let job_dir = c.job_dir.clone();
         let mount_sem = mount_semaphore.clone();
         let alive_counter = alive_handlers.clone();
         let done_counter = mount_done_handlers.clone();
@@ -72,7 +65,7 @@ pub(super) async fn spawn_handlers(
                     &dest_path_c,
                     block_size,
                     &format!("Handler {handler_id}"),
-                    resume_opts.cancel.as_ref(),
+                    transfer_options.cancel.as_ref(),
                 )
                 .await
                 {
@@ -98,13 +91,21 @@ pub(super) async fn spawn_handlers(
                         source: src.clone(),
                         destination: dest.clone(),
                         broadcaster: bc.clone(),
-                        job_id: resume_opts.job_id.clone(),
-                        options: transfer_options,
+                        job_id: job_id.clone(),
+                        options: transfer_options.clone(),
                     },
                     history_policy,
                 );
+                let copy = EntryCopy {
+                    job_id: &job_id,
+                    job_dir: &job_dir,
+                    options: transfer_options,
+                    enable_acl,
+                    is_source_reserved,
+                    events: &bc,
+                };
                 loop {
-                    let next = match resume_opts.cancel.as_ref() {
+                    let next = match copy.options.cancel.as_ref() {
                         Some(cancel) => tokio::select! {
                             biased;
                             () = cancel.cancelled() => {
@@ -124,120 +125,16 @@ pub(super) async fn spawn_handlers(
                     if history.process(&message).await? {
                         continue;
                     }
-                    let selected = match &message {
-                        StorageEntryMessage::New(item) | StorageEntryMessage::Changed { entry: item, .. } => {
-                            Some(&item.entry)
-                        }
-                        _ => None,
-                    };
-                    if let Some(entry) = selected
-                        && skipped.skip(entry, &dest, &bc).await?
-                    {
-                        continue;
-                    }
-                    match message {
-                        StorageEntryMessage::New(ref entry) => {
-                            match process_entry(
-                                &entry.entry,
-                                src.clone(),
-                                dest.clone(),
-                                enable_integrity_check,
-                                enable_acl,
-                                is_source_reserved,
-                                qos.clone(),
-                                bt.clone(),
-                                &bc,
-                                resume_opts.clone(),
-                            )
-                            .await
-                            {
-                                Ok(()) => bc.broadcast(message.clone()).await?,
-                                Err(e) => {
-                                    error!(
-                                        "Handler {}: Failed to process new entry {:?}: {}",
-                                        handler_id,
-                                        entry.get_relative_path(),
-                                        e
-                                    );
-                                    bc.broadcast(StorageEntryMessage::Error {
-                                        event: ErrorEvent::Copy,
-                                        path: entry.get_relative_path().to_path_buf(),
-                                        entry: Some(Arc::clone(&entry.entry)),
-                                        reason: format!("{e}"),
-                                    })
-                                    .await?;
-                                    failure.get_or_insert(e);
-                                }
-                            }
-                        }
-                        StorageEntryMessage::Changed { ref entry, kind } => {
-                            if kind == ChangeKind::DirectoryMarkerRemoved {
-                                bc.broadcast(StorageEntryMessage::TargetPreserved {
-                                    retention: Box::new(TargetRetention::entry(
-                                        entry.entry.path(),
-                                        TargetRetentionReason::SourceDeletionUnconfirmed,
-                                    )),
-                                    reason: "目录对象缺失尚无独立的源缺失与目标归属证明，保留目标标记对象及确认事实"
-                                        .into(),
-                                })
-                                .await?;
-                                continue;
-                            }
-                            // MetadataOnly：chmod/chown 变更，跳过 copy_file 只同步属性
-                            let result = if kind == ChangeKind::MetadataOnly {
-                                process_metadata_only_entry(
-                                    &entry.entry,
-                                    src.clone(),
-                                    dest.clone(),
-                                    enable_acl,
-                                    is_source_reserved,
-                                    &bc,
-                                    resume_opts.cancel.clone(),
-                                )
-                                .await
-                            } else {
-                                process_entry(
-                                    &entry.entry,
-                                    src.clone(),
-                                    dest.clone(),
-                                    enable_integrity_check,
-                                    enable_acl,
-                                    is_source_reserved,
-                                    qos.clone(),
-                                    bt.clone(),
-                                    &bc,
-                                    resume_opts.clone(),
-                                )
-                                .await
-                            };
-                            match result {
-                                Ok(()) => bc.broadcast(message.clone()).await?,
-                                Err(e) => {
-                                    error!(
-                                        "Handler {}: Failed to process changed entry {:?} (kind={}): {}",
-                                        handler_id,
-                                        entry.get_relative_path(),
-                                        kind,
-                                        e
-                                    );
-                                    bc.broadcast(StorageEntryMessage::Error {
-                                        event: ErrorEvent::Copy,
-                                        path: entry.get_relative_path().to_path_buf(),
-                                        entry: Some(Arc::clone(&entry.entry)),
-                                        reason: format!("{e}"),
-                                    })
-                                    .await?;
-                                    failure.get_or_insert(e);
-                                }
-                            }
-                        }
+                    let (entry, change) = match &message {
+                        StorageEntryMessage::New(item) => (item, EntryChange::New),
+                        StorageEntryMessage::Changed { entry, kind } => (entry, EntryChange::Changed(*kind)),
                         StorageEntryMessage::Deleted(_) | StorageEntryMessage::Renamed(_) => {
                             // 扫描比较只交付 New/Changed；目标变更必须经过 Phase B 的存在性确认。
                             return Err(AppError::ConfigError(
                                 "目标删除或重命名只能在源端扫描完成后的统一清理阶段执行".into(),
                             ));
                         }
-                        StorageEntryMessage::Packaged(ref entry) => {
+                        StorageEntryMessage::Packaged(entry) => {
                             info!("Packing directory {:?}", entry.get_relative_path());
 
                             match tar_pack::pack_directory(
@@ -245,8 +142,8 @@ pub(super) async fn spawn_handlers(
                                 &dest,
                                 entry,
                                 is_source_reserved,
-                                qos.clone(),
-                                bt.clone(),
+                                copy.options.qos.clone(),
+                                copy.options.bytes_counter.clone(),
                             )
                             .await
                             {
@@ -277,9 +174,57 @@ pub(super) async fn spawn_handlers(
                                     failure.get_or_insert(e);
                                 }
                             }
+
+                            continue;
                         }
-                        _ => {
-                            // Scanned、Copyed、IntegrityChecked 不会经由 detect_broadcaster 到达此处
+                        _ => continue,
+                    };
+                    if skipped.skip(&entry.entry, &dest, &bc).await? {
+                        continue;
+                    }
+                    if change == EntryChange::Changed(ChangeKind::DirectoryMarkerRemoved) {
+                        bc.broadcast(StorageEntryMessage::TargetPreserved {
+                            retention: Box::new(TargetRetention::entry(
+                                entry.entry.path(),
+                                TargetRetentionReason::SourceDeletionUnconfirmed,
+                            )),
+                            reason: "目录对象缺失尚无独立的源缺失与目标归属证明，保留目标标记对象及确认事实".into(),
+                        })
+                        .await?;
+                        continue;
+                    }
+                    let scope = if change == EntryChange::Changed(ChangeKind::MetadataOnly) {
+                        EntryScope::MetadataOnly
+                    } else {
+                        EntryScope::Content
+                    };
+                    match copy.apply(&entry.entry, &src, &dest, scope).await {
+                        Ok(()) => bc.broadcast(message).await?,
+                        Err(e) => {
+                            if let EntryChange::Changed(kind) = change {
+                                error!(
+                                    "Handler {}: Failed to process changed entry {:?} (kind={}): {}",
+                                    handler_id,
+                                    entry.get_relative_path(),
+                                    kind,
+                                    e
+                                );
+                            } else {
+                                error!(
+                                    "Handler {}: Failed to process new entry {:?}: {}",
+                                    handler_id,
+                                    entry.get_relative_path(),
+                                    e
+                                );
+                            }
+                            bc.broadcast(StorageEntryMessage::Error {
+                                event: ErrorEvent::Copy,
+                                path: entry.get_relative_path().to_path_buf(),
+                                entry: Some(Arc::clone(&entry.entry)),
+                                reason: format!("{e}"),
+                            })
+                            .await?;
+                            failure.get_or_insert(e);
                         }
                     }
                 }

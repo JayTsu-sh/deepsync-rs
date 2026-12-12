@@ -95,7 +95,10 @@ async fn saved_report(
 #[tokio::test]
 #[ignore = "requires owned unprivileged child from --directory-completion"]
 async fn real_unprivileged_directory_metadata_failures_keep_all_sources() -> Result<()> {
-    AppConfig::init(Some(include_str!("../../cli/src/resources/default_config.toml")), None)?;
+    AppConfig::init(
+        Some(include_str!("../../../cli/src/resources/default_config.toml")),
+        None,
+    )?;
     let config: ClickHouseConfig = serde_json::from_str(&environment("LAB_DIRECTORY_CHILD_CONFIG")?)?;
     AppConfig::override_with(|global| {
         global.database.enabled = true;
@@ -210,7 +213,10 @@ async fn case(config: &ClickHouseConfig, deployment: &str, incremental: bool) ->
 #[tokio::test]
 #[ignore = "requires --directory-completion isolated ClickHouse, callback and owned uid-65534 child"]
 async fn real_directory_metadata_failures_are_all_reported_and_recoverable() -> Result<()> {
-    AppConfig::init(Some(include_str!("../../cli/src/resources/default_config.toml")), None)?;
+    AppConfig::init(
+        Some(include_str!("../../../cli/src/resources/default_config.toml")),
+        None,
+    )?;
     let dsn = environment("LAB_COPY_GENERATION_DSN")?;
     let admin = Client::default().with_url(&dsn).with_user("default");
     for cluster in [false, true] {

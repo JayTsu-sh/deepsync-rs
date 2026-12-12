@@ -22,10 +22,9 @@ use crate::error::{AppError, Result};
 use crate::file_copy::local::CommitRecorder;
 use crate::file_copy::{CopyOptions, HdfsCopyContext, copy_file};
 use crate::file_copy::{metadata as copy_metadata, namespace as copy_namespace};
-use crate::rename::{RenameOptions, RenameOutcome, rename_or_copy};
+use crate::migration::entry::{EntryCopy, EntryScope, RenameOutcome};
+use crate::migration::target_absence::{SourceAbsenceCheck, preserve};
 use crate::storage_factory::StorageContext;
-use crate::sync::{ResumeOpts, process_entry};
-use crate::target_absence::{SourceAbsenceCheck, preserve};
 
 async fn publish_target_deletion(
     broadcaster: &BroadcastForwarder<StorageEntryMessage>, entry: &Arc<ObservedEntry>, source: SourcePresence,
@@ -281,50 +280,30 @@ impl SyncOrchestrator {
                         }
                     };
 
+                    let copy = EntryCopy {
+                        job_id,
+                        job_dir,
+                        enable_acl: false,
+                        is_source_reserved: true,
+                        events: broadcaster,
+                        options: CopyOptions {
+                            enable_integrity_check,
+                            transfer_mode,
+                            cancel: None,
+                            qos: qos_manager.clone(),
+                            bytes_counter: bytes_counter.clone(),
+                        },
+                    };
                     let dest_op_result = if !old_source_absent {
                         // 同一身份也可能是硬链接；旧源仍在或证据不足时复制新路径并保留旧事实。
-                        process_entry(
-                            &to_arc,
-                            src_storage.clone(),
-                            dest_storage.clone(),
-                            enable_integrity_check,
-                            false,
-                            true,
-                            qos_manager.clone(),
-                            bytes_counter.clone(),
-                            broadcaster,
-                            ResumeOpts {
-                                job_id: job_id.into(),
-                                job_dir: job_dir.into(),
-                                transfer_mode,
-                                cancel: None,
-                            },
-                        )
-                        .await
-                        .map(|()| RenameOutcome::Copied)
+                        copy.apply(&to_arc, &src_storage, &dest_storage, EntryScope::Content)
+                            .await
+                            .map(|()| RenameOutcome::Copied)
                     } else if skip_physical {
                         Ok(RenameOutcome::Moved)
                     } else {
-                        rename_or_copy(
-                            from_arc.clone(),
-                            to_arc.clone(),
-                            src_storage.clone(),
-                            dest_storage.clone(),
-                            RenameOptions {
-                                enable_integrity_check,
-                                enable_acl: false,
-                                resume: ResumeOpts {
-                                    job_id: job_id.into(),
-                                    job_dir: job_dir.into(),
-                                    transfer_mode,
-                                    cancel: None,
-                                },
-                                qos: qos_manager.clone(),
-                                bytes: bytes_counter.clone(),
-                                events: broadcaster,
-                            },
-                        )
-                        .await
+                        copy.rename_or_copy(&from_arc, &to_arc, &src_storage, &dest_storage)
+                            .await
                     };
 
                     match dest_op_result {

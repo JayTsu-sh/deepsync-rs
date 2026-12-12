@@ -1,4 +1,4 @@
-//! 复制执行的互斥与恢复授权；不把轮次策略下沉到 backend。
+//! 编译复制请求并开启代次，数据库执行作用域负责监控与取消。
 
 use std::fs::File;
 
@@ -17,9 +17,8 @@ use task_model::migration::{
 };
 use tokio::task::spawn_blocking;
 use tracing::info;
-use utils::app_config::{AppConfig, ClickhouseConfig};
+use utils::app_config::AppConfig;
 
-use crate::job_execution::JobLease;
 use crate::{
     config::SyncJobConfig,
     error::{AppError, Result},
@@ -28,58 +27,8 @@ use crate::{
 mod database;
 pub(crate) use database::CopyDatabaseExecution;
 
-pub(crate) struct CopyLease {
-    _guard: JobLease,
-}
-
-#[cfg(all(test, unix))]
-#[path = "copy_completion_cancel_real_tests.rs"]
-mod directory_cancel_tests;
-#[cfg(all(test, unix))]
-#[path = "copy_completion_real_tests.rs"]
-mod directory_completion_tests;
-#[cfg(test)]
-#[path = "copy_mutable_object_tests.rs"]
-mod mutable_tests;
-#[cfg(all(test, unix))]
-#[path = "copy_object_cleanup_tests.rs"]
-mod object_cleanup_tests;
-#[cfg(test)]
-#[path = "copy_plan_tests.rs"]
-mod plan_tests;
-#[cfg(all(test, unix))]
-#[path = "copy_ready_cleanup_nfs_tests.rs"]
-mod ready_cleanup_nfs_tests;
-#[cfg(all(test, unix))]
-#[path = "copy_ready_cleanup_tests.rs"]
-mod ready_cleanup_tests;
-#[cfg(test)]
-#[path = "copy_request_tests.rs"]
-mod request_tests;
-#[cfg(all(test, unix))]
-#[path = "copy_root_real_tests.rs"]
-mod root_metadata_tests;
-#[cfg(all(test, unix))]
-#[path = "copy_source_content_tests.rs"]
-mod source_content_tests;
-#[cfg(test)]
-#[path = "copy_version_metadata_tests.rs"]
-mod version_metadata_tests;
-#[cfg(test)]
-#[path = "copy_version_plan_tests.rs"]
-mod version_tests;
-impl CopyLease {
-    pub(crate) fn acquire(connection: &ClickhouseConfig, job: &SyncJobConfig) -> Result<Self> {
-        Ok(Self {
-            _guard: JobLease::acquire(connection, &job.job_id, &job.job_dir)?,
-        })
-    }
-}
-
-pub(crate) async fn compile_copy_request(
-    job: &SyncJobConfig, source: &StorageContext, target: &StorageContext, metadata: &MigrationPlan,
-    config: &AppConfig, execution_id: String,
-) -> Result<CopyRequestDescriptor> {
+/// 选择摘要固定过滤表达式和清单内容，运行时并发与限速不参与计算。
+async fn compile_selection(job: &SyncJobConfig, metadata: &MigrationPlan) -> Result<CopySelection> {
     let include = job.r#match.as_deref().map(parse_filter_expression).transpose()?;
     let exclude = job.exclude.as_deref().map(parse_filter_expression).transpose()?;
     let relative_time = include
@@ -116,6 +65,20 @@ pub(crate) async fn compile_copy_request(
     if let Some(list) = &file_list {
         definition.update(list.digest.as_bytes());
     }
+    Ok(CopySelection {
+        include: job.r#match.clone(),
+        exclude: job.exclude.clone(),
+        file_list,
+        definition_key: definition.finalize().to_hex().to_string(),
+        relative_time,
+    })
+}
+
+pub(crate) async fn compile_copy_request(
+    job: &SyncJobConfig, source: &StorageContext, target: &StorageContext, metadata: &MigrationPlan,
+    config: &AppConfig, execution_id: String,
+) -> Result<CopyRequestDescriptor> {
+    let selection = compile_selection(job, metadata).await?;
     let namespace = |storage: &StorageContext| {
         let identity = storage.storage().identity();
         NamespaceBinding {
@@ -138,13 +101,7 @@ pub(crate) async fn compile_copy_request(
             },
         },
         source_cleanup: job.source_cleanup,
-        selection: CopySelection {
-            include: job.r#match.clone(),
-            exclude: job.exclude.clone(),
-            file_list,
-            definition_key: definition.finalize().to_hex().to_string(),
-            relative_time,
-        },
+        selection,
         contract: CopyContract {
             acl: job.enable_acl,
             verification: if job.enable_integrity_check {
@@ -179,9 +136,11 @@ pub(crate) async fn begin_copy_catalogue(database: &ClickHouseDatabase, request:
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::job_execution::JobLease;
     use std::fs::OpenOptions;
     use std::path::Path;
     use task_model::{SourceCleanupPolicy, TransferMode};
+    use utils::app_config::ClickhouseConfig;
 
     pub(super) fn job(directory: &Path) -> SyncJobConfig {
         SyncJobConfig {
@@ -229,14 +188,14 @@ mod tests {
         let first = tempfile::tempdir()?;
         let second = tempfile::tempdir()?;
         let mut job = job(first.path());
-        let lease = CopyLease::acquire(&connection(), &job)?;
+        let lease = JobLease::acquire(&connection(), &job.job_id, &job.job_dir)?;
         job.job_dir = second.path().to_string_lossy().into_owned();
-        assert!(CopyLease::acquire(&connection(), &job).is_err());
+        assert!(JobLease::acquire(&connection(), &job.job_id, &job.job_dir).is_err());
         let mut other_user = connection();
         other_user.username = "another-database-user".into();
-        assert!(CopyLease::acquire(&other_user, &job).is_err());
+        assert!(JobLease::acquire(&other_user, &job.job_id, &job.job_dir).is_err());
         drop(lease);
-        assert!(CopyLease::acquire(&connection(), &job).is_ok());
+        assert!(JobLease::acquire(&connection(), &job.job_id, &job.job_dir).is_ok());
         Ok(())
     }
 
@@ -254,11 +213,36 @@ mod tests {
             source,
         })?;
         assert!(matches!(
-            CopyLease::acquire(&connection(), &job),
+            JobLease::acquire(&connection(), &job.job_id, &job.job_dir),
             Err(AppError::JobExecutionLock { .. })
         ));
         drop(file);
-        assert!(CopyLease::acquire(&connection(), &job).is_ok());
+        assert!(JobLease::acquire(&connection(), &job.job_id, &job.job_dir).is_ok());
         Ok(())
     }
 }
+
+#[cfg(all(test, unix))]
+mod directory_cancel_tests;
+#[cfg(all(test, unix))]
+mod directory_completion_tests;
+#[cfg(test)]
+mod mutable_tests;
+#[cfg(all(test, unix))]
+mod object_cleanup_tests;
+#[cfg(test)]
+mod plan_tests;
+#[cfg(all(test, unix))]
+mod ready_cleanup_nfs_tests;
+#[cfg(all(test, unix))]
+mod ready_cleanup_tests;
+#[cfg(test)]
+mod request_tests;
+#[cfg(all(test, unix))]
+mod root_metadata_tests;
+#[cfg(all(test, unix))]
+mod source_content_tests;
+#[cfg(test)]
+mod version_metadata_tests;
+#[cfg(test)]
+mod version_tests;

@@ -359,7 +359,10 @@ async fn local_pipeline_reports(config: &ClickHouseConfig) -> Result<()> {
 #[tokio::test]
 #[ignore = "requires owned ClickHouse pair and HTTP callback from run-notification-archive-local.py --request-policy"]
 async fn real_copy_requests_freeze_cleanup_and_report_preflight_rejections() -> Result<()> {
-    AppConfig::init(Some(include_str!("../../cli/src/resources/default_config.toml")), None)?;
+    AppConfig::init(
+        Some(include_str!("../../../cli/src/resources/default_config.toml")),
+        None,
+    )?;
     let dsn = std::env::var("LAB_COPY_GENERATION_DSN")
         .map_err(|_| AppError::ConfigError("isolated ClickHouse URL required".into()))?;
     let admin = Client::default().with_url(&dsn).with_user("default");

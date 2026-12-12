@@ -1,2 +1,34 @@
-//! 文件迁移用例。
+//! 文件迁移的任务入口、增量明细查询和双进程会话。
+use crate::config::SyncJobConfig;
+use crate::error::Result;
+use crate::orchestrator::SyncOrchestrator;
+use data_mover::redact_storage_url;
+use db::{ClickHouseDatabase, catalogue::CopyChangePage};
+use tracing::instrument;
+use utils::app_config::AppConfig;
+
+pub(crate) mod catalogue;
+pub(crate) mod completion;
+pub(crate) mod entry;
+pub mod local_transfer;
 pub mod remote;
+pub(crate) mod target_absence;
+
+/// 执行本地迁移，按本次请求和已有代次选择全量或增量。
+#[instrument(skip_all, fields(
+    job_id = %config.job_id,
+    src = %redact_storage_url(&config.src_path),
+    dest = %redact_storage_url(&config.dest_path),
+))]
+pub async fn sync(config: SyncJobConfig) -> Result<()> {
+    SyncOrchestrator::new_local(config).run().await
+}
+
+/// 按任务及执行身份读取已归档的增量复制明细。
+pub async fn incremental_copy_changes(
+    job_id: &str, execution_id: &str, offset: u64, limit: u32,
+) -> Result<Option<CopyChangePage>> {
+    let config = AppConfig::fetch_database()?;
+    let db = ClickHouseDatabase::new(&config.clickhouse, job_id)?;
+    Ok(db.incremental_copy_changes(execution_id, offset, limit).await?)
+}

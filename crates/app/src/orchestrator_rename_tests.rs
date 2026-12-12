@@ -1,6 +1,6 @@
 //! 真实目录查询与 Local 命名空间：无过滤保留源迁移确认缺失后执行 rename。
+use crate::migration::target_absence::SourceAbsenceCheck;
 use crate::migration_fixtures::request;
-use crate::target_absence::SourceAbsenceCheck;
 use std::sync::Arc;
 use std::time::Duration;
 use task_model::migration::CopyGenerationPhase;

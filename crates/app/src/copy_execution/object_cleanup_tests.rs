@@ -407,7 +407,10 @@ async fn unchanged_versioned_move(
 #[tokio::test]
 #[ignore = "requires run-notification-archive-local.py --copy-object-cleanup owned RustFS and ClickHouse"]
 async fn real_unversioned_object_source_cleanup_and_failures() -> Result<()> {
-    AppConfig::init(Some(include_str!("../../cli/src/resources/default_config.toml")), None)?;
+    AppConfig::init(
+        Some(include_str!("../../../cli/src/resources/default_config.toml")),
+        None,
+    )?;
     let dsn = environment("LAB_COPY_GENERATION_DSN")?;
     let admin = Client::default().with_url(&dsn).with_user("default");
     for cluster in [false, true] {

@@ -1,6 +1,6 @@
 //! 真实 `ClickHouse` 与 HTTP 回调验证保留目标的状态事件，不把它计为删除或复制失败。
+use crate::migration::target_absence::SourceAbsenceCheck;
 use crate::migration_fixtures::request;
-use crate::target_absence::SourceAbsenceCheck;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;

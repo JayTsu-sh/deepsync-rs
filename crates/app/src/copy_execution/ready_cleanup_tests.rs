@@ -201,7 +201,10 @@ async fn run_failure_child(config: &ClickHouseConfig, root: &Path, deployment: &
 #[tokio::test]
 #[ignore = "requires owned unprivileged child from --copy-ready-cleanup"]
 async fn real_full_move_unprivileged_failure_preserves_sources() -> Result<()> {
-    AppConfig::init(Some(include_str!("../../cli/src/resources/default_config.toml")), None)?;
+    AppConfig::init(
+        Some(include_str!("../../../cli/src/resources/default_config.toml")),
+        None,
+    )?;
     let config: ClickHouseConfig = serde_json::from_str(&environment("LAB_READY_CHILD_CONFIG")?)?;
     AppConfig::override_with(|global| {
         global.database.enabled = true;
@@ -232,7 +235,10 @@ async fn real_full_move_unprivileged_failure_preserves_sources() -> Result<()> {
 #[tokio::test]
 #[ignore = "requires run-notification-archive-local.py --copy-ready-cleanup owned ClickHouse and held fact receipts"]
 async fn real_full_move_ready_window_does_not_wait_for_fact_receipts() -> Result<()> {
-    AppConfig::init(Some(include_str!("../../cli/src/resources/default_config.toml")), None)?;
+    AppConfig::init(
+        Some(include_str!("../../../cli/src/resources/default_config.toml")),
+        None,
+    )?;
     let dsn = environment("LAB_COPY_GENERATION_DSN")?;
     let admin = Client::default().with_url(&dsn).with_user("default");
     for cluster in [false, true] {

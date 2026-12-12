@@ -232,7 +232,10 @@ async fn real_root_metadata_acquisition_failure_copies_data_and_preserves_source
 }
 
 async fn run_matrix(root_only: bool, source_capture: bool) -> Result<()> {
-    AppConfig::init(Some(include_str!("../../cli/src/resources/default_config.toml")), None)?;
+    AppConfig::init(
+        Some(include_str!("../../../cli/src/resources/default_config.toml")),
+        None,
+    )?;
     let dsn = format!("http://{}", environment("LAB_DIRECTORY_CANCEL_CONTROL")?);
     let admin = Client::default().with_url(&dsn).with_user("default");
     for cluster in [false, true] {

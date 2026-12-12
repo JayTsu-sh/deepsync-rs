@@ -14,7 +14,10 @@ use crate::{error::Result, orchestrator::SyncOrchestrator};
 #[tokio::test]
 #[ignore = "runs an isolated production orchestrator with a dedicated global configuration"]
 async fn real_no_database_copy_preserves_source_root_metadata_for_empty_and_nonempty_roots() -> Result<()> {
-    AppConfig::init(Some(include_str!("../../cli/src/resources/default_config.toml")), None)?;
+    AppConfig::init(
+        Some(include_str!("../../../cli/src/resources/default_config.toml")),
+        None,
+    )?;
     AppConfig::override_with(|config| config.database.enabled = false)?;
     for empty in [true, false] {
         let root = tempfile::tempdir()?;

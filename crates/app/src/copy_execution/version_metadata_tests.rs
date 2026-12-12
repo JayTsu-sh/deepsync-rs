@@ -182,7 +182,10 @@ async fn case(config: &ClickHouseConfig, deployment: &str, history: bool, full: 
 #[tokio::test]
 #[ignore = "requires owned S3 and ClickHouse from run-notification-archive-local.py --version-metadata"]
 async fn historical_metadata_repair_preserves_versions_and_data_after_repeated_failures() -> Result<()> {
-    AppConfig::init(Some(include_str!("../../cli/src/resources/default_config.toml")), None)?;
+    AppConfig::init(
+        Some(include_str!("../../../cli/src/resources/default_config.toml")),
+        None,
+    )?;
     let dsn = environment("LAB_COPY_GENERATION_DSN")?;
     let admin = Client::default().with_url(&dsn).with_user("default");
     for cluster in [false, true] {

@@ -291,7 +291,10 @@ async fn copy_versions_case(config: &ClickHouseConfig, prefix: &str) -> Result<(
 #[tokio::test]
 #[ignore = "requires owned S3 and ClickHouse from run-notification-archive-local.py --version-catalogue"]
 async fn real_versioned_copy_catalogues_follow_destination_history() -> Result<()> {
-    AppConfig::init(Some(include_str!("../../cli/src/resources/default_config.toml")), None)?;
+    AppConfig::init(
+        Some(include_str!("../../../cli/src/resources/default_config.toml")),
+        None,
+    )?;
     let dsn = std::env::var("LAB_COPY_GENERATION_DSN")
         .map_err(|_| AppError::ConfigError("owned ClickHouse required".into()))?;
     let admin = Client::default().with_url(&dsn).with_user("default");

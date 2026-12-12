@@ -13,7 +13,6 @@ use crate::scan::ScanType;
 use crate::{broadcast::BroadcastForwarder, error::Result};
 
 #[cfg(all(test, unix))]
-#[path = "sync_catalog_migration_tests.rs"]
 mod migration_tests;
 
 #[cfg(test)]

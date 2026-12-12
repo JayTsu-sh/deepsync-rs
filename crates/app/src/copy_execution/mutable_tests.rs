@@ -144,7 +144,10 @@ async fn copy_case(config: &ClickHouseConfig, deployment: &str, kind: &str, hist
 #[tokio::test]
 #[ignore = "requires owned S3 and ClickHouse from run-notification-archive-local.py --mutable-catalogue"]
 async fn real_mutable_object_identities_are_compared_even_with_equal_size_time_and_version() -> TestResult {
-    AppConfig::init(Some(include_str!("../../cli/src/resources/default_config.toml")), None)?;
+    AppConfig::init(
+        Some(include_str!("../../../cli/src/resources/default_config.toml")),
+        None,
+    )?;
     let dsn = std::env::var("LAB_COPY_GENERATION_DSN")
         .map_err(|_| AppError::ConfigError("owned ClickHouse required".into()))?;
     let admin = Client::default().with_url(&dsn).with_user("default");

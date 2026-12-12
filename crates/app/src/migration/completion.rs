@@ -266,5 +266,4 @@ impl DirectoryUpdates {
 }
 
 #[cfg(test)]
-#[path = "copy_completion_tests.rs"]
 mod tests;

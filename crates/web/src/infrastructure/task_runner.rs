@@ -4,7 +4,9 @@ use task_model::{SourceCleanupPolicy, TransferMode};
 use utils::app_config::AppConfig;
 
 use app::callback::CallbackEndpoint;
+use app::config::SyncJobConfig;
 use app::error::AppError;
+use app::migration::sync;
 use app::scan::{ScanRequest, clear_scan, scan, scan_execution_is_incremental};
 use dashmap::{DashMap, mapref::entry::Entry};
 use std::time::Duration;
@@ -408,7 +410,7 @@ async fn run_migration_task(
             let job_dir_pre_existing = std::path::Path::new(job_dir).exists();
 
             // 迁移模式由 app 层读取已持久化的代次策略决定。
-            let config = app::config::SyncJobConfig {
+            let config = SyncJobConfig {
                 job_id: job_id.to_string(),
                 job_dir: job_dir.to_string(),
                 job_dir_pre_existing,
@@ -435,7 +437,7 @@ async fn run_migration_task(
                 delete_target: false,
                 concurrency: task_config.concurrency,
             };
-            app::sync::sync(config).await?;
+            sync(config).await?;
             Ok(())
         }
         TaskType::IntegrityCheck => {
