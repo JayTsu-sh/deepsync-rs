@@ -439,3 +439,36 @@ fn display_and_reports_share_task_counts_and_rate_units() {
         }
     }
 }
+
+#[test]
+fn integrity_outcomes_are_disjoint_and_fixes_do_not_inflate_checked_count() {
+    use task_model::integrity::{FixStatus, IntegrityOutcome};
+    let mut consumer = retention_consumer();
+    consumer.stats = StatsKind::new(JobType::IntegrityCheck, "check".into(), String::new(), String::new());
+    let entry = history_entry();
+    for outcome in [
+        IntegrityOutcome::Passed,
+        IntegrityOutcome::Missing,
+        IntegrityOutcome::Unverified,
+        IntegrityOutcome::Skipped,
+        IntegrityOutcome::Mismatch(FixStatus::Fixed),
+        IntegrityOutcome::Mismatch(FixStatus::PartiallyFixed),
+        IntegrityOutcome::Mismatch(FixStatus::FixFailed),
+        IntegrityOutcome::Mismatch(FixStatus::NotAttempted),
+    ] {
+        consumer.update_statistics(&StorageEntryMessage::IntegrityChecked {
+            entry: entry.clone(),
+            outcome,
+        });
+    }
+    let report = consumer.to_report(true);
+    let summary = report.final_stats.unwrap().integrity.unwrap();
+    assert_eq!(summary.checked(), 7);
+    assert_eq!(
+        (summary.passed, summary.missing, summary.unverified, summary.mismatched),
+        (1, 1, 1, 4)
+    );
+    assert_eq!((summary.fixed, summary.partially_fixed, summary.fix_failed), (1, 1, 1));
+    assert_eq!(report.detail.totals().scanned_files, 7);
+    assert_eq!((report.skipped_count, summary.skipped), (1, 1));
+}

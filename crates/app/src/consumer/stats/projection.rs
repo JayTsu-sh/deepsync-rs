@@ -191,6 +191,7 @@ impl StatsKind {
             StatsKind::Full(s) => {
                 let is_ic = matches!(s.job_type, JobType::IntegrityCheck);
                 FinalStats {
+                    integrity: s.integrity,
                     skipped_count: s.skipped_count,
                     dirs: s.dir_count,
                     dir_size: Some(s.dir_size),
@@ -218,6 +219,7 @@ impl StatsKind {
                 }
             }
             StatsKind::Incremental(s) => FinalStats {
+                integrity: None,
                 skipped_count: s.skipped_count,
                 dirs: s.scanned.dir_count,
                 dir_size: Some(s.scanned.dir_size),

@@ -130,6 +130,8 @@ fn calculate_depth(path: &Path) -> usize {
 /// 按目录、普通文件、软链接和其余类型保存数量与大小
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FullStats {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub integrity: Option<task_model::integrity::IntegritySummary>,
     pub skipped_count: u64,
     // 类型计数及大小
     pub dir_count: usize,
@@ -196,6 +198,7 @@ impl FullStats {
     }
     pub fn new(job_type: JobType, job_id: String, command: String, log_path: String) -> Self {
         Self {
+            integrity: matches!(job_type, JobType::IntegrityCheck).then(Default::default),
             skipped_count: 0,
             dir_count: 0,
             dir_size: 0,
@@ -267,7 +270,9 @@ impl FullStats {
             self.other_entry_count += count;
             self.other_entry_size += size;
         }
-        self.update_distributions(entry, entry.get_is_regular_file());
+        if self.integrity.is_none() {
+            self.update_distributions(entry, entry.get_is_regular_file());
+        }
     }
 
     /// 扫描标量只取目录确认快照；此处只观察可选分布，不再累加条目数。
@@ -294,9 +299,17 @@ impl FullStats {
     pub fn update_from_message(&mut self, message: &StorageEntryMessage) {
         match message {
             StorageEntryMessage::CopySkipped { .. } => self.skipped_count = self.skipped_count.saturating_add(1),
-            StorageEntryMessage::Scanned(entry)
-            | StorageEntryMessage::Packaged(entry)
-            | StorageEntryMessage::IntegrityChecked(entry) => {
+            StorageEntryMessage::IntegrityChecked { entry, outcome } => {
+                if let Some(summary) = &mut self.integrity {
+                    summary.record(*outcome);
+                    if matches!(outcome, task_model::integrity::IntegrityOutcome::Skipped) {
+                        self.skipped_count += 1;
+                    } else {
+                        self.update(entry.as_ref());
+                    }
+                }
+            }
+            StorageEntryMessage::Scanned(entry) | StorageEntryMessage::Packaged(entry) => {
                 trace!("[FullStats] update: {:?}", entry.get_relative_path());
                 for view in ObservedView::all(entry) {
                     self.update(&view);

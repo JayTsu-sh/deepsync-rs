@@ -260,7 +260,7 @@ impl DatabaseConsumer {
                                 )
                                 .await;
                             }
-                            StorageEntryMessage::IntegrityChecked(_)
+                            StorageEntryMessage::IntegrityChecked { .. }
                             | StorageEntryMessage::Packaged(_)
                             | StorageEntryMessage::CopyEntryCompleted { .. }
                             | StorageEntryMessage::CopyEntryBoundary(_)

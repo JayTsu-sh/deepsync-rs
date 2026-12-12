@@ -173,7 +173,10 @@ pub enum StorageEntryMessage {
     /// 文件被重命名，(from, to)
     Renamed((Arc<ObservedEntry>, Arc<ObservedEntry>)),
     /// 文件完整性检查完成
-    IntegrityChecked(Arc<ObservedEntry>),
+    IntegrityChecked {
+        entry: Arc<ObservedEntry>,
+        outcome: crate::integrity::IntegrityOutcome,
+    },
     /// 目录需要打包为 tar（仅在 --packaged 模式下由 walkdir 发射）
     Packaged(Arc<ObservedEntry>),
     /// 打包完成后的 manifest 数据，由 sync worker 广播，DatabaseConsumer 消费写入数据库

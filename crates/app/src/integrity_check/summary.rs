@@ -1,12 +1,12 @@
 //! 独立校验的缺失、差异和无法验证条目明细。
-use super::{FixStatus, IntegrityIssue, IssueKind};
+use super::{FixStatus, IntegrityIssue, IntegritySummary, IssueKind};
 use crate::consumer::stats::fmt_pct;
 
 /// 打印 integrity check 校验结果（结果汇总 + Missing 表格 + Mismatch 表格）
 pub(super) fn print_integrity_check_result(
-    issues: &[IntegrityIssue], total_checked: usize, _checked_files: usize, _checked_dirs: usize,
-    _checked_symlinks: usize, quick: bool, auto_fix: bool,
+    issues: &[IntegrityIssue], summary: IntegritySummary, quick: bool, auto_fix: bool,
 ) {
+    let total_checked = summary.checked();
     let mode = if quick { "Quick" } else { "Full" };
     let fix_label = if auto_fix { "On" } else { "Off" };
 
@@ -18,13 +18,16 @@ pub(super) fn print_integrity_check_result(
     let errors: Vec<_> = issues.iter().filter(|i| matches!(i.kind, IssueKind::Error)).collect();
 
     let total_issues = issues.len();
-    let total_passed = total_checked.saturating_sub(total_issues);
+    let total_passed = summary.passed;
 
     // 结果汇总
     println!("  Integrity Check Results:               Mode: {mode}, Auto-Fix: {fix_label}");
+    if summary.skipped > 0 {
+        println!("   ├─ Skipped:       {:>12}", summary.skipped);
+    }
     if total_issues == 0 {
         println!("   ├─ Checked:       {total_checked:>12}");
-        println!("   └─ All Passed ✓");
+        println!("   └─ Passed:        {total_passed:>12}");
     } else {
         let pass_pct = if total_checked > 0 {
             total_passed as f64 / total_checked as f64 * 100.0
@@ -84,7 +87,7 @@ pub(super) fn print_integrity_check_result(
             let e_symlinks = errors.iter().filter(|i| i.entry_type == "symlink").count();
             let connector = if has_auto_fix_line { "├" } else { "└" };
             println!(
-                "      {}─ Errors:    {:>8}  (files: {}, dirs: {}, symlinks: {}) — transient NFS failures",
+                "      {}─ Errors:    {:>8}  (files: {}, dirs: {}, symlinks: {}) — unable to verify",
                 connector,
                 errors.len(),
                 e_files,
@@ -93,10 +96,7 @@ pub(super) fn print_integrity_check_result(
             );
         }
         if auto_fix {
-            let fixed = mismatch
-                .iter()
-                .filter(|i| matches!(i.fix_status, FixStatus::Fixed))
-                .count();
+            let fixed = summary.fixed;
             let unfixed = mismatch.len() - fixed;
             println!("      └─ Auto-Fixed: {fixed:>8}  (unfixed: {unfixed})");
         }
@@ -128,10 +128,8 @@ pub(super) fn print_integrity_check_result(
 /// Errors 是 LOOKUP 因服务端瞬时故障（`NFS4ERR_DELAY` 重试耗尽、连接断开等）失败，
 /// 文件可能存在，仅本次未能验证。建议人工复核或重跑 integrity-check。
 fn print_errors_table(errors: &[&IntegrityIssue]) {
-    println!("  TRANSIENT ERRORS — UNABLE TO VERIFY ({}):", errors.len());
-    println!(
-        "   (Files may exist; LOOKUP failed due to NFS server busy or connection issues. Re-run integrity-check to confirm.)"
-    );
+    println!("  ERRORS — UNABLE TO VERIFY ({}):", errors.len());
+    println!("   (The target could not be verified. Check the reported errors and run integrity-check again.)");
 
     for (idx, &entry_type) in ["file", "dir", "symlink"].iter().enumerate() {
         let group: Vec<_> = errors.iter().filter(|i| i.entry_type == entry_type).collect();

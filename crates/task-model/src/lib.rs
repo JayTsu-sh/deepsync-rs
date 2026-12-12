@@ -5,6 +5,7 @@ pub mod diagnostics;
 pub mod error;
 mod event;
 mod facts;
+pub mod integrity;
 pub mod metadata;
 pub mod migration;
 pub mod observation;

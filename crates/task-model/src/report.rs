@@ -206,6 +206,8 @@ pub enum JobSummary {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FinalStats {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub integrity: Option<crate::integrity::IntegritySummary>,
     #[serde(default)]
     pub skipped_count: u64,
     pub dirs: usize,

@@ -36,7 +36,7 @@ impl CopyQueues {
             | StorageEntryMessage::Packaged(entry)
             | StorageEntryMessage::TargetDeletion { entry, .. }
             | StorageEntryMessage::Deleted(entry)
-            | StorageEntryMessage::IntegrityChecked(entry) => entry.path().as_str().hash(&mut hash),
+            | StorageEntryMessage::IntegrityChecked { entry, .. } => entry.path().as_str().hash(&mut hash),
             StorageEntryMessage::CopyItemCompleted { completion, .. } => {
                 completion.item.entry.path().as_str().hash(&mut hash)
             }

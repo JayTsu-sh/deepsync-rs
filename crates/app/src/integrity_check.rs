@@ -32,10 +32,11 @@ use data_mover::model::BackendKind;
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 use task_model::ErrorEvent;
 use task_model::ObservedEntryExt;
+use task_model::integrity::IntegrityOutcome;
+pub use task_model::integrity::{FixStatus, IntegritySummary};
 
 use crate::error::StorageError;
 use crate::storage_factory::StorageContext;
@@ -72,19 +73,6 @@ pub enum IssueKind {
     /// 与 `Missing` 区分：源端列出该条目，但因服务端瞬时故障无法确认目标端是否存在。
     /// 不能直接判定"缺失"——很可能文件存在，只是这次 LOOKUP 没成功。
     Error,
-}
-
-/// Auto-fix 结果
-#[derive(Debug, Clone)]
-pub enum FixStatus {
-    /// `auto_fix` 关闭，未尝试修复
-    NotAttempted,
-    /// 修复成功，无遗留问题
-    Fixed,
-    /// 元数据已修，但内容（size/hash）仍不匹配
-    PartiallyFixed,
-    /// `set_metadata` 调用失败
-    FixFailed,
 }
 
 /// 单条 integrity check 不一致记录
@@ -249,9 +237,6 @@ struct CheckContext {
     src_storage: Arc<StorageContext>,
     dest_storage: Arc<StorageContext>,
     issues: Arc<Mutex<Vec<IntegrityIssue>>>,
-    checked_files: Arc<AtomicUsize>,
-    checked_dirs: Arc<AtomicUsize>,
-    checked_symlinks: Arc<AtomicUsize>,
     options: IntegrityCheckOptions,
     auto_fix: bool,
 }
@@ -268,7 +253,7 @@ impl CheckContext {
 
     async fn process_entry(
         &self, entry: &ObservedEntry, relative_path: &Path, entry_type: &'static str,
-    ) -> Option<String> {
+    ) -> Result<(IntegrityOutcome, Option<String>)> {
         match compare_entry(
             &self.src_storage,
             &self.dest_storage,
@@ -280,7 +265,7 @@ impl CheckContext {
         {
             Ok(()) => {
                 debug!("Integrity check passed for {:?}", relative_path);
-                None
+                Ok((IntegrityOutcome::Passed, None))
             }
             Err(error) => {
                 if let Some(labels) = structured_mismatch_labels(&error) {
@@ -294,13 +279,20 @@ impl CheckContext {
                         self.auto_fix,
                     )
                     .await;
+                    let outcome = IntegrityOutcome::Mismatch(issue.fix_status);
                     self.push_issue(issue);
-                    None
+                    Ok((outcome, None))
                 } else if error.is_cancelled() {
-                    Some("integrity check cancelled".to_string())
+                    Err(error.into())
                 } else {
-                    self.push_issue(build_lookup_issue(entry_type, relative_path, &error));
-                    Some(error.to_string())
+                    let issue = build_lookup_issue(entry_type, relative_path, &error);
+                    let outcome = if matches!(issue.kind, IssueKind::Missing) {
+                        IntegrityOutcome::Missing
+                    } else {
+                        IntegrityOutcome::Unverified
+                    };
+                    self.push_issue(issue);
+                    Ok((outcome, Some(error.to_string())))
                 }
             }
         }
@@ -311,23 +303,23 @@ impl CheckContext {
         &self, entry: Arc<ObservedEntry>, broadcaster: &BroadcastForwarder<StorageEntryMessage>,
     ) -> Result<()> {
         let relative_path = entry.get_relative_path().to_path_buf();
-        let error_reason = if entry.get_is_symlink() {
-            let result = self.process_entry(entry.as_ref(), &relative_path, "symlink").await;
-            self.checked_symlinks.fetch_add(1, Ordering::Relaxed);
-            result
+        let (outcome, error_reason) = if entry.get_is_symlink() {
+            self.process_entry(&entry, &relative_path, "symlink").await?
         } else if entry.get_is_dir() {
-            let result = if !self.dest_storage.storage().holds_directory_objects() {
-                self.process_entry(entry.as_ref(), &relative_path, "dir").await
+            if self.dest_storage.storage().holds_directory_objects() {
+                (IntegrityOutcome::Skipped, None)
             } else {
-                None
-            };
-            self.checked_dirs.fetch_add(1, Ordering::Relaxed);
-            result
+                self.process_entry(&entry, &relative_path, "dir").await?
+            }
         } else {
-            let result = self.process_entry(entry.as_ref(), &relative_path, "file").await;
-            self.checked_files.fetch_add(1, Ordering::Relaxed);
-            result
+            self.process_entry(&entry, &relative_path, "file").await?
         };
+        broadcaster
+            .broadcast(StorageEntryMessage::IntegrityChecked {
+                entry: entry.clone(),
+                outcome,
+            })
+            .await?;
         if let Some(reason) = error_reason {
             broadcaster
                 .broadcast(StorageEntryMessage::Error {
@@ -336,10 +328,6 @@ impl CheckContext {
                     entry: Some(entry),
                     reason,
                 })
-                .await?;
-        } else {
-            broadcaster
-                .broadcast(StorageEntryMessage::IntegrityChecked(entry))
                 .await?;
         }
         Ok(())
@@ -373,7 +361,7 @@ pub async fn integrity_check(
     job_id: String, job_dir: String, src_path: &str, dest_path: &str, quick: bool, auto_fix: bool,
     raw_command_line: String, progress_callback_url: Option<CallbackEndpoint>, concurrency: Option<usize>,
     cancel: CancellationToken, mut app_config: AppConfig,
-) -> Result<()> {
+) -> Result<IntegritySummary> {
     if cancel.is_cancelled() {
         return Err(StorageError::Cancelled.into());
     }
@@ -451,9 +439,6 @@ pub async fn integrity_check(
     let consumer_handles = consumer_manager.start_consumers(&mut broadcaster).await?;
 
     let issues: Arc<Mutex<Vec<IntegrityIssue>>> = Arc::new(Mutex::new(Vec::new()));
-    let checked_files = Arc::new(AtomicUsize::new(0));
-    let checked_dirs = Arc::new(AtomicUsize::new(0));
-    let checked_symlinks = Arc::new(AtomicUsize::new(0));
 
     let mut worker_handles = Vec::new();
     for worker_id in 0..check_concurrency {
@@ -462,9 +447,6 @@ pub async fn integrity_check(
         let walkdir_iter = walkdir_iter.clone();
         let broadcaster = broadcaster.clone();
         let issues = issues.clone();
-        let checked_files = checked_files.clone();
-        let checked_dirs = checked_dirs.clone();
-        let checked_symlinks = checked_symlinks.clone();
 
         let cancel = cancel.clone();
         let span = info_span!("integrity_check_worker", worker_id = worker_id);
@@ -490,9 +472,6 @@ pub async fn integrity_check(
                     src_storage,
                     dest_storage,
                     issues,
-                    checked_files,
-                    checked_dirs,
-                    checked_symlinks,
                     options: check_options,
                     auto_fix,
                 };
@@ -542,9 +521,6 @@ pub async fn integrity_check(
         .map_err(|_| AppError::ScanError("Failed to unwrap issues".to_string()))?
         .into_inner()
         .map_err(|e| AppError::ScanError(format!("Issue mutex poisoned: {e}")))?;
-    let checked_file_count = checked_files.load(Ordering::Relaxed);
-    let checked_dir_count = checked_dirs.load(Ordering::Relaxed);
-    let checked_symlink_count = checked_symlinks.load(Ordering::Relaxed);
 
     drop(broadcaster);
 
@@ -563,19 +539,11 @@ pub async fn integrity_check(
     consumer_manager.end_lifecycle().await;
     result?;
 
-    let total_checked = checked_file_count + checked_dir_count + checked_symlink_count;
-    summary::print_integrity_check_result(
-        &issues,
-        total_checked,
-        checked_file_count,
-        checked_dir_count,
-        checked_symlink_count,
-        quick,
-        auto_fix,
-    );
+    let summary = consumer_manager.task_statistics().integrity_summary().await?;
+    summary::print_integrity_check_result(&issues, summary, quick, auto_fix);
 
     info!("Integrity check completed");
-    Ok(())
+    Ok(summary)
 }
 
 /// 远程存储时间校验
@@ -661,6 +629,36 @@ mod tests {
         )
         .await;
         assert!(matches!(result, Err(AppError::StorageError(StorageError::Cancelled))));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn missing_and_mismatched_targets_both_count_as_checked() -> Result<()> {
+        let source = tempfile::tempdir()?;
+        let target = tempfile::tempdir()?;
+        std::fs::write(source.path().join("missing"), b"hello")?;
+        std::fs::write(source.path().join("different"), b"hello")?;
+        std::fs::write(target.path().join("different"), b"world!")?;
+        let mut config = AppConfig::load(Some(include_str!("../../cli/src/resources/default_config.toml")), None)?;
+        config.database.enabled = false;
+        let report = integrity_check(
+            "check-counts".into(),
+            String::new(),
+            &source.path().to_string_lossy(),
+            &target.path().to_string_lossy(),
+            false,
+            false,
+            String::new(),
+            None,
+            Some(2),
+            CancellationToken::new(),
+            config,
+        )
+        .await?;
+        assert_eq!(
+            (report.checked(), report.missing, report.mismatched, report.passed),
+            (2, 1, 1, 0)
+        );
         Ok(())
     }
 

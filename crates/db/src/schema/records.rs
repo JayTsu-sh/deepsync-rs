@@ -330,7 +330,7 @@ impl IncrementalStorageEntryRecord {
                 }
                 return Ok(rows);
             }
-            StorageEntryMessage::IntegrityChecked(entry) => (entry, "integrity_checked", None),
+            StorageEntryMessage::IntegrityChecked { entry, .. } => (entry, "integrity_checked", None),
             StorageEntryMessage::Renamed((from, to)) => (to, "rename", Some(from.path().as_str().to_owned())),
             StorageEntryMessage::Error {
                 event,

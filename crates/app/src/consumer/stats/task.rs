@@ -20,6 +20,16 @@ pub(crate) struct TaskStatistics {
 }
 
 impl TaskStatistics {
+    pub(crate) async fn integrity_summary(&self) -> Result<task_model::integrity::IntegritySummary> {
+        if let Some(consumer) = &self.inner
+            && let StatsKind::Full(stats) = &consumer.lock().await.stats
+            && let Some(summary) = stats.integrity
+        {
+            return Ok(summary);
+        }
+        Err(AppError::ConfigError("Missing integrity check statistics".into()))
+    }
+
     /// 扫描条目按实际输入流更新，变更事件落盘后更新；保存游标前等待两者处理完成。
     pub(crate) async fn record_statistics(&self, messages: impl IntoIterator<Item = StorageEntryMessage>) {
         if let Some(sc) = &self.inner {
