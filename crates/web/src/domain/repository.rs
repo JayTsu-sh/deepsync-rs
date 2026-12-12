@@ -2,7 +2,7 @@ use super::storage_failure::StorageFailureDetail;
 use async_trait::async_trait;
 
 use super::endpoint::Endpoint;
-use super::execution::{ExecutionStats, LogLevel, TaskExecution, TaskLog};
+use super::execution::{LogLevel, TaskExecution, TaskLog};
 use super::path::MigrationPath;
 use super::progress::{DiagnosticPage, ProgressReceipt, ProgressSubmission, TaskProgress};
 use super::task::{MigrationTask, TaskFilter, TaskStatus};
@@ -32,9 +32,6 @@ pub trait TaskRepository: Send + Sync {
     async fn find_all(&self, filter: &TaskFilter) -> Result<Vec<MigrationTask>>;
     async fn find_by_endpoint_id(&self, endpoint_id: &str) -> Result<Vec<MigrationTask>>;
     async fn update(&self, task: &MigrationTask) -> Result<()>;
-    async fn update_status(
-        &self, id: &str, status: TaskStatus, error_msg: Option<&str>, storage_error: Option<&StorageFailureDetail>,
-    ) -> Result<()>;
     async fn delete(&self, id: &str) -> Result<()>;
 }
 
@@ -48,11 +45,11 @@ pub trait ProgressRepository: Send + Sync {
 
 #[async_trait]
 pub trait ExecutionRepository: Send + Sync {
-    async fn save(&self, execution: &TaskExecution) -> Result<()>;
+    async fn start(&self, execution: &TaskExecution) -> Result<()>;
     async fn find_by_task_id(&self, task_id: &str) -> Result<Vec<TaskExecution>>;
     async fn find_by_id(&self, id: &str) -> Result<Option<TaskExecution>>;
-    async fn update_status(
-        &self, id: &str, status: TaskStatus, stats: Option<&ExecutionStats>, error_msg: Option<&str>,
+    async fn finish(
+        &self, task_id: &str, id: &str, status: TaskStatus, error_msg: Option<&str>,
         storage_error: Option<&StorageFailureDetail>,
     ) -> Result<()>;
     async fn save_log(&self, log: &TaskLog) -> Result<()>;

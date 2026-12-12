@@ -2,9 +2,10 @@
 use app::error::{AppError, StorageError};
 use app::scan::{clear_scan, scan_execution_is_incremental};
 use dashmap::{DashMap, mapref::entry::Entry};
-use std::{fs::remove_dir_all, io::ErrorKind, path::Path, sync::Arc, thread, time::Duration};
+use std::{fs::remove_dir_all, io::ErrorKind, path::Path, sync::Arc, time::Duration};
 use tokio::runtime::Builder;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use tokio::task::spawn_blocking;
 use tokio::time::{sleep, timeout};
 use tokio_util::sync::CancellationToken;
 use tracing::{error, info};
@@ -60,7 +61,8 @@ fn task_outcome(result: &Result<()>, cancel: &CancellationToken) -> (TaskStatus,
             AppError::DatabaseError(_) | AppError::ScanStorageAndDatabaseFailure { .. } => {
                 return (TaskStatus::Cancelled, Some(error.to_string()));
             }
-            AppError::CopyExecutionStopped { source } if matches!(source.as_ref(), AppError::DatabaseError(cause) if cause.is_confirmed_scan_cancellation()) => {
+            AppError::CopyExecutionStopped { source } if matches!(source.as_ref(), AppError::DatabaseError(cause) if cause.is_confirmed_scan_cancellation()) =>
+            {
                 return (TaskStatus::Cancelled, None);
             }
             AppError::StorageError(cause) if cause.is_cancelled() => return (TaskStatus::Cancelled, None),
@@ -78,10 +80,10 @@ fn task_outcome(result: &Result<()>, cancel: &CancellationToken) -> (TaskStatus,
     }
 }
 
-/// 两份记录使用同一终态，写入任务失败时仍尝试写入执行历史。
+/// 两份记录共用一次状态转换，回调负责写入统计。
 async fn finish_task(
-    task_repo: &dyn TaskRepository, execution_repo: &dyn ExecutionRepository, task_id: &str, execution_id: &str,
-    result: &Result<()>, cancel_token: &CancellationToken,
+    execution_repo: &dyn ExecutionRepository, task_id: &str, execution_id: &str, result: &Result<()>,
+    cancel_token: &CancellationToken,
 ) {
     let (final_status, error_msg) = task_outcome(result, cancel_token);
     let storage_error = if final_status == TaskStatus::Failed {
@@ -99,30 +101,17 @@ async fn finish_task(
         error!("Task {task_id} failed: {message}");
     }
 
-    if let Err(e) = task_repo
-        .update_status(
-            task_id,
-            final_status.clone(),
-            error_msg.as_deref(),
-            storage_error.as_ref(),
-        )
-        .await
-    {
-        error!("Failed to update task status: {e}");
-    }
-
-    // stats 由 is_final 回调写入，此处传 None，COALESCE 保留已有数据
     if let Err(e) = execution_repo
-        .update_status(
+        .finish(
+            task_id,
             execution_id,
             final_status,
-            None,
             error_msg.as_deref(),
             storage_error.as_ref(),
         )
         .await
     {
-        error!("Failed to update execution status: {e}");
+        error!("Failed to finish task {task_id} execution {execution_id}: {e}");
     }
 }
 
@@ -219,12 +208,7 @@ impl TaskRunner {
         let job_dir = format!("jobs/{job_id}");
         let execution_type = self.execution_type(task, &job_id, &job_dir).await?;
         let execution = TaskExecution::start(task, execution_type);
-        self.execution_repo.save(&execution).await?;
-
-        // 更新任务状态
-        self.task_repo
-            .update_status(&task.id, TaskStatus::Running, None, None)
-            .await?;
+        self.execution_repo.start(&execution).await?;
 
         // 在后台 spawn 任务执行
         let task_id = task.id.clone();
@@ -238,23 +222,18 @@ impl TaskRunner {
         let execution_repo = self.execution_repo.clone();
         let config_repo = self.config_repo.clone();
 
-        // app::scan/sync 内部使用了非 Send 的 dyn Consumer，
-        // 无法直接 tokio::spawn。在独立线程+独立 runtime 中执行。
-        thread::spawn(move || {
-            // permit 在线程结束时自动 drop，释放并发许可
+        // 外层持有运行槽并负责写回，独立 runtime 创建失败或执行线程 panic 也会收尾。
+        tokio::spawn(async move {
             let _permit = permit;
             let _task_guard = task_guard;
-            let rt = Builder::new_multi_thread().enable_all().build();
-            let rt = match rt {
-                Ok(rt) => rt,
-                Err(e) => {
-                    error!("Failed to create runtime for task {task_id}: {e}");
-                    return;
-                }
-            };
-
-            rt.block_on(async move {
-                let result = async {
+            let worker_id = execution_id.clone();
+            let worker_cancel = cancel_token.child_token();
+            let worker = spawn_blocking(move || -> Result<()> {
+                let rt = Builder::new_multi_thread().enable_all().build()?;
+                rt.block_on(async move {
+                    if worker_cancel.is_cancelled() {
+                        return Err(AppError::ObservationScanCancelled.into());
+                    }
                     if task_for_run.needs_scan_reset() {
                         apply_db_config_from_sqlite(config_repo.as_ref()).await?;
                         clear_scan(&job_id).await?;
@@ -263,27 +242,18 @@ impl TaskRunner {
                     }
                     TaskRun {
                         task: &task_for_run,
-                        execution_id: &execution_id,
+                        execution_id: &worker_id,
                         job_id: &job_id,
                         job_dir: &job_dir,
                         source_url: &source_url,
                         dest_url: dest_url.as_deref(),
                     }
-                    .execute(cancel_token.child_token(), config_repo.as_ref())
+                    .execute(worker_cancel, config_repo.as_ref())
                     .await
-                }
-                .await;
-
-                finish_task(
-                    task_repo.as_ref(),
-                    execution_repo.as_ref(),
-                    &task_id,
-                    &execution_id,
-                    &result,
-                    &cancel_token,
-                )
-                .await;
+                })
             });
+            let result = worker.await.unwrap_or_else(|error| Err(AppError::from(error).into()));
+            finish_task(execution_repo.as_ref(), &task_id, &execution_id, &result, &cancel_token).await;
         });
 
         Ok(execution.id)

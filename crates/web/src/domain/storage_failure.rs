@@ -31,6 +31,7 @@ mod tests {
     use crate::error::Result;
     use crate::{
         domain::{
+            execution::{ExecutionType, TaskExecution},
             repository::{ExecutionRepository, TaskRepository},
             task::TaskStatus,
         },
@@ -48,7 +49,7 @@ mod tests {
             .execute(&pool)
             .await?;
         sqlx::raw_sql("INSERT INTO endpoints(id,name,endpoint_type,config_json) VALUES('e','nfs','nfs_v3','{}');
-          INSERT INTO migration_tasks(id,name,task_type,source_endpoint_id,config_json,created_at) VALUES('t','scan','scan','e','{}','2026-11-02T00:00:00Z');
+          INSERT INTO migration_tasks(id,name,task_type,source_endpoint_id,config_json,created_at) VALUES('t','scan','scan','e','{}','2026-11-02T00:00:00Z'); UPDATE migration_tasks SET status='running';
           INSERT INTO task_executions(id,task_id,execution_type,started_at) VALUES('x','t','full','2026-11-02T00:00:00Z');").execute(&pool).await?;
         let detail = StorageFailureDetail {
             code: "storage_connection_lost".into(),
@@ -60,11 +61,8 @@ mod tests {
         };
         let tasks = SqliteTaskRepo::new(pool.clone());
         let executions = SqliteExecutionRepo::new(pool);
-        tasks
-            .update_status("t", TaskStatus::Failed, Some("connection lost"), Some(&detail))
-            .await?;
         executions
-            .update_status("x", TaskStatus::Failed, None, Some("connection lost"), Some(&detail))
+            .finish("t", "x", TaskStatus::Failed, Some("connection lost"), Some(&detail))
             .await?;
         let task = tasks.find_by_id("t").await?.unwrap();
         assert_eq!(task.storage_error.as_ref(), Some(&detail));
@@ -76,7 +74,10 @@ mod tests {
             serde_json::to_value(task)?["storage_error"]["code"],
             "storage_connection_lost"
         );
-        tasks.update_status("t", TaskStatus::Running, None, None).await?;
+        let task = tasks.find_by_id("t").await?.unwrap();
+        executions
+            .start(&TaskExecution::start(&task, ExecutionType::Full))
+            .await?;
         assert!(tasks.find_by_id("t").await?.unwrap().storage_error.is_none());
         Ok(())
     }
