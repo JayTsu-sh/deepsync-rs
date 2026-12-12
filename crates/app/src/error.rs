@@ -546,8 +546,13 @@ impl AppError {
     pub(crate) fn reported_copy_data_failed(&self) -> bool {
         match self {
             Self::CopyExecutionStopped { source, .. } => source.reported_copy_data_failed(),
+            Self::CopyPhaseFailure { source, .. } | Self::CopyEntryFailed { source, .. } => {
+                source.reported_copy_data_failed()
+            }
+            Self::CopyPhaseFailures { source, additional } => {
+                source.reported_copy_data_failed() || additional.iter().any(Self::reported_copy_data_failed)
+            }
             Self::ReportedCopyFailure { data_failed, .. } => *data_failed,
-            Self::CopyEntryFailed { source, .. } => source.reported_copy_data_failed(),
             _ => false,
         }
     }
