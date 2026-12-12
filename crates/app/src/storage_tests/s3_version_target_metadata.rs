@@ -13,7 +13,7 @@ use crate::callback::CallbackEndpoint;
 use crate::config::JobType;
 use crate::consumer::stats::callback_state::CallbackState;
 use crate::consumer::stats::{FullStats, ProgressBar, ProgressDetail, StatisticConsumer, StatsKind};
-use crate::file_copy::{CopyOptions, VersionCopyScope, copy_versions};
+use crate::migration::file_copy::{CopyOptions, VersionCopyScope, copy_versions};
 use crate::scan::source::WalkOptions;
 use crate::storage_factory::{CreateStorageOptions, StorageContext, create_storage};
 

@@ -112,7 +112,7 @@ def run():
     try:
         if file_list:
             file_list_fixture()
-        selected = "dir_walker::file_list_real_tests::" if file_list else "source_cleanup::real_tests::"
+        selected = "dir_walker::file_list_real_tests::" if file_list else "migration::source_cleanup::real_tests::"
         subprocess.run(["cargo", "test", "-p", "app", "--lib", selected, "--locked", "--", "--ignored", "--nocapture", "--test-threads=1"],
             cwd=Path(__file__).resolve().parents[2], env=environment, check=True, timeout=240)
         if file_list:

@@ -144,7 +144,7 @@ def run(repository, environment):
                            LAB_READY_CALLBACK=f"http://{address}/callback", LAB_COPY_GENERATION_DSN=f"http://{address}")
         try:
             subprocess.run(["cargo", "test", "--offline", "--locked", "-p", "app", "--lib",
-                            "copy_execution::ready_cleanup_tests::real_full_move_ready_window_does_not_wait_for_fact_receipts",
+                            "migration::execution::ready_cleanup_tests::real_full_move_ready_window_does_not_wait_for_fact_receipts",
                             "--", "--ignored", "--exact", "--nocapture", "--test-threads=1"],
                            cwd=repository, env=environment, check=True, timeout=240)
             assert len(cases) == 12 and all(state["error"] is None for state in cases.values()), cases

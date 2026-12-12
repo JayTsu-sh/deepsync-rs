@@ -328,7 +328,7 @@ def run_copy_generations():
         if "--source-absence" in sys.argv:
             subprocess.run([
                 "cargo", "test", "--offline", "--locked", "-p", "app", "--lib",
-                "orchestrator::absence_tests::real_source_absence_guards_target_mutations", "--", "--ignored", "--exact", "--nocapture",
+                "migration::local::absence_tests::real_source_absence_guards_target_mutations", "--", "--ignored", "--exact", "--nocapture",
             ], cwd=ROOT, env=environment, check=True)
             return
         if "--retention-events" in sys.argv:
@@ -573,7 +573,7 @@ def run_version_catalogue(environment):
     try:
         subprocess.run([
             "cargo", "test", "--offline", "--locked", "-p", "app", "--lib",
-            "copy_execution::version_tests::real_versioned_copy_catalogues_follow_destination_history", "--", "--ignored", "--exact", "--nocapture",
+            "migration::execution::version_tests::real_versioned_copy_catalogues_follow_destination_history", "--", "--ignored", "--exact", "--nocapture",
         ], cwd=ROOT, env=environment, check=True)
         for prefix in ("single", "cluster"):
             key = prefix + "/payload"

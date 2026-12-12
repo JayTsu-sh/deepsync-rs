@@ -8,14 +8,14 @@ use crate::config::JobType;
 use crate::consumer::stats::callback_state::CallbackState;
 use crate::consumer::stats::{FullStats, ProgressBar, ProgressDetail, StatisticConsumer, StatsKind};
 use crate::error::AppError;
-use crate::file_copy::CopyOptions;
-use crate::file_copy::prepare_directory;
-use crate::file_copy::transfer as copy_transfer;
-use crate::file_copy::{VersionCopyScope, copy_versions};
-use crate::receiver::ReceiverConfig;
+use crate::migration::file_copy::CopyOptions;
+use crate::migration::file_copy::prepare_directory;
+use crate::migration::file_copy::transfer as copy_transfer;
+use crate::migration::file_copy::{VersionCopyScope, copy_versions};
+use crate::migration::local::receiver::ReceiverConfig;
+use crate::migration::local::sender::copy_queue::copy_queue;
+use crate::migration::local::sender::{SenderWorkerConfig, sender_worker};
 use crate::scan::source::WalkOptions;
-use crate::sender::copy_queue::copy_queue;
-use crate::sender::{SenderWorkerConfig, sender_worker};
 use crate::storage_factory::{CreateStorageOptions, StorageContext, create_storage};
 use crate::task_stream::AsyncReceiver;
 use data_mover::model::{
@@ -56,8 +56,6 @@ async fn segmented_sender(
         &broadcaster,
         &SenderWorkerConfig {
             target_history: Some(true),
-            enable_integrity_check: false,
-            enable_acl: false,
             is_source_reserved: true,
             large_file_log_threshold: u64::MAX,
         },
@@ -66,8 +64,6 @@ async fn segmented_sender(
         &ReceiverConfig {
             job_id: "segmented-copy".into(),
             enable_integrity_check: false,
-            enable_acl: false,
-            is_source_reserved: true,
             job_dir: String::new(),
             transfer_mode: TransferMode::Direct,
             cancel: None,
@@ -314,8 +310,6 @@ async fn required_consumer_failure_stops_history_worker_before_next_version_or_e
         &broadcaster,
         &SenderWorkerConfig {
             target_history: None,
-            enable_integrity_check: false,
-            enable_acl: false,
             is_source_reserved: true,
             large_file_log_threshold: u64::MAX,
         },
@@ -324,8 +318,6 @@ async fn required_consumer_failure_stops_history_worker_before_next_version_or_e
         &ReceiverConfig {
             job_id: "consumer-closed".into(),
             enable_integrity_check: false,
-            enable_acl: false,
-            is_source_reserved: true,
             job_dir: String::new(),
             transfer_mode: TransferMode::Direct,
             cancel: None,
@@ -401,8 +393,6 @@ async fn data_failure_blocks_later_versions_and_counts_each_delivered_entry_once
             &broadcaster,
             &SenderWorkerConfig {
                 target_history: None,
-                enable_integrity_check: false,
-                enable_acl: false,
                 is_source_reserved: true,
                 large_file_log_threshold: u64::MAX,
             },
@@ -411,8 +401,6 @@ async fn data_failure_blocks_later_versions_and_counts_each_delivered_entry_once
             &ReceiverConfig {
                 job_id: "version-data-failure".into(),
                 enable_integrity_check: false,
-                enable_acl: false,
-                is_source_reserved: true,
                 job_dir: String::new(),
                 transfer_mode: TransferMode::Direct,
                 cancel: None,

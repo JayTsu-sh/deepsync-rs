@@ -33,8 +33,8 @@ use crate::config::{JobType, SyncJobConfig, redact_command_line};
 use crate::consumer::stats::callback_state::CallbackState;
 use crate::consumer::stats::{IncrementalStats, ProgressBar, StatisticConsumer, StatsKind};
 use crate::error::{AppError, Result};
-use crate::orchestrator::create_qos_manager;
-use crate::sync::parse_size;
+use crate::migration::settings::create_qos_manager;
+use crate::migration::settings::parse_size;
 
 /// 监听一个 Sender 连接。写出证书并在成功发送终态后等待连接关闭。
 pub async fn serve(listen_addr: SocketAddr, dest_path: &str, tls_cert_out: &Path, token: Option<&str>) -> Result<()> {

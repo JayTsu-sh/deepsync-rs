@@ -15,8 +15,8 @@ use tracing::{Instrument, debug, error, info, info_span, trace};
 // 内部模块
 use crate::config::{ConsumerConfig, JobType};
 use crate::consumer::traits::Consumer;
-use crate::copy_execution::CopyDatabaseExecution;
 use crate::error::Result;
+use crate::migration::execution::CopyDatabaseExecution;
 
 mod execution;
 use execution::ConsumerExecution;

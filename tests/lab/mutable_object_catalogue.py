@@ -119,7 +119,7 @@ def run(root, environment):
     try:
         subprocess.run([
             "cargo", "test", "--offline", "--locked", "-p", "app", "--lib",
-            "copy_execution::mutable_tests::real_mutable_object_identities_are_compared_even_with_equal_size_time_and_version",
+            "migration::execution::mutable_tests::real_mutable_object_identities_are_compared_even_with_equal_size_time_and_version",
             "--", "--ignored", "--exact", "--nocapture",
         ], cwd=root, env=environment, check=True)
         for deployment, kind, history in cases:

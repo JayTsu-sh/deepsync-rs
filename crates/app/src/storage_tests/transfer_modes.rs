@@ -1,7 +1,7 @@
 #![cfg(unix)]
 //! 通过旧目标的硬链接观察实际写入语义，防止显式模式被静默替换。
-use crate::file_copy::CopyOptions;
-use crate::file_copy::transfer as copy_transfer;
+use crate::migration::file_copy::CopyOptions;
+use crate::migration::file_copy::transfer as copy_transfer;
 use crate::scan::observe_path;
 use crate::storage_factory::{CreateStorageOptions, create_storage};
 use std::{error::Error, os::unix::fs::MetadataExt, path::Path, sync::Arc};

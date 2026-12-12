@@ -7,13 +7,13 @@
 //! 4. quick 模式跳过内容读取，full 模式流式逐字节比较并报告偏移
 //! 5. 可选 auto-fix：仅修可修的元数据字段（mode/uid/gid 等）
 //!
-//! 与 [`crate::sync`] 解耦：此处不依赖 sync 主流程，仅复用通用 storage / broadcast / consumer 设施。
+//! 与 [`crate::migration::sync`] 解耦：此处不依赖 sync 主流程，仅复用通用 storage / broadcast / consumer 设施。
 //!
 //! S3 目标没有真实目录对象，因此目录 entry 跳过目标 metadata 查询；文件的
 //! POSIX 元数据跳过策略由 data-mover 统一处理。
 
 use crate::callback::CallbackEndpoint;
-use crate::file_copy::metadata as copy_metadata;
+use crate::migration::file_copy::metadata as copy_metadata;
 #[cfg(feature = "license")]
 use data_mover::probes::probe_server_time;
 use task_model::metadata::MetadataScope;

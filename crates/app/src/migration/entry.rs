@@ -7,8 +7,10 @@ use tracing::{error, instrument, trace, warn};
 
 use crate::broadcast::BroadcastForwarder;
 use crate::error::{AppError, Result, StorageError};
-use crate::file_copy::local::copy_file_for_job;
-use crate::file_copy::{CopyOptions, metadata as copy_metadata, namespace as copy_namespace, prepare_directory};
+use crate::migration::file_copy::local::copy_file_for_job;
+use crate::migration::file_copy::{
+    CopyOptions, metadata as copy_metadata, namespace as copy_namespace, prepare_directory,
+};
 use crate::storage_factory::StorageContext;
 
 pub(crate) struct EntryCopy<'a> {

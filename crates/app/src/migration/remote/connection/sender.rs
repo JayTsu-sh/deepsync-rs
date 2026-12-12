@@ -4,8 +4,8 @@
 //! 从文件列表发布开始运行到 Receiver 返回 `AllDone`。后续迁移会逐步把会话状态与转换
 //! 收入此模块，调用者与测试始终只依赖这里的 interface。
 
-use crate::file_copy::metadata as copy_metadata;
-use crate::file_copy::namespace as copy_namespace;
+use crate::migration::file_copy::metadata as copy_metadata;
+use crate::migration::file_copy::namespace as copy_namespace;
 use blake3::Hash;
 use data_mover::transfer::{ExpertSourcePayload, ExpertSourceRequest, ExpertSourceSession};
 use std::collections::HashSet;

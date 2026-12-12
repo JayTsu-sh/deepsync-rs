@@ -38,8 +38,8 @@ use crate::consumer::stats::{
 };
 use crate::consumer::stats::{callback_state::CallbackState, journal};
 use crate::consumer::traits::Consumer;
-use crate::copy_execution::CopyDatabaseExecution;
 use crate::error::{AppError, Result};
+use crate::migration::execution::CopyDatabaseExecution;
 use crate::scan::statistics::scan_capabilities;
 use data_mover::traversal::TraversalRecoveryStatus;
 use db::scan::ScanFinalEvent;
@@ -788,8 +788,8 @@ mod resume_tests {
     use super::*;
     use crate::consumer::stats::ProgressDetail;
     use crate::error::{CopyStep, StorageError};
+    use crate::migration::source_cleanup;
     use crate::observed_fixtures::observation;
-    use crate::source_cleanup;
     use data_mover::model::{BackendKind, EntryKind};
     use data_mover::model::{EntryOperationFailure, FailureClass, MetadataFamily, Operation, StoragePath, Transience};
     use data_mover::storage::{NamespaceReadCause, NamespaceReadFailure, StorageRoleFailure};

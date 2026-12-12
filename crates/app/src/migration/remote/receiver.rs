@@ -1,8 +1,8 @@
 //! 远端 Receiver 按会话比较目标、接收数据并收束落盘结果。
-use crate::file_copy::copied_tags_required;
-use crate::file_copy::metadata as copy_metadata;
-use crate::file_copy::namespace as copy_namespace;
-use crate::file_copy::selection::unrepresentable_object;
+use crate::migration::file_copy::copied_tags_required;
+use crate::migration::file_copy::metadata as copy_metadata;
+use crate::migration::file_copy::namespace as copy_namespace;
+use crate::migration::file_copy::selection::unrepresentable_object;
 use crate::rm::progress as deletion;
 use data_mover::storage::read_current_range;
 use futures::StreamExt;
@@ -45,7 +45,7 @@ use super::disk_commit::{DcAck, DiskCommitMsg, FileOutcome, disk_commit_task};
 use super::inventory::NdxTable;
 use crate::byte_resume::is_part_file;
 use crate::error::{AppError, Result, StorageError};
-use crate::sync::parse_size;
+use crate::migration::settings::parse_size;
 
 mod dest_index;
 mod ledger;

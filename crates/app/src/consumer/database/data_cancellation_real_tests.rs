@@ -18,7 +18,7 @@ use crate::{
     callback::CallbackEndpoint,
     config::SyncJobConfig,
     error::{AppError, Result},
-    orchestrator::SyncOrchestrator,
+    migration::local::LocalMigration,
 };
 
 const PAYLOAD_BYTES: usize = 256 * 1024 * 1024;
@@ -115,7 +115,7 @@ async fn case(fixture: &Fixture, incremental: bool, mode: TransferMode, fault: &
     })?;
     std::fs::write(source.path().join("ledger"), b"confirmed ledger")?;
     if incremental {
-        SyncOrchestrator::new_local(command.clone()).run().await?;
+        LocalMigration::new(command.clone()).run().await?;
     }
     create_payload(&source.path().join("payload"))?;
     if file_list {
@@ -125,7 +125,7 @@ async fn case(fixture: &Fixture, incremental: bool, mode: TransferMode, fault: &
     }
     command.qos = Some("16MiB/s".into());
     command.source_cleanup = SourceCleanupPolicy::DeleteSelectedReady;
-    let orchestrator = SyncOrchestrator::new_local(command.clone());
+    let orchestrator = LocalMigration::new(command.clone());
     let run = timeout(Duration::from_secs(25), orchestrator.run());
     // 原生 Local 自动检查点阈值为 64 MiB；先跨过屏障，才能验证真实复用。
     let minimum_written = if mode == TransferMode::Checkpoint {
@@ -174,7 +174,7 @@ async fn case(fixture: &Fixture, incremental: bool, mode: TransferMode, fault: &
         );
         command.qos = None;
         command.source_cleanup = SourceCleanupPolicy::Retain;
-        SyncOrchestrator::new_local(command).run().await?;
+        LocalMigration::new(command).run().await?;
         verify_payload(&target.path().join("payload"))?;
         verify_payload(&source.path().join("payload"))?;
     }

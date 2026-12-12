@@ -1,6 +1,6 @@
 //! 复制轮次收尾：目录元数据全部确认后才允许数据库提交。
 
-use crate::file_copy::metadata as copy_metadata;
+use crate::migration::file_copy::metadata as copy_metadata;
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::thread::JoinHandle as ThreadHandle;
@@ -16,9 +16,9 @@ use tokio_util::{sync::CancellationToken, task::AbortOnDropHandle};
 use tracing::{Instrument, info, info_span, trace, warn};
 
 use crate::consumer::{TaskStatistics, stats::DirectoryMetadataProgressBar};
-use crate::copy_execution::CopyDatabaseExecution;
-use crate::copy_root::CopyRootMetadata;
 use crate::error::{AppError, Result};
+use crate::migration::execution::CopyDatabaseExecution;
+use crate::migration::root::CopyRootMetadata;
 
 const DIRECTORY_CONCURRENCY: usize = 32;
 

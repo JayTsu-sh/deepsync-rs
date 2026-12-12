@@ -23,7 +23,7 @@ import boto3
 from botocore.config import Config
 
 
-TEST = "source_cleanup::content_tests::real_existing_s3_content_verification_gates_source_removal"
+TEST = "migration::source_cleanup::content_tests::real_existing_s3_content_verification_gates_source_removal"
 PAYLOAD = b"verified payload"
 
 

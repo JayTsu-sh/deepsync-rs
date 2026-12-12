@@ -24,19 +24,6 @@ pub mod storage_factory;
 pub mod tar_pack;
 pub mod task_stream;
 
-// 单进程迁移的执行及跨用例复用的文件操作
-mod copy_dispatch;
-mod copy_execution;
-mod copy_history;
-mod copy_root;
-mod file_copy;
-mod migration_plan;
-mod orchestrator;
-pub mod receiver;
-pub mod sender;
-mod source_cleanup;
-mod sync;
-
 /// 公共 API 的 prelude 模块
 ///
 /// 用户可以通过 `use app::prelude::*` 来导入最常用的类型，

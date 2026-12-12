@@ -2,9 +2,9 @@
 
 use super::super::stream as commit_stream;
 use super::*;
-use crate::file_copy::CopyOptions;
-use crate::file_copy::metadata as copy_metadata;
-use crate::file_copy::transfer as copy_transfer;
+use crate::migration::file_copy::CopyOptions;
+use crate::migration::file_copy::metadata as copy_metadata;
+use crate::migration::file_copy::transfer as copy_transfer;
 use crate::scan::observe_path;
 use crate::storage_factory::{CreateStorageOptions, create_storage};
 use async_trait::async_trait;

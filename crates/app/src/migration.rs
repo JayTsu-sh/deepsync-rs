@@ -1,18 +1,26 @@
 //! 文件迁移的任务入口、增量明细查询和双进程会话。
 use crate::config::SyncJobConfig;
 use crate::error::Result;
-use crate::orchestrator::SyncOrchestrator;
+use crate::migration::local::LocalMigration;
 use data_mover::redact_storage_url;
 use db::{ClickHouseDatabase, catalogue::CopyChangePage};
 use tracing::instrument;
 use utils::app_config::AppConfig;
 
-pub(crate) mod catalogue;
-pub(crate) mod completion;
-pub(crate) mod entry;
+mod catalogue;
+mod completion;
+mod entry;
+pub(crate) mod execution;
+pub(crate) mod file_copy;
+mod history;
+pub(crate) mod local;
 pub mod local_transfer;
+pub(crate) mod plan;
 pub mod remote;
-pub(crate) mod target_absence;
+mod root;
+mod settings;
+pub(crate) mod source_cleanup;
+mod target_absence;
 
 /// 执行本地迁移，按本次请求和已有代次选择全量或增量。
 #[instrument(skip_all, fields(
@@ -21,7 +29,7 @@ pub(crate) mod target_absence;
     dest = %redact_storage_url(&config.dest_path),
 ))]
 pub async fn sync(config: SyncJobConfig) -> Result<()> {
-    SyncOrchestrator::new_local(config).run().await
+    LocalMigration::new(config).run().await
 }
 
 /// 按任务及执行身份读取已归档的增量复制明细。

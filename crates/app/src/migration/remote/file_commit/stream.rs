@@ -1,7 +1,7 @@
 use crate::error::storage::{Result, StorageError, operation};
-use crate::file_copy::metadata::copied_metadata_plan;
-use crate::file_copy::transfer as copy_transfer;
-use crate::file_copy::transfer_policy;
+use crate::migration::file_copy::metadata::copied_metadata_plan;
+use crate::migration::file_copy::transfer as copy_transfer;
+use crate::migration::file_copy::transfer_policy;
 use crate::storage_factory::StorageContext;
 use data_mover::model::*;
 use task_model::TransferMode;

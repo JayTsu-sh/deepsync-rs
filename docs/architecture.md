@@ -15,8 +15,8 @@
 ## 从调用入口跟踪业务
 
 - **扫描**从 [app::scan::scan](../crates/app/src/scan.rs) 进入。[统计适配](../crates/app/src/scan/statistics.rs) 把存储遍历结果转换成任务模型，[消费者](../crates/app/src/consumer/stats/) 汇总事件。[报告模型](../crates/task-model/src/report.rs) 统一进度和执行历史的计数。全量文件数已包含软链接，增量分别保存两类数量，展示时使用 `ProgressDetail::totals`。
-- **单进程迁移**从 [app::migration::sync](../crates/app/src/migration.rs) 进入，[本地编排](../crates/app/src/orchestrator/local.rs) 协调[复制执行](../crates/app/src/copy_execution.rs)。普通增量条目由 [EntryCopy](../crates/app/src/migration/entry.rs) 区分内容写入和仅更新元数据，重命名需要回退时复用内容写入。历史版本经过[有序复制](../crates/app/src/copy_history.rs)。[文件发布](../crates/app/src/file_copy.rs)和[源端清理](../crates/app/src/source_cleanup.rs)各自负责发布证据与删源检查。
-- **双进程迁移**从 [app::migration::remote](../crates/app/src/migration/remote.rs) 的 `send` 和 `serve` 进入。会话决定清单、请求、写入确认和收尾。[transport](../crates/transport/src/) 负责协议协商、消息、编解码与 QUIC 流控。[sync-delta](../crates/sync-delta/src/) 提供差分计算。app 根目录的 `sender.rs` 和 `receiver.rs` 服务于单进程复制。
+- **单进程迁移**从 [app::migration::sync](../crates/app/src/migration.rs) 进入，[本地编排](../crates/app/src/migration/local/lifecycle.rs) 协调[复制执行](../crates/app/src/migration/execution.rs)。普通增量条目由 [EntryCopy](../crates/app/src/migration/entry.rs) 区分内容写入和仅更新元数据，重命名需要回退时复用内容写入。历史版本经过[有序复制](../crates/app/src/migration/history.rs)。[文件发布](../crates/app/src/migration/file_copy.rs)和[源端清理](../crates/app/src/migration/source_cleanup.rs)各自负责发布证据与删源检查。
+- **双进程迁移**从 [app::migration::remote](../crates/app/src/migration/remote.rs) 的 `send` 和 `serve` 进入。会话决定清单、请求、写入确认和收尾。[transport](../crates/transport/src/) 负责协议协商、消息、编解码与 QUIC 流控。[sync-delta](../crates/sync-delta/src/) 提供差分计算。单进程队列及其收发逻辑位于 `migration::local`。
 - **Web 任务执行**由 [TaskRunner](../crates/web/src/application/task_runner.rs) 管理并发准入、取消和终态写回。[TaskRun](../crates/web/src/infrastructure/task_adapter.rs) 把任务和端点转换为 CLI 共用的 `ScanRequest` 或 `SyncJobConfig`。Web 的任务与执行记录通过仓储保存在 SQLite。
 - **Web 目录分析**由 [Web 仓储](../crates/web/src/infrastructure/analysis_repo.rs) 发起请求并解析结果。[db::scan::analysis](../crates/db/src/scan/analysis.rs) 根据部署方式选择表和任务范围，生成列探测与聚合查询。目录前缀使用绑定参数。
 
@@ -24,6 +24,6 @@
 
 [workspace](../Cargo.toml) 的边界按依赖和业务规则划分。CLI 和 Web 都依赖 app 的任务入口。task-model 保存跨入口复用的事实、纯决策和报告，独立于运行时、HTTP 和数据库。Web 专有的编辑规则留在 Web 领域层。app 通过 db 持久化任务事实，通过 data-mover 访问存储。licensing 管理许可，utils 提供配置等公共设施。
 
-单进程和双进程迁移共享存储上下文、文件操作、错误和取消机制，因此会话放在 app 内部，只有启用 `remote` 时才提供网络入口。把会话单列为 crate 会迫使 app 公开这些内部协作细节。单进程的编排、文件操作和源端清理目前仍在 app 根模块，维护时从上面的调用链进入。
+单进程和双进程迁移共享存储上下文、文件操作、错误和取消机制，因此会话放在 app 内部，只有启用 `remote` 时才提供网络入口。把会话单列为 crate 会迫使 app 公开这些内部协作细节。单进程的编排、文件发布与源端清理都由 migration 管理。
 
 更改边界后按[开发规范](development.md)选择验证范围。涉及外部存储、ClickHouse 和通知时，同时核对[故障约束](external-dependency-failures.md)。双进程测试需串行运行，命令见 [CI](../.github/workflows/ci.yml)。

@@ -19,11 +19,11 @@ use uuid::Uuid;
 
 use super::determine_sync_type;
 use crate::error::{AppError, Result, StorageError};
-use crate::file_copy::metadata::set_entry_metadata;
-use crate::file_copy::{CopyOptions, copy_file};
 use crate::migration::completion;
+use crate::migration::file_copy::metadata::set_entry_metadata;
+use crate::migration::file_copy::{CopyOptions, copy_file};
+use crate::migration::source_cleanup::{SourceCleanupCheck, remove_confirmed_sources};
 use crate::scan::{ScanType, observe_path};
-use crate::source_cleanup::{SourceCleanupCheck, remove_confirmed_sources};
 use crate::storage_factory::{CreateStorageOptions, create_storage};
 
 async fn unchanged_copy_is_deleted(config: &ClickHouseConfig) -> Result<()> {

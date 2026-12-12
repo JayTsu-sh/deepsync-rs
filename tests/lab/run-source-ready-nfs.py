@@ -308,7 +308,7 @@ print(json.dumps(result))
                                LAB_READY_NFS_CALLBACK=f"http://{address}/callback", LAB_READY_NFS_DSN=f"http://{address}",
                                LAB_READY_NFS_PROXY_PORT=str(nfs.server_address[1]))
             subprocess.run(["cargo", "test", "--offline", "--locked", "-p", "app", "--lib",
-                            "copy_execution::ready_cleanup_nfs_tests::real_nfs_full_move_ready_window_and_combined_failure",
+                            "migration::execution::ready_cleanup_nfs_tests::real_nfs_full_move_ready_window_and_combined_failure",
                             "--", "--ignored", "--exact", "--nocapture", "--test-threads=1"],
                            cwd=ROOT, env=environment, check=True, timeout=300)
             assert len(states) == 10 and all(state["observed"] and state["error"] is None for state in states.values()), states

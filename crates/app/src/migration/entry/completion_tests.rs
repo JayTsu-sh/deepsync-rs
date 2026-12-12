@@ -2,7 +2,7 @@
 use super::*;
 use crate::config::JobType;
 use crate::consumer::stats::FullStats;
-use crate::file_copy::selected_copy_items;
+use crate::migration::file_copy::selected_copy_items;
 use crate::observed_fixtures::observation;
 use data_mover::model::{BackendKind, EntryKind, HistoryOrder, ObjectHistory};
 

@@ -23,7 +23,7 @@ import boto3
 from botocore.config import Config
 
 
-TEST = "orchestrator::cancellation_tests::real_storage_initialization_observes_cancellation_without_source_or_object_mutation"
+TEST = "migration::local::cancellation_tests::real_storage_initialization_observes_cancellation_without_source_or_object_mutation"
 
 
 def docker(*arguments):

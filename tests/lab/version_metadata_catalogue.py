@@ -160,7 +160,7 @@ def run(root, environment):
     try:
         subprocess.run([
             "cargo", "test", "--offline", "--locked", "-p", "app", "--lib",
-            "copy_execution::version_metadata_tests::historical_metadata_repair_preserves_versions_and_data_after_repeated_failures",
+            "migration::execution::version_metadata_tests::historical_metadata_repair_preserves_versions_and_data_after_repeated_failures",
             "--", "--ignored", "--exact", "--nocapture",
         ], cwd=root, env=environment, check=True)
         for prefix in cases:

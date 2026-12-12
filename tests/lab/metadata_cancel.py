@@ -146,7 +146,7 @@ def run(repository, environment):
                        LAB_METADATA_CANCEL_CONTROL=f"127.0.0.1:{control.server_port}")
     try:
         subprocess.run(["cargo", "test", "--offline", "--locked", "-p", "app", "--lib",
-                        "file_copy::verification_cancel_tests::real_metadata_only_cancellation_preserves_data_and_target_versions",
+                        "migration::file_copy::verification_cancel_tests::real_metadata_only_cancellation_preserves_data_and_target_versions",
                         "--", "--ignored", "--exact", "--nocapture", "--test-threads=1"],
                        cwd=repository, env=environment, check=True, timeout=120)
         for name, state in cases.items():
