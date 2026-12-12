@@ -617,6 +617,17 @@ pub enum StatsKind {
 }
 
 impl StatsKind {
+    pub(crate) fn new(job_type: JobType, job_id: String, command: String, log_path: String) -> Self {
+        match job_type {
+            JobType::Scan | JobType::Copy | JobType::IntegrityCheck => {
+                Self::Full(FullStats::new(job_type, job_id, command, log_path))
+            }
+            JobType::IncrementalScan | JobType::IncrementalCopy => {
+                Self::Incremental(IncrementalStats::new(job_type, job_id, command, log_path))
+            }
+        }
+    }
+
     pub fn skipped_count(&self) -> u64 {
         match self {
             Self::Full(stats) => stats.skipped_count,

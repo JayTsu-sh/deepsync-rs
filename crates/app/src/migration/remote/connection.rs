@@ -98,7 +98,7 @@ pub async fn send(
             redact_command_line(&command),
             logger::get_current_app_log_path(),
         )),
-        progress_bar: ProgressBar::new(JobType::IncrementalCopy),
+        progress_bar: ProgressBar::new(),
         callback_url: config.progress_callback_url.clone(),
         generation_committed: None,
         migration: None,

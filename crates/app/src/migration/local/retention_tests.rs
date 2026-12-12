@@ -118,7 +118,7 @@ async fn preserve_case(config: &ClickHouseConfig) -> Result<()> {
             String::new(),
             String::new(),
         )),
-        progress_bar: ProgressBar::new(JobType::IncrementalCopy),
+        progress_bar: ProgressBar::new(),
         callback_url: Some(CallbackEndpoint::parse(
             &std::env::var("LAB_TARGET_RETENTION_CALLBACK_URL")
                 .map_err(|_| AppError::ConfigError("owned callback URL required".into()))?,

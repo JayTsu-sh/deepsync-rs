@@ -3,7 +3,7 @@
 //! 生命周期拆分为三段，便于跨阶段复用同一实例（如增量拷贝 Phase A/B 共享统计累加）：
 //! - [`StatisticConsumer::begin`]：一次性启动进度条显示线程 + HTTP 回调轮询任务
 //! - [`StatisticConsumer::process`]：消费 `StorageEntryMessage` 通道直到关闭，可重复调用
-//! - [`StatisticConsumer::end`]：一次性 abort 回调 + 发送 final 回调 + 打印合并报告
+//! - [`StatisticConsumer::end_with_database`]：一次性 abort 回调 + 发送 final 回调 + 打印合并报告
 //!
 //! 调用方目前均走 `ConsumerManager::begin_lifecycle` / `start_consumers` / `end_lifecycle`
 //! 三段式编排；不再暴露一站式 `run`。
@@ -35,8 +35,7 @@ use crate::config::JobType;
 use crate::error::{AppError, Result};
 use db::ClickHouseDatabase;
 use task_model::diagnostics::{MAX_DIAGNOSTIC_BATCH_EVENTS, safe_diagnostic_text};
-use task_model::report::{ProgressDetail, ProgressReport, ScanRuntimePhase};
-use task_model::report::{ScanCounts, ScanSnapshot};
+use task_model::report::{ScanRuntimePhase, ScanSnapshot};
 
 /// HTTP 进度回调间隔（秒）
 const CALLBACK_INTERVAL_SECS: u64 = 2;
@@ -78,14 +77,22 @@ impl StatisticConsumer {
         }
     }
     /// 启动终端进度条（后台线程），并将句柄保存在 `self.pb_handle` 中。
-    pub fn start_progress_bar(&mut self) {
-        self.pb_handle = Some(self.progress_bar.start());
+    async fn start_progress_bar(consumer: &Arc<Mutex<Self>>) {
+        let weak = Arc::downgrade(consumer);
+        let mut owner = consumer.lock().await;
+        owner.pb_handle = Some(owner.progress_bar.start(move || {
+            // 收尾可能持锁等待线程退出。忙时跳过这次刷新，最终快照由 owner 发布。
+            let consumer = weak.upgrade()?;
+            let state = consumer.try_lock().ok()?;
+            Some(state.progress_snapshot(state.scan_snapshot.as_ref()))
+        }));
     }
 
     /// 结束进度条 + 打印最终统计 + join display 线程；调用后 Drop 成为 no-op
     pub fn finalize(&mut self) {
         if let Some(handle) = self.pb_handle.take() {
-            self.progress_bar.finish();
+            let snapshot = self.progress_snapshot(self.scan_snapshot.as_ref());
+            self.progress_bar.finish(&snapshot);
             handle.thread().unpark();
             if let Err(e) = handle.join() {
                 error!("[ProgressBar] Display thread panicked: {e:?}");
@@ -102,7 +109,7 @@ impl StatisticConsumer {
         }
     }
 
-    /// 更新累计统计 + 进度条原子计数器
+    /// 累计扫描统计
     pub fn update_observed_entry(&mut self, entry: &ObservedEntry) {
         if let Some(scan) = &self.scan_snapshot {
             if scan.distributions_complete && entry.history().is_none() {
@@ -125,7 +132,6 @@ impl StatisticConsumer {
             StatsKind::Full(stats) => stats.update(&view),
             StatsKind::Incremental(stats) => stats.scanned.update(&view),
         }
-        self.progress_bar.update_observed("scanned", &view);
     }
     pub(crate) fn clear_scan_distributions(&mut self) {
         let value = match &mut self.stats {
@@ -154,10 +160,6 @@ impl StatisticConsumer {
                 statistics.time_range_stats.clear();
                 statistics.file_size_range_stats.clear();
             }
-            self.progress_bar.update_scan(scan);
-            if let StatsKind::Incremental(stats) = &self.stats {
-                self.progress_bar.update_scan_events(stats);
-            }
         }
     }
     pub fn update_observed_event(&mut self, event: &ObservedScanEvent) {
@@ -175,7 +177,6 @@ impl StatisticConsumer {
                 _ => stats.changed.add(entry),
             }
         }
-        self.progress_bar.update_observed(operation, entry);
     }
 
     pub fn update_statistics(&mut self, message: &StorageEntryMessage) {
@@ -187,7 +188,6 @@ impl StatisticConsumer {
             let inventory =
                 EntryProgress::copy_inventory(entry, self.migration.as_ref().is_some_and(|plan| !plan.target_history));
             stats.scanned.update(&inventory);
-            self.progress_bar.update_observed("scanned", &inventory);
             return;
         }
         self.stats.update_from_message(message);
@@ -205,7 +205,6 @@ impl StatisticConsumer {
                 .enqueue("copy", "copy_skipped", reason, Some(entry.path().as_str()));
             self.callback.diagnostics_incomplete |= !retained;
         }
-        self.progress_bar.update_statistics(message);
         if let StorageEntryMessage::CopyVersionFailed {
             entry,
             phase,
@@ -253,54 +252,6 @@ impl StatisticConsumer {
     /// 获取 per-chunk 实时字节计数器（Copy job 使用）
     pub fn get_bytes_tracker(&self) -> Arc<AtomicU64> {
         self.progress_bar.get_real_time_bytes_counter()
-    }
-
-    // ─── 报告 ───
-
-    /// 构建进度报告（实时快照 + 可选 `final_stats`）
-    pub fn to_report(&self, is_final: bool) -> ProgressReport {
-        self.report_for_scan(is_final, self.scan_snapshot.as_ref())
-    }
-    pub(crate) fn to_report_for_scan_prefix(&self, counts: &ScanCounts) -> ProgressReport {
-        let mut snapshot = self.scan_snapshot.clone();
-        if let Some(scan) = &mut snapshot {
-            scan.set_prefix(counts.clone());
-        }
-        self.report_for_scan(false, snapshot.as_ref())
-    }
-    fn report_for_scan(&self, is_final: bool, snapshot: Option<&ScanSnapshot>) -> ProgressReport {
-        let mut report = self.progress_bar.to_report(self.stats.job_id());
-        report.is_final = is_final;
-        report.skipped_count = self.stats.skipped_count();
-        report.target_preserved_count = self.callback.target_preserved_count;
-        report.task_error_count = self.callback.task_error_count;
-        report.generation_committed = self.generation_committed;
-        report.migration = self.migration.clone();
-        report.scan = snapshot.cloned();
-        report.callback_identity = Some(self.callback.identity.clone());
-        if let Some(scan) = snapshot {
-            report.scan_runtime = Some(self.callback.runtime.clone());
-            let retained = scan.counts.retained;
-            report.detail.set_scanned(
-                retained.regular_files,
-                retained.symlinks,
-                retained.directories,
-                scan.counts.regular_file_bytes,
-            );
-            match &mut report.detail {
-                ProgressDetail::Full { error_count, .. } | ProgressDetail::Incremental { error_count, .. } => {
-                    *error_count = errors(&self.stats).total() as u64
-                }
-            }
-        }
-        if is_final {
-            let mut stats = self.stats.to_final_stats();
-            if let Some(scan) = snapshot {
-                stats.apply_scan_snapshot(scan);
-            }
-            report.final_stats = Some(stats);
-        }
-        report
     }
 
     pub(crate) async fn post_callback(
@@ -431,10 +382,7 @@ impl StatisticConsumer {
     /// 启动一次性生命周期：进度条显示线程 + HTTP 回调轮询任务。
     /// 与 [`end_with_database()`](Self::end_with_database) 成对调用；多阶段 pipeline 只调一次 begin。
     pub async fn begin(consumer: Arc<Mutex<Self>>) -> Option<CallbackGuard> {
-        {
-            let mut c = consumer.lock().await;
-            c.start_progress_bar();
-        }
+        Self::start_progress_bar(&consumer).await;
         Self::start_callback_loop(consumer).await
     }
 
@@ -556,7 +504,7 @@ mod tests {
                 String::new(),
                 String::new(),
             )),
-            progress_bar: ProgressBar::new(JobType::Scan),
+            progress_bar: ProgressBar::new(),
             callback_url: Some(CallbackEndpoint::parse(&format!("http://{address}/progress"))?),
             generation_committed: Some(false),
             migration: None,
@@ -564,7 +512,7 @@ mod tests {
             scan_snapshot: None,
             callback: Default::default(),
         }));
-        consumer.lock().await.start_progress_bar();
+        StatisticConsumer::start_progress_bar(&consumer).await;
         let started = Instant::now();
         StatisticConsumer::end_with_database(consumer.clone(), None, None, true).await;
         stalled.abort();
@@ -611,7 +559,7 @@ mod tests {
                 "scan".to_string(),
                 String::new(),
             )),
-            progress_bar: ProgressBar::new(JobType::IncrementalScan),
+            progress_bar: ProgressBar::new(),
             callback_url: None,
             generation_committed: Some(false),
             migration: None,
@@ -632,7 +580,8 @@ mod tests {
 impl Drop for StatisticConsumer {
     fn drop(&mut self) {
         if let Some(handle) = self.pb_handle.take() {
-            self.progress_bar.finish();
+            let snapshot = self.progress_snapshot(self.scan_snapshot.as_ref());
+            self.progress_bar.finish(&snapshot);
             handle.thread().unpark();
             std::thread::spawn(move || {
                 if let Err(e) = handle.join() {

@@ -3,7 +3,7 @@
 //! 职责拆分：
 //! - `accumulator` — 累计统计（FullStats / IncrementalStats / StatsKind）
 //! - `projection` 生成 `task_model::report` 中定义的可序列化结果
-//! - `progress_bar` — 终端进度条 + 原子计数器
+//! - `progress_bar` — 按刷新周期读取统计快照并展示终端进度
 //! - `consumer` — StatisticConsumer（聚合以上模块 + HTTP 回调）
 
 pub mod accumulator;
@@ -21,9 +21,13 @@ pub(super) mod task;
 mod entry_count_tests;
 
 // 重新导出：上层只需 `use crate::consumer::stats::*` 即可拿到常用类型
+#[cfg(test)]
+pub use accumulator::FullStats;
+#[cfg(any(feature = "remote", test))]
+pub use accumulator::IncrementalStats;
 #[cfg(feature = "remote")]
 pub(crate) use accumulator::format_bytes;
-pub use accumulator::{FileSizeRange, FullStats, IncrementalStats, StatsKind, TimeRange, print_integrity_check_result};
+pub use accumulator::{FileSizeRange, StatsKind, TimeRange, print_integrity_check_result};
 pub use consumer::StatisticConsumer;
 pub use progress_bar::{DirectoryMetadataProgressBar, ProgressBar};
 #[cfg(test)]

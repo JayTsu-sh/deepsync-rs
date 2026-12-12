@@ -117,21 +117,19 @@ async fn segmented_full_copy_counts_one_logical_entry_and_keeps_every_version() 
         let (result, messages) = segmented_sender(source.clone(), target, &entry, cap).await?;
         result?;
         let mut stats = FullStats::new(JobType::Copy, "segments".into(), String::new(), String::new());
-        let progress = ProgressBar::new(JobType::Copy);
         let mut rows = 0;
         let mut completed = 0;
         for message in messages {
             rows += usize::from(matches!(message, StorageEntryMessage::New(_)));
             completed += usize::from(matches!(message, StorageEntryMessage::CopyEntryCompleted { .. }));
             stats.update_from_message(&message);
-            progress.update_statistics(&message);
         }
         assert_eq!(
             (rows, completed, stats.total_count(), stats.total_size()),
             (20, 1, 1, 140)
         );
         assert!(matches!(
-            progress.to_report("segments").detail,
+            stats.progress_detail(0),
             ProgressDetail::Full {
                 scanned_files: 1,
                 error_count: 0,
@@ -188,7 +186,7 @@ async fn nonempty_slash_objects_skip_filesystems_but_copy_complete_keys_and_hist
                 String::new(),
                 String::new(),
             )),
-            progress_bar: ProgressBar::new(JobType::Copy),
+            progress_bar: ProgressBar::new(),
             callback_url: if filesystem {
                 Some(CallbackEndpoint::parse(&std::env::var("LAB_MIGRATION_CALLBACK_URL")?)?)
             } else {
@@ -416,12 +414,10 @@ async fn data_failure_blocks_later_versions_and_counts_each_delivered_entry_once
         assert_eq!(active.load(Ordering::Relaxed), 0);
         drop(broadcaster);
         let mut stats = FullStats::new(JobType::Copy, "data-failure".into(), String::new(), String::new());
-        let progress = ProgressBar::new(JobType::Copy);
         let mut failed_entries = 0;
         let mut failed_versions = 0;
         while let Some(message) = receiver.recv().await {
             stats.update_from_message(&message);
-            progress.update_statistics(&message);
             match message {
                 StorageEntryMessage::CopyVersionFailed {
                     entry,
@@ -450,7 +446,7 @@ async fn data_failure_blocks_later_versions_and_counts_each_delivered_entry_once
         assert_eq!(failed_entries, 1);
         assert_eq!(stats.total_count(), 0);
         assert!(matches!(
-            progress.to_report("data-failure").detail,
+            stats.progress_detail(0),
             ProgressDetail::Full { error_count: 1, .. }
         ));
         println!("history_segment_cap={cap} failed_entries={failed_entries} version_error_details={failed_versions}");
@@ -492,7 +488,7 @@ async fn metadata_failures_copy_every_version_but_count_one_failed_entry() -> Te
             String::new(),
             String::new(),
         )),
-        progress_bar: ProgressBar::new(JobType::Copy),
+        progress_bar: ProgressBar::new(),
         callback_url: std::env::var("LAB_MIGRATION_CALLBACK_URL")
             .ok()
             .as_deref()
@@ -659,7 +655,6 @@ async fn full_copy_counts_versioned_source_by_delivered_entry() -> TestResult {
         .await?;
         drop(broadcaster);
         let mut stats = FullStats::new(JobType::Copy, "entry-count-live".into(), String::new(), String::new());
-        let progress = ProgressBar::new(JobType::Copy);
         let mut rows = 0;
         let mut completions = 0;
         while let Some(message) = receiver.recv().await {
@@ -670,13 +665,12 @@ async fn full_copy_counts_versioned_source_by_delivered_entry() -> TestResult {
                 completions += 1;
             }
             stats.update_from_message(&message);
-            progress.update_statistics(&message);
         }
         assert_eq!(rows, expected_versions);
         assert_eq!(completions, 1);
         assert_eq!(stats.total_count(), 1);
         assert_eq!(stats.total_size(), expected_versions * 7);
-        assert!(matches!(progress.to_report("entry-count-live").detail,
+        assert!(matches!(stats.progress_detail(0),
             ProgressDetail::Full { scanned_files: 1, total_bytes, .. } if total_bytes == (expected_versions * 7) as u64));
     }
     Ok(())

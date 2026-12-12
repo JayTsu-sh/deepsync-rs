@@ -95,7 +95,7 @@ async fn unsupported_content_history_is_one_skip_without_success_failure_or_coun
         )),
     ] {
         let mut consumer = StatisticConsumer {
-            progress_bar: ProgressBar::new(stats.job_type().clone()),
+            progress_bar: ProgressBar::new(),
             stats,
             callback_url: Some(CallbackEndpoint::parse("http://127.0.0.1/callback")?),
             generation_committed: None,

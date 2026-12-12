@@ -224,7 +224,7 @@ async fn statistic_consumer_progress_callback_matches_local_incremental_copy_pay
             "test callback".to_string(),
             String::new(),
         )),
-        progress_bar: ProgressBar::new(JobType::IncrementalCopy),
+        progress_bar: ProgressBar::new(),
         callback_url: Some(CallbackEndpoint::parse(&callback_url).unwrap()),
         generation_committed: None,
         migration: None,

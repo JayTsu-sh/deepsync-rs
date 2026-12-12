@@ -51,7 +51,7 @@ fn test_stats_consumer() -> Arc<AsyncMutex<StatisticConsumer>> {
             "test".to_string(),
             String::new(),
         )),
-        progress_bar: ProgressBar::new(JobType::IncrementalCopy),
+        progress_bar: ProgressBar::new(),
         callback_url: None,
         generation_committed: None,
         migration: None,

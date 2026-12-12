@@ -9,6 +9,7 @@ use std::fmt;
 use std::sync::Mutex as StdMutex;
 use task_model::ErrorEvent;
 use task_model::diagnostics::CallbackAck;
+use task_model::report::ProgressReport;
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::TcpListener,
@@ -114,7 +115,7 @@ async fn failed_http_retries_same_batch_and_ack_preserves_new_errors() {
             String::new(),
             String::new(),
         )),
-        progress_bar: ProgressBar::new(JobType::Scan),
+        progress_bar: ProgressBar::new(),
         callback_url: Some(url.clone()),
         generation_committed: None,
         migration: None,

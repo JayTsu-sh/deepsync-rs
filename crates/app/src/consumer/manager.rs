@@ -27,14 +27,14 @@ use super::{TaskStatistics, purge_reporting};
 use crate::broadcast::BroadcastForwarder;
 use crate::config::{ConsumerConfig, JobType};
 use crate::consumer::DatabaseConsumer;
-use crate::consumer::stats::{
-    FullStats, IncrementalStats, ProgressBar, StatisticConsumer, StatsKind, consumer::CallbackGuard,
-};
+#[cfg(test)]
+use crate::consumer::stats::{FullStats, IncrementalStats};
+use crate::consumer::stats::{ProgressBar, StatisticConsumer, StatsKind, consumer::CallbackGuard};
 use crate::consumer::stats::{callback_state::CallbackState, journal};
 use crate::error::{AppError, Result};
 use crate::job_execution::CopyDatabaseExecution;
 #[cfg(test)]
-use task_model::report::{ProgressDetail, ProgressReport};
+use task_model::report::ProgressDetail;
 
 /// 消费者管理器 - 负责创建、启动和管理多个消费者实例
 pub struct ConsumerManager {
@@ -117,16 +117,8 @@ impl ConsumerManager {
                 summary.log_path.clone(),
             ),
         };
-        state.stats = match job_type {
-            JobType::Copy => StatsKind::Full(FullStats::new(JobType::Copy, job_id, command, log_path)),
-            _ => StatsKind::Incremental(IncrementalStats::new(
-                JobType::IncrementalCopy,
-                job_id,
-                command,
-                log_path,
-            )),
-        };
-        state.progress_bar = ProgressBar::new(job_type);
+        state.stats = StatsKind::new(job_type, job_id, command, log_path);
+        state.progress_bar = ProgressBar::new();
     }
     pub(crate) fn task_statistics(&self) -> TaskStatistics {
         TaskStatistics {
@@ -210,17 +202,10 @@ impl ConsumerManager {
         let job_id = consumer_config.job_id.clone();
         let command = consumer_config.console_config.raw_command_line.clone();
         let log_path = utils::logger::get_current_app_log_path();
-        let stats = match job_type {
-            JobType::Scan | JobType::Copy | JobType::IntegrityCheck => {
-                StatsKind::Full(FullStats::new(job_type.clone(), job_id, command, log_path))
-            }
-            JobType::IncrementalScan | JobType::IncrementalCopy => {
-                StatsKind::Incremental(IncrementalStats::new(job_type.clone(), job_id, command, log_path))
-            }
-        };
+        let stats = StatsKind::new(job_type, job_id, command, log_path);
         let statistics = StatisticConsumer {
             stats,
-            progress_bar: ProgressBar::new(job_type),
+            progress_bar: ProgressBar::new(),
             callback_url: consumer_config.progress_callback_url.clone(),
             generation_committed: None,
             migration: None,
@@ -401,7 +386,7 @@ mod resume_tests {
                     String::new(),
                     String::new(),
                 )),
-                progress_bar: ProgressBar::new(JobType::Copy),
+                progress_bar: ProgressBar::new(),
                 callback_url: None,
                 generation_committed: None,
                 migration: None,
@@ -540,7 +525,7 @@ mod resume_tests {
                 String::new(),
                 String::new(),
             )),
-            progress_bar: ProgressBar::new(JobType::Copy),
+            progress_bar: ProgressBar::new(),
             callback_url: None,
             generation_committed: None,
             migration: None,
@@ -605,7 +590,7 @@ mod resume_tests {
                 String::new(),
                 String::new(),
             )),
-            progress_bar: ProgressBar::new(JobType::IncrementalScan),
+            progress_bar: ProgressBar::new(),
             callback_url: None,
             generation_committed: None,
             migration: None,
@@ -722,9 +707,10 @@ mod resume_tests {
         full.regular_file_count = 7;
         full.regular_file_size = 1234;
         full.dir_count = 2;
-        let mut stats = StatisticConsumer {
+        full.start_time -= std::time::Duration::from_secs(12);
+        let stats = StatisticConsumer {
             stats: StatsKind::Full(full),
-            progress_bar: ProgressBar::new(JobType::Scan),
+            progress_bar: ProgressBar::new(),
             callback_url: None,
             generation_committed: None,
             migration: None,
@@ -732,31 +718,6 @@ mod resume_tests {
             scan_snapshot: None,
             callback: Default::default(),
         };
-        stats.progress_bar.restore(&ProgressReport {
-            target_preserved_count: 0,
-            skipped_count: 0,
-            diagnostics_complete: false,
-            task_error_count: 0,
-            job_id: "resume".into(),
-            job_type: "scan".into(),
-            elapsed_secs: 12.0,
-            speed_bytes_per_sec: 0.0,
-            detail: ProgressDetail::Full {
-                scanned_files: 7,
-                scanned_dirs: 2,
-                total_bytes: 1234,
-                transferred_bytes: 0,
-                error_count: 0,
-            },
-            is_final: false,
-            final_stats: None,
-            scan: None,
-            callback_identity: None,
-            diagnostics: None,
-            scan_runtime: None,
-            generation_committed: None,
-            migration: None,
-        })?;
         let manager = ConsumerManager {
             database_consumer: None,
             stats_consumer: Some(Arc::new(Mutex::new(stats))),

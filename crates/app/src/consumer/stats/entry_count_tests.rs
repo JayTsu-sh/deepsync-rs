@@ -25,7 +25,7 @@ fn retention_consumer() -> StatisticConsumer {
             String::new(),
             String::new(),
         )),
-        progress_bar: ProgressBar::new(JobType::Copy),
+        progress_bar: ProgressBar::new(),
         callback_url: None,
         generation_committed: None,
         migration: None,
@@ -131,10 +131,10 @@ fn history_entry() -> Arc<ObservedEntry> {
     )
 }
 
-fn check_count(stats: &FullStats, progress: &ProgressBar, count: usize, bytes: u64) {
+fn check_count(stats: &FullStats, count: usize, bytes: u64) {
     assert_eq!(stats.total_count(), count);
     assert_eq!(stats.total_size(), bytes as i64);
-    match progress.to_report("versions").detail {
+    match stats.progress_detail(0) {
         ProgressDetail::Full {
             scanned_files,
             total_bytes,
@@ -151,38 +151,32 @@ fn check_count(stats: &FullStats, progress: &ProgressBar, count: usize, bytes: u
 fn partial_and_complete_history_entries_have_distinct_counts_and_selected_bytes() {
     let entry = history_entry();
     let mut stats = FullStats::new(JobType::Copy, "versions".into(), String::new(), String::new());
-    let progress = ProgressBar::new(JobType::Copy);
     for item in ObservedItem::all(&entry) {
         let message = StorageEntryMessage::New(item);
         stats.update_from_message(&message);
-        progress.update_statistics(&message);
-        check_count(&stats, &progress, 0, 0);
+        check_count(&stats, 0, 0);
     }
     let completed = StorageEntryMessage::CopyEntryCompleted {
         entry,
         logical_bytes: 210,
     };
     stats.update_from_message(&completed);
-    progress.update_statistics(&completed);
-    check_count(&stats, &progress, 1, 210);
+    check_count(&stats, 1, 210);
 }
 
 #[test]
 fn latest_only_selection_counts_one_entry_and_only_the_selected_payload() {
     let entry = history_entry();
     let mut stats = FullStats::new(JobType::Copy, "latest".into(), String::new(), String::new());
-    let progress = ProgressBar::new(JobType::Copy);
     let message = StorageEntryMessage::New(ObservedItem::all(&entry).last().unwrap());
     stats.update_from_message(&message);
-    progress.update_statistics(&message);
-    check_count(&stats, &progress, 0, 0);
+    check_count(&stats, 0, 0);
     let completed = StorageEntryMessage::CopyEntryCompleted {
         entry,
         logical_bytes: 20,
     };
     stats.update_from_message(&completed);
-    progress.update_statistics(&completed);
-    check_count(&stats, &progress, 1, 20);
+    check_count(&stats, 1, 20);
 }
 
 #[test]
@@ -195,7 +189,7 @@ fn incremental_version_acknowledgements_do_not_count_entries_before_group_comple
         String::new(),
         String::new(),
     ));
-    consumer.progress_bar = ProgressBar::new(JobType::IncrementalCopy);
+    consumer.progress_bar = ProgressBar::new();
     for item in ObservedItem::all(&entry) {
         consumer.update_statistics(&StorageEntryMessage::New(item));
     }
@@ -240,7 +234,7 @@ fn incremental_inventory_keeps_entry_counts_and_selected_bytes_across_history_se
                 String::new(),
                 String::new(),
             ));
-            consumer.progress_bar = ProgressBar::new(JobType::IncrementalCopy);
+            consumer.progress_bar = ProgressBar::new();
             let mut request = request("inventory", true);
             request.binding.target_history = history_target;
             consumer.migration = Some(
@@ -344,7 +338,7 @@ fn multiple_version_errors_count_one_failed_entry_and_keep_every_version_reason(
             String::new(),
             String::new(),
         )),
-        progress_bar: ProgressBar::new(JobType::Copy),
+        progress_bar: ProgressBar::new(),
         callback_url: None,
         generation_committed: None,
         migration: None,
@@ -384,4 +378,64 @@ fn multiple_version_errors_count_one_failed_entry_and_keep_every_version_reason(
     assert_eq!(json["final_stats"]["errors"]["copy"], 1);
     assert_eq!(json["final_stats"]["errors"]["scan"], 0);
     assert_eq!(json["diagnostics"]["events"].as_array().unwrap().len(), 20);
+}
+
+#[test]
+fn display_and_reports_share_task_counts_and_rate_units() {
+    use std::sync::atomic::Ordering;
+    for job in [
+        JobType::Scan,
+        JobType::IncrementalScan,
+        JobType::Copy,
+        JobType::IncrementalCopy,
+        JobType::IntegrityCheck,
+    ] {
+        let mut consumer = retention_consumer();
+        consumer.stats = StatsKind::new(job.clone(), "progress".into(), String::new(), String::new());
+        let copying = matches!(job, JobType::Copy | JobType::IncrementalCopy);
+        if copying {
+            consumer.get_bytes_tracker().store(17, Ordering::Relaxed);
+        }
+        let full = match &mut consumer.stats {
+            StatsKind::Full(s) => s,
+            StatsKind::Incremental(s) => {
+                s.renamed.regular_file_count = 2;
+                &mut s.scanned
+            }
+        };
+        full.regular_file_count = 5;
+        full.symlink_count = 1;
+        full.dir_count = 3;
+        full.regular_file_size = 100;
+        let snapshot = consumer.progress_snapshot(None);
+        assert_eq!(snapshot.rate_bytes(), if copying { 17 } else { 100 });
+        let live = consumer.to_report(false);
+        let report = consumer.to_report(true);
+        assert_eq!(live.detail.totals(), snapshot.detail.totals());
+        assert_eq!(report.detail.totals(), snapshot.detail.totals());
+        assert_eq!(report.job_type, job.to_callback_name());
+        let totals = report.detail.totals();
+        assert_eq!(
+            (totals.scanned_files, totals.scanned_dirs, totals.total_bytes),
+            (6, 3, 100)
+        );
+        let final_stats = report.final_stats.unwrap();
+        assert_eq!(
+            (final_stats.regular_files, final_stats.symlinks, final_stats.dirs),
+            (5, 1, 3)
+        );
+        assert_eq!(
+            final_stats.extension_stats.is_none(),
+            matches!(job, JobType::IntegrityCheck)
+        );
+        if matches!(job, JobType::IncrementalCopy | JobType::IncrementalScan) {
+            assert!(matches!(
+                report.detail,
+                ProgressDetail::Incremental { renamed_count: 2, .. }
+            ));
+            assert_eq!(final_stats.incremental.unwrap().renamed.total_count(), 2);
+        } else {
+            assert!(final_stats.incremental.is_none());
+        }
+    }
 }

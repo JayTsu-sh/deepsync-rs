@@ -12,7 +12,6 @@ use task_model::StorageEntryMessage;
 use task_model::observation::ObservedScanEvent;
 use task_model::report::{ProgressDetail, ScanCapabilities, ScanCounts, ScanSnapshot};
 use tokio::sync::Mutex;
-use tracing::error;
 
 /// 工作任务共享统计状态，不持有生命周期守卫或其他消费者。
 #[derive(Clone)]
@@ -184,7 +183,7 @@ impl TaskStatistics {
             if let Some(scan) = &mut sc.scan_snapshot {
                 scan.distributions_reconciled = true;
             }
-            let deltas = if let StatsKind::Incremental(incremental) = &mut sc.stats {
+            if let StatsKind::Incremental(incremental) = &mut sc.stats {
                 incremental.new = Default::default();
                 incremental.changed = Default::default();
                 incremental.deleted = Default::default();
@@ -215,15 +214,7 @@ impl TaskStatistics {
                         target.other_entry_size += size;
                     }
                 }
-                Some((
-                    incremental.new.clone(),
-                    incremental.changed.clone(),
-                    incremental.deleted.clone(),
-                    incremental.renamed.clone(),
-                ))
-            } else {
-                None
-            };
+            }
             let full = match &mut sc.stats {
                 StatsKind::Full(full) => full,
                 StatsKind::Incremental(incremental) => &mut incremental.scanned,
@@ -276,41 +267,6 @@ impl TaskStatistics {
                 .into_iter()
                 .filter_map(|(key, size, count)| sizes.get(key as usize).map(|range| (*range, (size, count as usize))))
                 .collect();
-            let mut report = sc.to_report(false);
-            report.detail.set_scanned(
-                s.files,
-                s.links,
-                s.dirs,
-                (s.file_bytes + s.dir_bytes + s.link_bytes) as u64,
-            );
-            if let (
-                Some((new, changed, deleted, renamed)),
-                ProgressDetail::Incremental {
-                    new_count,
-                    new_size,
-                    changed_count,
-                    changed_size,
-                    deleted_count,
-                    deleted_size,
-                    renamed_count,
-                    renamed_size,
-                    ..
-                },
-            ) = (deltas, &mut report.detail)
-            {
-                *new_count = new.total_count() as u64;
-                *new_size = new.total_size() as u64;
-                *changed_count = changed.total_count() as u64;
-                *changed_size = changed.total_size() as u64;
-                *deleted_count = deleted.total_count() as u64;
-                *deleted_size = deleted.total_size() as u64;
-                *renamed_count = renamed.total_count() as u64;
-                *renamed_size = renamed.total_size() as u64;
-            }
-            // report 从内部合法计数器产生，类型和时长保持不变。
-            if let Err(error) = sc.progress_bar.restore(&report) {
-                error!(%error, "Failed to reconcile scan progress");
-            }
             sc.sync_scan_progress();
         }
     }
@@ -352,7 +308,14 @@ impl TaskStatistics {
                 }
                 _ => return Err(AppError::ConfigError("Saved scan statistics kind differs".into())),
             }
-            sc.progress_bar.restore(&report)?;
+            if !matches!(
+                (&stats, &report.detail),
+                (StatsKind::Full(_), ProgressDetail::Full { .. })
+                    | (StatsKind::Incremental(_), ProgressDetail::Incremental { .. })
+            ) {
+                return Err(AppError::ConfigError("Saved scan progress kind differs".into()));
+            }
+            sc.progress_bar.restore_bytes(report.detail.totals().transferred_bytes);
             sc.scan_snapshot = report.scan;
             sc.stats = stats;
             sc.sync_scan_progress();

@@ -174,7 +174,7 @@ pub(crate) fn consumer(endpoint: &CallbackEndpoint) -> Arc<Mutex<StatisticConsum
             String::new(),
             String::new(),
         )),
-        progress_bar: ProgressBar::new(JobType::Copy),
+        progress_bar: ProgressBar::new(),
         callback_url: Some(endpoint.clone()),
         generation_committed: None,
         migration: None,
