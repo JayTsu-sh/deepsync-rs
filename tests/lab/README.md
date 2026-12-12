@@ -501,8 +501,11 @@ them from creating paths there afterward. Fresh checks confirm absence on both
 endpoints. An unconfirmed scope create leaves cleanup failed and retains the
 receipt and driver even when both endpoints currently show no directory. The
 pinned CIFS namespace API cannot establish whether the create may still commit
-or prove that a directory appearing later belongs to the run. A collision,
-denied observation or unexpected marker absence leaves the scope for inspection.
+or prove that a directory appearing later belongs to the run. A collision
+leaves the scope for inspection. If either endpoint denies a cleanup check or
+reports an ownership conflict, including an unexpectedly missing marker, the
+reconciler stops CIFS cleanup on both endpoints. The block survives manual
+and automatic retries. Transport failures and timeouts still allow recovery.
 Finalization without two-endpoint verification authorizes only non-recursive
 deletion of the private marker and empty scope.
 
@@ -528,9 +531,11 @@ provenance and leaves other connect causes unclassified.
 Claim and peer verification each have a 20-second deadline. Cell operations
 have 120 seconds, with four seconds after TERM before forced exit. CIFS cell
 preparation checks cancellation before directory creation and stops waiting
-when cancelled. The pinned API cannot withdraw an already submitted create,
-so its outcome stays unknown and the owned scope remains subject to
-reconciliation. CIFS cleanup allows 30 seconds per endpoint. When one endpoint
+when cancelled. The pinned API cannot withdraw a pending create, so an
+interrupted request has an unknown outcome and the owned scope remains subject
+to reconciliation. The driver records successful cell preparation before
+connecting to the cell, preserving the acknowledgement if that connection
+fails. CIFS cleanup allows 30 seconds per endpoint. When one endpoint
 confirms absence, the reconciler makes one fresh read-only check through the
 other endpoint after a transport failure, timeout or unknown mutation outcome.
 The operation supervisor holds the locks through cancellation, the kill grace

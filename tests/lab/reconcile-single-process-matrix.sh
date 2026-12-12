@@ -56,6 +56,11 @@ if [[ -f "$TS_SINGLE_CIFS_RECEIPT" ]]; then
   cifs_failed=()
   cifs_confirmed=false
   for role in source destination; do
+    if ! evidence cifs-cleanup-allowed; then
+      echo "CIFS cleanup blocked for inspection of $run_id" >&2
+      status=1
+      break
+    fi
     if [[ "$(evidence status "cifs.delete.$role")" == passed ]] || cifs_action delete "$role" 30s; then
       cifs_confirmed=true
     else
@@ -65,7 +70,7 @@ if [[ -f "$TS_SINGLE_CIFS_RECEIPT" ]]; then
   done
   for role in "${cifs_failed[@]}"; do
     # 对端确认目录消失后，用新连接重查此前响应不明的端点。
-    if [[ "$cifs_confirmed" == true ]] && evidence retryable "cifs.delete.$role"; then
+    if [[ "$cifs_confirmed" == true ]] && evidence cifs-cleanup-allowed && evidence retryable "cifs.delete.$role"; then
       cifs_action confirm "$role" 30s || status=1
     else
       status=1

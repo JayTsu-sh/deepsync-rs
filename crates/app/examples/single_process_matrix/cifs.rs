@@ -87,6 +87,23 @@ pub(super) struct CifsFailure {
     source: CifsError,
 }
 
+impl CifsFailure {
+    fn blocks_cleanup(&self) -> bool {
+        let class = match &self.source {
+            CifsError::Ownership => return true,
+            CifsError::Role(StorageRoleFailure::Entry(error)) => error.class(),
+            CifsError::Role(StorageRoleFailure::Session(error)) => error.class(),
+            _ => return false,
+        };
+        matches!(class, FailureClass::Authentication | FailureClass::PermissionDenied)
+            || (class == FailureClass::Conflict
+                && matches!(
+                    self.phase,
+                    "observe_scope" | "observe_marker" | "observe_data" | "confirm_absence"
+                ))
+    }
+}
+
 fn at<T, E: Into<CifsError>>(phase: &'static str, result: Result<T, E>) -> Result<T, CifsFailure> {
     result.map_err(|error| CifsFailure {
         phase,
@@ -194,6 +211,8 @@ enum Phase {
     Finalizing,
     // 两端验证过标记，且清理开始时仍能查到标记。延迟提交只可能出现在该范围内。
     FinalizingReady,
+    // 任一端拒绝检查或无法确认所有权后，两端都必须保留现场。
+    Blocked,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -275,7 +294,10 @@ impl OwnedScope {
         self.advance(Phase::Claimed, receipt)
     }
 
-    fn check_claim_outcome(&self) -> Result<(), CifsFailure> {
+    fn check_cleanup_authority(&self) -> Result<(), CifsFailure> {
+        if self.phase == Phase::Blocked {
+            return at("check_ownership", Err(CifsError::Ownership));
+        }
         if self.phase == Phase::Creating {
             // 即使此刻查不到目录，服务端也可能稍后提交未确认的创建。
             return at("check_ownership", Err(CifsError::ClaimOutcomeUnknown));
@@ -284,7 +306,7 @@ impl OwnedScope {
     }
 
     async fn confirm_absence(&self, storage: &Storage) -> Result<(), CifsFailure> {
-        self.check_claim_outcome()?;
+        self.check_cleanup_authority()?;
         let namespace = at("confirm_absence", storage.namespace())?;
         let (scope, _) = self.paths()?;
         if at("confirm_absence", directory_exists(namespace.as_ref(), &scope).await)? {
@@ -294,7 +316,26 @@ impl OwnedScope {
     }
 
     async fn cleanup(&mut self, storage: &Storage, receipt: &Path, role: Role) -> Result<(), CifsFailure> {
-        self.check_claim_outcome()?;
+        self.check_cleanup_authority()?;
+        let result = self.cleanup_owned(storage, receipt, role).await;
+        self.finish_cleanup(receipt, role, result)
+    }
+
+    fn finish_cleanup(
+        &mut self, receipt: &Path, role: Role, result: Result<(), CifsFailure>,
+    ) -> Result<(), CifsFailure> {
+        // 驱动返回前撤销回执授权，即使监督进程未能保存本次诊断，对端也不能继续删除。
+        if let Err(error) = &result
+            && error.blocks_cleanup()
+            && let Err(persist_error) = self.advance(Phase::Blocked, receipt)
+        {
+            report_failure(role, &result);
+            return Err(persist_error);
+        }
+        result
+    }
+
+    async fn cleanup_owned(&mut self, storage: &Storage, receipt: &Path, role: Role) -> Result<(), CifsFailure> {
         let namespace = at("observe_scope", storage.namespace())?;
         let (scope, marker) = self.paths()?;
         if !at("observe_scope", directory_exists(namespace.as_ref(), &scope).await)? {
@@ -403,7 +444,7 @@ pub(super) fn diagnostic_server(profile: &str, role: &str) -> Option<&'static st
 }
 
 async fn prepare_cell(
-    storage: &Storage, marker: &StoragePath, cell: &StoragePath, cancel: &CancellationToken,
+    role: Role, storage: &Storage, marker: &StoragePath, cell: &StoragePath, cancel: &CancellationToken,
 ) -> Result<(), CifsFailure> {
     let namespace = at("observe_marker", storage.namespace())?;
     tokio::select! {
@@ -419,7 +460,9 @@ async fn prepare_cell(
         biased;
         () = cancel.cancelled() => at("create_cell", Err(CifsError::Cancelled)),
         result = create_directory_all(storage, cell) => at("create_cell", result),
-    }
+    }?;
+    record_mutation(role, "create_cell");
+    Ok(())
 }
 
 pub(super) async fn connect_cell(role: &str, cell: &str, cancel: &CancellationToken) -> Result<Storage, CifsFailure> {
@@ -442,7 +485,7 @@ pub(super) async fn connect_cell(role: &str, cell: &str, cancel: &CancellationTo
             () = cancel.cancelled() => return at("connect", Err(CifsError::Cancelled)),
             result = role.connect(Some(owned.scope.clone())) => at("connect", result)?,
         };
-        prepare_cell(&storage, &marker, &cell, cancel).await?;
+        prepare_cell(role, &storage, &marker, &cell, cancel).await?;
         tokio::select! {
             biased;
             () = cancel.cancelled() => at("connect_cell", Err(CifsError::Cancelled)),
@@ -516,7 +559,7 @@ impl Action {
         }
         let mut owned = at("load_receipt", OwnedScope::from_receipt(run_id, &receipt))?;
         if matches!(self, Self::Delete | Self::Confirm) {
-            owned.check_claim_outcome()?;
+            owned.check_cleanup_authority()?;
         }
         let storage = at("connect", role.connect(None).await)?;
         match self {
@@ -537,7 +580,10 @@ impl Action {
                 owned.advance(Phase::Ready, &receipt)
             }
             Self::Delete => owned.cleanup(&storage, &receipt, role).await,
-            Self::Confirm => owned.confirm_absence(&storage).await,
+            Self::Confirm => {
+                let result = owned.confirm_absence(&storage).await;
+                owned.finish_cleanup(&receipt, role, result)
+            }
             Self::Prepare => at("endpoint", Err(CifsError::InvalidScope)),
         }
     }
@@ -545,6 +591,7 @@ impl Action {
 
 #[cfg(test)]
 mod tests {
+    use std::process::Command;
     use std::sync::Arc;
 
     use async_trait::async_trait;
@@ -631,7 +678,7 @@ mod tests {
         DeleteMarkerAck,
         DeleteScopeAck,
         LateCell(PathBuf),
-        ObserveMarkerDenied,
+        ObserveMarker(FailureClass),
         CancelOnMarker(CancellationToken),
         CancelOnCreate(CancellationToken),
     }
@@ -652,8 +699,10 @@ mod tests {
     impl Namespace for FaultyNamespace {
         async fn stat(&self, path: &StoragePath, fresh: bool) -> Result<SourceDescriptor, StorageRoleFailure> {
             assert!(fresh);
-            if matches!(self.fault, Fault::ObserveMarkerDenied) && marker(path) {
-                return Err(failure(path, FailureClass::PermissionDenied));
+            if let Fault::ObserveMarker(class) = self.fault
+                && marker(path)
+            {
+                return Err(failure(path, class));
             }
             let result = self.inner.stat(path, fresh).await;
             if let Fault::CancelOnMarker(cancel) = &self.fault {
@@ -796,6 +845,47 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn cell_create_ack_survives_connection_failure() -> TestResult {
+        // 单独捕获驱动的公开诊断，避免并行测试的 stderr 混入。
+        if env::var_os("MATRIX_CELL_DIAGNOSTIC_CHILD").is_some() {
+            let (_temp, _receipt, share, _owned, storage) = fixture().await?;
+            let marker = StoragePath::new(".owner-fixture")?;
+            fs::create_dir(share.join(marker.as_str()))?;
+            let role = Role::Destination;
+            let cell = cell_path(role, "local__cifs_fas2750")?;
+            prepare_cell(role, &storage, &marker, &cell, &CancellationToken::new()).await?;
+            assert!(share.join(cell.as_str()).is_dir());
+            let error = BackendConnectError::new(BackendKind::Cifs, "Transport error: Not connected");
+            report_failure(role, &at::<(), _>("connect_cell", Err(error)));
+            return Ok(());
+        }
+        let output = Command::new(env::current_exe()?)
+            .args([
+                "--exact",
+                "cifs::tests::cell_create_ack_survives_connection_failure",
+                "--nocapture",
+            ])
+            .env("MATRIX_CELL_DIAGNOSTIC_CHILD", "1")
+            .output()?;
+        let stderr = String::from_utf8(output.stderr)?;
+        assert!(output.status.success(), "{stderr}");
+        let diagnostics: Vec<serde_json::Value> = stderr
+            .lines()
+            .filter_map(|line| line.strip_prefix("MATRIX_DIAGNOSTIC="))
+            .map(serde_json::from_str)
+            .collect::<Result<_, _>>()?;
+        assert_eq!(diagnostics.len(), 2, "{stderr}");
+        assert_eq!(diagnostics[0]["phase"], "create_cell");
+        assert_eq!(diagnostics[0]["role"], "destination");
+        assert_eq!(diagnostics[0]["endpoint"], "10.128.61.201");
+        assert_eq!(diagnostics[0]["write_outcome"], "acknowledged");
+        assert_eq!(diagnostics[1]["phase"], "connect_cell");
+        assert_eq!(diagnostics[1]["class"], "Connectivity");
+        assert_eq!(diagnostics[1]["write_outcome"], "not_indicated");
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn cell_cancellation_stops_new_creates_and_keeps_inflight_outcomes_unknown() -> TestResult {
         for during_create in [false, true] {
             let (_temp, _receipt, share, _owned, storage) = fixture().await?;
@@ -809,7 +899,9 @@ mod tests {
             };
             let storage = faulty(&storage, fault)?;
             let cell = cell_path(Role::Source, "cifs_fas2750__local")?;
-            let error = prepare_cell(&storage, &marker, &cell, &cancel).await.unwrap_err();
+            let error = prepare_cell(Role::Source, &storage, &marker, &cell, &cancel)
+                .await
+                .unwrap_err();
             assert!(matches!(error.source, CifsError::Cancelled));
             assert_eq!(
                 error.phase,
@@ -903,6 +995,58 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn transport_failure_observing_marker_allows_peer_cleanup() -> TestResult {
+        for class in [FailureClass::Connectivity, FailureClass::Timeout] {
+            let (_temp, receipt, share, mut owned, source) = fixture().await?;
+            owned.claim(source.namespace()?.as_ref(), &receipt).await?;
+            owned.advance(Phase::Ready, &receipt)?;
+            let fault = faulty(&source, Fault::ObserveMarker(class))?;
+            let error = owned.cleanup(&fault, &receipt, Role::Source).await.unwrap_err();
+            assert_eq!(error.phase, "observe_marker");
+            let mut reload = OwnedScope::from_receipt(RUN_ID, &receipt)?;
+            reload
+                .cleanup(&local(&share).await?, &receipt, Role::Destination)
+                .await?;
+            reload.confirm_absence(&source).await?;
+            assert!(!share.join(&owned.scope).exists());
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn peer_cannot_resume_cleanup_after_a_denied_or_missing_marker() -> TestResult {
+        for denied in [true, false] {
+            let (_temp, receipt, share, mut owned, source) = fixture().await?;
+            owned.claim(source.namespace()?.as_ref(), &receipt).await?;
+            owned.advance(Phase::Ready, &receipt)?;
+            let (_, marker) = owned.paths()?;
+            let marker = share.join(marker.as_str());
+            let data = share.join(&owned.scope).join(MATRIX_DIR);
+            fs::create_dir(&data)?;
+            fs::write(data.join("sentinel"), "inspect")?;
+            let source = if denied {
+                faulty(&source, Fault::ObserveMarker(FailureClass::PermissionDenied))?
+            } else {
+                fs::remove_dir(&marker)?;
+                source
+            };
+            let error = owned.cleanup(&source, &receipt, Role::Source).await.unwrap_err();
+            assert_eq!(error.phase, if denied { "observe_marker" } else { "check_ownership" });
+            if !denied {
+                fs::create_dir(&marker)?;
+            }
+            let peer = local(&share).await?;
+            for role in [Role::Destination, Role::Source] {
+                let mut reload = OwnedScope::from_receipt(RUN_ID, &receipt)?;
+                assert!(reload.cleanup(&peer, &receipt, role).await.is_err());
+                assert_eq!(fs::read_to_string(data.join("sentinel"))?, "inspect");
+                assert!(marker.is_dir());
+            }
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn ready_scope_with_missing_or_unreadable_marker_and_finalizing_with_data_fail_closed() -> TestResult {
         let (_temp, receipt, share, mut owned, source) = fixture().await?;
         owned.claim(source.namespace()?.as_ref(), &receipt).await?;
@@ -911,7 +1055,7 @@ mod tests {
         let sentinel = share.join(&owned.scope).join(MATRIX_DIR).join("sentinel");
         fs::create_dir_all(sentinel.parent().unwrap())?;
         fs::write(&sentinel, "peer data")?;
-        let denied = faulty(&source, Fault::ObserveMarkerDenied)?;
+        let denied = faulty(&source, Fault::ObserveMarker(FailureClass::PermissionDenied))?;
         assert_eq!(
             owned.cleanup(&denied, &receipt, Role::Source).await.unwrap_err().phase,
             "observe_marker"

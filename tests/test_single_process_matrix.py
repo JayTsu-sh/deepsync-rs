@@ -659,6 +659,20 @@ elif len(args) == 3:
             sys.exit(0)
         assert action == "--delete-cifs-run"
         assert state["phase"] in ("Created", "Claimed", "Ready", "Finalizing", "FinalizingReady")
+        if mode == "cleanup_marker_denied" and role == "source":
+            diagnostic("observe_marker", role, "PermissionDenied")
+        if mode == "cleanup_blocked_receipt" and role == "source":
+            state["phase"] = "Blocked"
+            save(state)
+            sys.exit(137)
+        if mode == "cleanup_peer_conflict":
+            if role == "source":
+                diagnostic("observe_marker", role, "Connectivity")
+            diagnostic("check_ownership", role, "Conflict")
+        data = scope / "single-process-matrix"
+        if data.exists():
+            assert state["phase"] in ("Ready", "FinalizingReady")
+            shutil.rmtree(data)
         if state["phase"] == "Ready":
             state["phase"] = "FinalizingReady"
         elif state["phase"] != "FinalizingReady":
@@ -1005,6 +1019,37 @@ class MatrixRunnerTest(unittest.TestCase):
         self.assertEqual(source[0]["cause"], "Protocol")
         self.assertEqual(source[0]["diagnostics"][0]["cause"], "OutcomeUnknown")
         self.assertEqual(events[-1], ["--confirm-cifs-run", self.run_id, "source"])
+
+    def assert_cleanup_blocked(self, failure, attempted):
+        with self.start("cancel") as producer:
+            self.stop_when_ready(producer, signal.SIGTERM)
+        scope = self.root / "share/mock-scope"
+        sentinel = scope / "single-process-matrix/sentinel"
+        sentinel.parent.mkdir()
+        sentinel.write_text("inspect")
+        for mode in (failure, ""):
+            with self.start(mode, reconcile=True) as process:
+                report, events, _, stderr = self.finish(process)
+            self.assertNotEqual(process.returncode, 0, stderr)
+            self.assertEqual(report["cifs"]["cleanup"], {
+                role: "failed" if role in attempted else "not_attempted" for role in ("source", "destination")
+            })
+            self.assertEqual(
+                [event for event in events if event[0] in ("--delete-cifs-run", "--confirm-cifs-run")],
+                [["--delete-cifs-run", self.run_id, role] for role in attempted],
+            )
+            self.assertEqual(sentinel.read_text(), "inspect")
+            self.assertTrue((scope / ".owner").is_dir())
+            self.assertTrue((self.state / "driver").exists())
+
+    def test_denied_cleanup_observation_preserves_both_endpoints_across_retries(self):
+        self.assert_cleanup_blocked("cleanup_marker_denied", ["source"])
+
+    def test_peer_ownership_conflict_after_disconnect_blocks_source_retry(self):
+        self.assert_cleanup_blocked("cleanup_peer_conflict", ["source", "destination"])
+
+    def test_blocked_receipt_stops_cleanup_even_if_driver_diagnostics_were_lost(self):
+        self.assert_cleanup_blocked("cleanup_blocked_receipt", ["source"])
 
     def test_failed_transfer_carries_phase_and_unknown_write_to_evidence(self):
         process, report, _, _, stderr = self.run_mock("transfer_failure")

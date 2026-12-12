@@ -189,6 +189,25 @@ def attempt_paths(evidence):
     return sorted(evidence.glob("*.[0-9][0-9][0-9][0-9].json"))
 
 
+def cifs_cleanup_allowed(evidence):
+    if read(evidence.parent / "cifs-receipt.json").get("phase") == "Blocked":
+        return False
+    # 两个端点共享目录。检查历次清理（含只读复核），不能用后一次成功覆盖拒绝证据。
+    for path in evidence.glob("cifs.delete.*.json"):
+        attempt = read(path)
+        for item in attempt.get("diagnostics", []):
+            if item["class"] in {"Authentication", "PermissionDenied"}:
+                return False
+            # 延迟创建导致的目录残留也会报告 Conflict，仍允许按回执恢复。
+            if item["class"] == "Conflict":
+                if item["phase"] in {"observe_scope", "observe_marker"}:
+                    return False
+                # 创建未确认时，驱动在连接前就拒绝删除，保留双端各自的未知结果。
+                if item["phase"] == "check_ownership" and item["cause"] != "OutcomeUnknown":
+                    return False
+    return True
+
+
 def phase_status(run):
     """Return the status dictated by phase outcomes, or None if evidence decides."""
     lifecycle = run.get("lifecycle_outcome")
@@ -304,6 +323,8 @@ def main(args):
         print("required" if phase_status(run) is None else "skipped")
     elif command == "interrupt":
         interrupt(evidence)
+    elif command == "cifs-cleanup-allowed":
+        sys.exit(not cifs_cleanup_allowed(evidence))
     elif command in {"status", "retryable"}:
         latest = sorted(evidence.glob(f"{values[0]}.*.json"))
         attempt = read(latest[-1]) if latest else {}
