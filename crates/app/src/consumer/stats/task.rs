@@ -1,0 +1,365 @@
+//! 统计更新、检查点和持久化对账共享同一个统计实例。
+use super::callback_state::{SavedStatistics, StatisticsCheckpoint};
+use super::recovery_progress::RecoveryProgress;
+use super::{FileSizeRange, StatisticConsumer, StatsKind, TimeRange, journal};
+use crate::error::{AppError, Result};
+use data_mover::model::ObservedEntry;
+use data_mover::traversal::TraversalRecoveryStatus;
+use db::scan::{ScanFinalEvent, ScanResumeStatistics};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+use task_model::StorageEntryMessage;
+use task_model::observation::ObservedScanEvent;
+use task_model::report::{ProgressDetail, ScanCapabilities, ScanCounts, ScanSnapshot};
+use tokio::sync::Mutex;
+use tracing::error;
+
+/// 工作任务共享统计状态，不持有生命周期守卫或其他消费者。
+#[derive(Clone)]
+pub(crate) struct TaskStatistics {
+    pub(in crate::consumer) inner: Option<Arc<Mutex<StatisticConsumer>>>,
+}
+
+impl TaskStatistics {
+    /// 扫描条目按实际输入流更新，变更事件落盘后更新；保存游标前等待两者处理完成。
+    pub(crate) async fn record_statistics(&self, messages: impl IntoIterator<Item = StorageEntryMessage>) {
+        if let Some(sc) = &self.inner {
+            for message in messages {
+                if let Err(error) = journal::record(sc, &message).await {
+                    StatisticConsumer::diagnostic_failure(sc, error).await;
+                }
+            }
+        }
+    }
+
+    pub(crate) async fn restore_scan_counts(&self, counts: ScanCounts) {
+        if let Some(sc) = &self.inner {
+            let mut sc = sc.lock().await;
+            if let Some(snapshot) = &mut sc.scan_snapshot {
+                snapshot.restart_from(counts);
+            }
+            sc.clear_scan_distributions();
+            sc.sync_scan_progress();
+        }
+    }
+    /// 只回退可重放的事件计数；网络故障累计、诊断和回调 ACK 继续保留。
+    pub(crate) async fn restore_scan_event_counts(&self, saved: &str) -> Result<()> {
+        let saved = if saved.is_empty() {
+            None
+        } else {
+            let value: StatisticsCheckpoint = serde_json::from_str(saved)?;
+            if value.version != 2 {
+                return Err(AppError::ScanError("Unsupported scan statistics checkpoint".into()));
+            }
+            match value.stats {
+                StatsKind::Incremental(value) => Some(value),
+                StatsKind::Full(_) => None,
+            }
+        };
+        if let Some(sc) = &self.inner {
+            let mut sc = sc.lock().await;
+            if let StatsKind::Incremental(current) = &mut sc.stats {
+                (current.new, current.changed, current.deleted, current.renamed) = saved.map_or_else(
+                    || Default::default(),
+                    |value| (value.new, value.changed, value.deleted, value.renamed),
+                );
+            }
+            sc.sync_scan_progress();
+        }
+        Ok(())
+    }
+    pub(crate) async fn snapshot(&self) -> Option<ScanSnapshot> {
+        match &self.inner {
+            Some(sc) => sc.lock().await.scan_snapshot.clone(),
+            None => None,
+        }
+    }
+    pub(crate) async fn watch_recovery(&self, status: Option<&TraversalRecoveryStatus>) -> Option<RecoveryProgress> {
+        Some(RecoveryProgress::start(self.inner.clone()?, status?.clone()).await)
+    }
+    pub(crate) async fn replace_directory_contributions(&self, changes: &[(ScanCounts, ScanCounts)]) {
+        if let Some(sc) = &self.inner {
+            let mut sc = sc.lock().await;
+            if let Some(snapshot) = &mut sc.scan_snapshot {
+                for (old, new) in changes {
+                    snapshot.replace(old, new);
+                }
+            }
+            sc.sync_scan_progress();
+        }
+    }
+
+    pub(crate) async fn complete_scan(&self) {
+        if let Some(sc) = &self.inner {
+            if let Some(snapshot) = &mut sc.lock().await.scan_snapshot {
+                snapshot.complete = true;
+            }
+        }
+    }
+
+    pub(crate) async fn scanned_entries(&self) -> u64 {
+        match &self.inner {
+            Some(sc) => sc
+                .lock()
+                .await
+                .scan_snapshot
+                .as_ref()
+                .map_or(0, |scan| scan.scanned_entries),
+            None => 0,
+        }
+    }
+    pub(crate) async fn record_observed_events(&self, events: &[ObservedScanEvent]) {
+        if let Some(sc) = &self.inner {
+            let mut sc = sc.lock().await;
+            for event in events {
+                sc.update_observed_event(event);
+            }
+        }
+    }
+
+    pub(crate) async fn record_observations(&self, entries: &[Arc<ObservedEntry>]) {
+        if let Some(sc) = &self.inner {
+            let mut sc = sc.lock().await;
+            for entry in entries {
+                sc.update_observed_entry(entry);
+            }
+        }
+    }
+
+    pub(crate) async fn statistics_checkpoint(&self) -> Result<String> {
+        match &self.inner {
+            Some(sc) => {
+                let sc = sc.lock().await;
+                Ok(serde_json::to_string(&StatisticsCheckpoint {
+                    version: 2,
+                    stats: sc.stats.clone(),
+                    report: sc.to_report(false),
+                    callback: sc.callback.clone(),
+                })?)
+            }
+            None => Ok(String::new()),
+        }
+    }
+
+    pub(crate) async fn checkpoint_for_scan_prefix(&self, counts: &ScanCounts) -> Result<String> {
+        let Some(sc) = &self.inner else {
+            return Ok(String::new());
+        };
+        let sc = sc.lock().await;
+        Ok(serde_json::to_string(&StatisticsCheckpoint {
+            version: 2,
+            stats: sc.stats.scan_prefix(counts),
+            report: sc.to_report_for_scan_prefix(counts),
+            callback: sc.callback.clone(),
+        })?)
+    }
+    pub(crate) async fn initialize_scan_statistics(
+        &self, capabilities: ScanCapabilities, round: Option<i64>,
+    ) -> Result<()> {
+        if let Some(sc) = &self.inner {
+            let mut sc = sc.lock().await;
+            let job_id = sc.stats.job_id().to_owned();
+            let mut callback = std::mem::take(&mut sc.callback);
+            callback.initialize_scan(&job_id, round)?;
+            sc.callback = callback;
+            if sc.scan_snapshot.is_none() {
+                sc.scan_snapshot = Some(ScanSnapshot::new(capabilities));
+            }
+            sc.sync_scan_progress();
+        }
+        Ok(())
+    }
+    pub(crate) async fn record_final_events(&self, events: &[ScanFinalEvent]) {
+        if let Some(sc) = &self.inner {
+            let mut sc = sc.lock().await;
+            for event in events {
+                sc.update_recorded_event(event.operation(), event.item());
+            }
+        }
+    }
+    /// 最终报告以持久化唯一条目为准；恢复时重放的目录不能重复计入结果统计。
+    pub(crate) async fn reconcile_scan_statistics(&self, values: ScanResumeStatistics) {
+        if let Some(sc) = &self.inner {
+            let mut sc = sc.lock().await;
+            if let Some(scan) = &mut sc.scan_snapshot {
+                scan.distributions_reconciled = true;
+            }
+            let deltas = if let StatsKind::Incremental(incremental) = &mut sc.stats {
+                incremental.new = Default::default();
+                incremental.changed = Default::default();
+                incremental.deleted = Default::default();
+                incremental.renamed = Default::default();
+                for event in values.events {
+                    let count = event.entries as usize;
+                    let size = event.bytes;
+                    let target = match event.operation_type.as_str() {
+                        "new" => &mut incremental.new,
+                        "data_changed" | "metadata_changed" | "both_changed" | "directory_marker_removed" => {
+                            &mut incremental.changed
+                        }
+                        "deleted" => &mut incremental.deleted,
+                        "rename" => &mut incremental.renamed,
+                        _ => continue,
+                    };
+                    if event.is_dir {
+                        target.dir_count += count;
+                        target.dir_size += size;
+                    } else if event.is_symlink {
+                        target.symlink_count += count;
+                        target.symlink_size += size;
+                    } else if event.is_regular_file {
+                        target.regular_file_count += count;
+                        target.regular_file_size += size;
+                    } else {
+                        target.other_entry_count += count;
+                        target.other_entry_size += size;
+                    }
+                }
+                Some((
+                    incremental.new.clone(),
+                    incremental.changed.clone(),
+                    incremental.deleted.clone(),
+                    incremental.renamed.clone(),
+                ))
+            } else {
+                None
+            };
+            let full = match &mut sc.stats {
+                StatsKind::Full(full) => full,
+                StatsKind::Incremental(incremental) => &mut incremental.scanned,
+            };
+            let s = values.summary;
+            full.dir_count = s.dirs as usize;
+            full.dir_size = s.dir_bytes;
+            full.regular_file_count = s.files as usize;
+            full.regular_file_size = s.file_bytes;
+            full.symlink_count = s.links as usize;
+            full.symlink_size = s.link_bytes;
+            full.total_dir_depth = s.total_depth;
+            full.max_dir_depth = s.max_depth as usize;
+            full.total_name_length = s.total_name_length;
+            full.max_name_length = s.max_name_length as usize;
+            full.extension_stats = values
+                .extensions
+                .into_iter()
+                .map(|(key, size, count)| (key, (size, count as usize)))
+                .collect();
+            let ages = [
+                TimeRange::WithinDay,
+                TimeRange::DayToWeek,
+                TimeRange::WeekToMonth,
+                TimeRange::MonthToHalfYear,
+                TimeRange::HalfYearToYear,
+                TimeRange::OverYear,
+            ];
+            full.time_range_stats = values
+                .ages
+                .into_iter()
+                .filter_map(|(key, size, count)| ages.get(key as usize).map(|range| (*range, (size, count as usize))))
+                .collect();
+            let sizes = [
+                FileSizeRange::LessThan4K,
+                FileSizeRange::Between4KAnd64K,
+                FileSizeRange::Between64KAnd128K,
+                FileSizeRange::Between128KAnd256K,
+                FileSizeRange::Between256KAnd512K,
+                FileSizeRange::Between512KAnd1M,
+                FileSizeRange::Between1MAnd2M,
+                FileSizeRange::Between2MAnd16M,
+                FileSizeRange::Between16MAnd64M,
+                FileSizeRange::Between64MAnd128M,
+                FileSizeRange::Between128MAnd512M,
+                FileSizeRange::Over512M,
+            ];
+            full.file_size_range_stats = values
+                .sizes
+                .into_iter()
+                .filter_map(|(key, size, count)| sizes.get(key as usize).map(|range| (*range, (size, count as usize))))
+                .collect();
+            let mut report = sc.to_report(false);
+            report.detail.set_scanned(
+                s.files,
+                s.links,
+                s.dirs,
+                (s.file_bytes + s.dir_bytes + s.link_bytes) as u64,
+            );
+            if let (
+                Some((new, changed, deleted, renamed)),
+                ProgressDetail::Incremental {
+                    new_count,
+                    new_size,
+                    changed_count,
+                    changed_size,
+                    deleted_count,
+                    deleted_size,
+                    renamed_count,
+                    renamed_size,
+                    ..
+                },
+            ) = (deltas, &mut report.detail)
+            {
+                *new_count = new.total_count() as u64;
+                *new_size = new.total_size() as u64;
+                *changed_count = changed.total_count() as u64;
+                *changed_size = changed.total_size() as u64;
+                *deleted_count = deleted.total_count() as u64;
+                *deleted_size = deleted.total_size() as u64;
+                *renamed_count = renamed.total_count() as u64;
+                *renamed_size = renamed.total_size() as u64;
+            }
+            // report 从内部合法计数器产生，类型和时长保持不变。
+            if let Err(error) = sc.progress_bar.restore(&report) {
+                error!(%error, "Failed to reconcile scan progress");
+            }
+            sc.sync_scan_progress();
+        }
+    }
+
+    pub(crate) async fn restore_statistics(&self, saved: &str) -> Result<()> {
+        if saved.is_empty() {
+            return Ok(());
+        }
+        let (mut stats, report, callback) = match serde_json::from_str::<SavedStatistics>(saved)? {
+            SavedStatistics::Current(saved) if saved.version == 2 => (saved.stats, saved.report, Some(saved.callback)),
+            SavedStatistics::Current(_) => {
+                return Err(AppError::ScanError(
+                    "Unsupported statistics checkpoint version; reset this scan job".into(),
+                ));
+            }
+            SavedStatistics::Previous((stats, report)) => (stats, report, None),
+        };
+        let duration = Duration::try_from_secs_f64(report.elapsed_secs)
+            .map_err(|_| AppError::ConfigError("Invalid saved scan duration".into()))?;
+        let start = Instant::now().checked_sub(duration).unwrap_or_else(Instant::now);
+        if let Some(sc) = &self.inner {
+            let mut sc = sc.lock().await;
+            if stats.job_id() != sc.stats.job_id() || stats.job_type() != sc.stats.job_type() {
+                return Err(AppError::ConfigError(
+                    "Saved scan statistics belong to another job".into(),
+                ));
+            }
+            match (&mut stats, &sc.stats) {
+                (StatsKind::Full(saved), StatsKind::Full(current)) => {
+                    saved.command.clone_from(&current.command);
+                    saved.log_path.clone_from(&current.log_path);
+                    saved.start_time = start;
+                }
+                (StatsKind::Incremental(saved), StatsKind::Incremental(current)) => {
+                    saved.command.clone_from(&current.command);
+                    saved.log_path.clone_from(&current.log_path);
+                    saved.start_time = start;
+                    saved.scanned.start_time = start;
+                }
+                _ => return Err(AppError::ConfigError("Saved scan statistics kind differs".into())),
+            }
+            sc.progress_bar.restore(&report)?;
+            sc.scan_snapshot = report.scan;
+            sc.stats = stats;
+            sc.sync_scan_progress();
+            if let Some(callback) = callback {
+                sc.callback.restore_checkpoint(callback)?;
+            }
+        }
+        Ok(())
+    }
+}

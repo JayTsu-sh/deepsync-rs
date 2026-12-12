@@ -24,8 +24,7 @@ use crate::{
     error::{AppError, Result},
 };
 
-mod database;
-pub(crate) use database::CopyDatabaseExecution;
+pub(super) use crate::job_execution::CopyDatabaseExecution;
 
 /// 选择摘要固定过滤表达式和清单内容，运行时并发与限速不参与计算。
 async fn compile_selection(job: &SyncJobConfig, metadata: &MigrationPlan) -> Result<CopySelection> {

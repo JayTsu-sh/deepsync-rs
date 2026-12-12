@@ -15,6 +15,7 @@ pub(crate) mod journal;
 pub mod progress_bar;
 mod projection;
 pub(crate) mod recovery_progress;
+pub(super) mod task;
 
 #[cfg(test)]
 mod entry_count_tests;

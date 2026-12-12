@@ -1,4 +1,5 @@
 //! 不落库扫描的轻量通道；与持久化通道共享取消及故障域。
+use super::statistics::scan_capabilities;
 #[cfg(test)]
 use crate::broadcast::BroadcastForwarder;
 use crate::error::StorageError;
@@ -49,7 +50,8 @@ pub(super) async fn run(request: ScanRequest<'_>, config: AppConfig) -> Result<(
     )?;
     let mut manager = ConsumerManager::new(&consumer_config).await?;
     manager
-        .initialize_scan_statistics(&storage, options.include_tags, None)
+        .task_statistics()
+        .initialize_scan_statistics(scan_capabilities(&storage, options.include_tags), None)
         .await?;
     let statistics = manager.task_statistics();
     let recovery_progress = statistics.watch_recovery(source.recovery_status()).await;

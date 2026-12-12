@@ -1,4 +1,5 @@
 //! 检查点扫描：先确认结果与事件持久化，再将 opaque 游标写入 ClickHouse。
+use super::statistics::scan_capabilities;
 use crate::job_execution::JobLease;
 use std::{
     mem::take,
@@ -162,13 +163,14 @@ pub(super) async fn run_persisted(request: ScanRequest<'_>, config: AppConfig) -
         // 本管道确认扫描事实；manager 管理统计及独立的最终报告。
         let mut consumers = ConsumerManager::statistics_only(&consumer_config)?;
         // 累计数与目录贡献必须来自同一已确认检查点；旧检查点无法补出过滤计数。
-        consumers.restore_statistics(&state.statistics).await?;
+        let statistics = consumers.task_statistics();
+        statistics.restore_statistics(&state.statistics).await?;
         if (!state.checkpoint.is_empty() || state.observed_entries > 0)
-            && !consumers.task_statistics().snapshot().await.is_some_and(|scan| scan.valid_checkpoint(state.observed_entries)) {
+            && !statistics.snapshot().await.is_some_and(|scan| scan.valid_checkpoint(state.observed_entries)) {
             return Err(AppError::ScanError("Saved scan checkpoint lacks consistent directory statistics; reset this job's scan records before starting a new round".into()));
         }
-        consumers
-            .initialize_scan_statistics(&storage, options.include_tags, Some(state.event_time))
+        statistics
+            .initialize_scan_statistics(scan_capabilities(&storage, options.include_tags), Some(state.event_time))
             .await?;
         consumers.begin_lifecycle().await;
         let mut committed = Some(already_committed);
@@ -180,7 +182,7 @@ pub(super) async fn run_persisted(request: ScanRequest<'_>, config: AppConfig) -
                 &options,
                 &mut database,
                 &mut state,
-                &consumers,
+                &statistics,
                 config.database.batch_size.max(1) as usize,
                 cancellation.clone(), resume, &mut committed,
             )
@@ -189,7 +191,7 @@ pub(super) async fn run_persisted(request: ScanRequest<'_>, config: AppConfig) -
         if let Err(error) = &result
             && !cancel.is_cancelled()
         {
-            consumers
+            statistics
                 .record_statistics([StorageEntryMessage::Error {
                     event: ErrorEvent::Scan,
                     path: Default::default(),
@@ -230,7 +232,7 @@ fn checkpoint_interval() -> Duration {
 #[allow(clippy::too_many_arguments)]
 async fn run(
     storage: &StorageContext, options: &WalkOptions, database: &mut ScanStore, state: &mut ScanResumeState,
-    consumers: &ConsumerManager, batch_size: usize, cancel: ScanCancellation, resume: bool,
+    consumers: &TaskStatistics, batch_size: usize, cancel: ScanCancellation, resume: bool,
     committed: &mut Option<bool>,
 ) -> Result<()> {
     if state.phase == RUNNING {
@@ -358,7 +360,7 @@ fn sort_batch(batch: &mut [Arc<ObservedEntry>]) {
 }
 
 async fn final_statistics(
-    database: &ScanStore, state: &ScanResumeState, consumers: &ConsumerManager, batch_size: usize,
+    database: &ScanStore, state: &ScanResumeState, consumers: &TaskStatistics, batch_size: usize,
     cancel: &ScanCancellation,
 ) -> Result<ScanResumeStatistics> {
     if !state.incremental {
@@ -382,7 +384,7 @@ async fn final_statistics(
 }
 
 async fn finalize_events(
-    database: &ScanStore, state: &ScanResumeState, consumers: &ConsumerManager, batch_size: usize,
+    database: &ScanStore, state: &ScanResumeState, consumers: &TaskStatistics, batch_size: usize,
     cancel: &ScanCancellation,
 ) -> Result<()> {
     let deleted = database.resolve_final_events(state.event_time).await?;
@@ -401,7 +403,7 @@ async fn finalize_events(
 }
 
 async fn flush_final_events(
-    database: &ScanStore, state: &ScanResumeState, consumers: &ConsumerManager, events: &mut Vec<ScanFinalEvent>,
+    database: &ScanStore, state: &ScanResumeState, consumers: &TaskStatistics, events: &mut Vec<ScanFinalEvent>,
     cancel: &ScanCancellation,
 ) -> Result<()> {
     cancel.check()?;

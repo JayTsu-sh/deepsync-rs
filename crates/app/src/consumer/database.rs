@@ -16,7 +16,7 @@ use tracing::{Instrument, debug, error, info, info_span, trace};
 use crate::config::{ConsumerConfig, JobType};
 use crate::consumer::traits::Consumer;
 use crate::error::Result;
-use crate::migration::execution::CopyDatabaseExecution;
+use crate::job_execution::CopyDatabaseExecution;
 
 mod execution;
 use execution::ConsumerExecution;

@@ -8,6 +8,9 @@ use std::{
 };
 use utils::{app_config::ClickhouseConfig, sanitize_job_id};
 
+mod copy_database;
+pub(crate) use copy_database::CopyDatabaseExecution;
+
 static ACTIVE: OnceLock<DashMap<String, ()>> = OnceLock::new();
 
 /// 同进程按数据库身份和作业互斥；跨进程通过同一 `job_dir` 的文件锁互斥。

@@ -24,8 +24,8 @@ pub mod traits;
 
 pub use database::DatabaseConsumer;
 pub use manager::ConsumerManager;
-pub(crate) use manager::TaskStatistics;
 pub use stats::StatisticConsumer;
+pub(crate) use stats::task::TaskStatistics;
 pub use traits::Consumer;
 
 pub(crate) mod observed;

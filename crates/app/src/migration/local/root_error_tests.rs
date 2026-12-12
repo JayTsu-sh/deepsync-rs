@@ -151,6 +151,7 @@ async fn preserve_reporting_failure(deliverable: bool) -> Result<()> {
         progress_callback_url: Some(callback.endpoint.clone()),
     })?;
     manager
+        .task_statistics()
         .record_statistics((0..64).map(|index| StorageEntryMessage::Diagnostic {
             event: ErrorEvent::Scan,
             path: "earlier-diagnostic".into(),
@@ -175,10 +176,10 @@ async fn preserve_reporting_failure(deliverable: bool) -> Result<()> {
     } if matches!(source.as_ref(), StorageError::SourceMetadataAcquisitionFailed { .. })));
     assert_eq!(manager.get_consumer_count(), 0);
     assert!(!target_dir.path().join("payload").exists());
-    let before: StatisticsCheckpoint = serde_json::from_str(&manager.statistics_checkpoint().await?)?;
+    let before: StatisticsCheckpoint = serde_json::from_str(&manager.task_statistics().statistics_checkpoint().await?)?;
     assert_eq!(before.report.task_error_count, 1, "journal failure already counted");
     manager.record_task_error(&error).await;
-    let saved: StatisticsCheckpoint = serde_json::from_str(&manager.statistics_checkpoint().await?)?;
+    let saved: StatisticsCheckpoint = serde_json::from_str(&manager.task_statistics().statistics_checkpoint().await?)?;
     assert_eq!(saved.report.task_error_count, before.report.task_error_count + 1);
     assert!(matches!(
         saved.report.detail,
@@ -219,7 +220,8 @@ async fn preserve_reporting_failure(deliverable: bool) -> Result<()> {
         assert!(root_events[0].message.contains("Diagnostic processing stopped"));
         assert_eq!(root_events[0].attempt_id, request.execution_id);
     } else {
-        let pending: StatisticsCheckpoint = serde_json::from_str(&manager.statistics_checkpoint().await?)?;
+        let pending: StatisticsCheckpoint =
+            serde_json::from_str(&manager.task_statistics().statistics_checkpoint().await?)?;
         assert!(pending.callback.diagnostics_incomplete);
         let pending = serde_json::to_string(&pending.callback.outbox)?;
         assert!(pending.contains("root_source_metadata_capture"));

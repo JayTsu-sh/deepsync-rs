@@ -7,7 +7,7 @@ use tokio::{select, sync::mpsc};
 use tokio_util::sync::CancellationToken;
 
 use crate::error::{AppError, Result};
-use crate::migration::execution::CopyDatabaseExecution;
+use crate::job_execution::CopyDatabaseExecution;
 
 pub(super) struct ConsumerExecution {
     database: Option<CopyDatabaseExecution>,

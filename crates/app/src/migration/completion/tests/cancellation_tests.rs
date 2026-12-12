@@ -81,7 +81,7 @@ async fn precancelled_directory_queue_never_mutates_or_counts_unstarted_entries(
         std::fs::metadata(destination.path().join("queued"))?.modified()?,
         before
     );
-    let saved: StatisticsCheckpoint = serde_json::from_str(&manager.statistics_checkpoint().await?)?;
+    let saved: StatisticsCheckpoint = serde_json::from_str(&manager.task_statistics().statistics_checkpoint().await?)?;
     assert!(saved.callback.outbox.archive_prefix().is_empty());
     Ok(())
 }
@@ -209,7 +209,7 @@ async fn directory_cancel_drains_started_writes_without_admitting_the_next_entry
         "{result:?}"
     );
     assert_eq!(calls.load(Ordering::SeqCst), DIRECTORY_CONCURRENCY);
-    let saved: StatisticsCheckpoint = serde_json::from_str(&manager.statistics_checkpoint().await?)?;
+    let saved: StatisticsCheckpoint = serde_json::from_str(&manager.task_statistics().statistics_checkpoint().await?)?;
     let events = saved.callback.outbox.archive_prefix();
     assert_eq!(events.len(), DIRECTORY_CONCURRENCY);
     for index in 0..DIRECTORY_CONCURRENCY {

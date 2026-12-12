@@ -326,7 +326,8 @@ async fn every_failed_directory_is_reported_once_and_later_directories_finish() 
             .err()
             .ok_or_else(|| AppError::ConfigError("missing metadata failure".into()))?;
         manager.record_task_error(&error).await;
-        let saved: StatisticsCheckpoint = serde_json::from_str(&manager.statistics_checkpoint().await?)?;
+        let saved: StatisticsCheckpoint =
+            serde_json::from_str(&manager.task_statistics().statistics_checkpoint().await?)?;
         let events = saved.callback.outbox.archive_prefix();
         assert_eq!(events.len(), 2, "each failed directory needs its own diagnostic");
         for name in ["missing-first", "missing-second"] {
@@ -376,7 +377,7 @@ async fn directory_worker_panic_retains_path_and_typed_failure() -> Result<()> {
     updates.record_update(result).await;
     assert!(updates.paths.is_empty());
     assert!(matches!(updates.failure, Some(AppError::TaskJoinError(error)) if error.is_panic()));
-    let saved: StatisticsCheckpoint = serde_json::from_str(&manager.statistics_checkpoint().await?)?;
+    let saved: StatisticsCheckpoint = serde_json::from_str(&manager.task_statistics().statistics_checkpoint().await?)?;
     let events = saved.callback.outbox.archive_prefix();
     assert_eq!(events.len(), 1);
     assert_eq!(events[0].path.as_deref(), Some("panicked-directory"));
@@ -409,7 +410,7 @@ async fn query_failure_does_not_hide_already_failed_directory() -> Result<()> {
     let error = result.err().ok_or(AppError::ScanWorkerStopped)?;
     assert!(matches!(error, AppError::DatabaseError(DatabaseError::ConfigError(_))));
     manager.record_task_error(&error).await;
-    let saved: StatisticsCheckpoint = serde_json::from_str(&manager.statistics_checkpoint().await?)?;
+    let saved: StatisticsCheckpoint = serde_json::from_str(&manager.task_statistics().statistics_checkpoint().await?)?;
     let events = saved.callback.outbox.archive_prefix();
     assert_eq!(events.len(), 2);
     assert!(

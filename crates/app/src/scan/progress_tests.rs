@@ -1,6 +1,7 @@
 //! 检查点只保存完成前缀，半个目录的实际统计可以显示但不能进入持久累计。
 #![allow(clippy::unwrap_used)]
 use super::*;
+use crate::scan::statistics::scan_capabilities;
 use crate::{
     config::{ConsoleConfig, ConsumerConfig, JobType},
     consumer::ConsumerManager,
@@ -42,7 +43,8 @@ async fn manager() -> Result<ConsumerManager> {
     let storage =
         create_storage_for_role(&directory.path().to_string_lossy(), None, false, StorageRole::Source).await?;
     manager
-        .initialize_scan_statistics(&storage, false, Some(1_700_000_000_000_000_000))
+        .task_statistics()
+        .initialize_scan_statistics(scan_capabilities(&storage, false), Some(1_700_000_000_000_000_000))
         .await?;
     Ok(manager)
 }
