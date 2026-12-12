@@ -2,6 +2,7 @@
 import asyncio
 import importlib.util
 import json
+import re
 import socket
 import tempfile
 import unittest
@@ -16,6 +17,13 @@ spec.loader.exec_module(proxy_module)
 
 
 class FaultProxyTests(unittest.IsolatedAsyncioTestCase):
+    def test_proxy_covers_exactly_the_tunnel_data_routes(self):
+        tunnel = Path(__file__).with_name("lab") / "with-hdfs-tunnel.sh"
+        forwards = set(re.findall(r"^  (127[.0-9]+:[0-9]+:[.0-9]+:[0-9]+)$", tunnel.read_text(), re.MULTILINE))
+        self.assertEqual(forwards, {
+            f"{host}:{port}:{address}:{port}" for host, port, address in proxy_module.NODES.values()
+        })
+
     async def test_stall_masks_upstream_close_until_clear(self):
         close = asyncio.Event()
 
