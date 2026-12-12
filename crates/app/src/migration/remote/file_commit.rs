@@ -17,13 +17,12 @@ use task_model::ObservedEntryExt;
 
 // 外部 crate
 use super::file_commit::stream::{StreamChunk, StreamHandle};
+use super::file_diff::{DeltaToken, ReconstructStep, Reconstructor};
 use crate::error::StorageError;
 use crate::error::storage::Result as StorageResult;
 use crate::storage_factory::StorageContext;
 use bytes::{Bytes, BytesMut};
 use data_mover::model::ObservedEntry;
-use sync_delta::DeltaToken;
-use sync_delta::reconstruct::{ReconstructStep, Reconstructor};
 use task_model::observation::ObservedItem;
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;

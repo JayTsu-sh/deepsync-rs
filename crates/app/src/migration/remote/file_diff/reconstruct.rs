@@ -6,11 +6,11 @@
 
 use bytes::Bytes;
 
-use crate::DeltaToken;
+use super::DeltaToken;
 
 /// `Reconstructor::push` 消费一个 token 后的动作。
 ///
-/// sync-delta 保持零 IO 依赖：`Match` token 对应的 basis 字节由调用方（Receiver 侧，持有
+/// 差分重建不执行 IO：`Match` token 对应的 basis 字节由调用方（Receiver 侧，持有
 /// 实际存储句柄）按 `NeedBasis` 描述的区间读取后写入输出流；`Data` token（或 basis 越界
 /// 产生的空数据）不需要额外 IO，直接可写。
 #[derive(Debug, Clone, PartialEq)]
@@ -75,7 +75,8 @@ impl Reconstructor {
 ///
 /// 薄封装：内部 `Reconstructor::new` + 逐 token `push`，`NeedBasis` 直接从内存持有的
 /// `basis_data` 切片解析（无需 IO），保留原 API 供一次性持有整片数据的调用方使用。
-pub fn reconstruct(basis_data: &[u8], tokens: &[DeltaToken], block_size: u32) -> Vec<u8> {
+#[cfg(test)]
+pub(super) fn reconstruct(basis_data: &[u8], tokens: &[DeltaToken], block_size: u32) -> Vec<u8> {
     let reconstructor = Reconstructor::new(block_size, basis_data.len() as u64);
     let mut result = Vec::new();
 
@@ -95,9 +96,9 @@ pub fn reconstruct(basis_data: &[u8], tokens: &[DeltaToken], block_size: u32) ->
 
 #[cfg(test)]
 mod tests {
+    use super::super::matcher::delta_match;
+    use super::super::signature::compute_block_signatures;
     use super::*;
-    use crate::matcher::delta_match;
-    use crate::signature::compute_block_signatures;
 
     /// 辅助函数：完整 delta roundtrip 测试
     fn delta_roundtrip(basis: &[u8], source: &[u8], block_size: u32) -> Vec<u8> {

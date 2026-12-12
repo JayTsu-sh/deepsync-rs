@@ -1,4 +1,5 @@
 //! 远端 Receiver 按会话比较目标、接收数据并收束落盘结果。
+use super::file_diff::{SignatureCalculator, calculate_block_size};
 use crate::migration::file_copy::copied_tags_required;
 use crate::migration::file_copy::metadata as copy_metadata;
 use crate::migration::file_copy::namespace as copy_namespace;
@@ -34,9 +35,7 @@ use transport::directory::DirPageResult;
 #[cfg(feature = "remote")]
 use transport::error::TransportError;
 use transport::flow_control::{ReceiverCreditState, payload_credit_cost};
-use transport::message::{
-    BlockSignature, FeatureFlags, ProgressSnapshot, ReceiverMsg, SenderMsg, SessionConfig, TransferDecision,
-};
+use transport::message::{FeatureFlags, ProgressSnapshot, ReceiverMsg, SenderMsg, SessionConfig, TransferDecision};
 #[cfg(feature = "remote")]
 use transport::message::{HandshakeResult, ProtocolHandshake};
 use transport::traits::ReceiverTransport;
@@ -420,8 +419,8 @@ impl RemoteSessionState {
             return true;
         }
 
-        let block_size = sync_delta::calculate_block_size(size);
-        let mut sig_calc = sync_delta::signature::SignatureCalculator::new(block_size);
+        let block_size = calculate_block_size(size);
+        let mut sig_calc = SignatureCalculator::new(block_size);
         let basis_read_result: StorageResult<()> = async {
             let source = dest.storage().read_source()?;
             let maximum = NonZeroUsize::new(dest.block_size() as usize).unwrap_or(NonZeroUsize::MIN);
@@ -442,14 +441,7 @@ impl RemoteSessionState {
 
         match basis_read_result {
             Ok(_) => {
-                let signatures = sig_calc
-                    .finish()
-                    .into_iter()
-                    .map(|signature| BlockSignature {
-                        rolling: signature.rolling,
-                        strong: signature.strong,
-                    })
-                    .collect();
+                let signatures = sig_calc.finish();
                 let _ = transport
                     .send(ReceiverMsg::DeltaTransferRequest {
                         ndx,
@@ -687,7 +679,7 @@ impl RemoteSessionState {
         }
         match self.active_transfer {
             ActiveTransfer::Idle => {
-                let block_size = sync_delta::calculate_block_size(entry.get_size());
+                let block_size = calculate_block_size(entry.get_size());
                 let _ = dc_tx
                     .send(DiskCommitMsg::DeltaBegin {
                         ndx,

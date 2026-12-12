@@ -16,7 +16,7 @@
 
 - **扫描**从 [app::scan::scan](../crates/app/src/scan.rs) 进入。[统计适配](../crates/app/src/scan/statistics.rs) 把存储遍历结果转换成任务模型，[消费者](../crates/app/src/consumer/stats/) 汇总事件。[报告模型](../crates/task-model/src/report.rs) 统一进度和执行历史的计数。全量文件数已包含软链接，增量分别保存两类数量，展示时使用 `ProgressDetail::totals`。
 - **单进程迁移**从 [app::migration::sync](../crates/app/src/migration.rs) 进入。[LocalMigration](../crates/app/src/migration/local.rs) 管理通知和执行生命周期，[代次编排](../crates/app/src/migration/local/lifecycle.rs) 持有作业租约，选择全量或增量并收尾。
-- **双进程迁移**从 [app::migration::remote](../crates/app/src/migration/remote.rs) 的 `send` 和 `serve` 进入。会话决定清单、请求、写入确认和收尾。[transport](../crates/transport/src/) 负责协议协商、消息、编解码与 QUIC 流控。[sync-delta](../crates/sync-delta/src/) 提供差分计算。
+- **双进程迁移**从 [app::migration::remote](../crates/app/src/migration/remote.rs) 的 `send` 和 `serve` 进入。会话决定清单、请求、写入确认和收尾。[transport](../crates/transport/src/) 负责协议协商、消息、编解码与 QUIC 流控。[file_diff](../crates/app/src/migration/remote/file_diff.rs) 在会话内部计算文件块签名、匹配和重建步骤，直接复用传输消息的块签名。
 - **Web 任务执行**由 [TaskRunner](../crates/web/src/application/task_runner.rs) 管理并发准入、取消和终态写回。[TaskRun](../crates/web/src/infrastructure/task_adapter.rs) 把任务和端点转换为 CLI 共用的 `ScanRequest` 或 `SyncJobConfig`。Web 的任务与执行记录通过仓储保存在 SQLite。
 - **Web 目录分析**由 [Web 仓储](../crates/web/src/infrastructure/analysis_repo.rs) 发起请求并解析结果。[db::scan::analysis](../crates/db/src/scan/analysis.rs) 根据部署方式选择表和任务范围，生成列探测与聚合查询。目录前缀使用绑定参数。
 

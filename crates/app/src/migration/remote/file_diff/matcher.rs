@@ -8,8 +8,8 @@ use std::collections::HashMap;
 
 use bytes::Bytes;
 
-use crate::rolling::RollingChecksum;
-use crate::{BlockSignature, DeltaToken, blake3_truncated};
+use super::rolling::RollingChecksum;
+use super::{BlockSignature, DeltaToken, blake3_truncated};
 
 /// 构建 rolling checksum → block 索引的查找表
 fn build_sig_table(signatures: &[BlockSignature]) -> HashMap<u32, Vec<(u32, &BlockSignature)>> {
@@ -184,7 +184,8 @@ impl<'a> DeltaMatcher<'a> {
 ///
 /// 薄封装：内部 `DeltaMatcher::new` + 单次 `push` + `finish`，保留原 API 供一次性持有
 /// 整文件切片的调用方使用。
-pub fn delta_match(src_data: &[u8], signatures: &[BlockSignature], block_size: u32) -> Vec<DeltaToken> {
+#[cfg(test)]
+pub(super) fn delta_match(src_data: &[u8], signatures: &[BlockSignature], block_size: u32) -> Vec<DeltaToken> {
     let mut matcher = DeltaMatcher::new(signatures, block_size);
     let mut tokens = matcher.push(src_data);
     tokens.extend(matcher.finish());
@@ -193,8 +194,8 @@ pub fn delta_match(src_data: &[u8], signatures: &[BlockSignature], block_size: u
 
 #[cfg(test)]
 mod tests {
+    use super::super::signature::compute_block_signatures;
     use super::*;
-    use crate::signature::compute_block_signatures;
 
     #[test]
     fn test_identical_files() {
@@ -484,8 +485,8 @@ mod tests {
 
 #[cfg(test)]
 mod inplace_tests {
+    use super::super::signature::compute_block_signatures;
     use super::*;
-    use crate::signature::compute_block_signatures;
 
     #[test]
     fn duplicate_blocks_prefer_the_same_position_across_input_boundaries() {

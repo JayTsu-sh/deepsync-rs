@@ -19,14 +19,13 @@ use task_model::observation::ObservedItem;
 use transport::acl::encode_acl;
 use transport::chunk::DataChunk;
 
+use super::super::file_diff::{DeltaMatcher, DeltaToken};
 use super::super::inventory::{DirectoryPages, NdxEvent, NdxTable};
 use crate::error::StorageError;
 use crate::error::storage::Result as StorageResult;
 use crate::storage_factory::StorageContext;
 use data_mover::model::ObservedEntry;
 use data_mover::qos::QosManager;
-use sync_delta::DeltaToken;
-use sync_delta::matcher::DeltaMatcher;
 use task_model::{ChangeKind, ErrorEvent, StorageEntryMessage};
 use tokio::sync::Mutex as AsyncMutex;
 use tokio_util::sync::CancellationToken;
@@ -390,13 +389,6 @@ async fn send_delta_transfer(
         qos,
         enable_acl,
     } = context;
-    let signatures = signatures
-        .into_iter()
-        .map(|signature| sync_delta::BlockSignature {
-            rolling: signature.rolling,
-            strong: signature.strong,
-        })
-        .collect::<Vec<_>>();
     let mut matcher = DeltaMatcher::new(&signatures, block_size);
     let mut token_count = 0usize;
     let Some(mut payload) = open_source_payload(*transport, src_storage, entry, ndx, *qos).await? else {

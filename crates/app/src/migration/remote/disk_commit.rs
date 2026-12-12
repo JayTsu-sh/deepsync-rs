@@ -5,10 +5,10 @@
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
+use super::file_diff::DeltaToken;
 use bytes::Bytes;
 use data_mover::model::ObservedEntry;
 use data_mover::transfer::write_delete_marker;
-use sync_delta::DeltaToken;
 use task_model::observation::ObservedItem;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;

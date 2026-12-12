@@ -3,8 +3,8 @@
 //! 对 basis file（目标端已有文件）按 `block_size` 切分，
 //! 每个 block 计算 (`rolling_checksum`, `BLAKE3_truncated_16`) 签名对。
 
-use crate::rolling::RollingChecksum;
-use crate::{BlockSignature, blake3_truncated};
+use super::rolling::RollingChecksum;
+use super::{BlockSignature, blake3_truncated};
 
 /// 增量签名状态机：逐块喂入数据，内部只保留 partial-block staging buffer
 ///
@@ -71,7 +71,8 @@ impl SignatureCalculator {
 ///
 /// 薄封装：内部 `SignatureCalculator::new` + 单次 `push` + `finish`，保留原 API 供
 /// 一次性持有整文件切片的调用方使用。
-pub fn compute_block_signatures(data: &[u8], block_size: u32) -> Vec<BlockSignature> {
+#[cfg(test)]
+pub(super) fn compute_block_signatures(data: &[u8], block_size: u32) -> Vec<BlockSignature> {
     let mut calc = SignatureCalculator::new(block_size);
     calc.push(data);
     calc.finish()
