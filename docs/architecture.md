@@ -24,6 +24,19 @@
 - **Web 任务执行**由 [TaskRunner](../crates/web/src/application/task_runner.rs) 管理并发准入、取消和终态写回。[TaskRun](../crates/web/src/infrastructure/task_adapter.rs) 把任务和端点转换为 CLI 共用的 `ScanRequest` 或 `SyncJobConfig`。一次执行固定一份数据库配置。同步历史在收到本轮代次计划后记录全量或增量，计划尚未确定时留空。启动和终态写回分别在同一 SQLite 事务中更新任务和执行记录。
 - **Web 目录分析**由 [Web 仓储](../crates/web/src/infrastructure/analysis_repo.rs) 发起请求并解析结果。[db::scan::analysis](../crates/db/src/scan/analysis.rs) 根据部署方式选择表和任务范围，生成列探测与聚合查询。目录前缀使用绑定参数。
 
+## 六条流程各自确认什么
+
+| 流程 | 完成与统计口径 | 回归时重点核对 |
+| --- | --- | --- |
+| 全量扫描 | [流式扫描](../crates/app/src/scan/stream.rs) 只交付观察结果。[持久化扫描](../crates/app/src/scan/persisted.rs) 按数据库回执推进恢复点。 | 末批提交后取消，已确认的前缀和累计数仍然一致。 |
+| 增量扫描 | 复用持久化管线和恢复逻辑。和上次记录比较后，单列新增、修改、删除和重命名。 | 中断恢复后，重放前缀不重复计数。扫描发现的删除只描述源端变化。 |
+| 全量迁移 | 按逻辑条目计数，逐版本确认发布。文件总容量和实际传输量各自记录。 | 多段历史只计一次。仅数据写入、目标版本无法确认和完整就绪必须区分。 |
+| 增量迁移 | 先收束扫描与写入，再按代次策略处理旧目标。共享全量迁移的发布、取消判定与收尾。 | 写入阶段失败不能进入目标清理。用户请求且执行层确认的取消才记录为取消。 |
+| 独立校验 | [校验汇总](../crates/task-model/src/integrity.rs) 由任务返回，并随终态回调的 `final_stats.integrity` 发送。已校验数包含通过、缺失、不一致和无法验证。 | 跳过项不计入已校验数。修复、部分修复和修复失败都是不一致项的子集。 |
+| 主动删除 | [删除会话](../crates/app/src/deletion/progress.rs) 直接消费存储端逐项结果，成功时返回 `DeleteTreeCompletion`。 | 只展示已确认的删除。逐项失败或会话失败都不能报告成功，不能用已遍历数量推算成功数。 |
+
+扫描、迁移和校验由[统计累加器](../crates/app/src/consumer/stats/accumulator.rs)处理事件。[进度快照](../crates/app/src/consumer/stats/projection.rs)供终端和回调读取，[终端汇总](../crates/app/src/consumer/stats/terminal.rs)负责格式化。新增统计时先确定事件和计数边界，再更新展示。删除沿用原生会话的进度和回执。
+
 ## 单进程迁移的修改入口
 
 | 业务问题 | 查阅位置 | 需要保持的约束 |
@@ -35,7 +48,7 @@
 | 一个历史版本失败后还能否继续 | [历史分段与顺序](../crates/app/src/migration/history.rs)、[逐版本发布](../crates/app/src/migration/file_copy/versions.rs)、[失败分类](../crates/app/src/migration/file_copy/version_failure.rs) | 元数据失败允许后续数据继续。数据失败阻断后续版本，报告实际阻断原因。仅数据已发布和完整就绪分别记录。 |
 | 何时允许删源 | [早期清理](../crates/app/src/migration/source_cleanup/ready_window.rs)、[剩余清理](../crates/app/src/migration/source_cleanup.rs)、[单项检查](../crates/app/src/migration/source_cleanup/removal.rs) | 普通文件逐项清理的证明只覆盖无历史的普通文件。有界窗口按路径与源身份匹配。剩余项在[目标元数据与目录提交](../crates/app/src/migration/completion.rs)后处理，增量跳过项仍按所选策略校验。 |
 
-本地迁移与远端会话共用[块大小与限速配置](../crates/app/src/migration/settings.rs)。本地 sender 和 receiver 的工作队列位于 `migration::local`，远端协议入口位于 `migration::remote`。按精确名称运行实验室测试时，使用[实验室说明](../tests/lab/README.md)中的完整模块路径。
+本地迁移与远端会话共用[块大小与限速配置](../crates/app/src/migration/settings.rs)。本地 sender 和 receiver 的工作队列位于 `migration::local`，远端协议入口位于 `migration::remote`。[实验室脚本](../tests/lab/rust_cases.py)通过测试函数名解析唯一的完整模块路径，再精确执行。测试环境要求见[实验室说明](../tests/lab/README.md)。
 
 ## 为什么保留这些 crate
 
