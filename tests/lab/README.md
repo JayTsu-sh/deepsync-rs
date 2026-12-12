@@ -423,7 +423,9 @@ readiness socket before launching the gate and records the selected gateway
 in the HDFS routing fingerprint. The Kerberos configuration lists the reachable
 KDC first and includes the other for client failover. TCP readiness proves
 reachability. The existing HDFS operations prove authentication and service
-availability. Startup fallback never restarts a gate whose workload already ran.
+availability. The wrapper requires Bash 5.1 or later to monitor its children. If SSH or the
+fault proxy exits during a gate, the wrapper stops the command group and fails
+the gate. It only tries another gateway before launching the workload.
 
 For the data-mover fault gate, `with-hdfs-tunnel.sh --client-faults <command>`
 attaches a fault proxy to the same firewall-guarded NameNode and DataNode

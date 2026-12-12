@@ -51,6 +51,7 @@ import time
 from pathlib import Path
 
 gateway = sys.argv[-1].split("@")[1]
+Path(os.environ["STARTS"]).with_suffix(".pid").write_text(str(os.getpid()))
 with Path(os.environ["STARTS"]).open("a") as log:
     print(gateway, file=log)
 fault = os.environ["FAULT"]
@@ -170,6 +171,25 @@ with socket.socket(socket.AF_UNIX) as server:
             finally:
                 if process.poll() is None:
                     os.killpg(process.pid, signal.SIGKILL)
+
+    def test_tunnel_exit_stops_the_running_command_without_restarting_it(self):
+        result = subprocess.run(
+            [str(LAB / "with-hdfs-tunnel.sh"), sys.executable, "-c",
+             ("import os,signal,time,sys; from pathlib import Path; "
+             "os.kill(int(Path(sys.argv[1]).read_text()), signal.SIGTERM); "
+             "time.sleep(1); print('continued after tunnel loss')"), str(self.starts.with_suffix(".pid"))],
+            env=self.env, check=False, capture_output=True, text=True, timeout=5,
+        )
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertEqual(result.stdout, "")
+        self.assertEqual(self.starts.read_text().splitlines(), [PRIMARY])
+
+    def test_command_failure_keeps_its_exit_code(self):
+        result = subprocess.run(
+            [str(LAB / "with-hdfs-tunnel.sh"), "bash", "-c", "exit 23"],
+            env=self.env, check=False, capture_output=True, timeout=5,
+        )
+        self.assertEqual(result.returncode, 23, result.stderr)
 
     def test_no_ready_gateway_never_runs_the_gate(self):
         result = self.invoke("both")

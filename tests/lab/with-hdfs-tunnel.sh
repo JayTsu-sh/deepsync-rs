@@ -49,7 +49,7 @@ except ProcessLookupError:
     fi
     command_pid=""
   fi
-  exit 143
+  exit "${1:-143}"
 }
 
 stop_tunnel() {
@@ -209,7 +209,7 @@ start_tunnel() {
   local gateway="$1" socket="./ready-${1##*.}" probe_status=0
   launching=true
   (
-    cd -- "$runtime"
+    cd -- "$runtime" || exit 1
     # 私有 Unix socket 通过同一 SSH 会话确认远端 TCP 路由。
     exec ssh -F /dev/null -N -T -D "$socket" -i "$ci_dir/tunnel_key" \
       -o BatchMode=yes -o IdentitiesOnly=yes -o IdentityAgent=none -o ConnectTimeout=10 -o ExitOnForwardFailure=yes \
@@ -219,7 +219,7 @@ start_tunnel() {
   ) </dev/null &
   tunnel_pid=$!
   (
-    cd -- "$runtime"
+    cd -- "$runtime" || exit 1
     # 托管验收只暂存这个入口。探测随隧道运行，避免依赖 Runner 安装目录外的代码。
     exec python3 - "$socket" 10 "${targets[@]}" > reachable-targets <<'PY_PROBE'
 import socket
@@ -360,7 +360,7 @@ if [[ "$client_faults" == true ]]; then
   export LAB_HDFS_CLIENT_FAULT_PROXY="$script_dir/hdfs-client-fault-proxy.py"
   launching=true
   (
-    cd -- "$runtime"
+    cd -- "$runtime" || exit 1
     exec python3 "$LAB_HDFS_CLIENT_FAULT_PROXY" serve "./ready-${selected_gateway##*.}" ./fault
   ) &
   fault_proxy_pid=$!
@@ -385,7 +385,14 @@ command_pid=$!
 launching=false
 [[ "$cancel_pending" == false ]] || terminate_command
 command_status=0
-wait "$command_pid" || command_status=$?
+# 运行中一旦丢失隧道或代理，停止当前工作组，不能在另一网关重放已启动的任务。
+children=("$command_pid" "$tunnel_pid")
+if [[ -n "$fault_proxy_pid" ]]; then children+=("$fault_proxy_pid"); fi
+wait -n -p finished "${children[@]}" || command_status=$?
+if [[ "${finished:-}" != "$command_pid" ]]; then
+  echo 'HDFS tunnel or fault proxy exited during the command' >&2
+  terminate_command 1
+fi
 if [[ "$managed" == true ]]; then
   kill -KILL -- "-$command_pid" 2>/dev/null || true
 fi
