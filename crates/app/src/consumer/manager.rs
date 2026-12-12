@@ -746,10 +746,10 @@ impl ConsumerManager {
         }
     }
 
-    /// 设置纯增量扫描在最终回调中暴露的 generation 提交分类。
-    pub async fn set_generation_committed(&self, committed: bool) {
+    /// 持久化扫描的提交证据独立于收尾结果。
+    pub(crate) async fn set_generation_committed(&self, committed: Option<bool>) {
         if let Some(stats_consumer) = &self.stats_consumer {
-            stats_consumer.lock().await.generation_committed = Some(committed);
+            stats_consumer.lock().await.generation_committed = committed;
         }
     }
 

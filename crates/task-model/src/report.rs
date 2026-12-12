@@ -162,6 +162,7 @@ pub struct ProgressReport {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scan_runtime: Option<ScanRuntimeState>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    /// 持久化扫描已确认提交或未发起提交。响应待确认或无持久化代次时省略。
     pub generation_committed: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub migration: Option<MigrationReport>,

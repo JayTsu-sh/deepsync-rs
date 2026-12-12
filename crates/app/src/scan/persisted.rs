@@ -2,6 +2,7 @@
 use crate::job_execution::JobLease;
 use std::{
     mem::take,
+    result::Result as OperationResult,
     sync::Arc,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
@@ -15,6 +16,7 @@ use super::{
 use crate::storage_factory::{StorageContext, canonicalize_path};
 use data_mover::model::ObservedEntry;
 use data_mover::traversal::{Resumable, TraversalOrder};
+use db::DatabaseError;
 use db::scan::ScanResumeStatistics;
 use db::scan::{COMPLETED, FINALIZING, RUNNING, ScanResumeState};
 use db::scan::{ScanFinalEvent, ScanStore};
@@ -95,15 +97,6 @@ pub(super) async fn run_persisted(request: ScanRequest<'_>, config: AppConfig) -
                 .operation(database.restore_resume_generation(state))
                 .await?
             {
-                let mut completed = state.clone();
-                completed.phase = COMPLETED;
-                completed.checkpoint.clear();
-                completed.advance()?;
-                cancellation.operation(database.save_resume_state(&completed)).await?;
-                cancellation.operation(database.cleanup_scan_snapshots(&completed)).await?;
-                if let Err(error) = cancellation.operation(database.cleanup_resume_batch()).await {
-                    warn!(%error, "Completed scan; deferred batch-table cleanup");
-                }
                 info!("Recovered the previous scan's completed generation commit");
                 already_committed = true;
             } else {
@@ -178,8 +171,9 @@ pub(super) async fn run_persisted(request: ScanRequest<'_>, config: AppConfig) -
             .initialize_scan_statistics(&storage, options.include_tags, Some(state.event_time))
             .await?;
         consumers.begin_lifecycle().await;
+        let mut committed = Some(already_committed);
         let result = if already_committed {
-            Ok(())
+            complete_manifest(&database, &mut state, &cancellation).await
         } else {
             run(
                 &storage,
@@ -188,7 +182,7 @@ pub(super) async fn run_persisted(request: ScanRequest<'_>, config: AppConfig) -
                 &mut state,
                 &consumers,
                 config.database.batch_size.max(1) as usize,
-                cancellation.clone(), resume,
+                cancellation.clone(), resume, &mut committed,
             )
             .await
         };
@@ -204,7 +198,7 @@ pub(super) async fn run_persisted(request: ScanRequest<'_>, config: AppConfig) -
                 }])
                 .await;
         }
-        consumers.set_generation_committed(result.is_ok()).await;
+        consumers.set_generation_committed(committed).await;
         if cancellation.token().is_cancelled() {
             consumers.end_cancelled_lifecycle().await;
         } else {
@@ -237,6 +231,7 @@ fn checkpoint_interval() -> Duration {
 async fn run(
     storage: &StorageContext, options: &WalkOptions, database: &mut ScanStore, state: &mut ScanResumeState,
     consumers: &ConsumerManager, batch_size: usize, cancel: ScanCancellation, resume: bool,
+    committed: &mut Option<bool>,
 ) -> Result<()> {
     if state.phase == RUNNING {
         let mode = if resume {
@@ -266,9 +261,30 @@ async fn run(
         cancel.operation(database.save_resume_state(state)).await?;
     }
     cancel.check()?;
-    cancel.operation(database.commit_scan_generation()).await?;
+    commit_generation(&cancel, committed, database.commit_scan_generation()).await?;
     cancel.check()?;
     state.statistics = consumers.statistics_checkpoint().await?;
+    complete_manifest(database, state, &cancel).await
+}
+
+/// 在 operation 检查并发取消之前记录实际回执。未发出为 false，发出后未确认则保持未知。
+async fn commit_generation(
+    cancel: &ScanCancellation, committed: &mut Option<bool>,
+    write: impl Future<Output = OperationResult<(), DatabaseError>>,
+) -> Result<()> {
+    cancel
+        .operation(async {
+            *committed = None;
+            let result = write.await;
+            if result.is_ok() {
+                *committed = Some(true);
+            }
+            result
+        })
+        .await
+}
+
+async fn complete_manifest(database: &ScanStore, state: &mut ScanResumeState, cancel: &ScanCancellation) -> Result<()> {
     state.phase = COMPLETED;
     state.checkpoint.clear();
     state.advance()?;
@@ -401,6 +417,47 @@ async fn flush_final_events(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tokio_util::sync::CancellationToken;
+
+    #[tokio::test]
+    async fn generation_ack_survives_cancellation_and_cleanup_failure() {
+        let cancel = ScanCancellation::new(CancellationToken::new());
+        let mut committed = Some(false);
+        let result = commit_generation(&cancel, &mut committed, async {
+            cancel.cancel();
+            Ok(())
+        })
+        .await;
+        assert!(matches!(result, Err(AppError::ObservationScanCancelled)));
+        assert_eq!(committed, Some(true));
+
+        let cancel = ScanCancellation::new(CancellationToken::new());
+        let result: Result<()> = async {
+            commit_generation(&cancel, &mut committed, async { Ok(()) }).await?;
+            Err(AppError::ScanError("cleanup".into()))
+        }
+        .await;
+        assert!(result.is_err());
+        assert_eq!(committed, Some(true));
+    }
+
+    #[tokio::test]
+    async fn unsent_and_unconfirmed_commits_are_distinct() {
+        let cancel = ScanCancellation::new(CancellationToken::new());
+        cancel.cancel();
+        let mut committed = Some(false);
+        assert!(
+            commit_generation(&cancel, &mut committed, async { Ok(()) })
+                .await
+                .is_err()
+        );
+        assert_eq!(committed, Some(false));
+        let cancel = ScanCancellation::new(CancellationToken::new());
+        let failure = async { Err(DatabaseError::TransactionError("lost response".into())) };
+        assert!(commit_generation(&cancel, &mut committed, failure).await.is_err());
+        assert_eq!(committed, None);
+    }
+
     use data_mover::model::{BackendIdentity, BackendKind, EntryKind, IdentityStrength, SourceIdentity, StoragePath};
 
     #[test]
