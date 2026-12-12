@@ -7,7 +7,6 @@ import re
 import sys
 from pathlib import Path
 
-
 PROFILES = (
     "local",
     "nfs3",
@@ -37,12 +36,12 @@ CELL_FIELDS = (
 
 def validate_operation_evidence(operations, profiles, deferred):
     if not isinstance(operations, list):
-        raise ValueError("operation evidence must be an array")
+        raise TypeError("operation evidence must be an array")
     latest = {}
     # The producer lists attempts oldest first within each operation.
     for attempt in operations:
         if not isinstance(attempt, dict) or not isinstance(attempt.get("operation"), str):
-            raise ValueError("each operation attempt must identify its operation")
+            raise TypeError("each operation attempt must identify its operation")
         name = attempt["operation"]
         if deferred and (name.startswith("cifs.") or "cifs_fas2750" in name.rpartition(".")[0].split("__")):
             raise ValueError("deferred CIFS must have no operation attempts")
@@ -64,6 +63,7 @@ def validate_operation_evidence(operations, profiles, deferred):
             "cifs.delete.source": {"acknowledged", "not_indicated"},
             "cifs.delete.destination": {"acknowledged", "not_indicated"},
         })
+
     def confirm(name, outcomes, endpoints=None):
         attempt = latest.get(name, {})
         if (
@@ -136,7 +136,7 @@ def validate_report(report):
 
     cifs = report.get("cifs", {})
     if not isinstance(cifs, dict):
-        raise ValueError("CIFS evidence must be an object")
+        raise TypeError("CIFS evidence must be an object")
     if deferred:
         if cifs != {
             "scope": None,
@@ -212,6 +212,6 @@ def main(argv):
 if __name__ == "__main__":
     try:
         main(sys.argv)
-    except (OSError, ValueError, json.JSONDecodeError) as error:
+    except (OSError, ValueError, TypeError) as error:
         print(f"single-process matrix error: {error}", file=sys.stderr)
         raise SystemExit(1)

@@ -8,25 +8,29 @@ import re
 import sys
 import tempfile
 import time
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 
-
-CLASSES = set(
-    "Authentication PermissionDenied Connectivity Timeout InvalidInput Unsupported NotFound "
-    "Conflict Capacity Corruption Protocol Throttled Cancelled Internal".split()
-)
-OPERATIONS = set("Connect Traverse Observe Read Prepare Write Verify Publish Namespace Metadata".split())
-PHASES = set(
-    "endpoint cell_path load_receipt persist_receipt connect connect_cell claim_scope create_scope "
-    "create_marker observe_scope observe_marker observe_data check_ownership delete_data delete_marker "
-    "delete_scope confirm_absence create_cell observe_source cleanup_stage Preflight Prepare Transfer Verify Publish "
-    "Metadata Describe Checkpoint".split()
-)
-CAUSES = set(
-    "TimedOut ConnectionLost SessionInvalidated OutcomeUnknown smb_logon_rejected smb_access_denied "
-    "smb_io_timeout smb_session_lost smb_status smb_deadline smb_transport".split()
-)
+CLASSES = {
+    "Authentication", "PermissionDenied", "Connectivity", "Timeout", "InvalidInput", "Unsupported",
+    "NotFound", "Conflict", "Capacity", "Corruption", "Protocol", "Throttled", "Cancelled", "Internal",
+}
+OPERATIONS = {
+    "Connect", "Traverse", "Observe", "Read", "Prepare", "Write", "Verify", "Publish", "Namespace",
+    "Metadata",
+}
+PHASES = {
+    "endpoint", "cell_path", "load_receipt", "persist_receipt", "connect", "connect_cell", "claim_scope",
+    "create_scope", "create_marker", "observe_scope", "observe_marker", "observe_data", "check_ownership",
+    "delete_data", "delete_marker", "delete_scope", "confirm_absence", "create_cell", "observe_source",
+    "cleanup_stage", "Preflight", "Prepare", "Transfer", "Verify", "Publish", "Metadata", "Describe",
+    "Checkpoint",
+}
+CAUSES = {
+    "TimedOut", "ConnectionLost", "SessionInvalidated", "OutcomeUnknown", "smb_logon_rejected",
+    "smb_access_denied", "smb_io_timeout", "smb_session_lost", "smb_status", "smb_deadline",
+    "smb_transport",
+}
 OUTCOME_ORDER = ("not_indicated", "acknowledged", "published", "changed_or_unknown", "unknown")
 
 
@@ -101,7 +105,7 @@ def begin(evidence, operation, mutates, *endpoints):
         "endpoints": list(endpoints),
         "status": "running",
         "write_outcome": "unknown" if mutates == "true" else "not_indicated",
-        "started_at": datetime.now(timezone.utc).isoformat(),
+        "started_at": datetime.now(UTC).isoformat(),
         "started_ns": time.monotonic_ns(),
     }
     durable_write(path, status)

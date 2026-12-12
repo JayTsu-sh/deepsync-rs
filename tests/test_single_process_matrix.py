@@ -1,6 +1,6 @@
 import importlib.util
-import os
 import json
+import os
 import pathlib
 import shutil
 import signal
@@ -9,9 +9,8 @@ import sys
 import tempfile
 import textwrap
 import time
-import uuid
 import unittest
-
+import uuid
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 VALIDATOR_PATH = ROOT / "tests" / "lab" / "validate-single-process-matrix.py"
@@ -109,7 +108,7 @@ class SingleProcessMatrixTest(unittest.TestCase):
             log = pathlib.Path(directory) / "cleanup.log"
             log.write_text("Authentication in path\nHDFS_CLEANUP_FAILURE=Capacity\nsecret-value\n")
             command = 'source tests/lab/common.sh; report_hdfs_cleanup_failure 1 "$1"'
-            result = subprocess.run(["bash", "-c", command, "_", str(log)], cwd=ROOT, capture_output=True, text=True)
+            result = subprocess.run(["bash", "-c", command, "_", str(log)], check=False, cwd=ROOT, capture_output=True, text=True)
             self.assertIn("Capacity", result.stderr)
             self.assertNotIn("Authentication", result.stderr)
             self.assertNotIn("secret-value", result.stderr)
@@ -154,7 +153,7 @@ class SingleProcessMatrixTest(unittest.TestCase):
                         self.validator.validate_report(report)
 
     def test_latest_operation_attempt_must_support_the_cleanup_summary(self):
-        for operation in ("cifs.delete.source", "hdfs.delete", "dxn.verify", "cifs.verify.destination"):
+        for operation in ("cifs.delete.source", "hdfs.delete", "dxn.recheck", "dxn.verify", "cifs.verify.destination"):
             with self.subTest(operation=operation):
                 report = self.report()
                 success = next(item for item in report["operations"] if item["operation"] == operation)
@@ -381,14 +380,14 @@ class SingleProcessMatrixTest(unittest.TestCase):
             for script in lab.iterdir():
                 with self.subTest(missing=script.name):
                     script.unlink()
-                    result = subprocess.run(["bash", "-ec", command], cwd=directory, capture_output=True, text=True)
+                    result = subprocess.run(["bash", "-ec", command], check=False, cwd=directory, capture_output=True, text=True)
                     self.assertEqual(result.returncode, 2)
                     shutil.copy2(ROOT / "tests/lab" / script.name, lab)
             for name in (LIFECYCLE_PATH.name, "with-hdfs-tunnel.sh", "run-single-process-matrix.sh",
                          "single-matrix-evidence.py", VALIDATOR_PATH.name):
                 with self.subTest(obsolete=name):
                     (lab / name).write_text("# obsolete")
-                    result = subprocess.run(["bash", "-ec", command], cwd=directory, capture_output=True, text=True)
+                    result = subprocess.run(["bash", "-ec", command], check=False, cwd=directory, capture_output=True, text=True)
                     self.assertEqual(result.returncode, 2)
                     shutil.copy2(ROOT / "tests/lab" / name, lab)
 
@@ -424,7 +423,7 @@ class SingleProcessMatrixTest(unittest.TestCase):
                 }
                 result = subprocess.run(
                     ["flock", "--no-fork", str(lock), str(lifecycle), "release-fixture", "--direct"],
-                    env=env,
+                    check=False, env=env,
                     timeout=10,
                 )
                 self.assertEqual(result.returncode, code or finalizer_status or publish_status)
@@ -473,7 +472,7 @@ class SingleProcessMatrixTest(unittest.TestCase):
 
             before = snapshot()
             result = subprocess.run(
-                [str(LIFECYCLE_PATH), state.name], env=env, capture_output=True, text=True, timeout=15,
+                [str(LIFECYCLE_PATH), state.name], check=False, env=env, capture_output=True, text=True, timeout=15,
             )
             self.assertNotEqual(result.returncode, 0)
             self.assertEqual(json.loads(report.read_bytes())["status"], "completed")
@@ -503,7 +502,7 @@ class SingleProcessMatrixTest(unittest.TestCase):
                         unreadable_attempt.write_text("{")
                         initial = subprocess.run(
                             [str(ROOT / "tests/lab/reconcile-single-process-matrix.sh"), "nightly-fixture", "--direct", "success", "failure"],
-                            env={**os.environ, "TS_SINGLE_STATE_ROOT": directory},
+                            check=False, env={**os.environ, "TS_SINGLE_STATE_ROOT": directory},
                             capture_output=True, text=True, timeout=15,
                         )
                         self.assertNotEqual(initial.returncode, 0, initial.stderr)
@@ -513,7 +512,7 @@ class SingleProcessMatrixTest(unittest.TestCase):
                     result = subprocess.run(
                         [str(ROOT / "tests/lab/reconcile-single-process-matrix.sh"), "nightly-fixture", mode,
                          producer_outcome, lifecycle_outcome, finalizer],
-                        env={**os.environ, "TS_SINGLE_STATE_ROOT": directory}, capture_output=True, text=True, timeout=15,
+                        check=False, env={**os.environ, "TS_SINGLE_STATE_ROOT": directory}, capture_output=True, text=True, timeout=15,
                     )
                     self.assertEqual(result.returncode, 0, result.stderr)
                     published = json.loads((evidence / "matrix.json").read_text())
@@ -528,14 +527,14 @@ class SingleProcessMatrixTest(unittest.TestCase):
                         self.assertEqual(published["cleanup"], {"hdfs": "passed", "s3_dxn": "passed", "cifs": "passed"})
                     omitted = subprocess.run(
                         [str(ROOT / "tests/lab/reconcile-single-process-matrix.sh"), "nightly-fixture", "--report-only", "success"],
-                        env={**os.environ, "TS_SINGLE_STATE_ROOT": directory}, capture_output=True, text=True, timeout=15,
+                        check=False, env={**os.environ, "TS_SINGLE_STATE_ROOT": directory}, capture_output=True, text=True, timeout=15,
                     )
                     self.assertEqual(omitted.returncode, 0, omitted.stderr)
                     self.assertEqual(json.loads((evidence / "matrix.json").read_text())["status"], expected)
                     retry = subprocess.run(
                         [str(ROOT / "tests/lab/reconcile-single-process-matrix.sh"), "nightly-fixture", "--report-only",
                          "success", "success", "success"],
-                        env={**os.environ, "TS_SINGLE_STATE_ROOT": directory}, capture_output=True, text=True, timeout=15,
+                        check=False, env={**os.environ, "TS_SINGLE_STATE_ROOT": directory}, capture_output=True, text=True, timeout=15,
                     )
                     self.assertEqual(retry.returncode, 0, retry.stderr)
                     retried = json.loads((evidence / "matrix.json").read_text())
@@ -547,7 +546,7 @@ class SingleProcessMatrixTest(unittest.TestCase):
                         # Actions cancellation is independent of the original lifecycle step result.
                         cancelled = subprocess.run(
                             [str(ROOT / "tests/lab/reconcile-single-process-matrix.sh"), "nightly-fixture", mode, "", "failure", ""],
-                            env={**os.environ, "TS_SINGLE_STATE_ROOT": directory, "TS_SINGLE_WORKFLOW_CANCELLED": "true"},
+                            check=False, env={**os.environ, "TS_SINGLE_STATE_ROOT": directory, "TS_SINGLE_WORKFLOW_CANCELLED": "true"},
                             capture_output=True, text=True, timeout=15,
                         )
                         self.assertEqual(cancelled.returncode, 0, cancelled.stderr)
@@ -1201,7 +1200,7 @@ class MatrixRunnerTest(unittest.TestCase):
         result = subprocess.run(
             [sys.executable, str(OPERATION_PATH), str(os.getpid()), "1s", "1",
              sys.executable, "-c", worker, str(worker_path)],
-            timeout=8,
+            check=False, timeout=8,
         )
         self.assertEqual(result.returncode, 137)
         self.assertFalse(pathlib.Path(f"/proc/{worker_path.read_text()}").exists())
