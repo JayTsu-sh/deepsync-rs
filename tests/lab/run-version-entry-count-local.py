@@ -215,6 +215,16 @@ def run_inside():
     slash_history_count = len(slash_before)
     print(f"slash fixture source_versions={slash_history_count} put_requests=20; provider may store slash keys as one null version", flush=True)
     environment["LAB_MIGRATION_SLASH_SOURCE_URL"] = environment["LAB_MIGRATION_SOURCE_URL"] + "/slash"
+    # Probe the version receipt independently. A mutable null slot cannot prove historical publication.
+    unconfirmed = []
+    for key, body in (("a/", b"probe"), ("empty/", b"")):
+        probe = "probe/" + key
+        receipt = client.put_object(Bucket=buckets["history"], Key=probe, Body=body)
+        versions = client.list_object_versions(Bucket=buckets["history"], Prefix=probe)["Versions"]
+        if receipt.get("VersionId") in (None, "", "null") and [row["VersionId"] for row in versions] == ["null"]:
+            unconfirmed.append(key)
+    environment["LAB_UNCONFIRMED_SLASH_KEYS"] = ",".join(unconfirmed)
+    print(f"independent version receipt probe unconfirmed={unconfirmed}", flush=True)
     callback_reports.clear()
     callback = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Callback)
     callback.daemon_threads = True
@@ -238,7 +248,7 @@ def run_inside():
             assert client.get_object(Bucket=buckets[kind], Key="slash/empty/")["Body"].read() == b""
         slash_after = [item for item in client.list_object_versions(Bucket=buckets["source"], Prefix="slash/a/").get("Versions", []) if item["Key"] == "slash/a/"]
         assert {(item["VersionId"], item["Size"]) for item in slash_before} == {(item["VersionId"], item["Size"]) for item in slash_after}
-        print(f"independent S3 inspection slash_key latest=1 history={slash_history_count} source={slash_history_count} child=preserved empty_marker=preserved callback_skip=1 errors=0", flush=True)
+        print(f"independent S3 inspection slash_key latest=1 history={slash_history_count} source={slash_history_count} child=preserved empty_marker=preserved callback_skip=1 history_unconfirmed={len(unconfirmed)}", flush=True)
     finally:
         callback.shutdown()
         callback.server_close()

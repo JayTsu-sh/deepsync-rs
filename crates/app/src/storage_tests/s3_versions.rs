@@ -120,7 +120,16 @@ async fn segmented_full_copy_counts_one_logical_entry_and_keeps_every_version() 
         let mut rows = 0;
         let mut completed = 0;
         for message in messages {
-            rows += usize::from(matches!(message, StorageEntryMessage::New(_)));
+            rows += usize::from(matches!(
+                message,
+                StorageEntryMessage::CopyItemCompleted {
+                    change: task_model::EntryChange::New,
+                    completion: task_model::CopyCompletion {
+                        readiness: task_model::CopyReadiness::Ready,
+                        ..
+                    }
+                }
+            ));
             completed += usize::from(matches!(message, StorageEntryMessage::CopyEntryCompleted { .. }));
             stats.update_from_message(&message);
         }
@@ -175,7 +184,11 @@ async fn nonempty_slash_objects_skip_filesystems_but_copy_complete_keys_and_hist
         (format!("{}/slash", std::env::var("LAB_MIGRATION_LATEST_URL")?), false),
         (format!("{}/slash", std::env::var("LAB_MIGRATION_HISTORY_URL")?), false),
     ];
-    for (url, filesystem) in targets {
+    let probe = std::env::var("LAB_UNCONFIRMED_SLASH_KEYS").unwrap_or_default();
+    for (index, (url, filesystem)) in targets.into_iter().enumerate() {
+        let expected: std::collections::BTreeSet<_> =
+            probe.split(',').filter(|name| index == 2 && !name.is_empty()).collect();
+        let mut unconfirmed = std::collections::BTreeSet::new();
         let destination = create_storage(&url, CreateStorageOptions::default()).await?;
         let mut broadcaster = BroadcastForwarder::new(128);
         let mut receiver = broadcaster.subscribe();
@@ -200,7 +213,7 @@ async fn nonempty_slash_objects_skip_filesystems_but_copy_complete_keys_and_hist
         };
         for entry in &entries {
             if entry.history().is_some() {
-                copy_history(
+                let result = copy_history(
                     entry,
                     &source,
                     &destination,
@@ -211,7 +224,19 @@ async fn nonempty_slash_objects_skip_filesystems_but_copy_complete_keys_and_hist
                     "slash-objects",
                     &broadcaster,
                 )
-                .await?;
+                .await;
+                let key = entry.history_source_path()?.unwrap_or_else(|| entry.path().clone());
+                if expected.contains(key.as_str()) {
+                    let Some(crate::error::StorageError::HistoricalPublicationUnconfirmed { path, source_version }) =
+                        result.as_ref().err().and_then(AppError::storage_error)
+                    else {
+                        return Err(format!("expected unconfirmed publication for {key:?}, got {result:?}").into());
+                    };
+                    assert_eq!(path, &key);
+                    assert_eq!(source_version, "null");
+                } else {
+                    result?;
+                }
             } else {
                 assert!(prepare_directory(entry, &destination).await?);
             }
@@ -223,22 +248,46 @@ async fn nonempty_slash_objects_skip_filesystems_but_copy_complete_keys_and_hist
                 assert!(!reason.is_empty());
                 skipped += 1;
             }
-            assert!(!matches!(
-                &message,
-                StorageEntryMessage::Error { .. } | StorageEntryMessage::CopyVersionFailed { .. }
-            ));
+            match &message {
+                StorageEntryMessage::CopyVersionFailed {
+                    entry,
+                    phase,
+                    first_in_entry,
+                    ..
+                } => {
+                    assert_eq!(phase, "historical_publication_unconfirmed");
+                    assert!(*first_in_entry);
+                    assert!(unconfirmed.insert(entry.view().source_path()?.as_str().to_owned()));
+                }
+                StorageEntryMessage::CopyEntryCompleted { entry, .. } => {
+                    let key = entry.history_source_path()?.unwrap_or_else(|| entry.path().clone());
+                    assert!(!expected.contains(key.as_str()));
+                }
+                StorageEntryMessage::Error { .. } => return Err(format!("unexpected copy error {message:?}").into()),
+                _ => {}
+            }
             consumer.update_statistics(&message);
         }
         assert_eq!(skipped, usize::from(filesystem));
         let report = consumer.to_report(true);
         assert_eq!(report.skipped_count, u64::from(filesystem));
-        assert!(matches!(report.detail, ProgressDetail::Full { error_count: 0, .. }));
+        assert_eq!(
+            unconfirmed
+                .iter()
+                .map(String::as_str)
+                .collect::<std::collections::BTreeSet<_>>(),
+            expected
+        );
+        assert_eq!(report.detail.totals().error_count, expected.len() as u64);
         if filesystem {
             assert_eq!(tokio::fs::read(root.path().join("a/file")).await?, b"child");
             assert!(root.path().join("empty").is_dir());
             StatisticConsumer::send_final_callback(&Arc::new(Mutex::new(consumer)), None).await;
         }
-        println!("slash_object filesystem={filesystem} skipped_entries={skipped} error_count=0 child_copied=true");
+        println!(
+            "slash_object filesystem={filesystem} skipped_entries={skipped} error_count={} child_copied=true",
+            expected.len()
+        );
     }
     Ok(())
 }
@@ -658,7 +707,16 @@ async fn full_copy_counts_versioned_source_by_delivered_entry() -> TestResult {
         let mut rows = 0;
         let mut completions = 0;
         while let Some(message) = receiver.recv().await {
-            if matches!(&message, StorageEntryMessage::New(_)) {
+            if matches!(
+                &message,
+                StorageEntryMessage::CopyItemCompleted {
+                    change: task_model::EntryChange::New,
+                    completion: task_model::CopyCompletion {
+                        readiness: task_model::CopyReadiness::Ready,
+                        ..
+                    }
+                }
+            ) {
                 rows += 1;
             }
             if matches!(&message, StorageEntryMessage::CopyEntryCompleted { .. }) {

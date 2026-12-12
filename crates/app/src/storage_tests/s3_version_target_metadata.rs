@@ -3,7 +3,8 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
 use data_mover::model::{ObservationMode, ObservationPlan, ObservedEntry};
-use task_model::StorageEntryMessage;
+use std::collections::HashSet;
+use task_model::{CopyReadiness, StorageEntryMessage};
 use tokio::sync::Mutex;
 
 use super::{TestResult, segmented_sender};
@@ -99,7 +100,14 @@ async fn whole_entry(source: &StorageContext, entry: &Arc<ObservedEntry>, integr
     drop(broadcaster);
     let mut failures = 0;
     let mut failed_entries = 0;
+    let mut published = HashSet::new();
     while let Some(message) = receiver.recv().await {
+        if let StorageEntryMessage::CopyItemCompleted { completion, .. } = &message {
+            assert_eq!(completion.readiness, CopyReadiness::DataOnly);
+            assert!(published.insert(completion.target_version.clone().ok_or("missing target version")?));
+            consumer.update_statistics(&message);
+            continue;
+        }
         let StorageEntryMessage::CopyVersionFailed {
             phase,
             reason,
@@ -118,10 +126,12 @@ async fn whole_entry(source: &StorageContext, entry: &Arc<ObservedEntry>, integr
         failed_entries += usize::from(*first_in_entry);
         consumer.update_statistics(&message);
     }
+    assert_eq!(published.len(), 20);
     assert_eq!((failures, failed_entries, bytes.load(Ordering::Relaxed)), (20, 1, 140));
     assert!(matches!(
         consumer.to_report(true).detail,
         ProgressDetail::Full {
+            scanned_files: 0,
             error_count: 1,
             transferred_bytes: 140,
             ..
@@ -171,13 +181,26 @@ async fn target_metadata_failure_keeps_every_data_version_and_reports_one_failed
             String::new(),
         );
         let mut failures = 0;
+        let mut published = HashSet::new();
         for message in messages {
+            if let StorageEntryMessage::CopyItemCompleted { completion, .. } = &message {
+                assert_eq!(completion.readiness, CopyReadiness::DataOnly);
+                assert!(
+                    published.insert(
+                        completion
+                            .target_version
+                            .clone()
+                            .ok_or("missing segmented target version")?
+                    )
+                );
+            }
             if let StorageEntryMessage::CopyVersionFailed { phase, .. } = &message {
                 assert_eq!(phase, "target_metadata_apply");
                 failures += 1;
             }
             stats.update_from_message(&message);
         }
+        assert_eq!(published.len(), 20);
         assert_eq!((failures, stats.error_stats.copy, stats.total_count()), (20, 1, 0));
     }
     Ok(())
