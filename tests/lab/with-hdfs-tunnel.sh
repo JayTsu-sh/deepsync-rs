@@ -23,30 +23,25 @@ terminate_command() {
   fi
   trap '' INT TERM HUP
   if [[ -n "$command_pid" ]]; then
+    local deadline=230
     if [[ "$managed" == true ]]; then
-      # The supervisor sends TERM to this PID. Keep SSH up while the gate
-      # group exits. The manager owns the stop deadline and cgroup teardown.
-      kill -TERM -- "-$command_pid" 2>/dev/null || kill -TERM "$command_pid" 2>/dev/null || true
-      wait "$command_pid" 2>/dev/null || true
-      kill -KILL -- "-$command_pid" 2>/dev/null || true
-    else
-      kill -TERM -- "-$command_pid" 2>/dev/null || kill -TERM "$command_pid" 2>/dev/null || true
-      # HDFS and DXN cleanup each have bounded deadlines. Prevent a stuck child
-      # from keeping the tunnel and shared lab lock alive indefinitely.
-      python3 -c 'import os, signal, sys, time
-signal.signal(signal.SIGTERM, signal.SIG_DFL)
-time.sleep(230)
+      # 主动取消沿用控制器的 65 秒收尾。转发消失时无法远端清理，只等待接收端回收。
+      deadline=65
+      if [[ "${1:-143}" == 1 ]]; then deadline=10; fi
+    fi
+    kill -TERM -- "-$command_pid" 2>/dev/null || kill -TERM "$command_pid" 2>/dev/null || true
+    python3 -c 'import os, signal, sys, time
+time.sleep(int(sys.argv[2]))
 try:
     os.killpg(int(sys.argv[1]), signal.SIGKILL)
 except ProcessLookupError:
-    pass' "$command_pid" &
-      local watchdog=$!
-      wait "$command_pid" 2>/dev/null || true
-      # watchdog 初始化前继承忽略 TERM，快速退出时也必须立即回收它并释放共享锁。
-      kill -KILL "$watchdog" 2>/dev/null || true
-      wait "$watchdog" 2>/dev/null || true
-      kill -KILL -- "-$command_pid" 2>/dev/null || true
-    fi
+    pass' "$command_pid" "$deadline" &
+    local watchdog=$!
+    wait "$command_pid" 2>/dev/null || true
+    # watchdog 继承忽略 TERM，快速退出时也必须立即回收它并释放共享锁。
+    kill -KILL "$watchdog" 2>/dev/null || true
+    wait "$watchdog" 2>/dev/null || true
+    kill -KILL -- "-$command_pid" 2>/dev/null || true
     command_pid=""
   fi
   exit "${1:-143}"
@@ -125,13 +120,13 @@ forwards=(
   127.0.0.164:9866:10.30.3.164:9866
   "$primary_kdc_forward:$primary_kdc"
 )
-legacy_rules='table inet terrasync_hdfs { chain output { type filter hook output priority filter; policy accept; ip daddr { 127.0.0.160, 127.0.0.162 } tcp dport 8020 meta skuid != 1000 reject with icmp port-unreachable ip daddr { 127.0.0.161, 127.0.0.163, 127.0.0.164 } tcp dport 9866 meta skuid != 1000 reject with icmp port-unreachable ip daddr 127.0.0.164 tcp dport 10088 meta skuid != 1000 reject with icmp port-unreachable } }'
+single_rules='table inet terrasync_hdfs { chain output { type filter hook output priority filter; policy accept; ip daddr { 127.0.0.160, 127.0.0.162 } tcp dport 8020 meta skuid != 1000 reject with icmp port-unreachable ip daddr { 127.0.0.161, 127.0.0.163, 127.0.0.164 } tcp dport 9866 meta skuid != 1000 reject with icmp port-unreachable ip daddr 127.0.0.164 tcp dport 10088 meta skuid != 1000 reject with icmp port-unreachable } }'
 dual_kdc_rule='ip daddr { 127.0.0.161, 127.0.0.164 } tcp dport 10088'
-dual_rules="${legacy_rules/ip daddr 127.0.0.164 tcp dport 10088/$dual_kdc_rule}"
+dual_rules="${single_rules/ip daddr 127.0.0.164 tcp dport 10088/$dual_kdc_rule}"
 if [[ "$normalized_rules" == "$dual_rules" ]]; then
   gateways+=(10.128.135.161)
   forwards+=("$replica_kdc_forward:$replica_kdc")
-elif [[ "$normalized_rules" == "$legacy_rules" ]]; then
+elif [[ "$normalized_rules" == "$single_rules" ]]; then
   echo 'HDFS backup gateway and KDC require the updated runner firewall' >&2
 else
   echo 'HDFS tunnel firewall configuration differs from the approved rules' >&2
@@ -354,6 +349,14 @@ else
   grep -Fxq -- "$replica_kdc" "$runtime/reachable-targets" || exit 1
   write_krb5_config "$replica_kdc_forward" "$primary_kdc_forward"
 fi
+check_forwards() {
+  if ! kill -0 "$tunnel_pid" 2>/dev/null ||
+     { [[ -n "$fault_proxy_pid" ]] && ! kill -0 "$fault_proxy_pid" 2>/dev/null; }; then
+    echo 'HDFS tunnel or fault proxy exited' >&2
+    terminate_command 1
+  fi
+}
+check_forwards
 echo "HDFS tunnel ready via $selected_gateway" >&2
 if [[ "$client_faults" == true ]]; then
   export LAB_HDFS_CLIENT_FAULT_SOCKET="$runtime/fault"
@@ -368,7 +371,7 @@ if [[ "$client_faults" == true ]]; then
   [[ "$cancel_pending" == false ]] || terminate_command
   for _ in {1..100}; do
     [[ -S "$LAB_HDFS_CLIENT_FAULT_SOCKET" ]] && break
-    kill -0 "$fault_proxy_pid" 2>/dev/null || break
+    check_forwards
     sleep 0.05
   done
   [[ -S "$LAB_HDFS_CLIENT_FAULT_SOCKET" ]] || { echo 'HDFS client fault proxy did not start' >&2; exit 1; }
@@ -379,13 +382,6 @@ export LAB_HDFS_LOCATION='hdfs://terrasync-lab-ci%40HDFS.INTERNAL@hdfscluster/'
 export LAB_HDFS_ADMIN_USER='terrasync-lab-ci@HDFS.INTERNAL' LAB_HDFS_CONFIG_DIR="$runtime"
 export LAB_HDFS_KEYTAB="$ci_dir/client.keytab" LAB_HDFS_BASE_PATH='/tmp/terrasync-nightly/terrasync-lab-ci'
 export LAB_HDFS_FINGERPRINT="hdfscluster-kerberos/10.30.3.160+10.30.3.162/ssh-gateway-$selected_gateway"
-check_forwards() {
-  if ! kill -0 "$tunnel_pid" 2>/dev/null ||
-     { [[ -n "$fault_proxy_pid" ]] && ! kill -0 "$fault_proxy_pid" 2>/dev/null; }; then
-    echo 'HDFS tunnel or fault proxy exited' >&2
-    terminate_command 1
-  fi
-}
 check_forwards
 launching=true
 setsid "$@" &

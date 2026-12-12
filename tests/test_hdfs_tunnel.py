@@ -196,6 +196,22 @@ exec /usr/bin/grep "$@"
         self.assertEqual(result.stdout, "")
         self.assertEqual(self.starts.read_text().splitlines(), [PRIMARY])
 
+    def test_managed_tunnel_loss_bounds_wait_for_term_resistant_command(self):
+        attempt = self.root / "attempt"
+        attempt.mkdir(mode=0o700)
+        result = subprocess.run(
+            [str(LAB / "with-hdfs-tunnel.sh"), sys.executable, "-c",
+             ("import os,signal,time,sys; from pathlib import Path; "
+              "signal.signal(signal.SIGTERM, signal.SIG_IGN); "
+              "os.kill(int(Path(sys.argv[1]).read_text()), signal.SIGTERM); "
+              "time.sleep(13); print('ignored termination')"), str(self.starts.with_suffix(".pid"))],
+            env=dict(self.env, LAB_HDFS_MANAGED_DIR=str(attempt)),
+            check=False, capture_output=True, text=True, timeout=20,
+        )
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertEqual(result.stdout, "")
+        self.assertEqual(list(attempt.iterdir()), [])
+
     def test_command_failure_keeps_its_exit_code(self):
         result = subprocess.run(
             [str(LAB / "with-hdfs-tunnel.sh"), "bash", "-c", "exit 23"],
