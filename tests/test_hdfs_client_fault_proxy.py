@@ -16,6 +16,39 @@ spec.loader.exec_module(proxy_module)
 
 
 class FaultProxyTests(unittest.IsolatedAsyncioTestCase):
+    async def test_stall_masks_upstream_close_until_clear(self):
+        close = asyncio.Event()
+
+        async def upstream(reader, writer):
+            await reader.readexactly(9)
+            writer.write(bytes([0, 90]) + bytes(6) + b"ok")
+            await writer.drain()
+            await close.wait()
+            writer.close()
+            await writer.wait_closed()
+
+        with tempfile.TemporaryDirectory() as directory:
+            path = str(Path(directory) / "upstream")
+            relay = proxy_module.RunProxy(path)
+            async with (
+                await asyncio.start_unix_server(upstream, path),
+                await asyncio.start_server(lambda r, w: relay.bridge("dn1", r, w), "127.0.0.1", 0) as server,
+                asyncio.timeout(5),
+            ):
+                reader, writer = await asyncio.open_connection(*server.sockets[0].getsockname())
+                try:
+                    self.assertEqual(await reader.readexactly(2), b"ok")
+                    await relay.command(["stall", "dn1"])
+                    close.set()
+                    with self.assertRaises(TimeoutError):
+                        await asyncio.wait_for(reader.read(1), 0.1)
+                    await relay.command(["clear"])
+                    self.assertEqual(await reader.read(), b"")
+                finally:
+                    close.set()
+                    writer.close()
+                    await writer.wait_closed()
+
     async def test_down_and_stall_affect_only_the_selected_connections(self):
         async def upstream(reader, writer):
             try:

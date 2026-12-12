@@ -20,22 +20,32 @@ GROUPS = {"namenodes": {"nn1", "nn2"}, "datanodes": {"dn1", "dn2", "dn3"}}
 class RunProxy:
     def __init__(self, upstream):
         self.upstream = upstream
-        self.connections = {name: set() for name in NODES}
+        self.connections = {name: {} for name in NODES}
         self.blocked = {}
         self.hits = Counter()
 
-    async def pump(self, name, reader, writer):
+    async def pump(self, stalled, reader, writer):
         while data := await reader.read(65536):
             # 静默故障保留已建立的连接，但不转发或缓存在途数据。
-            if self.blocked.get(name) == "stall":
+            if stalled.is_set():
                 continue
             writer.write(data)
             await writer.drain()
-        writer.write_eof()
+        if not stalled.is_set():
+            writer.write_eof()
+
+    async def forward_response(self, stalled, reader, writer):
+        try:
+            await self.pump(stalled, reader, writer)
+        except (OSError, EOFError):
+            # 上游断开时仍由客户端超时或 clear 结束静默连接。
+            if not stalled.is_set():
+                raise
 
     async def bridge(self, name, reader, writer):
         task = asyncio.current_task()
-        self.connections[name].add(task)
+        stalled = asyncio.Event()
+        self.connections[name][task] = stalled
         upstream = None
         pumps = []
         try:
@@ -53,12 +63,14 @@ class RunProxy:
                 if (await response.readexactly(8))[:2] != b"\x00\x5a":
                     raise OSError("HDFS forwarding target refused connection")
             pumps = [
-                asyncio.create_task(self.pump(name, reader, upstream)),
-                asyncio.create_task(self.pump(name, response, writer)),
+                asyncio.create_task(self.pump(stalled, reader, upstream)),
+                asyncio.create_task(self.forward_response(stalled, response, writer)),
             ]
             await asyncio.wait(pumps, return_when=asyncio.FIRST_EXCEPTION)
         except (OSError, EOFError, TimeoutError):
-            pass
+            if stalled.is_set():
+                while await reader.read(65536):
+                    pass
         finally:
             for pump_task in pumps:
                 pump_task.cancel()
@@ -66,7 +78,7 @@ class RunProxy:
             if upstream is not None:
                 upstream.close()
             await asyncio.gather(*pumps, return_exceptions=True)
-            self.connections[name].discard(task)
+            del self.connections[name][task]
 
     async def command(self, request):
         if request == ["state"]:
@@ -83,6 +95,11 @@ class RunProxy:
             names = GROUPS.get(target, {target})
             if names - NODES.keys():
                 return {"error": "unknown HDFS target"}
+            if mode == "stall":
+                # 标志随连接保留，clear 取消旧任务时不会短暂恢复转发。
+                for name in names:
+                    for stalled in self.connections[name].values():
+                        stalled.set()
             self.hits.clear()
             self.blocked.update(dict.fromkeys(names, mode))
             tasks = {task for name in names for task in self.connections[name]} if mode == "down" else set()
