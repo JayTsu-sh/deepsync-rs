@@ -60,31 +60,9 @@ pub async fn init_database() -> Result<SqlitePool> {
     sqlx::raw_sql(init_sql).execute(&pool).await?;
 
     ensure_storage_failure_columns(&pool).await?;
-    allow_pending_plan(&pool).await?;
     migrate_mode(&pool).await?;
     info!("SQLite database initialized at {}", DEFAULT_DB_PATH);
     Ok(pool)
-}
-
-/// 保留原执行 ID 和关联日志，仅放宽“计划未产生”的空值约束。
-async fn allow_pending_plan(pool: &SqlitePool) -> Result<()> {
-    let required: bool =
-        sqlx::query_scalar("SELECT [notnull] FROM pragma_table_info('task_executions') WHERE name='execution_type'")
-            .fetch_one(pool)
-            .await?;
-    if required {
-        let mut tx = pool.begin().await?;
-        sqlx::raw_sql(
-            "ALTER TABLE task_executions ADD COLUMN selected_mode TEXT CHECK(selected_mode IN ('full','incremental'));
-            UPDATE task_executions SET selected_mode=execution_type;
-            ALTER TABLE task_executions DROP COLUMN execution_type;
-            ALTER TABLE task_executions RENAME COLUMN selected_mode TO execution_type;",
-        )
-        .execute(&mut *tx)
-        .await?;
-        tx.commit().await?;
-    }
-    Ok(())
 }
 
 /// 解析 RFC3339 格式的日期时间字符串为 `DateTime<Utc>`
@@ -109,26 +87,6 @@ pub fn map_unique_violation(e: sqlx::Error, entity: &str, name: &str) -> WebErro
 mod resume_tests {
     use super::*;
     use sqlx::sqlite::SqlitePoolOptions;
-
-    #[tokio::test]
-    async fn existing_execution_history_survives_optional_plan_migration() -> Result<()> {
-        let pool = SqlitePoolOptions::new()
-            .max_connections(1)
-            .connect("sqlite::memory:")
-            .await?;
-        sqlx::raw_sql("CREATE TABLE task_executions(id TEXT PRIMARY KEY,execution_type TEXT NOT NULL CHECK(execution_type IN ('full','incremental')));
-            INSERT INTO task_executions VALUES ('previous','incremental');").execute(&pool).await?;
-        allow_pending_plan(&pool).await?;
-        allow_pending_plan(&pool).await?;
-        sqlx::query("INSERT INTO task_executions(id) VALUES ('next')")
-            .execute(&pool)
-            .await?;
-        let modes: Vec<Option<String>> = sqlx::query_scalar("SELECT execution_type FROM task_executions ORDER BY id")
-            .fetch_all(&pool)
-            .await?;
-        assert_eq!(modes, [None, Some("incremental".into())]);
-        Ok(())
-    }
 
     #[tokio::test]
     async fn startup_recovers_interrupted_scans_without_restarting_finished_tasks() -> Result<()> {
