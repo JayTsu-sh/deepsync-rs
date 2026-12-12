@@ -73,7 +73,7 @@ disktree 是围绕“发现占用 → 逐层定位 → 标记 → 复核 → 清
 源码依据：
 - [前端依赖](../../web-ui/package.json)、[图表注册](../../web-ui/src/composables/useEChartsLoader.ts)、[当前分析界面](../../web-ui/src/components/ScanAnalysis.vue)、[图表选项](../../web-ui/src/composables/useAnalyticsCharts.ts)。
 - [AnalyticsService](../../crates/web/src/application/analytics_service.rs)、[分析接口](../../crates/web/src/api/analytics_handler.rs)、[FinalStats](../../crates/task-model/src/report.rs)。
-- [ClickHouse 表结构与发布机制](../../crates/db/src/clickhouse.rs)、[中立观测行](../../crates/db/src/observation_record.rs)、[GUI task runner](../../crates/web/src/application/task_runner.rs)。
+- [ClickHouse 表结构](../../crates/db/src/schema/columns.rs)、[扫描代次提交](../../crates/db/src/catalogue/generation.rs)、[观测行编码](../../crates/db/src/schema/records.rs)、[GUI task runner](../../crates/web/src/application/task_runner.rs)。
 
 ### 7.1 应先解决的数据语义
 

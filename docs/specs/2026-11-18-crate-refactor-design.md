@@ -1,5 +1,7 @@
 # TerraSync crate 重构实施方案
 
+> 本文保留各阶段的设计背景和验收计划。当前代码的入口和职责见[领域与代码导航](../architecture.md)。
+
 ## 当前单文件复制重构范围（2026-11-25）
 
 针对当前锁定的 data-mover `3988745`，首个可独立验收的切片为单进程复制一个无历史版本的普通文件，覆盖直接写入、断点续传和迁移模式下的删源判定。单进程指同一 TerraSync 进程访问源端和目标端，存储可以是远程服务。
@@ -42,11 +44,11 @@
 
 暂时把远端编排放在 `app::migration::remote`。Sender 使用本项目的源端观察、过滤和统计，Receiver 使用目标端元数据、校验、发布及错误类型。现在单列 remote crate，会要求 app 与它相互依赖，或把这些内部细节都公开。将来出现独立发布 Receiver 或第二个真实调用方，且会话可以通过少量输入、事件和结果独立运行时，再评估拆 crate。
 
-有一处明确的范围边界。Web 的目录聚合查询会根据 ClickHouse 部署选择 `base_<job>` 或 `base`，并在集群模式追加过滤。目前 db 没有对应的聚合查询接口。本轮将这项布局知识限制在现有分析仓储；将来扩大 db 范围时，再让 Web 按任务、路径和统计维度查询。[分析查询实现](../../crates/web/src/infrastructure/analysis_repo.rs) · [复制代次决策](../../crates/db/src/catalogue/copy_generation.rs)
+后续实现已将目录聚合的表选择和任务范围移至 [db 的分析查询](../../crates/db/src/scan/analysis.rs)。[Web 分析仓储](../../crates/web/src/infrastructure/analysis_repo.rs) 负责请求与结果解析。
 
 ## 双进程与 NDX 的处理决定
 
-当前生产调用链是 `sync --remote → remote_sync::run → directory_pages → RemoteSenderSession`。对端通过 `serve → receiver_task_remote → RemoteReceiverSession::run` 进入消息循环。Sender 在发页前登记可请求条目，一边发清单一边处理请求和确认。Receiver 用自己的目标存储比较条目，选择跳过、全量或差分，等待写入结果并通知 Sender。可选的目标多余项删除由 Receiver 执行。远端 checkpoint 保存已完成路径，扫描 checkpoint 保存遍历恢复位置，两者分别验证。[Sender 入口](../../crates/app/src/migration/remote/connection.rs) · [Sender 会话](../../crates/app/src/migration/remote/connection/sender.rs) · [Receiver 入口](../../crates/app/src/receiver.rs) · [Receiver 会话](../../crates/app/src/migration/remote/receiver.rs)
+当前生产调用链是 `sync --remote → migration::remote::send → directory_pages → RemoteSenderSession`。对端通过 `serve → migration::remote::serve → RemoteReceiverSession::run` 进入消息循环。Sender 在发页前登记可请求条目，一边发清单一边处理请求和确认。Receiver 用自己的目标存储比较条目，选择跳过、全量或差分，等待写入结果并通知 Sender。可选的目标多余项删除由 Receiver 执行。远端 checkpoint 保存已完成路径，扫描 checkpoint 保存遍历恢复位置，两者分别验证。[Sender 入口](../../crates/app/src/migration/remote/connection.rs) · [Sender 会话](../../crates/app/src/migration/remote/connection/sender.rs) · [Receiver 入口](../../crates/app/src/migration/remote/connection.rs) · [Receiver 会话](../../crates/app/src/migration/remote/receiver.rs)
 
 | 机制 | 回答的问题 | 处置 |
 | --- | --- | --- |
@@ -79,7 +81,7 @@ B 批次先从改动前的 v14 编码记录代表性固定字节样本，包含 
 
 ### C　收拢双进程会话并隔离本地队列
 
-1. **合并 Receiver 会话入口和主循环。** 将 `receiver.rs` 中的 `recv_file_list_and_data_phase` 归入 `RemoteReceiverSession`，让同一会话拥有唯一读取循环、在途请求和落盘结果。保留容量 16 的落盘命令队列以及由主循环并发排空的无界 ACK 通道，避免两侧互等待，下游接纳数据后才归还额度。验证控制流先到 `TransferDone`、数据迟到、关闭中仍有磁盘任务等情况。最终进度和 `AllDone` 应在已请求项取得终态、落盘任务收束后发出。[Receiver 实现](../../crates/app/src/receiver.rs) · [会话顺序测试](../../crates/app/src/migration/remote/receiver.rs)
+1. **合并 Receiver 会话入口和主循环。** 将 `receiver.rs` 中的 `recv_file_list_and_data_phase` 归入 `RemoteReceiverSession`，让同一会话拥有唯一读取循环、在途请求和落盘结果。保留容量 16 的落盘命令队列以及由主循环并发排空的无界 ACK 通道，避免两侧互等待，下游接纳数据后才归还额度。验证控制流先到 `TransferDone`、数据迟到、关闭中仍有磁盘任务等情况。最终进度和 `AllDone` 应在已请求项取得终态、落盘任务收束后发出。[Receiver 实现](../../crates/app/src/migration/remote/receiver.rs) · [会话测试](../../crates/app/src/migration/remote/receiver/)
 2. **让 CLI 调用两个远端用例。** 将 `serve_cmd` 中的目标存储创建、bind、证书写出、accept、单次接收和成功后的 `wait_idle` 收入 app 接收用例。CLI 保留参数解析；Sender 同步改为通过 app 远端发送入口启动。保留证书先于 accept 写出、写证书失败告警、版本和 token 校验、连接错误的类型及退出语义。远端仍拒绝源端删除和打包；逐项失败计入报告，会话失败通过调用结果返回。验收默认 CLI 启动两进程、证书与鉴权、断连退出、最终文件和报告。[CLI 现有时序](../../crates/cli/src/commands.rs) · [真实子进程测试](../../tests/remote_process_e2e.rs)
 3. **替换普通本地全量路径上的消息队列。** 在 app 本地迁移模块内用现有有界 MPMC 通道表示条目、打包结果及错误。同步迁移 sender worker、`LocalCopyReceiver` 和 `AppError` 的相关分支。逐条核对容量 128、多个 worker 竞争领取、队列满时取消、生产者关闭后的排空和故障来源。继续复用 `LocalCopyExecutor`；工作树中的受控遍历路径单独覆盖。远端协议测试仍可在内存 transport 上驱动。[现有队列](../../crates/transport/src/in_process.rs) · [本地执行器](../../crates/app/src/receiver/in_process.rs) · [受控路径分派](../../crates/app/src/orchestrator.rs)
 4. **最后接 Cargo feature。** 建立 `terrasync-rs/remote → cli/remote → app/remote → transport/quic`，由默认根构建启用。Web 的 app 依赖使用本地功能；若 cli 有默认 remote，根依赖 cli 时须关闭其默认 feature 并显式转发。删除 CLI 的直接 transport 依赖并迁移其错误转换；对 app 的远端模块、测试、examples 及相应错误分支按需加 feature 条件。分别检查独立 Web、本地根二进制、默认根二进制和 GUI 构建。目标是前两者的正常依赖图不启用 `transport/quic`，默认二进制仍提供两种远端角色。[根 features](../../Cargo.toml) · [app 依赖](../../crates/app/Cargo.toml) · [直接使用 QUIC 的 lab 测试](../../crates/app/tests/direct_cancel_real.rs)
