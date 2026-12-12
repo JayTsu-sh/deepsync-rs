@@ -1,13 +1,13 @@
 //! 普通增量条目的写入策略。历史版本由有序复制流程处理。
 use data_mover::model::ObservedEntry;
 use std::sync::Arc;
-use task_model::{ErrorEvent, ObservedEntryExt, StorageEntryMessage};
+use task_model::{ChangeKind, ErrorEvent, ObservedEntryExt, StorageEntryMessage};
 use tokio_util::sync::CancellationToken;
 use tracing::{error, instrument, trace, warn};
 
 use crate::broadcast::BroadcastForwarder;
 use crate::error::{AppError, Result, StorageError};
-use crate::migration::file_copy::local::copy_file_for_job;
+use crate::migration::file_copy::local::{FileWrite, copy_file_for_job};
 use crate::migration::file_copy::{
     CopyOptions, metadata as copy_metadata, namespace as copy_namespace, prepare_directory,
 };
@@ -95,7 +95,28 @@ impl EntryCopy<'_> {
                 self.options.clone(),
                 self.job_id,
                 self.job_dir,
-                |error| error,
+                FileWrite::Incremental,
+            )
+            .await?;
+        }
+        Ok(())
+    }
+
+    /// 物理移动已确认后，只补齐源文件本轮发生的变化。复制回退已写入最新内容。
+    pub(super) async fn apply_after_rename(
+        &self, kind: ChangeKind, entry: &Arc<ObservedEntry>, source: &StorageContext, target: &StorageContext,
+    ) -> Result<()> {
+        if kind == ChangeKind::MetadataOnly {
+            copy_metadata::set_entry_metadata(target.storage(), entry, self.options.cancel.clone()).await?;
+        } else {
+            copy_file_for_job(
+                source,
+                target,
+                entry,
+                self.options.clone(),
+                self.job_id,
+                self.job_dir,
+                FileWrite::AfterRename,
             )
             .await?;
         }

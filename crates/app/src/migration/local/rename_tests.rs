@@ -14,9 +14,11 @@ use tempfile::tempdir;
 use utils::app_config::ClickHouseMode;
 use uuid::Uuid;
 
-use super::LocalMigration;
+use super::target_reconciliation::apply_deletions_and_renames;
 use crate::broadcast::BroadcastForwarder;
 use crate::error::{AppError, Result};
+use crate::migration::entry::EntryCopy;
+use crate::migration::file_copy::CopyOptions;
 use crate::migration::file_copy::metadata::set_entry_metadata;
 use crate::observed_fixtures::observation;
 use crate::storage_factory::{CreateStorageOptions, create_storage};
@@ -76,18 +78,22 @@ async fn apply_case(config: &ClickHouseConfig, directory: bool) -> Result<()> {
     );
     let mut events = BroadcastForwarder::new(8);
     let mut received = events.subscribe();
-    LocalMigration::apply_deletions_and_renames(
+    apply_deletions_and_renames(
         &database,
-        source,
-        target,
+        &source,
+        &target,
         reserved,
-        &events,
-        false,
-        None,
-        None,
-        &job,
-        "",
-        TransferMode::Direct,
+        EntryCopy {
+            job_id: &job,
+            job_dir: "",
+            events: &events,
+            enable_acl: false,
+            is_source_reserved: true,
+            options: CopyOptions {
+                transfer_mode: TransferMode::Direct,
+                ..Default::default()
+            },
+        },
         SourceAbsenceCheck::new(Duration::from_secs(1), Duration::from_secs(3)),
     )
     .await?;

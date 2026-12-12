@@ -12,6 +12,7 @@ use tokio::task::JoinHandle;
 use tracing::{Instrument, error, info, info_span, trace};
 use utils::app_config::AppConfig;
 
+use super::target_reconciliation::apply_deletions_and_renames;
 use super::{LocalMigration, incremental_worker, lifecycle::RemainingSourceCleanup};
 use crate::broadcast::{BroadcastForwarder, DEFAULT_CHANNEL_CAPACITY};
 use crate::config::{JobType, initialize_consumer_config, initialize_scan_config};
@@ -21,6 +22,7 @@ use crate::error::{AppError, Result, StorageError};
 #[cfg(feature = "license")]
 use crate::integrity_check::verify_storage_time;
 use crate::migration::catalogue::batch_processing_to_generate_message;
+use crate::migration::entry::EntryCopy;
 use crate::migration::execution::CopyDatabaseExecution;
 use crate::migration::file_copy::CopyOptions;
 use crate::migration::history::{HistoryCompletion, HistoryCopyPolicy};
@@ -372,18 +374,26 @@ impl LocalMigration {
                         .await?,
                 );
 
-                Self::apply_deletions_and_renames(
+                let copy = EntryCopy {
+                    job_id: &c.job_id,
+                    job_dir: &c.job_dir,
+                    enable_acl: false,
+                    is_source_reserved: true,
+                    events: &broadcaster_b,
+                    options: CopyOptions {
+                        enable_integrity_check: c.enable_integrity_check,
+                        transfer_mode: c.transfer_mode,
+                        cancel: None,
+                        qos: qos_manager.clone(),
+                        bytes_counter: bytes_tracker.clone(),
+                    },
+                };
+                apply_deletions_and_renames(
                     &database,
-                    src_storage_phase_b.clone(),
-                    dest_storage_phase_b.clone(),
+                    &src_storage_phase_b,
+                    &dest_storage_phase_b,
                     is_source_reserved,
-                    &broadcaster_b,
-                    c.enable_integrity_check,
-                    qos_manager.clone(),
-                    bytes_tracker.clone(),
-                    &c.job_id,
-                    &c.job_dir,
-                    c.transfer_mode,
+                    copy,
                     SourceAbsenceCheck::new(
                         Duration::from_secs(app_config.scan.operation_timeout_secs),
                         Duration::from_secs(app_config.scan.recovery_window_secs),

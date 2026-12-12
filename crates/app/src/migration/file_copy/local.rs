@@ -18,13 +18,21 @@ use tracing::warn;
 
 use super::{CopiedPublication, CopyOptions, HdfsCopyContext, copy_file, transfer};
 use crate::byte_resume::{ByteResumeStore, CommitCallback};
-use crate::error::{AppError, Result};
+use crate::error::{AppError, CopyStep, Result};
 use crate::storage_factory::StorageContext;
 
-/// 全量和增量沿用同一传输策略以及任务进度收尾。
-pub(crate) async fn copy_file_for_job(
+/// 普通文件写入所处的阶段。HDFS 在三个阶段都使用作业身份和提交回调。
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(in crate::migration) enum FileWrite {
+    Full,
+    Incremental,
+    /// 目标已移动到新路径。非 HDFS 沿用普通写入，不创建单独的本地进度记录。
+    AfterRename,
+}
+
+pub(in crate::migration) async fn copy_file_for_job(
     source: &StorageContext, destination: &StorageContext, entry: &Arc<ObservedEntry>, options: CopyOptions,
-    job_id: &str, job_dir: &str, regular_copy_error: impl FnOnce(AppError) -> AppError,
+    job_id: &str, job_dir: &str, write: FileWrite,
 ) -> Result<Option<CopiedPublication>> {
     if destination.storage().kind() == BackendKind::Hdfs {
         let mode = options.transfer_mode;
@@ -42,15 +50,21 @@ pub(crate) async fn copy_file_for_job(
             None => result,
         };
     }
-    if should_record_resume(options.transfer_mode, job_dir, entry, source, destination) {
+    if write != FileWrite::AfterRename
+        && should_record_resume(options.transfer_mode, job_dir, entry, source, destination)
+    {
         return copy_file_with_resume(entry, source, destination, options, job_dir).await;
     }
-    copy_file(source, destination, entry, options, None)
-        .await
-        .map_err(regular_copy_error)
+    let result = copy_file(source, destination, entry, options, None).await;
+    match write {
+        FileWrite::Full => {
+            result.map_err(|error| AppError::copy_entry_failure(CopyStep::Transfer, entry.get_relative_path(), error))
+        }
+        FileWrite::Incremental | FileWrite::AfterRename => result,
+    }
 }
 
-pub(crate) struct CommitRecorder {
+struct CommitRecorder {
     store: Arc<ByteResumeStore>,
     callback: CommitCallback,
     drain: JoinHandle<()>,
@@ -60,7 +74,7 @@ pub(crate) struct CommitRecorder {
 }
 
 impl CommitRecorder {
-    pub(crate) async fn start(job_dir: &str, entry: &ObservedEntry, block_size: u64) -> Result<Self> {
+    async fn start(job_dir: &str, entry: &ObservedEntry, block_size: u64) -> Result<Self> {
         if job_dir.trim().is_empty() {
             return Err(AppError::ConfigError(
                 "recoverable copy requires a persistent job directory".to_string(),
@@ -113,11 +127,11 @@ impl CommitRecorder {
         })
     }
 
-    pub(crate) fn callback(&self) -> CommitCallback {
+    fn callback(&self) -> CommitCallback {
         self.callback.clone()
     }
 
-    pub(crate) async fn finish<T>(self, result: Result<T>) -> Result<T> {
+    async fn finish<T>(self, result: Result<T>) -> Result<T> {
         drop(self.callback);
         let _ = self.shutdown.send(());
         let _ = self.drain.await;

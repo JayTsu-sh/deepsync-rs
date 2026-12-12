@@ -15,13 +15,15 @@ use tokio::sync::Mutex;
 use utils::app_config::ClickHouseMode;
 use uuid::Uuid;
 
-use super::LocalMigration;
+use super::target_reconciliation::apply_deletions_and_renames;
 use crate::broadcast::BroadcastForwarder;
 use crate::callback::CallbackEndpoint;
 use crate::config::JobType;
 use crate::consumer::stats::callback_state::CallbackState;
 use crate::consumer::stats::{IncrementalStats, ProgressBar, ProgressDetail, StatisticConsumer, StatsKind};
 use crate::error::{AppError, Result};
+use crate::migration::entry::EntryCopy;
+use crate::migration::file_copy::CopyOptions;
 use crate::observed_fixtures::observation;
 use crate::scan::observe_path;
 use crate::storage_factory::{CreateStorageOptions, create_storage};
@@ -90,18 +92,22 @@ async fn preserve_case(config: &ClickHouseConfig) -> Result<()> {
     database.begin_copy_generation(&descriptor(false)).await?;
     let mut events = BroadcastForwarder::new(8);
     let mut received = events.subscribe();
-    LocalMigration::apply_deletions_and_renames(
+    apply_deletions_and_renames(
         &database,
-        source,
-        target,
+        &source,
+        &target,
         false,
-        &events,
-        false,
-        None,
-        None,
-        "retained_target",
-        "",
-        TransferMode::Direct,
+        EntryCopy {
+            job_id: "retained_target",
+            job_dir: "",
+            events: &events,
+            enable_acl: false,
+            is_source_reserved: true,
+            options: CopyOptions {
+                transfer_mode: TransferMode::Direct,
+                ..Default::default()
+            },
+        },
         SourceAbsenceCheck::new(Duration::from_secs(1), Duration::from_secs(3)),
     )
     .await?;

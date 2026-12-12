@@ -1,6 +1,6 @@
 //! 单进程复制，负责从源存储读取并写入目标存储。
 
-use crate::migration::file_copy::local::copy_file_for_job;
+use crate::migration::file_copy::local::{FileWrite, copy_file_for_job};
 use crate::migration::file_copy::namespace as copy_namespace;
 // 标准库
 use crate::error::StorageError;
@@ -75,7 +75,7 @@ pub(crate) async fn process_entry_on_receiver(
                 },
                 &config.job_id,
                 &config.job_dir,
-                |error| AppError::copy_entry_failure(CopyStep::Transfer, relative_path, error),
+                FileWrite::Full,
             )
             .await
         }

@@ -89,3 +89,38 @@ async fn a_confirmed_old_target_is_moved_without_copying_data() -> Result<()> {
     assert_eq!(bytes.load(Ordering::Relaxed), 0);
     Ok(())
 }
+
+#[tokio::test]
+async fn moved_file_applies_metadata_without_rewriting_data_then_refreshes_changed_content() -> Result<()> {
+    let source_dir = tempdir()?;
+    let target_dir = tempdir()?;
+    let path = Path::new("moved");
+    std::fs::write(source_dir.path().join(path), b"current")?;
+    std::fs::write(target_dir.path().join(path), b"earlier")?;
+    let source = create_storage(&source_dir.path().to_string_lossy(), CreateStorageOptions::default()).await?;
+    let target = create_storage(&target_dir.path().to_string_lossy(), CreateStorageOptions::default()).await?;
+    let entry = Arc::new(observe_path(source.storage(), path).await?);
+    let bytes = Arc::new(AtomicU64::new(0));
+    let events = BroadcastForwarder::new(4);
+    let copy = EntryCopy {
+        job_id: "moved",
+        job_dir: "",
+        enable_acl: false,
+        is_source_reserved: true,
+        events: &events,
+        options: CopyOptions {
+            bytes_counter: Some(bytes.clone()),
+            ..Default::default()
+        },
+    };
+    copy.apply_after_rename(ChangeKind::MetadataOnly, &entry, &source, &target)
+        .await?;
+    assert_eq!(std::fs::read(target_dir.path().join(path))?, b"earlier");
+    assert_eq!(bytes.load(Ordering::Relaxed), 0);
+    copy.apply_after_rename(ChangeKind::Both, &entry, &source, &target)
+        .await?;
+    assert_eq!(std::fs::read(target_dir.path().join(path))?, b"current");
+    assert_eq!(bytes.load(Ordering::Relaxed), 7);
+    assert_eq!(std::fs::read(source_dir.path().join(path))?, b"current");
+    Ok(())
+}

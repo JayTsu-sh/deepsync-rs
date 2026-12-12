@@ -13,11 +13,13 @@ use task_model::{SourcePresence, StorageEntryMessage, TransferMode};
 use utils::app_config::{ClickHouseMode, DatabaseConfig};
 use uuid::Uuid;
 
-use super::LocalMigration;
+use super::target_reconciliation::apply_deletions_and_renames;
 use crate::broadcast::BroadcastForwarder;
 use crate::config::{ConsoleConfig, ConsumerConfig, JobType};
 use crate::consumer::{DatabaseConsumer, traits::Consumer};
 use crate::error::{AppError, Result, StorageError};
+use crate::migration::entry::EntryCopy;
+use crate::migration::file_copy::CopyOptions;
 use crate::migration::target_absence::SourceAbsenceCheck;
 use crate::observed_fixtures::observation;
 use crate::scan::observe_path;
@@ -110,18 +112,22 @@ async fn deletion_case(
     let mut received = events.subscribe();
     let mut consumer = DatabaseConsumer::with_database(&consumer_config(&job, config), database.clone()).await?;
     let writer = consumer.start(events.subscribe()).await?;
-    let result = LocalMigration::apply_deletions_and_renames(
+    let result = apply_deletions_and_renames(
         &database,
-        source,
-        target,
+        &source,
+        &target,
         true,
-        &events,
-        false,
-        None,
-        None,
-        &job,
-        "",
-        TransferMode::Direct,
+        EntryCopy {
+            job_id: &job,
+            job_dir: "",
+            events: &events,
+            enable_acl: false,
+            is_source_reserved: true,
+            options: CopyOptions {
+                transfer_mode: TransferMode::Direct,
+                ..Default::default()
+            },
+        },
         SourceAbsenceCheck::new(Duration::from_secs(1), Duration::from_secs(3)),
     )
     .await;
@@ -302,18 +308,22 @@ async fn hardlink_case(config: &ClickHouseConfig) -> Result<()> {
     let mut received = events.subscribe();
     let mut consumer = DatabaseConsumer::with_database(&consumer_config("hardlink", config), database.clone()).await?;
     let writer = consumer.start(events.subscribe()).await?;
-    LocalMigration::apply_deletions_and_renames(
+    apply_deletions_and_renames(
         &database,
-        source,
-        target,
+        &source,
+        &target,
         true,
-        &events,
-        false,
-        None,
-        None,
-        "hardlink",
-        "",
-        TransferMode::Direct,
+        EntryCopy {
+            job_id: "hardlink",
+            job_dir: "",
+            events: &events,
+            enable_acl: false,
+            is_source_reserved: true,
+            options: CopyOptions {
+                transfer_mode: TransferMode::Direct,
+                ..Default::default()
+            },
+        },
         SourceAbsenceCheck::new(Duration::from_secs(1), Duration::from_secs(3)),
     )
     .await?;
