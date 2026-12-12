@@ -202,11 +202,13 @@ class SingleProcessMatrixTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as root:
             lab = pathlib.Path(root) / "tests/lab"
             lab.mkdir(parents=True)
-            for name in ("with-hdfs-tunnel.sh", "run-single-process-matrix.sh", "probe-hdfs-forwards.py"):
+            for name in ("with-hdfs-tunnel.sh", "run-single-process-matrix.sh"):
                 result = subprocess.run(["bash", "-ec", preflight], cwd=root, capture_output=True, text=True, check=False)
                 self.assertNotEqual(result.returncode, 0)
                 (lab / name).touch(mode=0o700)
-            subprocess.run(["bash", "-ec", preflight], cwd=root, check=True)
+            obsolete = subprocess.run(["bash", "-ec", preflight], cwd=root, capture_output=True, check=False)
+            self.assertNotEqual(obsolete.returncode, 0)
+            subprocess.run(["bash", "-ec", preflight], cwd=ROOT, check=True)
 
 
 class MatrixRunnerTest(unittest.TestCase):

@@ -418,7 +418,7 @@ Startup tries SSH gateway `10.128.135.164` first and `10.128.135.161` second.
 Each candidate has a 10-second readiness budget. A private Unix socket checks
 TCP routes through the same authenticated session. Readiness requires both
 NameNodes, at least two DataNodes and at least one KDC. After a failed attempt,
-the wrapper reaps that SSH process before starting the next. It removes the
+the wrapper reaps that SSH process before starting the next. In normal mode it removes the
 readiness socket before launching the gate and records the selected gateway
 in the HDFS routing fingerprint. The Kerberos configuration lists the reachable
 KDC first and includes the other for client failover. TCP readiness proves
@@ -459,7 +459,7 @@ boundary.
 The HDFS connector currently does not expose a typed cause for every
 connection-stage failure, so cleanup reports `connection_unknown` when that
 cause is unavailable; operation-stage failures retain their typed class.
-Release checks that the selected ref includes the tunnel, probe and matrix
+Release checks that the selected ref includes the v2 tunnel and matrix
 runner before preparing fixtures. Both workflows hold the same lock through
 matrix cleanup. Direct callers can set their own HDFS location, principal,
 configuration directory, keytab, `LAB_HDFS_BASE_PATH` and routing fingerprint.

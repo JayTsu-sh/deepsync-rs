@@ -1,12 +1,9 @@
-import importlib.util
 import os
+import shutil
 import signal
-import socket
-import struct
 import subprocess
 import sys
 import tempfile
-import threading
 import time
 import unittest
 from pathlib import Path
@@ -14,11 +11,6 @@ from pathlib import Path
 LAB = Path(__file__).resolve().parent / "lab"
 PRIMARY = "10.128.135.164"
 BACKUP = "10.128.135.161"
-
-
-spec = importlib.util.spec_from_file_location("probe_hdfs_forwards", LAB / "probe-hdfs-forwards.py")
-probe = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(probe)
 
 
 class HdfsTunnelTest(unittest.TestCase):
@@ -55,6 +47,7 @@ import os
 import socket
 import struct
 import sys
+import time
 from pathlib import Path
 
 gateway = sys.argv[-1].split("@")[1]
@@ -77,7 +70,17 @@ with socket.socket(socket.AF_UNIX) as server:
             ) or (
                 gateway == "10.128.135.161" and port == 88 and endpoint.endswith(".164")
             )
-            connection.sendall(bytes([0, 91 if unavailable else 90]) + bytes(6))
+            reply = bytes([0, 91 if unavailable else 90]) + bytes(6)
+            if fault == "fragmented":
+                connection.sendall(reply[:1])
+                time.sleep(0.01)
+                connection.sendall(reply[1:])
+            elif fault == "truncated":
+                connection.sendall(reply[:2])
+            elif fault == "silent" and gateway == "10.128.135.164":
+                time.sleep(30)
+            else:
+                connection.sendall(reply)
 """,
         )
 
@@ -96,13 +99,16 @@ with socket.socket(socket.AF_UNIX) as server:
 
     def invoke(self, fault="", managed=False):
         env = dict(self.env, FAULT=fault)
+        wrapper = LAB / "with-hdfs-tunnel.sh"
         if managed:
+            # 托管服务只暂存既有的隧道脚本、验收脚本和 common.sh。
+            wrapper = shutil.copy2(wrapper, self.root)
             attempt = self.root / "attempt"
             attempt.mkdir(mode=0o700)
             env["LAB_HDFS_MANAGED_DIR"] = str(attempt)
         return subprocess.run(
             [
-                str(LAB / "with-hdfs-tunnel.sh"),
+                str(wrapper),
                 sys.executable,
                 "-c",
                 (
@@ -184,43 +190,26 @@ with socket.socket(socket.AF_UNIX) as server:
         self.assertIn("127.0.0.164:10088", result.stdout)
         self.assertNotIn("127.0.0.161:10088", result.stdout)
 
-
-class SocksReadinessTest(unittest.TestCase):
-    def verify_exchange(self, reply, error=None):
-        received = []
-        client, server = socket.socketpair()
-        with client, server:
-            def serve():
-                with server, server.makefile("rb") as request:
-                    server.settimeout(1)
-                    received.append(request.read(9))
-                    for fragment in reply:
-                        server.sendall(fragment)
-                        time.sleep(0.02)
-
-            responder = threading.Thread(target=serve)
-            responder.start()
-            stream = client
-            deadline = time.monotonic() + 0.5
-            if error:
-                with self.assertRaisesRegex(ConnectionError, error):
-                    probe.check_destination(stream, "10.30.3.161", 88, deadline)
-            else:
-                probe.check_destination(stream, "10.30.3.161", 88, deadline)
-            responder.join(timeout=2)
-        self.assertFalse(responder.is_alive())
-        self.assertEqual(received, [struct.pack("!BBH4sx", 4, 1, 88, socket.inet_aton("10.30.3.161"))])
-
     def test_fragmented_confirmation(self):
-        self.verify_exchange([b"\x00", b"\x5a" + bytes(6)])
+        result = self.invoke("fragmented")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.starts.read_text().splitlines(), [PRIMARY])
 
     def test_rejected_destination(self):
-        self.verify_exchange([b"\x00\x5b" + bytes(6)], error="refused")
+        result = self.invoke("route")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("gateway refused the TCP connection", result.stderr)
+        self.assertEqual(self.starts.read_text().splitlines(), [PRIMARY, BACKUP])
 
     def test_closed_or_truncated_connection_is_not_ready(self):
-        self.verify_exchange([b"\x00\x5a"], error="closed")
+        result = self.invoke("truncated")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("gateway closed SOCKS connection", result.stderr)
+        self.assertEqual(result.stdout, "")
 
-    def test_silent_destination_is_bounded(self):
-        client, server = socket.socketpair()
-        with client, server, self.assertRaises(TimeoutError):
-            probe.check_destination(client, "10.30.3.161", 88, time.monotonic() + 0.1)
+    def test_silent_destinations_share_one_budget(self):
+        started = time.monotonic()
+        result = self.invoke("silent")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertLess(time.monotonic() - started, 16)
+        self.assertEqual(self.starts.read_text().splitlines(), [PRIMARY, BACKUP])

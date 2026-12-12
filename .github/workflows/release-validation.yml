@@ -33,8 +33,9 @@ jobs:
       - name: Check HDFS matrix prerequisites
         run: |
           if [[ ! -x tests/lab/with-hdfs-tunnel.sh || ! -x tests/lab/run-single-process-matrix.sh ||
-                ! -r tests/lab/probe-hdfs-forwards.py ]]; then
-            echo '::error::Select a release ref containing the HDFS tunnel, readiness probe and matrix runner.'
+                ! -f tests/lab/with-hdfs-tunnel.sh ]] ||
+             ! grep -Fxq '# HDFS matrix tunnel v2' tests/lab/with-hdfs-tunnel.sh; then
+            echo '::error::Select a release ref containing the HDFS v2 tunnel and matrix runner.'
             exit 2
           fi
       - uses: dtolnay/rust-toolchain@stable
