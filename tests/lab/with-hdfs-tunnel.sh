@@ -30,7 +30,7 @@ terminate_command() {
       wait "$command_pid" 2>/dev/null || true
       kill -KILL -- "-$command_pid" 2>/dev/null || true
     else
-      kill -TERM -- "-$command_pid" 2>/dev/null || true
+      kill -TERM -- "-$command_pid" 2>/dev/null || kill -TERM "$command_pid" 2>/dev/null || true
       # HDFS and DXN cleanup each have bounded deadlines. Prevent a stuck child
       # from keeping the tunnel and shared lab lock alive indefinitely.
       python3 -c 'import os, signal, sys, time
@@ -42,8 +42,10 @@ except ProcessLookupError:
     pass' "$command_pid" &
       local watchdog=$!
       wait "$command_pid" 2>/dev/null || true
-      kill "$watchdog" 2>/dev/null || true
+      # watchdog 初始化前继承忽略 TERM，快速退出时也必须立即回收它并释放共享锁。
+      kill -KILL "$watchdog" 2>/dev/null || true
       wait "$watchdog" 2>/dev/null || true
+      kill -KILL -- "-$command_pid" 2>/dev/null || true
     fi
     command_pid=""
   fi

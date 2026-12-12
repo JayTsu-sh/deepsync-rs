@@ -1,4 +1,6 @@
 import importlib.util
+import os
+import signal
 import socket
 import struct
 import subprocess
@@ -140,6 +142,28 @@ with socket.socket(socket.AF_UNIX) as server:
         self.assertEqual(self.starts.read_text().splitlines(), [PRIMARY, BACKUP])
         self.assertIn(f"ssh-gateway-{BACKUP}", result.stdout)
         self.assertEqual(list((self.root / "attempt").iterdir()), [])
+
+    def test_cancel_fast_exit_reaps_watchdog_and_releases_lock(self):
+        lock = self.root / "lock"
+        ready = self.root / "ready"
+        with subprocess.Popen(
+            ["flock", "--no-fork", str(lock), str(LAB / "with-hdfs-tunnel.sh"),
+             sys.executable, "-c", "import signal,sys; open(sys.argv[1], 'w').close(); signal.pause()", str(ready)],
+            env=self.env, start_new_session=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        ) as process:
+            try:
+                deadline = time.monotonic() + 5
+                while not ready.exists():
+                    self.assertIsNone(process.poll())
+                    self.assertLess(time.monotonic(), deadline)
+                    time.sleep(0.02)
+                process.terminate()
+                self.assertEqual(process.wait(timeout=3), 143)
+                subprocess.run(["flock", "-n", str(lock), "true"], check=True)
+                self.assertEqual(list(self.root.glob("terrasync-hdfs-tunnel.*")), [])
+            finally:
+                if process.poll() is None:
+                    os.killpg(process.pid, signal.SIGKILL)
 
     def test_no_ready_gateway_never_runs_the_gate(self):
         result = self.invoke("both")
