@@ -6,11 +6,12 @@ umask 077
 managed=false
 launching=false
 cancel_pending=false
-ssh_options=()
+script_dir="$(cd -- "$(dirname -- "$0")" && pwd)"
+probe_pid=""
 tunnel_pid=""
 command_pid=""
 terminate_command() {
-  if [[ "$managed" == true && "$launching" == true ]]; then
+  if [[ "$launching" == true ]]; then
     cancel_pending=true
     return
   fi
@@ -43,10 +44,28 @@ except ProcessLookupError:
   exit 143
 }
 
+stop_tunnel() {
+  local elapsed
+  [[ -n "$tunnel_pid" ]] || return 0
+  kill "$tunnel_pid" 2>/dev/null || true
+  for (( elapsed = 0; elapsed < 20; elapsed++ )); do
+    kill -0 "$tunnel_pid" 2>/dev/null || break
+    sleep 0.1
+  done
+  if kill -0 "$tunnel_pid" 2>/dev/null; then kill -KILL "$tunnel_pid" 2>/dev/null || true; fi
+  wait "$tunnel_pid" 2>/dev/null || true
+  tunnel_pid=""
+}
+
 cleanup() {
   local status=$?
   trap - EXIT
-  if [[ -n "$tunnel_pid" ]]; then kill "$tunnel_pid" 2>/dev/null || true; wait "$tunnel_pid" 2>/dev/null || true; fi
+  trap '' INT TERM HUP
+  if [[ -n "$probe_pid" ]]; then
+    kill "$probe_pid" 2>/dev/null || true
+    wait "$probe_pid" 2>/dev/null || true
+  fi
+  stop_tunnel
   rm -rf -- "$runtime"
   exit "$status"
 }
@@ -63,11 +82,10 @@ if [[ -v LAB_HDFS_MANAGED_DIR ]]; then
   mkdir -- "$runtime"
   trap cleanup EXIT
   trap terminate_command INT TERM HUP
-  # Use the pinned gateway and host key directly, independent of SSH client config.
-  ssh_options=(-F /dev/null -o GlobalKnownHostsFile=/dev/null)
 fi
 
 ci_dir="${LAB_HDFS_CI_DIR:-$HOME/.local/share/terrasync-hdfs-ci}"
+[[ "$ci_dir" == /* ]] || ci_dir="$PWD/$ci_dir"
 nss="$ci_dir/pkg/usr/lib/x86_64-linux-gnu/libnss_wrapper.so"
 for file in "$ci_dir/tunnel_key" "$ci_dir/known_hosts" "$ci_dir/client.keytab" "$nss"; do
   [[ -r "$file" ]] || { echo "HDFS tunnel prerequisite unavailable: $file" >&2; exit 2; }
@@ -77,12 +95,42 @@ done
 # unless the root-owned, narrow output rules are still installed. Jobs running
 # as github-runner already share the same runner credentials and trust boundary.
 [[ "$(id -u)" == 1000 ]] || { echo 'HDFS tunnel requires the CI uid 1000' >&2; exit 2; }
-rules="$(sudo -n /usr/sbin/nft list table inet terrasync_hdfs)" || {
+rules="$(timeout --kill-after=1s 5s sudo -n /usr/sbin/nft list table inet terrasync_hdfs)" || {
   echo 'HDFS tunnel firewall cannot be verified' >&2; exit 2;
 }
 normalized_rules="$(printf '%s' "$rules" | python3 -c 'import sys; print(" ".join(sys.stdin.read().split()))')"
-expected_rules='table inet terrasync_hdfs { chain output { type filter hook output priority filter; policy accept; ip daddr { 127.0.0.160, 127.0.0.162 } tcp dport 8020 meta skuid != 1000 reject with icmp port-unreachable ip daddr { 127.0.0.161, 127.0.0.163, 127.0.0.164 } tcp dport 9866 meta skuid != 1000 reject with icmp port-unreachable ip daddr 127.0.0.164 tcp dport 10088 meta skuid != 1000 reject with icmp port-unreachable } }'
-[[ "$normalized_rules" == "$expected_rules" ]] || { echo 'HDFS tunnel firewall configuration differs from the approved rules' >&2; exit 2; }
+primary_gateway=10.128.135.164
+primary_kdc=10.30.3.164:88
+replica_kdc=10.30.3.161:88
+primary_kdc_forward=127.0.0.164:10088
+replica_kdc_forward=127.0.0.161:10088
+gateways=("$primary_gateway")
+forwards=(
+  127.0.0.160:8020:10.30.3.160:8020
+  127.0.0.162:8020:10.30.3.162:8020
+  127.0.0.161:9866:10.30.3.161:9866
+  127.0.0.163:9866:10.30.3.163:9866
+  127.0.0.164:9866:10.30.3.164:9866
+  "$primary_kdc_forward:$primary_kdc"
+)
+legacy_rules='table inet terrasync_hdfs { chain output { type filter hook output priority filter; policy accept; ip daddr { 127.0.0.160, 127.0.0.162 } tcp dport 8020 meta skuid != 1000 reject with icmp port-unreachable ip daddr { 127.0.0.161, 127.0.0.163, 127.0.0.164 } tcp dport 9866 meta skuid != 1000 reject with icmp port-unreachable ip daddr 127.0.0.164 tcp dport 10088 meta skuid != 1000 reject with icmp port-unreachable } }'
+dual_kdc_rule='ip daddr { 127.0.0.161, 127.0.0.164 } tcp dport 10088'
+dual_rules="${legacy_rules/ip daddr 127.0.0.164 tcp dport 10088/$dual_kdc_rule}"
+if [[ "$normalized_rules" == "$dual_rules" ]]; then
+  gateways+=(10.128.135.161)
+  forwards+=("$replica_kdc_forward:$replica_kdc")
+elif [[ "$normalized_rules" == "$legacy_rules" ]]; then
+  echo 'HDFS backup gateway and KDC require the updated runner firewall' >&2
+else
+  echo 'HDFS tunnel firewall configuration differs from the approved rules' >&2
+  exit 2
+fi
+ssh_forwards=()
+targets=()
+for forward in "${forwards[@]}"; do
+  ssh_forwards+=(-L "$forward")
+  targets+=("${forward#*:*:}")
+done
 if [[ "$managed" == false ]]; then
   runtime="$(mktemp -d "${RUNNER_TEMP:-/tmp}/terrasync-hdfs-tunnel.XXXXXXXX")"
   trap terminate_command INT TERM HUP
@@ -100,7 +148,10 @@ cat >> "$runtime/hosts" <<'HOSTS'
 127.0.0.163 rocky97-no3-02.hdfs.internal rocky97-no3-02
 127.0.0.164 rocky97-no4-01.hdfs.internal rocky97-no4-01
 HOSTS
-cat > "$runtime/krb5.conf" <<'KRB'
+write_krb5_config() {
+  local kdc
+  {
+    cat <<'KRB'
 [libdefaults]
  default_realm = HDFS.INTERNAL
  dns_lookup_kdc = false
@@ -109,11 +160,15 @@ cat > "$runtime/krb5.conf" <<'KRB'
  udp_preference_limit = 1
 [realms]
  HDFS.INTERNAL = {
-  kdc = 127.0.0.164:10088
+KRB
+    for kdc in "$@"; do printf '  kdc = %s\n' "$kdc"; done
+    cat <<'KRB'
  }
 [domain_realm]
  .hdfs.internal = HDFS.INTERNAL
 KRB
+  } > "$runtime/krb5.conf"
+}
 cat > "$runtime/core-site.xml" <<'XML'
 <configuration>
   <property><name>fs.defaultFS</name><value>hdfs://hdfscluster</value></property>
@@ -132,41 +187,63 @@ cat > "$runtime/hdfs-site.xml" <<'XML'
   <property><name>dfs.data.transfer.protection</name><value>authentication</value></property>
 </configuration>
 XML
-launching=true
-ssh "${ssh_options[@]}" -N -T -i "$ci_dir/tunnel_key" \
-  -o BatchMode=yes -o IdentitiesOnly=yes -o ConnectTimeout=10 -o ExitOnForwardFailure=yes \
-  -o ServerAliveInterval=10 -o ServerAliveCountMax=3 -o StrictHostKeyChecking=yes \
-  -o "UserKnownHostsFile=$ci_dir/known_hosts" \
-  -L 127.0.0.160:8020:10.30.3.160:8020 \
-  -L 127.0.0.162:8020:10.30.3.162:8020 \
-  -L 127.0.0.161:9866:10.30.3.161:9866 \
-  -L 127.0.0.163:9866:10.30.3.163:9866 \
-  -L 127.0.0.164:9866:10.30.3.164:9866 \
-  -L 127.0.0.164:10088:10.30.3.164:88 \
-  terrasync-fwd@10.128.135.164 &
-tunnel_pid=$!
-launching=false
-[[ "$cancel_pending" == false ]] || terminate_command
-ready=false
-for _ in $(seq 1 100); do
-  kill -0 "$tunnel_pid" 2>/dev/null || { wait "$tunnel_pid" || true; echo 'HDFS tunnel failed to start' >&2; exit 1; }
-  if (echo > /dev/tcp/127.0.0.160/8020) 2>/dev/null && (echo > /dev/tcp/127.0.0.164/10088) 2>/dev/null; then
-    ready=true
+start_tunnel() {
+  local gateway="$1" socket="./ready-${1##*.}" probe_status=0
+  launching=true
+  (
+    cd -- "$runtime"
+    # 私有 Unix socket 通过同一 SSH 会话确认远端 TCP 路由。
+    exec ssh -F /dev/null -N -T -D "$socket" -i "$ci_dir/tunnel_key" \
+      -o BatchMode=yes -o IdentitiesOnly=yes -o IdentityAgent=none -o ConnectTimeout=10 -o ExitOnForwardFailure=yes \
+      -o ServerAliveInterval=10 -o ServerAliveCountMax=3 -o StrictHostKeyChecking=yes \
+      -o "UserKnownHostsFile=$ci_dir/known_hosts" -o GlobalKnownHostsFile=/dev/null \
+      "${ssh_forwards[@]}" "terrasync-fwd@$gateway"
+  ) </dev/null &
+  tunnel_pid=$!
+  (
+    cd -- "$runtime"
+    exec python3 "$script_dir/probe-hdfs-forwards.py" "$socket" 10 "${targets[@]}" > reachable-targets
+  ) </dev/null &
+  probe_pid=$!
+  launching=false
+  [[ "$cancel_pending" == false ]] || terminate_command
+  while kill -0 "$probe_pid" 2>/dev/null && kill -0 "$tunnel_pid" 2>/dev/null; do
+    sleep 0.1
+  done
+  if ! kill -0 "$tunnel_pid" 2>/dev/null; then
+    kill "$probe_pid" 2>/dev/null || true
+  fi
+  wait "$probe_pid" || probe_status=$?
+  probe_pid=""
+  rm -f -- "$runtime/$socket" || return 1
+  (( probe_status == 0 )) && kill -0 "$tunnel_pid" 2>/dev/null
+}
+
+selected_gateway=""
+for gateway in "${gateways[@]}"; do
+  if start_tunnel "$gateway"; then
+    selected_gateway="$gateway"
     break
   fi
-  sleep 0.1
+  echo "HDFS tunnel did not become ready via $gateway" >&2
+  stop_tunnel
 done
-if [[ "$managed" == true && "$ready" == false ]]; then
-  echo 'HDFS tunnel did not become ready' >&2
-  exit 1
+[[ -n "$selected_gateway" ]] || exit 1
+if (( ${#gateways[@]} == 1 )); then
+  write_krb5_config "$primary_kdc_forward"
+elif grep -Fxq -- "$primary_kdc" "$runtime/reachable-targets"; then
+  write_krb5_config "$primary_kdc_forward" "$replica_kdc_forward"
+else
+  grep -Fxq -- "$replica_kdc" "$runtime/reachable-targets" || exit 1
+  write_krb5_config "$replica_kdc_forward" "$primary_kdc_forward"
 fi
-(echo > /dev/tcp/127.0.0.160/8020) 2>/dev/null || { echo 'HDFS tunnel did not become ready' >&2; exit 1; }
+echo "HDFS tunnel ready via $selected_gateway" >&2
 export LD_PRELOAD="$nss${LD_PRELOAD:+:$LD_PRELOAD}" NSS_WRAPPER_HOSTS="$runtime/hosts"
 export NSS_WRAPPER_PASSWD=/etc/passwd NSS_WRAPPER_GROUP=/etc/group KRB5_CONFIG="$runtime/krb5.conf"
 export LAB_HDFS_LOCATION='hdfs://terrasync-lab-ci%40HDFS.INTERNAL@hdfscluster/'
 export LAB_HDFS_ADMIN_USER='terrasync-lab-ci@HDFS.INTERNAL' LAB_HDFS_CONFIG_DIR="$runtime"
 export LAB_HDFS_KEYTAB="$ci_dir/client.keytab" LAB_HDFS_BASE_PATH='/tmp/terrasync-nightly/terrasync-lab-ci'
-export LAB_HDFS_FINGERPRINT='hdfscluster-kerberos/10.30.3.160+10.30.3.162/ssh-gateway-10.128.135.164'
+export LAB_HDFS_FINGERPRINT="hdfscluster-kerberos/10.30.3.160+10.30.3.162/ssh-gateway-$selected_gateway"
 launching=true
 setsid "$@" &
 command_pid=$!

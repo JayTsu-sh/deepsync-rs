@@ -315,7 +315,12 @@ def claim(run_id):
         work = attempt / "work"
         work.mkdir(mode=0o700)
         try:
-            for script in ("with-hdfs-tunnel.sh", "run-hdfs-e2e.sh", "common.sh"):
+            for script in (
+                "with-hdfs-tunnel.sh",
+                "probe-hdfs-forwards.py",
+                "run-hdfs-e2e.sh",
+                "common.sh",
+            ):
                 shutil.copy2(HERE / script, work / script)
             for binary in RELEASE_BINARIES:
                 staged = work / Path(binary).name
