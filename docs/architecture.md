@@ -41,7 +41,7 @@
 
 | 业务问题 | 查阅位置 | 需要保持的约束 |
 | --- | --- | --- |
-| 哪些文件和元数据属于本次任务 | [观察计划](../crates/app/src/migration/plan.rs)、[复制请求](../crates/app/src/migration/execution.rs)、[管线配置](../crates/app/src/migration/local/pipeline.rs) | 全量和增量共用过滤时间、元数据范围、并发和扫描配置的生成逻辑。扫描类型和消费者任务类型按同一种迁移模式配对。 |
+| 哪些文件和元数据属于本次任务 | [观察计划](../crates/app/src/migration/plan.rs)、[复制请求](../crates/app/src/migration/execution.rs)、[管线配置](../crates/app/src/migration/local/pipeline.rs) | 全量和增量共用过滤时间、元数据范围、并发和扫描配置的生成逻辑。扫描类型和消费者任务类型按同一种迁移模式配对。 HDFS 目标根目录受适配器保护，属性复制从其子项开始。 |
 | 本轮如何执行 | [全量](../crates/app/src/migration/local/full.rs)、[增量](../crates/app/src/migration/local/incremental.rs)、[本地存储连接](../crates/app/src/migration/local/storage.rs) | 全量协调本地工作队列和早期清理。增量先收束扫描与写入阶段，再处理目标删除或重命名。 |
 | 旧目标可以移动或删除吗 | [代次策略](../crates/task-model/src/migration.rs)、[源端缺失确认](../crates/app/src/migration/target_absence.rs)、[目标处理](../crates/app/src/migration/local/target_reconciliation.rs) | `retention_reason` 解释整段保留策略。即使允许清理目标，仍要逐项确认源端缺失。父目录移动成功后，才能跳过随之移动的子项。 |
 | 移动后文件也发生了变化 | [EntryCopy](../crates/app/src/migration/entry.rs)、[本地写入](../crates/app/src/migration/file_copy/local.rs) | 仅属性变化不重传数据。内容变化共用作业写入和 HDFS 提交回调。旧路径缺失时从当前源复制，避免把未知内容当成已移动的内容。 |

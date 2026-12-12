@@ -1,6 +1,8 @@
 //! 扫描前统一选择可迁移的元数据；worker 不再各自推断或追加源端读取。
 
-use data_mover::model::{MetadataCapabilities, MetadataFamily, ObservationMode, ObservationPlan, ObservationSupport};
+use data_mover::model::{
+    BackendKind, MetadataCapabilities, MetadataFamily, ObservationMode, ObservationPlan, ObservationSupport,
+};
 use data_mover::storage::{CopiedAclTarget, CopiedMetadataTarget, CopiedValueTarget};
 use data_mover::time_util::now_secs;
 use task_model::metadata::MetadataScope;
@@ -69,6 +71,37 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn hdfs_configured_root_is_outside_the_copy_metadata_scope() -> Result<()> {
+        use data_mover::model::BackendIdentity;
+        use data_mover::storage::StorageBuilder;
+
+        use crate::error::{AppError, StorageError};
+
+        let directory = tempfile::tempdir()?;
+        let local = create_storage(&directory.path().to_string_lossy(), CreateStorageOptions::default()).await?;
+        let roles = local.storage();
+        let identity = BackendIdentity::new(BackendKind::Hdfs, "protected-hdfs-root").map_err(StorageError::from)?;
+        let storage = StorageBuilder::new(identity, roles.capabilities().clone())
+            .namespace(roles.namespace()?)
+            .read_source(roles.read_source()?)
+            .staged_destination(roles.staged_destination()?)
+            .metadata(roles.metadata()?)
+            .build()
+            .map_err(|error| AppError::ConfigError(error.to_string()))?;
+        let hdfs = StorageContext {
+            roles: storage,
+            block_size: local.block_size,
+            reconnect_config: None,
+        };
+
+        let to_hdfs = MigrationPlan::compile(&local, &hdfs, false).await?;
+        assert!(!to_hdfs.root_metadata);
+        assert_ne!(to_hdfs.observation.timestamps(), ObservationMode::Omit);
+        assert!(MigrationPlan::compile(&hdfs, &local, false).await?.root_metadata);
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn filesystem_destination_selects_latest_version_and_omits_content_directory_object_attributes() -> Result<()>
     {
         let source_root = tempfile::tempdir()?;
@@ -95,8 +128,10 @@ pub(crate) struct MetadataRead {
 
 impl MigrationPlan {
     pub async fn compile(source: &StorageContext, destination: &StorageContext, acl: bool) -> Result<Self> {
-        let root_metadata =
-            !source.storage().holds_directory_objects() && !destination.storage().holds_directory_objects();
+        // HDFS 适配器保护配置的目标根目录，属性复制只覆盖其子项。
+        let root_metadata = !source.storage().holds_directory_objects()
+            && !destination.storage().holds_directory_objects()
+            && destination.storage().kind() != BackendKind::Hdfs;
         let source = source.storage().metadata()?.observation_capabilities();
         let target = destination.storage().staged_destination()?.copied_metadata_target();
         let mut plan = Self::from_capabilities(source, target, acl);
