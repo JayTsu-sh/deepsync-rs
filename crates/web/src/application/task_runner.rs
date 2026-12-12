@@ -53,26 +53,15 @@ fn task_outcome(result: &Result<()>, cancel: &CancellationToken) -> (TaskStatus,
     if cancel.is_cancelled()
         && let Err(WebError::AppError(error)) = result
     {
-        match error {
-            AppError::ObservationScanCancelled => return (TaskStatus::Cancelled, None),
-            AppError::DatabaseError(cause) if cause.is_confirmed_scan_cancellation() => {
-                return (TaskStatus::Cancelled, None);
-            }
+        if error.is_confirmed_cancellation() {
+            return (TaskStatus::Cancelled, None);
+        }
+        if matches!(
+            error,
+            AppError::DatabaseError(_) | AppError::ScanStorageAndDatabaseFailure { .. }
+        ) {
             // 取消时仍保留在途数据库请求的未知结果。
-            AppError::DatabaseError(_) | AppError::ScanStorageAndDatabaseFailure { .. } => {
-                return (TaskStatus::Cancelled, Some(error.to_string()));
-            }
-            AppError::CopyExecutionStopped { source } if matches!(source.as_ref(), AppError::DatabaseError(cause) if cause.is_confirmed_scan_cancellation()) =>
-            {
-                return (TaskStatus::Cancelled, None);
-            }
-            AppError::StorageError(cause) if cause.is_cancelled() => return (TaskStatus::Cancelled, None),
-            AppError::CopyExecutionStopped { source }
-                if source.storage_error().is_some_and(StorageError::is_cancelled) =>
-            {
-                return (TaskStatus::Cancelled, None);
-            }
-            _ => {}
+            return (TaskStatus::Cancelled, Some(error.to_string()));
         }
     }
     match result {

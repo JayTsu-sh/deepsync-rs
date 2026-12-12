@@ -192,7 +192,7 @@ async fn preserve_reporting_failure(deliverable: bool) -> Result<()> {
         }
     ));
     manager.finish_unpersisted_migration(CopyGenerationPhase::Failed).await;
-    timeout(Duration::from_secs(10), manager.end_lifecycle())
+    timeout(Duration::from_secs(10), manager.end_lifecycle(false))
         .await
         .map_err(|_| AppError::ScanWorkerStopped)?;
     let mut reports = Vec::new();

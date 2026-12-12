@@ -533,10 +533,13 @@ pub async fn integrity_check(
         }
         Ok(())
     });
-    if let Err(error) = &result {
+    let cancelled = cancel.is_cancelled() && result.as_ref().is_err_and(AppError::is_confirmed_cancellation);
+    if let Err(error) = &result
+        && !cancelled
+    {
         consumer_manager.record_task_error(error).await;
     }
-    consumer_manager.end_lifecycle().await;
+    consumer_manager.end_lifecycle(cancelled).await;
     result?;
 
     let summary = consumer_manager.task_statistics().integrity_summary().await?;

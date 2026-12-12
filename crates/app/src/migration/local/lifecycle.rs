@@ -25,6 +25,14 @@ use crate::migration::root::CopyRootMetadata;
 use crate::migration::source_cleanup::RemainingSourceCleanup;
 use crate::storage_factory::{StorageContext, StorageRole, create_storage_for_role};
 
+pub(super) fn terminal_phase(result: &Result<()>, requested: bool) -> CopyGenerationPhase {
+    match result {
+        Ok(()) => CopyGenerationPhase::Completed,
+        Err(error) if requested && error.is_confirmed_cancellation() => CopyGenerationPhase::Cancelled,
+        Err(_) => CopyGenerationPhase::Failed,
+    }
+}
+
 impl LocalMigration {
     pub(super) async fn run_local_prepared(
         &self, app_config: &AppConfig, consumers: &mut ConsumerManager,
@@ -126,7 +134,9 @@ impl LocalMigration {
             None => work.await,
         };
         match db_instance {
-            Some(database) => finish_generation(&database, &root_metadata, consumers, result).await,
+            Some(database) => {
+                finish_generation(&database, &root_metadata, consumers, result, self.cancel.is_cancelled()).await
+            }
             None => result,
         }
     }
@@ -227,13 +237,9 @@ impl LocalMigration {
 /// 编码根事实失败时仍提交失败终态，同时保留迁移和最终提交各自的错误。
 async fn finish_generation(
     database: &ClickHouseDatabase, root_metadata: &CopyRootMetadata, consumers: &mut ConsumerManager,
-    mut result: Result<()>,
+    mut result: Result<()>, requested: bool,
 ) -> Result<()> {
-    let phase = if result.is_ok() {
-        CopyGenerationPhase::Completed
-    } else {
-        CopyGenerationPhase::Failed
-    };
+    let phase = terminal_phase(&result, requested);
     let finalization = match root_metadata.snapshot() {
         Ok(snapshot) => database.finish_copy_generation(phase, snapshot).await,
         Err(error) => {
@@ -274,5 +280,22 @@ async fn finish_generation(
             source: Box::new(source),
             finalization,
         }),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_confirmed_user_cancellation_changes_generation_phase() {
+        let stopped = Err(AppError::CopyExecutionStopped {
+            source: Arc::new(StorageError::Cancelled.into()),
+        });
+        assert_eq!(terminal_phase(&stopped, true), CopyGenerationPhase::Cancelled);
+        assert_eq!(terminal_phase(&stopped, false), CopyGenerationPhase::Failed);
+        assert_eq!(terminal_phase(&Ok(()), true), CopyGenerationPhase::Completed);
+        let failed = Err(AppError::ConfigError("invalid".into()));
+        assert_eq!(terminal_phase(&failed, true), CopyGenerationPhase::Failed);
     }
 }

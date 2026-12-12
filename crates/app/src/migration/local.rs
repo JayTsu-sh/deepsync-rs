@@ -100,17 +100,14 @@ impl LocalMigration {
             None => self.run_local_prepared(app_config, &mut consumers, plan).await,
         };
         let result = source_cleanup::report_failure(result, &consumers).await;
-        consumers
-            .finish_unpersisted_migration(if result.is_ok() {
-                CopyGenerationPhase::Completed
-            } else {
-                CopyGenerationPhase::Failed
-            })
-            .await;
-        if let Err(error) = &result {
+        let phase = lifecycle::terminal_phase(&result, self.cancel.is_cancelled());
+        consumers.finish_unpersisted_migration(phase).await;
+        if let Err(error) = &result
+            && phase != CopyGenerationPhase::Cancelled
+        {
             consumers.record_task_error(error).await;
         }
-        consumers.end_lifecycle().await;
+        consumers.end_lifecycle(phase == CopyGenerationPhase::Cancelled).await;
         result
     }
 

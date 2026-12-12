@@ -89,11 +89,7 @@ pub(super) async fn run(request: ScanRequest<'_>, config: AppConfig) -> Result<(
     {
         manager.record_task_failures(&[error.to_string()]).await;
     }
-    if cancel.token().is_cancelled() {
-        manager.end_cancelled_lifecycle().await;
-    } else {
-        manager.end_lifecycle().await;
-    }
+    manager.end_lifecycle(cancel.token().is_cancelled()).await;
     result
 }
 

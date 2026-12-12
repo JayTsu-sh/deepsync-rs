@@ -328,17 +328,10 @@ impl ConsumerManager {
     ///
     /// 必须在所有 `start_consumers` 产生的任务全部 await 完成之后调用（此时不会再有并发
     /// `update_statistics` 触发锁竞争）。无 `stats_consumer` 时为 no-op。
-    pub async fn end_lifecycle(&mut self) {
+    pub(crate) async fn end_lifecycle(&mut self, cancelled: bool) {
         if let Some(sc) = self.stats_consumer.clone() {
             let callback = self.callback_guard.take();
-            StatisticConsumer::end_with_database(sc, callback, self.notification_database.as_ref(), false).await;
-        }
-    }
-
-    pub(crate) async fn end_cancelled_lifecycle(&mut self) {
-        if let Some(sc) = self.stats_consumer.clone() {
-            let callback = self.callback_guard.take();
-            StatisticConsumer::end_with_database(sc, callback, self.notification_database.as_ref(), true).await;
+            StatisticConsumer::end_with_database(sc, callback, self.notification_database.as_ref(), cancelled).await;
         }
     }
 }

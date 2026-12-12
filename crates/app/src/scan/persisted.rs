@@ -201,11 +201,7 @@ pub(super) async fn run_persisted(request: ScanRequest<'_>, config: AppConfig) -
                 .await;
         }
         consumers.set_generation_committed(committed).await;
-        if cancellation.token().is_cancelled() {
-            consumers.end_cancelled_lifecycle().await;
-        } else {
-            consumers.end_lifecycle().await;
-        }
+        consumers.end_lifecycle(cancellation.token().is_cancelled()).await;
         result
     })
     .await
