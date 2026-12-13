@@ -70,6 +70,25 @@ async fn cancelled_empty_events_still_report_cancellation() -> Result<()> {
 }
 
 #[tokio::test]
+async fn existing_cluster_schema_skips_ddl_only_when_every_replica_is_ready() -> Result<()> {
+    for ready in [true, false] {
+        let mock = Mock::new();
+        mock.add(handlers::provide(
+            ["job_id", "epoch", "batch_id", "current_state", "is_deleted"].map(String::from),
+        ));
+        mock.add(handlers::provide([(if ready { 72u64 } else { 71 }, 6u64)]));
+        let ddl: Vec<_> = (0..if ready { 0 } else { 12 })
+            .map(|_| mock.add(handlers::record_ddl()))
+            .collect();
+        mock_schema_store(&mock)?.initialize().await?;
+        for statement in ddl {
+            assert!(statement.query().await.contains("ON CLUSTER"));
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn schema_initialization_is_shared_by_concurrent_store_and_writer_calls() -> Result<()> {
     let mock = Mock::new();
     mock.add(handlers::provide::<String>([]));
@@ -620,6 +639,13 @@ async fn cluster_fresh_schema_includes_candidate_hash_on_every_replica() -> Resu
         .fetch_one()
         .await?;
     assert_eq!(columns, nodes * 4);
+    assert!(store.schema_present_on_all_replicas().await?);
+    store.client.query("DROP TABLE scan_resume_keys SYNC").execute().await?;
+    assert!(!store.schema_present_on_all_replicas().await?);
+    ClusterScanStore::new(&config, &cluster, "cache_schema")?
+        .initialize()
+        .await?;
+    assert!(store.schema_present_on_all_replicas().await?);
     Ok(())
 }
 

@@ -209,6 +209,10 @@ impl ClusterScanStore {
             ));
         }
 
+        if !columns.is_empty() && self.schema_present_on_all_replicas().await? {
+            return Ok(());
+        }
+
         let columns = format!(
             "job_id String, epoch UInt64, batch_id UInt64 DEFAULT 0, ver DateTime64(9) DEFAULT now64(9), is_deleted UInt8 DEFAULT 0, {FILE_SCAN_COLUMNS_DEFINITION}"
         );
@@ -257,6 +261,37 @@ impl ClusterScanStore {
         .await?;
         self.create_checkpoint_table().await?;
         Ok(())
+    }
+
+    async fn schema_present_on_all_replicas(&self) -> Result<bool> {
+        let tables = [
+            "base",
+            "base_local",
+            "scan_resume_batch",
+            "scan_resume_batch_local",
+            "scan_resume_keys",
+            "scan_resume_keys_local",
+            "incremental",
+            "incremental_local",
+            "state",
+            "state_local",
+            "scan_resume",
+            "scan_resume_local",
+        ];
+        // 每个副本的同一库内表名唯一。按配置的副本总数核对，避免只检查入口节点。
+        let (present, replicas): (u64, u64) = self
+            .client
+            .query(
+                "SELECT count(), ifNull((SELECT count() FROM system.clusters WHERE cluster=?),0) \
+             FROM clusterAllReplicas(?,system.tables) WHERE database=? AND name IN ?",
+            )
+            .bind(&self.cluster)
+            .bind(&self.cluster)
+            .bind(&self.database)
+            .bind(tables)
+            .fetch_quorum_one()
+            .await?;
+        Ok(replicas > 0 && present == replicas * tables.len() as u64)
     }
 
     async fn create_versioned_table(
