@@ -92,11 +92,10 @@ pub fn validate_qos_format(s: &str) -> Result<String> {
     }
 }
 
-/// 校验并 trim 存储路径（本地 / nfs:// / smb:// / hdfs:// / s3:// / s3+https://）
+/// 只用 trim 判断空输入，保留原始路径以免操作同名的其他文件。
 /// 位置分类由 app 的存储工厂负责；协议 URL 的解析由 data-mover backend 负责
 pub fn validate_storage_path(s: &str) -> Result<String> {
-    let s = s.trim();
-    if s.is_empty() {
+    if s.trim().is_empty() {
         return Err(CliError::InvalidParameter("路径不能为空".to_string()));
     }
     Ok(s.to_string())
