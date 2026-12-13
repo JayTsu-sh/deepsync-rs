@@ -22,24 +22,26 @@ jobs:
     timeout-minutes: 360
     env:
       RUN_ID: release-${{ github.run_id }}-${{ github.run_attempt }}
-      LAB_HDFS_LOCATION: hdfs://hdfs%2Fterrasync-runner%40HDFS.LOCAL@hdfs-ha/
-      LAB_HDFS_ADMIN_USER: hdfs/terrasync-runner@HDFS.LOCAL
-      LAB_HDFS_CONFIG_DIR: /var/lib/data-mover-lab/hadoop
-      LAB_HDFS_KEYTAB: /var/lib/data-mover-lab/terrasync-runner.keytab
-      LAB_CIFS_USERNAME: ${{ secrets.LAB_CIFS_USERNAME }}
-      LAB_CIFS_PASSWORD: ${{ secrets.LAB_CIFS_PASSWORD }}
-      LAB_DXN_S3_ACCESS_KEY: ${{ secrets.LAB_DXN_S3_ACCESS_KEY }}
-      LAB_DXN_S3_SECRET_KEY: ${{ secrets.LAB_DXN_S3_SECRET_KEY }}
     steps:
       - uses: actions/checkout@v5
         with:
           ref: ${{ inputs.ref }}
+      - name: Check HDFS matrix prerequisites
+        run: |
+          if [[ ! -x tests/lab/with-hdfs-tunnel.sh || ! -x tests/lab/run-single-process-matrix.sh ]] ||
+             ! grep -Fxq '# HDFS matrix tunnel v2' tests/lab/with-hdfs-tunnel.sh ||
+             ! grep -Fxq '# TS-SINGLE matrix report v2' tests/lab/run-single-process-matrix.sh ||
+             ! grep -Fxq '# TS-SINGLE matrix report v2' tests/lab/validate-single-process-matrix.py; then
+            echo '::error::Select a ref with the HDFS v2 tunnel and matching v2 matrix runner and validator.'
+            exit 2
+          fi
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
         with:
           cache-targets: false
       - run: tests/lab/health-check.sh
-      - run: tests/lab/prepare-run.sh "$RUN_ID"
+      - id: prepare
+        run: tests/lab/prepare-run.sh "$RUN_ID"
       - name: Start from a clean release build
         run: cargo clean
       - run: flock --wait 10800 /tmp/terrasync-lab-tests.lock cargo test --workspace --all-features --exclude terrasync-rs --locked --no-fail-fast
@@ -48,7 +50,23 @@ jobs:
       - run: flock --wait 10800 /tmp/terrasync-lab-tests.lock cargo test --locked --test remote_process_e2e --no-fail-fast
       - run: cargo build --release --all-features --locked
       - name: TS-SINGLE 64-cell matrix
-        run: flock --wait 10800 /tmp/terrasync-lab-tests.lock tests/lab/run-single-process-matrix.sh "$RUN_ID"
+        id: single_matrix
+        env:
+          TS_SINGLE_DEFER_CIFS: "false"
+          LAB_CIFS_USERNAME: ${{ secrets.LAB_CIFS_NIGHTLY_USERNAME }}
+          LAB_CIFS_PASSWORD: ${{ secrets.LAB_CIFS_NIGHTLY_PASSWORD }}
+          LAB_DXN_S3_ENDPOINT: ${{ vars.LAB_DXN_NIGHTLY_ENDPOINT }}
+          LAB_DXN_S3_BUCKET: ${{ vars.LAB_DXN_NIGHTLY_BUCKET }}
+          LAB_DXN_S3_ACCESS_KEY: ${{ secrets.LAB_DXN_NIGHTLY_ACCESS_KEY }}
+          LAB_DXN_S3_SECRET_KEY: ${{ secrets.LAB_DXN_NIGHTLY_SECRET_KEY }}
+        run: exec flock --no-fork --wait 10800 /tmp/terrasync-lab-tests.lock tests/lab/with-hdfs-tunnel.sh tests/lab/run-single-process-matrix.sh "$RUN_ID"
+      - name: Upload TS-SINGLE matrix evidence after failure or cancellation
+        if: ${{ always() && (steps.single_matrix.outcome == 'failure' || steps.single_matrix.outcome == 'cancelled') }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: single-process-matrix-${{ env.RUN_ID }}
+          path: ${{ runner.temp }}/terrasync-harness-results/${{ env.RUN_ID }}-single-process
+          if-no-files-found: warn
       - name: Checksums
         run: sha256sum target/release/terrasync | tee release-sha256.txt
       - name: Build manifest
@@ -66,5 +84,5 @@ jobs:
             build-manifest.txt
             ${{ runner.temp }}/terrasync-harness-results/${{ env.RUN_ID }}-single-process
       - name: Cleanup
-        if: always()
+        if: ${{ always() && steps.prepare.outcome != 'skipped' && steps.prepare.outcome != '' }}
         run: tests/lab/cleanup-run.sh "$RUN_ID"

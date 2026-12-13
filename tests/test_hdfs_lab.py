@@ -813,13 +813,32 @@ fi
         self.assertEqual(cleanup["status"], "not_attempted")
         self.assertFalse(certified)
 
+    def test_integrity_report_requires_one_checked_and_passed_payload(self):
+        passed = "   ├─ Checked:       1\n   └─ Passed:        1\n"
+        for report, status, expected in (
+            (passed, 0, 0),
+            (passed, 7, 7),
+            (passed.replace("Passed:        1", "Passed:        0"), 0, 1),
+            (passed.replace("Checked:       1", "Checked:       2"), 0, 1),
+            (passed + "  └─ Issues: 1 (50%)\n", 0, 1),
+            ("   ├─ Skipped: 1\n" + passed, 0, 1),
+            ("Checked: 1\n", 0, 1),
+        ):
+            with self.subTest(report=report, status=status):
+                command = 'source "$1"; sample() { echo "$2"; return "$3"; }; verify_integrity_report sample "$@"'
+                result = subprocess.run(
+                    ["bash", "-c", command, "_", str(LAB / "common.sh"), report, str(status)],
+                    check=False, capture_output=True, text=True,
+                )
+                self.assertEqual(result.returncode, expected, result.stderr)
+
     def test_killed_receiver_leaves_hdfs_cleanup_unknown(self):
         result, calls, cleanup, certified = self.run_gate(
             self.negative_checks
             + """case "$3" in
   sync)
     case " $* " in *" --remote "*) exit 1 ;; esac ;;
-  integrity-check) printf 'Checked: 1\\nAll Passed ✓\\n' ;;
+  integrity-check) printf 'Checked: 1\\nPassed: 1\\n' ;;
   serve)
     trap '' TERM
     printf ready > "$7"

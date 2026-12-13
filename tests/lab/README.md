@@ -120,13 +120,13 @@ CLI 对同一目标重新执行，独立核验 SHA-256、大小、inode 和 mode
 | Source | 10.131.9.12 | 10.10.1.12 | NFSv3, NFSv4.1, RustFS |
 | Destination | 10.131.9.13 | 10.10.1.13 | NFSv3, NFSv4.1, RustFS |
 | Worker | 10.131.9.14 | 10.10.1.14 | RustFS, fault injection |
-| HDFS NameNodes | 10.131.9.30, 10.131.9.33 | - | HDFS HA, Kerberos |
-| HDFS DataNodes | 10.131.9.31, 10.131.9.32 | - | HDFS data plane |
+| HDFS NameNodes | 10.128.135.160, .162 | 10.30.3.160, .162 | HDFS HA, RPC 8020 |
+| HDFS DataNodes | 10.128.135.161, .163, .164 | 10.30.3.161, .163, .164 | HDFS data 9866, KDC 88 on .164 and .161 |
 
 Every run must call `prepare-run.sh` with a unique `nightly-*` or `release-*`
 identifier and call `cleanup-run.sh` from an `always()` step.
 
-Management traffic uses `10.131.9.0/20`. Test data uses `10.10.1.0/24`.
+Outside the HDFS cluster, management traffic uses `10.131.9.0/20`. Test data uses `10.10.1.0/24`.
 Credentials are provisioned on the self-hosted runner and must not be committed.
 
 `python3 tests/lab/run-version-entry-count-local.py` provides an isolated real S3 check for
@@ -391,14 +391,12 @@ HTTP proxy. Rust 1.95.0 with Clippy and rustfmt must be preinstalled; nightly
 sets `RUSTUP_TOOLCHAIN=1.95.0` and verifies it instead of downloading tools at
 runtime.
 
-The `TS-SINGLE` matrix additionally requires CI-only `LAB_CIFS_USERNAME`,
-`LAB_CIFS_PASSWORD`, `LAB_DXN_S3_ACCESS_KEY`, and `LAB_DXN_S3_SECRET_KEY`.
-The FAS2750 share defaults to `ontap_lisaauto_cifs`; all values can be
-overridden by runner-only `LAB_*` settings and must never enter logs or reports.
-Its writable lab root is `ci/terrasync-data-mover` by default
-(`LAB_CIFS_WRITABLE_ROOT`), rather than the share root. This is required because
-the FAS volume uses UNIX security style and the SMB user receives ordinary
-`Change` permissions, not ownership or ACL-administration rights.
+The DXN-1 matrix uses its private NFSv4.0 export `/deepsync_nightly`
+and unversioned S3 bucket `deepsync-rs-nightly-dxn` at `10.131.7.201:8184`.
+The dedicated FAS2750 share `deepsync_nightly` is available on
+`10.128.61.102` and `10.128.61.103`. Release passes the dedicated
+`LAB_CIFS_NIGHTLY_USERNAME` and `LAB_CIFS_NIGHTLY_PASSWORD` secrets
+only to the matrix step.
 
 `run-e2e.sh` retains the directed 4-by-4 compatibility suite across Local,
 NFSv3, NFSv4.1, and standard S3, verifies every destination by
@@ -407,34 +405,67 @@ same-backend incremental synchronization and the local filter contract. The
 nightly workflow separately runs the real two-process QUIC tests. Each run uses
 an isolated ClickHouse database that is created and dropped for every run.
 
-Nightly reaches the five-node `hdfscluster` through `with-hdfs-tunnel.sh`:
+Nightly and Release reach the five-node `hdfscluster` through `with-hdfs-tunnel.sh`:
 NameNodes `10.30.3.160/162`, DataNodes `10.30.3.161/163/164`, and the
-KDC on `.164`. The runner cannot route directly to this data network. The
-wrapper opens loopback-only SSH forwards through `10.128.135.164`, creates
-per-process Kerberos, HDFS and hostname configuration, and removes them and
-the tunnel afterward. Both HDFS gates hold the shared lab lock while the
-forwards are active. The gateway is a single point of failure for the test
-path; NameNode HA does not make the gateway highly available.
+primary and replica KDCs on `.164/161`. Both HDFS gates hold the shared lab
+lock while the wrapper opens loopback-only forwards and installs per-process
+HDFS, Kerberos and hostname configuration. The client keeps the `hdfscluster`
+nameservice.
+
+Startup tries SSH gateway `10.128.135.164` first and `10.128.135.161` second.
+Each candidate has a 10-second readiness budget. A private Unix socket checks
+TCP routes through the same authenticated session. Readiness requires both
+NameNodes, at least two DataNodes and at least one KDC. After a failed attempt,
+the wrapper reaps that SSH process before starting the next. In normal mode it removes the
+readiness socket before launching the gate and records the selected gateway
+in the HDFS routing fingerprint. The Kerberos configuration lists the reachable
+KDC first and includes the other for client failover. TCP readiness proves
+reachability. The existing HDFS operations prove authentication and service
+availability. The wrapper requires Bash 5.1 or later to monitor its children. If SSH or the
+fault proxy exits during a gate, the wrapper stops the command group and fails
+the gate. A managed gate has ten seconds to reap its receiver after losing
+the tunnel. Normal managed cancellation retains its 65-second deadline.
+The wrapper only tries another gateway before launching the workload.
+
+For the data-mover fault gate, `with-hdfs-tunnel.sh --client-faults <command>`
+attaches a fault proxy to the same firewall-guarded NameNode and DataNode
+listeners. It forwards through the selected gateway's private Unix socket and
+exposes a per-run control socket to the command. Faults affect only those test
+connections. Kerberos uses the existing direct forwards. Use Python 3.11+
+and hold the shared lab lock throughout the run. Inside the wrapped command,
+call `python3 "$LAB_HDFS_CLIENT_FAULT_PROXY" "$LAB_HDFS_CLIENT_FAULT_SOCKET" state`
+to inspect active connections and affected counts. Replace `state` with
+`down dn1` to disconnect a target or `stall namenodes` to drop traffic silently.
+Targets include `nn1`, `nn2`, `dn1` through `dn3`, `namenodes` and `datanodes`.
+Use `clear` before cleanup. This closes stalled streams and permits fresh
+connections without replaying dropped bytes.
 
 The runner-only directory `~/.local/share/terrasync-hdfs-ci` contains
 `tunnel_key`, pinned `known_hosts`, `client.keytab`, and the extracted Ubuntu
-`libnss-wrapper` library under `pkg/usr/lib/x86_64-linux-gnu/`. The dedicated
-`terrasync-fwd` SSH key is restricted to the six required TCP destinations;
-`terrasync-lab-ci@HDFS.INTERNAL` owns only its private test directory under
-`/tmp/terrasync-nightly/terrasync-lab-ci`. Protect these files as credentials.
-No node service keytab or HDFS administrator keytab belongs on the runner.
-The runner also installs `hdfs-runner/loopback.nft` at
-`/etc/terrasync-hdfs/loopback.nft`, enables the adjacent systemd service, and
-installs `hdfs-runner/sudoers-read-rules` through `visudo`. These rules reject
-access to the six local forward ports from every OS UID except the CI UID
-1000; the sudo rule permits only reading this nftables table. The wrapper
-checks the rules before opening a tunnel. Jobs using the same `github-runner`
-account share its credentials and remain in the same trust boundary.
+`libnss-wrapper` library under `pkg/usr/lib/x86_64-linux-gnu/`. Install pins for
+both gateways, restrict the forwarding key on each to the seven approved
+NameNode, DataNode and KDC destinations, and provision the replica for the
+same Kerberos realm and principals. The test principal owns only its private
+directory under `/tmp/terrasync-nightly/terrasync-lab-ci`. Keep node service and
+administrator keytabs off the runner.
+
+Stage the updated `hdfs-runner/loopback.nft` to
+`/etc/terrasync-hdfs/loopback.nft` and apply it through the existing systemd unit
+while holding the lab lock and with no running tunnel. The rules reject access
+to the seven forwarded address and port pairs from every OS UID except the CI
+UID 1000. The installed read-only sudoers rule lets the wrapper validate that
+table before opening SSH. During rollout a runner with the exact previous table
+continues to use the primary gateway and KDC only. Any other rule mismatch stops
+before forwarding. Jobs running as the same runner account share its trust
+boundary.
 The HDFS connector currently does not expose a typed cause for every
 connection-stage failure, so cleanup reports `connection_unknown` when that
 cause is unavailable; operation-stage failures retain their typed class.
-The wrapper is Nightly-specific; callers of the underlying scripts can still
-supply their own HDFS environment and `LAB_HDFS_BASE_PATH`.
+Release checks that the selected ref includes the v2 tunnel, matrix
+runner and matching report validator before preparing fixtures. Both workflows hold the same lock through
+matrix cleanup. Direct callers can set their own HDFS location, principal,
+configuration directory, keytab, `LAB_HDFS_BASE_PATH` and routing fingerprint.
+The default principal and base path match the isolated CI directory.
 
 The HDFS certification runs the pinned `data-mover` revision against the
 lab's Kerberos HDFS cluster. It exercises single-process and separate QUIC
@@ -508,7 +539,7 @@ does not route through the legacy URL-dispatching CLI. FAS2750 and DXN
 credentials are CI secrets; reports contain only profile-level environment
 fingerprints.
 
-While FAS2750 CIFS root provisioning is explicitly deferred, nightly sets
+Until the matrix supports ownership-checked CIFS cleanup, Nightly sets
 `TS_SINGLE_DEFER_CIFS=true`. This emits and validates the 49-cell product of
 the remaining seven profiles, with `cifs_fas2750` recorded in
 `deferred_profiles`; it is not a substitute for the 64-cell acceptance gate.
@@ -521,7 +552,14 @@ The DXN test identity is supplied through `LAB_DXN_NIGHTLY_ACCESS_KEY` and
 reachable from the runner. The matrix cleans up objects and unfinished uploads
 under its own DXN prefix and records the configured endpoint in the evidence.
 If a transfer cell fails, the matrix records that failure and continues to
-collect results. The evidence validator still requires every active cell to pass.
+collect results. The validator requires every active cell and both run phases
+to pass. The v2 `matrix.json` records execution and initial cleanup exit codes
+independently. The runner replaces it atomically at phase boundaries. A null
+exit code means the corresponding phase has no confirmed result. A backend
+marked `unknown` may have received writes or cleanup requests. Treat an
+interrupted report as diagnostic evidence only. Nightly and Release attempt
+to upload it on failure or cancellation. Use a new run ID for a new attempt so the
+original evidence stays available.
 
 `run-source-metadata-guard.py` requires a unique `nightly-source-metadata-guard-*`
 prefix already held by a `prepare-run.sh` / `cleanup-run.sh` lifecycle and

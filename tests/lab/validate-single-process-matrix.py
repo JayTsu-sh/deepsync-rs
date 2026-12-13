@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
+# TS-SINGLE matrix report v2
 """Validate an independently produced terrasync single-process evidence report."""
 
 import json
 import re
 import sys
 from pathlib import Path
-
 
 PROFILES = (
     "local",
@@ -33,8 +33,8 @@ CELL_FIELDS = (
 
 
 def validate_report(report):
-    if report.get("schema_version") != 1:
-        raise ValueError("schema_version must be 1")
+    if report.get("schema_version") != 2:
+        raise ValueError("schema_version must be 2")
     if report.get("repository") != "JayTsu-sh/terrasync-rs":
         raise ValueError("repository must identify terrasync-rs")
     if report.get("mode") != "terrasync_single_process":
@@ -58,6 +58,11 @@ def validate_report(report):
     elif profiles != PROFILES:
         raise ValueError("non-default profile set requires an explicit deferred profile")
 
+    phases = report.get("phases")
+    if not isinstance(phases, dict) or set(phases) != {"execution", "cleanup"} or any(
+        type(status) is not int or status != 0 for status in phases.values()
+    ):
+        raise ValueError("matrix execution and cleanup phases must both finish successfully")
     if report.get("cleanup") != {"hdfs": "passed", "s3_dxn": "passed"}:
         raise ValueError("HDFS and DXN cleanup must pass")
 

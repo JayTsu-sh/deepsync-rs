@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# TS-SINGLE matrix report v2
 set -euo pipefail
 umask 077
 source "$(dirname "$0")/common.sh"
@@ -6,7 +7,7 @@ source "$(dirname "$0")/common.sh"
 run_id="${1:?run id required}"
 validate_run_id "$run_id"
 export LAB_HDFS_LOCATION LAB_HDFS_ADMIN_USER LAB_HDFS_CONFIG_DIR LAB_HDFS_KEYTAB
-export LAB_HDFS_BASE_PATH="${LAB_HDFS_BASE_PATH:-/tmp/terrasync-nightly}"
+export LAB_HDFS_BASE_PATH
 profiles=(local nfs3 nfs40 nfs41 cifs_fas2750 s3_standard s3_dxn hdfs)
 deferred_profiles=()
 cifs_enabled=true
@@ -18,12 +19,6 @@ if [[ "${TS_SINGLE_DEFER_CIFS:-false}" == true ]]; then
   deferred_profiles=(cifs_fas2750)
   cifs_enabled=false
 fi
-require_single_matrix_credentials "$cifs_enabled"
-if [[ ! "$LAB_DXN_S3_ENDPOINT" =~ ^http://[a-zA-Z0-9.-]+(:[0-9]+)?$ ]]; then
-  echo "LAB_DXN_S3_ENDPOINT must be an HTTP origin without credentials or a path" >&2
-  exit 2
-fi
-
 # The matrix driver is a separate process.  Export explicit, already-validated lab endpoints
 # and credentials rather than reconstructing them from a legacy storage URL in its argv.
 export LAB_SOURCE_DATA LAB_DEST_DATA LAB_CIFS_SOURCE_DATA LAB_CIFS_DEST_DATA LAB_CIFS_SHARE LAB_CIFS_WRITABLE_ROOT
@@ -32,20 +27,16 @@ export LAB_DXN_S3_BUCKET LAB_DXN_S3_ENDPOINT LAB_DXN_S3_ACCESS_KEY LAB_DXN_S3_SE
 export LAB_HDFS_ADMIN_USER LAB_HDFS_CONFIG_DIR LAB_HDFS_KEYTAB
 
 repo_root="$(cd "$(dirname "$0")/../.." && pwd)"
-target_root="$(cargo metadata --format-version 1 --no-deps --manifest-path "$repo_root/Cargo.toml" | \
-  python3 -c 'import json,sys; print(json.load(sys.stdin)["target_directory"])')"
-binary="${TERRASYNC_SINGLE_MATRIX_BINARY:-$target_root/release/examples/single_process_matrix}"
 lab_root="/tmp/terrasync-lab/$run_id/single-process-matrix"
 runtime_root="$lab_root/runtime"
 results_root="${RUNNER_TEMP:-/tmp}/terrasync-harness-results/$run_id-single-process"
 aggregate="$results_root/matrix.json"
 hdfs_scope="${run_id%%-*}-$(printf %s "$run_id" | sha256sum | cut -d' ' -f1)-matrix"
-hdfs_run_root="$(hdfs_run_root "$hdfs_scope")"
-hdfs_base="${hdfs_run_root%/$hdfs_scope/hdfs}"
-hdfs_root="$hdfs_run_root/single-process-matrix"
 matrix_prefix="ci/$run_id/single-process-matrix"
 dxn_touched=false
 hdfs_touched=false
+matrix_failed=false
+interrupted=false
 
 hdfs_cleanup=not_attempted
 dxn_cleanup=not_attempted
@@ -54,8 +45,7 @@ shielded_cleanup() (
   "$@"
 )
 cleanup_resources() {
-  local status=0 cleanup_cancelled=false cleanup_exit
-  trap 'cleanup_cancelled=true' INT TERM HUP
+  local status=0 cleanup_exit
   if [[ "$hdfs_touched" == true ]]; then
     if shielded_cleanup timeout --foreground --kill-after=5s 45s "$binary" --delete-hdfs-run "$hdfs_base" "$hdfs_scope" >"$runtime_root/hdfs-cleanup.log" 2>&1; then
       hdfs_cleanup=passed
@@ -80,24 +70,99 @@ cleanup_resources() {
     done
     dxn_touched=false
   fi
-  trap - INT TERM HUP
-  [[ "$cleanup_cancelled" == false ]] || return 143
   return "$status"
 }
-cleanup() {
-  local status="$?"
-  trap - EXIT
-  local cleanup_status=0
-  cleanup_resources || cleanup_status=$?
-  if (( cleanup_status == 143 )); then status=143
-  elif (( cleanup_status != 0 )); then status=1
-  fi
-  rm -rf -- "$lab_root"
-  exit "$status"
-}
-trap cleanup EXIT
+publish_report() {
+  python3 - "$aggregate" "$run_id" "$terrasync_commit" "$data_mover_commit" \
+    "$profiles_csv" "$deferred_profiles_csv" "$hdfs_cleanup" "$dxn_cleanup" "$1" "$2" <<'PY_REPORT'
+import json
+import os
+import sys
+import tempfile
+from pathlib import Path
 
-mkdir -p "$runtime_root" "$results_root"
+output, run_id, terrasync, data_mover, profiles, deferred, hdfs, dxn, execution, cleanup = sys.argv[1:]
+path = Path(output)
+report = {
+    "schema_version": 2,
+    "repository": "JayTsu-sh/terrasync-rs",
+    "exact_commit": terrasync,
+    "dependency_commits": {"data-mover-rs": data_mover},
+    "run_id": run_id,
+    "mode": "terrasync_single_process",
+    "profiles": profiles.split(",") if profiles else [],
+    "deferred_profiles": deferred.split(",") if deferred else [],
+    "phases": {"execution": json.loads(execution), "cleanup": json.loads(cleanup)},
+    "cleanup": {"hdfs": hdfs, "s3_dxn": dxn},
+    "cells": [json.loads(cell.read_text()) for cell in sorted(path.parent.glob("*__*.json"))],
+}
+with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent, delete=False) as handle:
+    temporary = Path(handle.name)
+    try:
+        json.dump(report, handle, indent=2, sort_keys=True)
+        handle.write("\n")
+        handle.flush()
+        os.fsync(handle.fileno())
+        temporary.replace(path)
+        directory = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            os.fsync(directory)
+        finally:
+            os.close(directory)
+    finally:
+        temporary.unlink(missing_ok=True)
+PY_REPORT
+}
+
+finish_matrix() {
+  local execution_status=$? cleanup_status=0 evidence_status=0 status
+  trap - EXIT
+  trap 'interrupted=true' INT TERM HUP
+  # 保留执行结果，即使 runner 在外部清理期间强制终止。
+  publish_report "$execution_status" null || evidence_status=1
+  cleanup_resources || cleanup_status=$?
+  if ! rm -rf -- "$lab_root" && (( cleanup_status == 0 )); then cleanup_status=1; fi
+  trap '' INT TERM HUP
+  if [[ "$interrupted" == true ]]; then cleanup_status=143; fi
+  publish_report "$execution_status" "$cleanup_status" || evidence_status=1
+
+  status="$execution_status"
+  if (( execution_status == 130 || execution_status == 143 || cleanup_status == 143 )); then
+    status=143
+  elif (( status == 0 && cleanup_status != 0 )); then
+    status="$cleanup_status"
+  elif (( status == 0 && evidence_status != 0 )); then
+    status="$evidence_status"
+  fi
+  (( status == 0 )) || exit "$status"
+  python3 "$repo_root/tests/lab/validate-single-process-matrix.py" "$aggregate" || exit "$?"
+  echo "TS-SINGLE ${#profiles[@]}-profile matrix passed: $aggregate"
+}
+
+terrasync_commit="$(git -C "$repo_root" rev-parse HEAD)"
+data_mover_commit="$(sed -n 's/.*data-mover-rs\.git?rev=\([0-9a-f]*\)#.*/\1/p' "$repo_root/Cargo.lock" | head -1)"
+profiles_csv="$(IFS=,; printf '%s' "${profiles[*]}")"
+deferred_profiles_csv="$(IFS=,; printf '%s' "${deferred_profiles[*]}")"
+mkdir -p -- "$(dirname -- "$results_root")"
+# 每个运行标识只写一次，避免从上次失败混入旧矩阵单元或覆盖原结果。
+mkdir -- "$results_root"
+trap finish_matrix EXIT
+trap 'exit 143' INT TERM HUP
+publish_report null null
+
+require_single_matrix_credentials "$cifs_enabled"
+if [[ ! "$LAB_DXN_S3_ENDPOINT" =~ ^http://[a-zA-Z0-9.-]+(:[0-9]+)?$ ]]; then
+  echo "LAB_DXN_S3_ENDPOINT must be an HTTP origin without credentials or a path" >&2
+  exit 2
+fi
+
+target_root="$(cargo metadata --format-version 1 --no-deps --manifest-path "$repo_root/Cargo.toml" | \
+  python3 -c 'import json,sys; print(json.load(sys.stdin)["target_directory"])')"
+binary="${TERRASYNC_SINGLE_MATRIX_BINARY:-$target_root/release/examples/single_process_matrix}"
+hdfs_run_root="$(hdfs_run_root "$hdfs_scope")"
+hdfs_base="${hdfs_run_root%/$hdfs_scope/hdfs}"
+hdfs_root="$hdfs_run_root/single-process-matrix"
+mkdir -p "$runtime_root"
 LAB_S3_ACCESS_KEY="$LAB_DXN_S3_ACCESS_KEY" LAB_S3_SECRET_KEY="$LAB_DXN_S3_SECRET_KEY" \
   timeout --foreground --kill-after=5s 45s python3 "$repo_root/tests/lab/s3_helper.py" assert-unversioned \
     --endpoint "$LAB_DXN_S3_ENDPOINT" --bucket "$LAB_DXN_S3_BUCKET"
@@ -153,7 +218,7 @@ write_cell_result() {
     "$(profile_fingerprint "$source") -> $(profile_fingerprint "$destination")" <<'PY'
 import json, os, sys
 path, source, destination, outcome, started, completed, fingerprint = sys.argv[1:]
-with open(path, "w", encoding="utf-8") as handle:
+with open(path + ".tmp", "w", encoding="utf-8") as handle:
     json.dump({
         "gate_id": f"TS-SINGLE/{source}__{destination}",
         "source_profile": source,
@@ -166,6 +231,7 @@ with open(path, "w", encoding="utf-8") as handle:
         "artifact_links": [f"artifact:{os.path.basename(path)}"],
     }, handle, sort_keys=True)
     handle.write("\n")
+os.replace(path + ".tmp", path)
 PY
 }
 
@@ -173,12 +239,12 @@ profile_fingerprint() {
   case "$1" in
     local) printf '%s' 'vm102-data-mover-rs/local-filesystem' ;;
     nfs3) printf '%s' 'shared-nfs3/10.10.1.12-to-10.10.1.13' ;;
-    nfs40) printf '%s' 'dxn-nfs40/10.131.7.201/jay_nfs' ;;
+    nfs40) printf 'dxn-nfs40/%s%s' "$LAB_NFS40_DATA" "$LAB_NFS40_EXPORT" ;;
     nfs41) printf '%s' 'shared-nfs41/10.10.1.12-to-10.10.1.13' ;;
-    cifs_fas2750) printf '%s' 'fas2750/10.128.61.200+10.128.61.201/ontap_lisaauto_cifs' ;;
+    cifs_fas2750) printf 'fas2750/%s+%s/%s' "$LAB_CIFS_SOURCE_DATA" "$LAB_CIFS_DEST_DATA" "$LAB_CIFS_SHARE" ;;
     s3_standard) printf '%s' 'shared-standard-s3/10.10.1.12-to-10.10.1.13' ;;
     s3_dxn) printf 'shared-real-dxn/%s' "$LAB_DXN_S3_ENDPOINT" ;;
-    hdfs) printf '%s' "${LAB_HDFS_FINGERPRINT:-hdfs-ha-kerberos/10.131.9.30+10.131.9.33}" ;;
+    hdfs) printf '%s' "${LAB_HDFS_FINGERPRINT:-hdfs-kerberos/direct}" ;;
     *) echo "unknown matrix profile: $1" >&2; return 2 ;;
   esac
 }
@@ -200,10 +266,14 @@ PY
   expected="$(sha256sum "$fixture" | cut -d' ' -f1)"
   source_root="$(storage_url source "$source" "$cell")"
   destination_root="$(storage_url destination "$destination" "$cell")"
-  if [[ "$source" == hdfs || "$destination" == hdfs ]]; then
+  if [[ "$hdfs_touched" == false && ( "$source" == hdfs || "$destination" == hdfs ) ]]; then
+    hdfs_cleanup=unknown
+    publish_report null null
     hdfs_touched=true
   fi
-  if [[ "$source" == s3_dxn || "$destination" == s3_dxn ]]; then
+  if [[ "$dxn_touched" == false && ( "$source" == s3_dxn || "$destination" == s3_dxn ) ]]; then
+    dxn_cleanup=unknown
+    publish_report null null
     dxn_touched=true
   fi
 
@@ -226,6 +296,7 @@ PY
     run_matrix_transfer "$destination" destination "$destination_root" local destination "$(dirname "$readback")" "matrix-readback-$cell"; then
     if ! actual="$(sha256sum "$readback" | cut -d' ' -f1)" || [[ "$actual" != "$expected" ]]; then
       completed="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+      matrix_failed=true
       write_cell_result "$source" "$destination" failed "$started" "$completed" "$artifact"
       echo "$cell readback missing, unreadable, or checksum mismatch" >&2
       return 0
@@ -234,6 +305,7 @@ PY
     write_cell_result "$source" "$destination" passed "$started" "$completed" "$artifact"
     echo "TS-SINGLE/$cell passed"
   else
+    matrix_failed=true
     completed="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
     write_cell_result "$source" "$destination" failed "$started" "$completed" "$artifact"
     echo "TS-SINGLE/$cell failed" >&2
@@ -246,38 +318,4 @@ for source in "${profiles[@]}"; do
   done
 done
 
-# Finish cleanup before reporting acceptance. The exit trap handles early failures.
-cleanup_status=0
-cleanup_resources || cleanup_status=$?
-(( cleanup_status != 143 )) || exit 143
-
-# 先保留各存储路径的结果，再由汇总校验判定整个验收。
-terrasync_commit="$(git -C "$repo_root" rev-parse HEAD)"
-data_mover_commit="$(sed -n 's/.*data-mover-rs\.git?rev=\([0-9a-f]*\)#.*/\1/p' "$repo_root/Cargo.lock" | head -1)"
-profiles_csv="$(IFS=,; printf '%s' "${profiles[*]}")"
-deferred_profiles_csv="$(IFS=,; printf '%s' "${deferred_profiles[*]}")"
-python3 - "$aggregate" "$results_root" "$run_id" "$terrasync_commit" "$data_mover_commit" "$profiles_csv" "$deferred_profiles_csv" "$hdfs_cleanup" "$dxn_cleanup" <<'PY'
-import glob, json, os, sys
-output, root, run_id, terrasync, data_mover, profiles, deferred_profiles, hdfs_cleanup, dxn_cleanup = sys.argv[1:]
-cells = []
-for path in sorted(glob.glob(os.path.join(root, "*__*.json"))):
-    with open(path, encoding="utf-8") as handle:
-        cells.append(json.load(handle))
-report = {
-    "schema_version": 1,
-    "repository": "JayTsu-sh/terrasync-rs",
-    "exact_commit": terrasync,
-    "dependency_commits": {"data-mover-rs": data_mover},
-    "run_id": run_id,
-    "mode": "terrasync_single_process",
-    "profiles": profiles.split(",") if profiles else [],
-    "deferred_profiles": deferred_profiles.split(",") if deferred_profiles else [],
-    "cleanup": {"hdfs": hdfs_cleanup, "s3_dxn": dxn_cleanup},
-    "cells": cells,
-}
-with open(output, "w", encoding="utf-8") as handle:
-    json.dump(report, handle, indent=2, sort_keys=True)
-    handle.write("\n")
-PY
-python3 "$(dirname "$0")/validate-single-process-matrix.py" "$aggregate"
-echo "TS-SINGLE ${#profiles[@]}-profile matrix passed: $aggregate"
+[[ "$matrix_failed" == false ]]

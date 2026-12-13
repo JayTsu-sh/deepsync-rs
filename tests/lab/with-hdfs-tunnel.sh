@@ -1,52 +1,78 @@
 #!/usr/bin/env bash
-# Run a lab command with per-process HDFS name resolution and an SSH data tunnel.
+# HDFS matrix tunnel v2
 set -euo pipefail
 umask 077
 
 managed=false
+client_faults=false
+if [[ "${1:-}" == --client-faults ]]; then
+  client_faults=true
+  shift
+fi
 launching=false
 cancel_pending=false
-ssh_options=()
+script_dir="$(cd -- "$(dirname -- "$0")" && pwd)"
+probe_pid=""
 tunnel_pid=""
+fault_proxy_pid=""
 command_pid=""
 terminate_command() {
-  if [[ "$managed" == true && "$launching" == true ]]; then
+  if [[ "$launching" == true ]]; then
     cancel_pending=true
     return
   fi
   trap '' INT TERM HUP
   if [[ -n "$command_pid" ]]; then
+    local deadline=230
     if [[ "$managed" == true ]]; then
-      # The supervisor sends TERM to this PID. Keep SSH up while the gate
-      # group exits. The manager owns the stop deadline and cgroup teardown.
-      kill -TERM -- "-$command_pid" 2>/dev/null || kill -TERM "$command_pid" 2>/dev/null || true
-      wait "$command_pid" 2>/dev/null || true
-      kill -KILL -- "-$command_pid" 2>/dev/null || true
-    else
-      kill -TERM -- "-$command_pid" 2>/dev/null || true
-      # HDFS and DXN cleanup each have bounded deadlines. Prevent a stuck child
-      # from keeping the tunnel and shared lab lock alive indefinitely.
-      python3 -c 'import os, signal, sys, time
-signal.signal(signal.SIGTERM, signal.SIG_DFL)
-time.sleep(230)
+      # 主动取消沿用控制器的 65 秒收尾。转发消失时无法远端清理，只等待接收端回收。
+      deadline=65
+      if [[ "${1:-143}" == 1 ]]; then deadline=10; fi
+    fi
+    kill -TERM -- "-$command_pid" 2>/dev/null || kill -TERM "$command_pid" 2>/dev/null || true
+    python3 -c 'import os, signal, sys, time
+time.sleep(int(sys.argv[2]))
 try:
     os.killpg(int(sys.argv[1]), signal.SIGKILL)
 except ProcessLookupError:
-    pass' "$command_pid" &
-      local watchdog=$!
-      wait "$command_pid" 2>/dev/null || true
-      kill "$watchdog" 2>/dev/null || true
-      wait "$watchdog" 2>/dev/null || true
-    fi
+    pass' "$command_pid" "$deadline" &
+    local watchdog=$!
+    wait "$command_pid" 2>/dev/null || true
+    # watchdog 继承忽略 TERM，快速退出时也必须立即回收它并释放共享锁。
+    kill -KILL "$watchdog" 2>/dev/null || true
+    wait "$watchdog" 2>/dev/null || true
+    kill -KILL -- "-$command_pid" 2>/dev/null || true
     command_pid=""
   fi
-  exit 143
+  exit "${1:-143}"
+}
+
+stop_tunnel() {
+  local elapsed
+  [[ -n "$tunnel_pid" ]] || return 0
+  kill "$tunnel_pid" 2>/dev/null || true
+  for (( elapsed = 0; elapsed < 20; elapsed++ )); do
+    kill -0 "$tunnel_pid" 2>/dev/null || break
+    sleep 0.1
+  done
+  if kill -0 "$tunnel_pid" 2>/dev/null; then kill -KILL "$tunnel_pid" 2>/dev/null || true; fi
+  wait "$tunnel_pid" 2>/dev/null || true
+  tunnel_pid=""
 }
 
 cleanup() {
   local status=$?
   trap - EXIT
-  if [[ -n "$tunnel_pid" ]]; then kill "$tunnel_pid" 2>/dev/null || true; wait "$tunnel_pid" 2>/dev/null || true; fi
+  trap '' INT TERM HUP
+  if [[ -n "$probe_pid" ]]; then
+    kill "$probe_pid" 2>/dev/null || true
+    wait "$probe_pid" 2>/dev/null || true
+  fi
+  if [[ -n "$fault_proxy_pid" ]]; then
+    kill "$fault_proxy_pid" 2>/dev/null || true
+    wait "$fault_proxy_pid" 2>/dev/null || true
+  fi
+  stop_tunnel
   rm -rf -- "$runtime"
   exit "$status"
 }
@@ -63,11 +89,10 @@ if [[ -v LAB_HDFS_MANAGED_DIR ]]; then
   mkdir -- "$runtime"
   trap cleanup EXIT
   trap terminate_command INT TERM HUP
-  # Use the pinned gateway and host key directly, independent of SSH client config.
-  ssh_options=(-F /dev/null -o GlobalKnownHostsFile=/dev/null)
 fi
 
 ci_dir="${LAB_HDFS_CI_DIR:-$HOME/.local/share/terrasync-hdfs-ci}"
+[[ "$ci_dir" == /* ]] || ci_dir="$PWD/$ci_dir"
 nss="$ci_dir/pkg/usr/lib/x86_64-linux-gnu/libnss_wrapper.so"
 for file in "$ci_dir/tunnel_key" "$ci_dir/known_hosts" "$ci_dir/client.keytab" "$nss"; do
   [[ -r "$file" ]] || { echo "HDFS tunnel prerequisite unavailable: $file" >&2; exit 2; }
@@ -77,14 +102,50 @@ done
 # unless the root-owned, narrow output rules are still installed. Jobs running
 # as github-runner already share the same runner credentials and trust boundary.
 [[ "$(id -u)" == 1000 ]] || { echo 'HDFS tunnel requires the CI uid 1000' >&2; exit 2; }
-rules="$(sudo -n /usr/sbin/nft list table inet terrasync_hdfs)" || {
+rules="$(timeout --kill-after=1s 5s sudo -n /usr/sbin/nft list table inet terrasync_hdfs)" || {
   echo 'HDFS tunnel firewall cannot be verified' >&2; exit 2;
 }
 normalized_rules="$(printf '%s' "$rules" | python3 -c 'import sys; print(" ".join(sys.stdin.read().split()))')"
-expected_rules='table inet terrasync_hdfs { chain output { type filter hook output priority filter; policy accept; ip daddr { 127.0.0.160, 127.0.0.162 } tcp dport 8020 meta skuid != 1000 reject with icmp port-unreachable ip daddr { 127.0.0.161, 127.0.0.163, 127.0.0.164 } tcp dport 9866 meta skuid != 1000 reject with icmp port-unreachable ip daddr 127.0.0.164 tcp dport 10088 meta skuid != 1000 reject with icmp port-unreachable } }'
-[[ "$normalized_rules" == "$expected_rules" ]] || { echo 'HDFS tunnel firewall configuration differs from the approved rules' >&2; exit 2; }
+primary_gateway=10.128.135.164
+primary_kdc=10.30.3.164:88
+replica_kdc=10.30.3.161:88
+primary_kdc_forward=127.0.0.164:10088
+replica_kdc_forward=127.0.0.161:10088
+gateways=("$primary_gateway")
+forwards=(
+  127.0.0.160:8020:10.30.3.160:8020
+  127.0.0.162:8020:10.30.3.162:8020
+  127.0.0.161:9866:10.30.3.161:9866
+  127.0.0.163:9866:10.30.3.163:9866
+  127.0.0.164:9866:10.30.3.164:9866
+  "$primary_kdc_forward:$primary_kdc"
+)
+single_rules='table inet terrasync_hdfs { chain output { type filter hook output priority filter; policy accept; ip daddr { 127.0.0.160, 127.0.0.162 } tcp dport 8020 meta skuid != 1000 reject with icmp port-unreachable ip daddr { 127.0.0.161, 127.0.0.163, 127.0.0.164 } tcp dport 9866 meta skuid != 1000 reject with icmp port-unreachable ip daddr 127.0.0.164 tcp dport 10088 meta skuid != 1000 reject with icmp port-unreachable } }'
+dual_kdc_rule='ip daddr { 127.0.0.161, 127.0.0.164 } tcp dport 10088'
+dual_rules="${single_rules/ip daddr 127.0.0.164 tcp dport 10088/$dual_kdc_rule}"
+if [[ "$normalized_rules" == "$dual_rules" ]]; then
+  gateways+=(10.128.135.161)
+  forwards+=("$replica_kdc_forward:$replica_kdc")
+elif [[ "$normalized_rules" == "$single_rules" ]]; then
+  echo 'HDFS backup gateway and KDC require the updated runner firewall' >&2
+else
+  echo 'HDFS tunnel firewall configuration differs from the approved rules' >&2
+  exit 2
+fi
+ssh_forwards=()
+targets=()
+for forward in "${forwards[@]}"; do
+  targets+=("${forward#*:*:}")
+  if [[ "$client_faults" == true && "$forward" =~ :(8020|9866)$ ]]; then
+    continue
+  fi
+  ssh_forwards+=(-L "$forward")
+done
 if [[ "$managed" == false ]]; then
-  runtime="$(mktemp -d "${RUNNER_TEMP:-/tmp}/terrasync-hdfs-tunnel.XXXXXXXX")"
+  # 故障控制端需要从工作进程访问绝对路径，避免超过 Unix socket 路径上限。
+  runtime_parent="${RUNNER_TEMP:-/tmp}"
+  if [[ "$client_faults" == true ]]; then runtime_parent=/tmp; fi
+  runtime="$(mktemp -d "$runtime_parent/terrasync-hdfs-tunnel.XXXXXXXX")"
   trap terminate_command INT TERM HUP
   trap cleanup EXIT
 fi
@@ -100,7 +161,10 @@ cat >> "$runtime/hosts" <<'HOSTS'
 127.0.0.163 rocky97-no3-02.hdfs.internal rocky97-no3-02
 127.0.0.164 rocky97-no4-01.hdfs.internal rocky97-no4-01
 HOSTS
-cat > "$runtime/krb5.conf" <<'KRB'
+write_krb5_config() {
+  local kdc
+  {
+    cat <<'KRB'
 [libdefaults]
  default_realm = HDFS.INTERNAL
  dns_lookup_kdc = false
@@ -109,11 +173,15 @@ cat > "$runtime/krb5.conf" <<'KRB'
  udp_preference_limit = 1
 [realms]
  HDFS.INTERNAL = {
-  kdc = 127.0.0.164:10088
+KRB
+    for kdc in "$@"; do printf '  kdc = %s\n' "$kdc"; done
+    cat <<'KRB'
  }
 [domain_realm]
  .hdfs.internal = HDFS.INTERNAL
 KRB
+  } > "$runtime/krb5.conf"
+}
 cat > "$runtime/core-site.xml" <<'XML'
 <configuration>
   <property><name>fs.defaultFS</name><value>hdfs://hdfscluster</value></property>
@@ -132,51 +200,204 @@ cat > "$runtime/hdfs-site.xml" <<'XML'
   <property><name>dfs.data.transfer.protection</name><value>authentication</value></property>
 </configuration>
 XML
-launching=true
-ssh "${ssh_options[@]}" -N -T -i "$ci_dir/tunnel_key" \
-  -o BatchMode=yes -o IdentitiesOnly=yes -o ConnectTimeout=10 -o ExitOnForwardFailure=yes \
-  -o ServerAliveInterval=10 -o ServerAliveCountMax=3 -o StrictHostKeyChecking=yes \
-  -o "UserKnownHostsFile=$ci_dir/known_hosts" \
-  -L 127.0.0.160:8020:10.30.3.160:8020 \
-  -L 127.0.0.162:8020:10.30.3.162:8020 \
-  -L 127.0.0.161:9866:10.30.3.161:9866 \
-  -L 127.0.0.163:9866:10.30.3.163:9866 \
-  -L 127.0.0.164:9866:10.30.3.164:9866 \
-  -L 127.0.0.164:10088:10.30.3.164:88 \
-  terrasync-fwd@10.128.135.164 &
-tunnel_pid=$!
-launching=false
-[[ "$cancel_pending" == false ]] || terminate_command
-ready=false
-for _ in $(seq 1 100); do
-  kill -0 "$tunnel_pid" 2>/dev/null || { wait "$tunnel_pid" || true; echo 'HDFS tunnel failed to start' >&2; exit 1; }
-  if (echo > /dev/tcp/127.0.0.160/8020) 2>/dev/null && (echo > /dev/tcp/127.0.0.164/10088) 2>/dev/null; then
-    ready=true
+start_tunnel() {
+  local gateway="$1" socket="./ready-${1##*.}" probe_status=0
+  launching=true
+  (
+    cd -- "$runtime" || exit 1
+    # 私有 Unix socket 通过同一 SSH 会话确认远端 TCP 路由。
+    exec ssh -F /dev/null -N -T -D "$socket" -i "$ci_dir/tunnel_key" \
+      -o BatchMode=yes -o IdentitiesOnly=yes -o IdentityAgent=none -o ConnectTimeout=10 -o ExitOnForwardFailure=yes \
+      -o ServerAliveInterval=10 -o ServerAliveCountMax=3 -o StrictHostKeyChecking=yes \
+      -o "UserKnownHostsFile=$ci_dir/known_hosts" -o GlobalKnownHostsFile=/dev/null \
+      "${ssh_forwards[@]}" "terrasync-fwd@$gateway"
+  ) </dev/null &
+  tunnel_pid=$!
+  (
+    cd -- "$runtime" || exit 1
+    # 托管验收只暂存这个入口。探测随隧道运行，避免依赖 Runner 安装目录外的代码。
+    exec python3 - "$socket" 10 "${targets[@]}" > reachable-targets <<'PY_PROBE'
+import socket
+import struct
+import sys
+import time
+from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+
+# TCP 无法辨别 active 和 standby，两个 NameNode 路由都必须可达。
+MINIMUM_ROUTES = (("NameNode", "8020", 2), ("DataNode", "9866", 2), ("KDC", "88", 1))
+
+
+def remaining(deadline):
+    seconds = deadline - time.monotonic()
+    if seconds <= 0:
+        raise TimeoutError("readiness budget exhausted")
+    return seconds
+
+
+def read_exactly(stream, size, deadline):
+    reply = bytearray()
+    while len(reply) < size:
+        stream.settimeout(remaining(deadline))
+        chunk = stream.recv(size - len(reply))
+        if not chunk:
+            raise ConnectionError("gateway closed SOCKS connection")
+        reply.extend(chunk)
+    return reply
+
+
+def check_destination(stream, address, port, deadline):
+    # SOCKS4 CONNECT 仅发送 IPv4 地址和端口，不向目标服务发送应用数据。
+    request = struct.pack("!BBH4sx", 4, 1, port, socket.inet_aton(address))
+    stream.settimeout(remaining(deadline))
+    stream.sendall(request)
+    if read_exactly(stream, 8, deadline)[:2] != b"\x00\x5a":
+        raise ConnectionError("gateway refused the TCP connection")
+
+
+def check_route(path, endpoint, deadline):
+    address, port = endpoint.split(":")
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as stream:
+            while True:
+                stream.settimeout(remaining(deadline))
+                try:
+                    stream.connect(path)
+                    break
+                except (FileNotFoundError, ConnectionRefusedError):
+                    time.sleep(min(0.05, remaining(deadline)))
+            check_destination(stream, address, int(port), deadline)
+    except OSError as error:
+        return f"HDFS forwarded target {endpoint} unavailable ({error})"
+    return None
+
+
+def main():
+    path, budget, *endpoints = sys.argv[1:]
+    deadline = time.monotonic() + int(budget)
+    # 等待监听和所有目标共用同一个截止时间。
+    while not Path(path).is_socket():
+        if time.monotonic() >= deadline:
+            print("HDFS SSH readiness socket did not appear", file=sys.stderr)
+            return 1
+        time.sleep(0.05)
+    unique_endpoints = dict.fromkeys(endpoints)
+    reachable = []
+    with ThreadPoolExecutor(max_workers=max(1, len(unique_endpoints))) as pool:
+        checks = {
+            endpoint: pool.submit(check_route, path, endpoint, deadline)
+            for endpoint in unique_endpoints
+        }
+        for endpoint, check in checks.items():
+            if error := check.result():
+                print(error, file=sys.stderr)
+            else:
+                reachable.append(endpoint)
+
+    counts = Counter(endpoint.rsplit(":", 1)[1] for endpoint in reachable)
+    ready = True
+    for role, port, required in MINIMUM_ROUTES:
+        if counts[port] < required:
+            print(
+                f"HDFS {role} routes: {counts[port]} reachable, need {required}",
+                file=sys.stderr,
+            )
+            ready = False
+    if not ready:
+        return 1
+    for endpoint in reachable:
+        print(endpoint)
+    return 0
+
+
+sys.exit(main())
+PY_PROBE
+  ) </dev/null &
+  probe_pid=$!
+  launching=false
+  [[ "$cancel_pending" == false ]] || terminate_command
+  while kill -0 "$probe_pid" 2>/dev/null && kill -0 "$tunnel_pid" 2>/dev/null; do
+    sleep 0.1
+  done
+  if ! kill -0 "$tunnel_pid" 2>/dev/null; then
+    kill "$probe_pid" 2>/dev/null || true
+  fi
+  wait "$probe_pid" || probe_status=$?
+  probe_pid=""
+  if [[ "$client_faults" == false ]]; then
+    rm -f -- "$runtime/$socket" || return 1
+  fi
+  (( probe_status == 0 )) && kill -0 "$tunnel_pid" 2>/dev/null
+}
+
+selected_gateway=""
+for gateway in "${gateways[@]}"; do
+  if start_tunnel "$gateway"; then
+    selected_gateway="$gateway"
     break
   fi
-  sleep 0.1
+  echo "HDFS tunnel did not become ready via $gateway" >&2
+  stop_tunnel
 done
-if [[ "$managed" == true && "$ready" == false ]]; then
-  echo 'HDFS tunnel did not become ready' >&2
-  exit 1
+[[ -n "$selected_gateway" ]] || exit 1
+if (( ${#gateways[@]} == 1 )); then
+  write_krb5_config "$primary_kdc_forward"
+elif grep -Fxq -- "$primary_kdc" "$runtime/reachable-targets"; then
+  write_krb5_config "$primary_kdc_forward" "$replica_kdc_forward"
+else
+  grep -Fxq -- "$replica_kdc" "$runtime/reachable-targets" || exit 1
+  write_krb5_config "$replica_kdc_forward" "$primary_kdc_forward"
 fi
-(echo > /dev/tcp/127.0.0.160/8020) 2>/dev/null || { echo 'HDFS tunnel did not become ready' >&2; exit 1; }
+check_forwards() {
+  if ! kill -0 "$tunnel_pid" 2>/dev/null ||
+     { [[ -n "$fault_proxy_pid" ]] && ! kill -0 "$fault_proxy_pid" 2>/dev/null; }; then
+    echo 'HDFS tunnel or fault proxy exited' >&2
+    terminate_command 1
+  fi
+}
+check_forwards
+echo "HDFS tunnel ready via $selected_gateway" >&2
+if [[ "$client_faults" == true ]]; then
+  export LAB_HDFS_CLIENT_FAULT_SOCKET="$runtime/fault"
+  export LAB_HDFS_CLIENT_FAULT_PROXY="$script_dir/hdfs-client-fault-proxy.py"
+  launching=true
+  (
+    cd -- "$runtime" || exit 1
+    exec python3 "$LAB_HDFS_CLIENT_FAULT_PROXY" serve "./ready-${selected_gateway##*.}" ./fault
+  ) &
+  fault_proxy_pid=$!
+  launching=false
+  [[ "$cancel_pending" == false ]] || terminate_command
+  for _ in {1..100}; do
+    [[ -S "$LAB_HDFS_CLIENT_FAULT_SOCKET" ]] && break
+    check_forwards
+    sleep 0.05
+  done
+  [[ -S "$LAB_HDFS_CLIENT_FAULT_SOCKET" ]] || { echo 'HDFS client fault proxy did not start' >&2; exit 1; }
+fi
 export LD_PRELOAD="$nss${LD_PRELOAD:+:$LD_PRELOAD}" NSS_WRAPPER_HOSTS="$runtime/hosts"
 export NSS_WRAPPER_PASSWD=/etc/passwd NSS_WRAPPER_GROUP=/etc/group KRB5_CONFIG="$runtime/krb5.conf"
 export LAB_HDFS_LOCATION='hdfs://terrasync-lab-ci%40HDFS.INTERNAL@hdfscluster/'
 export LAB_HDFS_ADMIN_USER='terrasync-lab-ci@HDFS.INTERNAL' LAB_HDFS_CONFIG_DIR="$runtime"
 export LAB_HDFS_KEYTAB="$ci_dir/client.keytab" LAB_HDFS_BASE_PATH='/tmp/terrasync-nightly/terrasync-lab-ci'
-export LAB_HDFS_FINGERPRINT='hdfscluster-kerberos/10.30.3.160+10.30.3.162/ssh-gateway-10.128.135.164'
+export LAB_HDFS_FINGERPRINT="hdfscluster-kerberos/10.30.3.160+10.30.3.162/ssh-gateway-$selected_gateway"
+check_forwards
 launching=true
 setsid "$@" &
 command_pid=$!
 launching=false
 [[ "$cancel_pending" == false ]] || terminate_command
 command_status=0
+# wait -n 会跳过登记前已退出的子进程。启动交接和运行期间都要检查转发进程。
+while kill -0 "$command_pid" 2>/dev/null; do
+  check_forwards
+  sleep 0.2
+done
 wait "$command_pid" || command_status=$?
 if [[ "$managed" == true ]]; then
   kill -KILL -- "-$command_pid" 2>/dev/null || true
 fi
 command_pid=""
 (( command_status == 0 )) || exit "$command_status"
-kill -0 "$tunnel_pid" 2>/dev/null || { echo 'HDFS tunnel exited during the command' >&2; exit 1; }
+check_forwards
