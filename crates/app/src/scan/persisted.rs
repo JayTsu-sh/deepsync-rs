@@ -418,13 +418,20 @@ async fn finalize_events(
     database: &ScanStore, state: &ScanResumeState, consumers: &TaskStatistics, batch_size: usize,
     cancel: &ScanCancellation,
 ) -> Result<()> {
-    let deleted = database.resolve_final_events(state.event_time).await?;
-    let mut events = Vec::with_capacity(batch_size);
-    for entry in deleted {
+    let mut pages = database.resolve_final_events(state.event_time).await?;
+    let mut events = Vec::new();
+    loop {
         cancel.check()?;
-        events.push(entry);
-        if events.len() >= batch_size {
-            flush_final_events(database, state, consumers, &mut events, cancel).await?;
+        let page = pages.next_page().await?;
+        if page.is_empty() {
+            break;
+        }
+        for entry in page {
+            cancel.check()?;
+            events.push(entry);
+            if events.len() >= batch_size {
+                flush_final_events(database, state, consumers, &mut events, cancel).await?;
+            }
         }
     }
     flush_final_events(database, state, consumers, &mut events, cancel).await?;

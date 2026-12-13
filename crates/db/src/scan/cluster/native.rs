@@ -1,10 +1,10 @@
 use super::record::ClusterNativeScanRecord;
 use super::*;
-use crate::scan::ScanFinalEvent;
 use crate::scan::candidate_cache::CandidateMetadataCache;
 use crate::scan::compare::NativeScanAccess;
 use crate::scan::rows::{NativeScanKey, NativeWriteBatches, OBSERVED_COLUMNS, event_records};
 use crate::scan::rows::{final_event_records, incremental_record};
+use crate::scan::{ScanFinalEvent, ScanFinalEvents};
 use crate::schema::records::IncrementalStorageEntryRecord;
 use data_mover::model::ObservedEntry;
 use std::borrow::Cow;
@@ -119,7 +119,7 @@ impl ClusterScanStore {
         }
         Ok(compared.events)
     }
-    pub(crate) async fn resolve_final_events_native(&self, time: i64) -> Result<Vec<ScanFinalEvent>> {
+    pub(crate) async fn resolve_final_events_native(&self, time: i64) -> Result<ScanFinalEvents> {
         self.native_access()?.final_events(time).await
     }
     pub(crate) async fn cleanup_candidates(&self, time: i64) -> Result<()> {

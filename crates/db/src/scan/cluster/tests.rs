@@ -462,7 +462,7 @@ async fn cluster_shared_batch_prunes_base_and_supports_concurrent_jobs() -> Resu
     assert!(matches!(events.as_slice(), [ObservedScanEvent::Candidate(_)]));
     nfs.write_resume_events(&events, epoch + 22).await?;
     nfs.write_native(&entries, false).await?;
-    let final_events = nfs.resolve_final_events_native(epoch + 22).await?;
+    let final_events = nfs.collect_final_events(epoch + 22).await?;
     assert!(
         final_events
             .iter()
@@ -553,14 +553,14 @@ async fn cluster_native_candidate_cache_rechecks_content_state_and_tombstones() 
         .fetch_one::<Option<String>>()
         .await?;
     assert!(hash.is_some_and(|digest| digest.len() == 64));
-    let events = store.resolve_final_events_native(epoch).await?;
+    let events = store.collect_final_events(epoch).await?;
     assert!(matches!(events.as_slice(), [ScanFinalEvent::Added(row)] if row.size==17 && row.current_state==1));
 
     // 同一轮再次观察到不同内容，缓存必须让位于当前基线。
     store
         .write_native_candidates(&[native_entry("added", 99, Some(b"cache-id"))?], false, &candidates)
         .await?;
-    let events = store.resolve_final_events_native(epoch).await?;
+    let events = store.collect_final_events(epoch).await?;
     assert!(matches!(events.as_slice(), [ScanFinalEvent::Added(row)] if row.size==99));
     store
         .write_native(&[native_entry("added", 99, Some(b"cache-id"))?], false)
@@ -571,7 +571,7 @@ async fn cluster_native_candidate_cache_rechecks_content_state_and_tombstones() 
         .fetch_one::<Option<String>>()
         .await?;
     assert!(hash.is_none(), "非候选原生写入必须清空旧摘要");
-    let events = store.resolve_final_events_native(epoch).await?;
+    let events = store.collect_final_events(epoch).await?;
     assert!(matches!(events.as_slice(), [ScanFinalEvent::Added(row)] if row.size==99));
     store.write_resume_base_records(&[entry("added", 123, None)]).await?;
     let hash = store
@@ -580,7 +580,7 @@ async fn cluster_native_candidate_cache_rechecks_content_state_and_tombstones() 
         .fetch_one::<Option<String>>()
         .await?;
     assert!(hash.is_none(), "普通写入必须清空缓存摘要");
-    let events = store.resolve_final_events_native(epoch).await?;
+    let events = store.collect_final_events(epoch).await?;
     assert!(matches!(events.as_slice(), [ScanFinalEvent::Added(row)] if row.size==123));
 
     store.cleanup_candidates(epoch).await?;
@@ -598,7 +598,7 @@ async fn cluster_native_candidate_cache_rechecks_content_state_and_tombstones() 
         .await?;
     assert_eq!(live, 0, "测试墓碑必须覆盖基线行");
     assert!(
-        store.resolve_final_events_native(epoch).await?.is_empty(),
+        store.collect_final_events(epoch).await?.is_empty(),
         "缓存不能复活最新墓碑隐藏的旧行"
     );
     Ok(())
@@ -685,7 +685,7 @@ async fn cluster_native_key_stage_replays_events_before_direct_base_write() -> R
     resumed.events_native(&replayed, incremental.event_time).await?;
     resumed.write_native(&entries, false).await?;
     assert!(resumed.compare_native(&entries).await?.is_empty());
-    let final_events = resumed.resolve_final_events_native(incremental.event_time).await?;
+    let final_events = resumed.collect_final_events(incremental.event_time).await?;
     assert_eq!(final_events.len(), 1);
     assert!(
         matches!(&final_events[0], ScanFinalEvent::Renamed { from_path, to, .. } if from_path=="old" && to.relative_path=="renamed")
@@ -818,7 +818,7 @@ async fn cluster_native_parallel_batches_preserve_reused_paths_and_hardlinks() -
     second_result?;
     assert_ne!(a.batch_id, b.batch_id);
     let before_finalize = store.resume_statistics(incremental.generation, None).await?;
-    let events = store.resolve_final_events_native(incremental.event_time).await?;
+    let events = store.collect_final_events(incremental.event_time).await?;
     assert_eq!(events.len(), 6);
     for path in ["reuse", "added"] {
         assert!(
@@ -891,7 +891,7 @@ async fn cluster_native_replayed_path_restoring_original_identity_is_not_deleted
     let events = store.compare_native(&entries).await?;
     store.events_native(&events, incremental.event_time).await?;
     store.write_native(&entries, false).await?;
-    let final_events = store.resolve_final_events_native(incremental.event_time).await?;
+    let final_events = store.collect_final_events(incremental.event_time).await?;
     assert!(
         final_events.is_empty(),
         "restored original identity must not generate a deletion"
@@ -964,7 +964,7 @@ async fn cluster_shared_native_observations_roundtrip_merge_replay_and_deletions
     store.events_native(&events, incremental.event_time).await?;
     store.merge_native().await?;
     assert!(store.compare_native(&entries).await?.is_empty());
-    let deleted = store.resolve_final_events_native(incremental.event_time).await?;
+    let deleted = store.collect_final_events(incremental.event_time).await?;
     assert_eq!(deleted.len(), 3);
     assert!(deleted.iter().any(|event|matches!(event,ScanFinalEvent::Renamed{from_path,to,..} if from_path=="a/old" && to.relative_path=="z/new")));
     store
@@ -1036,7 +1036,7 @@ async fn cluster_shared_native_hardlinks_survive_finalization_replay() -> Result
     assert!(matches!(events.as_slice(), [ObservedScanEvent::Candidate(_)]));
     store.events_native(&events, round).await?;
     store.merge_native().await?;
-    let final_events = store.resolve_final_events_native(round).await?;
+    let final_events = store.collect_final_events(round).await?;
     assert_eq!(final_events.len(), 3);
     assert!(!final_events.iter().any(|event| event.operation() == "rename"));
     let first: Vec<_> = final_events
@@ -1048,14 +1048,14 @@ async fn cluster_shared_native_hardlinks_survive_finalization_replay() -> Result
     let keys: Vec<_> = first.iter().filter_map(ScanFinalEvent::deletion_key).collect();
     store.delete_resume_entries(&keys).await?;
     // 模拟只删掉一条旧别名后中断；重启仍是新增链接和删除，不能漂移成 rename。
-    let replay = store.resolve_final_events_native(round).await?;
+    let replay = store.collect_final_events(round).await?;
     assert_eq!(replay.len(), 2);
     assert!(!replay.iter().any(|event| event.operation() == "rename"));
     store.write_final_events_native(&replay, round).await?;
     let keys: Vec<_> = replay.iter().filter_map(ScanFinalEvent::deletion_key).collect();
     store.delete_resume_entries(&keys).await?;
     store.cleanup_candidates(round).await?;
-    assert!(store.resolve_final_events_native(round).await?.is_empty());
+    assert!(store.collect_final_events(round).await?.is_empty());
     let summary = store.resume_statistics(0, Some(round)).await?;
     assert_eq!(summary.summary.files, 2);
     let count: u64 = store
@@ -1066,7 +1066,7 @@ async fn cluster_shared_native_hardlinks_survive_finalization_replay() -> Result
     assert_eq!(count, 3);
     // 两个剩余别名同时消失：都必须删除，不能互相当成 rename 的目标。
     store.save_resume_state(&state(round + 10, true, 1)).await?;
-    let removed = store.resolve_final_events_native(round + 10).await?;
+    let removed = store.collect_final_events(round + 10).await?;
     assert_eq!(removed.len(), 2);
     assert!(removed.iter().all(|event| event.operation() == "deleted"));
     store.cleanup_resume_batch().await?;
@@ -1115,7 +1115,7 @@ async fn cluster_shared_native_large_identity_lookup_keeps_sql_bounded() -> Resu
     );
     store.events_native(&candidates, epoch + 10).await?;
     store.merge_native().await?;
-    let final_events = store.resolve_final_events_native(epoch + 10).await?;
+    let final_events = store.collect_final_events(epoch + 10).await?;
     assert_eq!(
         final_events
             .iter()
@@ -1177,7 +1177,7 @@ async fn cluster_shared_native_rename_keeps_recreated_source_path() -> Result<()
         2
     );
     // 原路径已被新身份覆盖；旧事实必须仍可从已确认日志恢复。
-    let final_events = store.resolve_final_events_native(round).await?;
+    let final_events = store.collect_final_events(round).await?;
     assert!(final_events.iter().any(
         |event| matches!(event,ScanFinalEvent::Renamed{from_path,to,..} if from_path=="a" && to.relative_path=="b")
     ));
@@ -1197,11 +1197,11 @@ async fn cluster_shared_native_rename_keeps_recreated_source_path() -> Result<()
         "old source cleanup must not remove its replacement"
     );
     // 最终化中断后重放同一决定，公开事件不重复。
-    let replay = store.resolve_final_events_native(round).await?;
+    let replay = store.collect_final_events(round).await?;
     store.write_final_events_native(&replay, round).await?;
     store.delete_resume_entries(&keys).await?;
     store.cleanup_candidates(round).await?;
-    assert!(store.resolve_final_events_native(round).await?.is_empty());
+    assert!(store.collect_final_events(round).await?.is_empty());
     let count: u64 = store
         .client
         .query("SELECT count() FROM incremental FINAL WHERE job_id='native_reused'")
@@ -1395,7 +1395,7 @@ async fn cluster_native_key_prefilter_never_revives_a_tombstoned_identity() -> R
         .await?;
     let removed_round = epoch + 10;
     store.save_resume_state(&state(removed_round, true, 0)).await?;
-    let deleted = store.resolve_final_events_native(removed_round).await?;
+    let deleted = store.collect_final_events(removed_round).await?;
     assert!(matches!(deleted.as_slice(),[ScanFinalEvent::Deleted(item)] if item.relative_path=="reused"));
     store.write_final_events_native(&deleted, removed_round).await?;
     let keys: Vec<_> = deleted.iter().filter_map(ScanFinalEvent::deletion_key).collect();
@@ -1410,7 +1410,7 @@ async fn cluster_native_key_prefilter_never_revives_a_tombstoned_identity() -> R
     assert!(matches!(events.as_slice(), [ObservedScanEvent::Candidate(_)]));
     store.events_native(&events, round).await?;
     store.write_native(&current, false).await?;
-    let final_events = store.resolve_final_events_native(round).await?;
+    let final_events = store.collect_final_events(round).await?;
     assert!(
         matches!(final_events.as_slice(),[ScanFinalEvent::Added(item)] if item.relative_path=="reused" && item.size==29),
         "the superseded live row behind a tombstone must not create another deletion"
@@ -1446,14 +1446,14 @@ async fn cluster_native_partial_candidate_cleanup_does_not_invent_a_deleted_rena
     let events = store.compare_native(&current).await?;
     store.events_native(&events, round).await?;
     store.write_native(&current, false).await?;
-    let final_events = store.resolve_final_events_native(round).await?;
+    let final_events = store.collect_final_events(round).await?;
     assert_eq!(final_events.len(), 2);
     store.write_final_events_native(&final_events, round).await?;
     let keys: Vec<_> = final_events.iter().filter_map(ScanFinalEvent::deletion_key).collect();
     store.delete_resume_entries(&keys).await?;
     // 模拟清理候选的部分 mutation 已完成，旧身份事实所在 part 尚未清理就中断。
     store.client.clone().with_option("mutations_sync","2").query(&format!("ALTER TABLE {}.incremental_local ON CLUSTER {} DELETE WHERE job_id='partial_cleanup' AND epoch=? AND operation_type='candidate_new'",identifier(&store.database)?,identifier(&store.cluster)?)).bind(round as u64).execute().await?;
-    let replay = store.resolve_final_events_native(round).await?;
+    let replay = store.collect_final_events(round).await?;
     assert!(
         replay.is_empty(),
         "a recorded rename cannot become a new deletion when only displaced facts survive cleanup"
@@ -1466,6 +1466,9 @@ async fn cluster_native_partial_candidate_cleanup_does_not_invent_a_deleted_rena
 
 // 造数及旧用例迁移只调用真实原生入口，不保留独立比较／删除算法。
 impl ClusterScanStore {
+    async fn collect_final_events(&self, time: i64) -> Result<Vec<ScanFinalEvent>> {
+        self.resolve_final_events_native(time).await?.collect_all().await
+    }
     async fn write_resume_base_records(&self, entries: &[Arc<ObservedEntry>]) -> Result<()> {
         self.write_native(entries, false).await
     }
@@ -1484,7 +1487,7 @@ impl ClusterScanStore {
     }
     async fn detect_deleted_items(&self) -> Result<Box<dyn Iterator<Item = ScanFinalEvent> + Send>> {
         Ok(Box::new(
-            self.resolve_final_events_native(self.epoch.load(Ordering::Relaxed) as i64)
+            self.collect_final_events(self.epoch.load(Ordering::Relaxed) as i64)
                 .await?
                 .into_iter(),
         ))

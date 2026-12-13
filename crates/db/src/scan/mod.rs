@@ -17,6 +17,7 @@ pub use model::*;
 pub(crate) mod candidate_cache;
 pub(crate) mod cluster;
 pub(crate) mod compare;
+pub use compare::ScanFinalEvents;
 pub(crate) mod rows;
 pub use crate::execution::{ConnectivityWatch, ScanDatabaseExecution, ScanQueryCancellation, with_scan_cancellation};
 use checkpoint::ScanCuts;
@@ -242,7 +243,7 @@ impl ScanStore {
             Store::Cluster(store) => store.events_native(events, time).await,
         }
     }
-    pub async fn resolve_final_events(&self, time: i64) -> Result<Vec<ScanFinalEvent>> {
+    pub async fn resolve_final_events(&self, time: i64) -> Result<ScanFinalEvents> {
         match &self.inner {
             Store::Single(store) => store.resolve_final_events_native(time).await,
             Store::Cluster(store) => store.resolve_final_events_native(time).await,

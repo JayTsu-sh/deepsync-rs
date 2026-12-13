@@ -34,6 +34,18 @@ mod clickhouse_integration_tests {
     // 使用原子计数器确保每个测试用例都有唯一的job_id
     static TEST_COUNTER: AtomicUsize = AtomicUsize::new(0);
 
+    async fn collect_final_events(store: &ScanStore, time: i64) -> db::Result<Vec<ScanFinalEvent>> {
+        let mut pages = store.resolve_final_events(time).await?;
+        let mut events = Vec::new();
+        loop {
+            let page = pages.next_page().await?;
+            if page.is_empty() {
+                return Ok(events);
+            }
+            events.extend(page);
+        }
+    }
+
     fn generate_unique_job_id(prefix: &str) -> String {
         let counter = TEST_COUNTER.fetch_add(1, Ordering::SeqCst);
         let timestamp = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
@@ -422,7 +434,7 @@ mod clickhouse_integration_tests {
             .await
             .unwrap();
         assert!(hash.is_some_and(|digest| digest.len() == 64));
-        let events = store.resolve_final_events(10).await.unwrap();
+        let events = collect_final_events(&store, 10).await.unwrap();
         assert!(
             matches!(events.as_slice(),[ScanFinalEvent::Added(row)] if row.size==17 && row.current_state==generation)
         );
@@ -430,7 +442,7 @@ mod clickhouse_integration_tests {
             .write_candidate_observations(&[observation(99)], &candidates)
             .await
             .unwrap();
-        let events = store.resolve_final_events(10).await.unwrap();
+        let events = collect_final_events(&store, 10).await.unwrap();
         assert!(matches!(events.as_slice(),[ScanFinalEvent::Added(row)] if row.size==99));
         store.write_observations(&[observation(99)], false).await.unwrap();
         let hash = clickhouse_client(&config)
@@ -442,7 +454,7 @@ mod clickhouse_integration_tests {
             .await
             .unwrap();
         assert!(hash.is_none(), "非候选原生写入必须清空旧摘要");
-        let events = store.resolve_final_events(10).await.unwrap();
+        let events = collect_final_events(&store, 10).await.unwrap();
         assert!(matches!(events.as_slice(),[ScanFinalEvent::Added(row)] if row.size==99));
         clickhouse_client(&config)
             .with_option("mutations_sync", "2")
@@ -453,7 +465,7 @@ mod clickhouse_integration_tests {
             .execute()
             .await
             .unwrap();
-        assert!(store.resolve_final_events(10).await.unwrap().is_empty());
+        assert!(collect_final_events(&store, 10).await.unwrap().is_empty());
         cleanup.cleanup().await;
     }
 
@@ -565,7 +577,7 @@ mod clickhouse_integration_tests {
         state.advance().unwrap();
         store.save_resume_state(&state).await.unwrap();
         let before_finalize = store.resume_statistics(state.generation, None).await.unwrap();
-        let final_events = store.resolve_final_events(state.event_time).await.unwrap();
+        let final_events = collect_final_events(&store, state.event_time).await.unwrap();
         assert_eq!(final_events.len(), 3);
         assert!(final_events.iter().any(|event|matches!(event,ScanFinalEvent::Renamed{from_path,to,..} if from_path=="old" && to.relative_path=="renamed" && to.size==17)));
         assert!(
@@ -582,7 +594,7 @@ mod clickhouse_integration_tests {
         let keys: Vec<_> = final_events.iter().filter_map(ScanFinalEvent::deletion_key).collect();
         store.delete_resume_entries(&keys).await.unwrap();
         store.cleanup_candidates(state.event_time).await.unwrap();
-        assert!(store.resolve_final_events(state.event_time).await.unwrap().is_empty());
+        assert!(collect_final_events(&store, state.event_time).await.unwrap().is_empty());
         let rows = clickhouse_client(&config)
             .query(&format!(
                 "SELECT relative_path,size FROM base_{} FINAL ORDER BY relative_path",

@@ -9,11 +9,11 @@ use super::ClickHouseDatabase;
 use crate::execution::queries::{ScanExecute, check_scan_cancellation, execute_request, idempotent_insert_client};
 use crate::execution::read::QuorumRead;
 use crate::execution::recovery::RequestSafety;
-use crate::scan::ScanFinalEvent;
 use crate::scan::candidate_cache::CandidateMetadataCache;
 use crate::scan::compare::NativeScanAccess;
 use crate::scan::rows::{NativeScanKey, NativeScanRecord, NativeWriteBatches, OBSERVED_COLUMNS, event_records};
 use crate::scan::rows::{final_event_records, incremental_record};
+use crate::scan::{ScanFinalEvent, ScanFinalEvents};
 use crate::schema::identity::PERSISTED_IDENTITY_PREFIX;
 use crate::schema::records::IncrementalStorageEntryRecord;
 use crate::{DatabaseError, Result, get_incremental_scan_base_table_name, get_scan_base_table_name};
@@ -113,7 +113,7 @@ impl ClickHouseDatabase {
         }
         Ok(compared.events)
     }
-    pub(crate) async fn resolve_final_events_native(&self, time: i64) -> Result<Vec<ScanFinalEvent>> {
+    pub(crate) async fn resolve_final_events_native(&self, time: i64) -> Result<ScanFinalEvents> {
         self.native_access().await?.final_events(time).await
     }
     pub(crate) async fn cleanup_candidates(&self, time: i64) -> Result<()> {

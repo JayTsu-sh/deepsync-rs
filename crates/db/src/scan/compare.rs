@@ -12,6 +12,8 @@ use crate::{
 };
 use clickhouse::{Client, query::Query, sql::Bind};
 use data_mover::model::ObservedEntry;
+pub use final_pages::ScanFinalEvents;
+use final_pages::{PAGE_SIZE, PROBE_LIMIT};
 use rustc_hash::{FxHashMap, FxHashSet};
 use serde::Deserialize;
 use smol_str::SmolStr;
@@ -23,6 +25,8 @@ use {
     task_model::ChangeKind,
     task_model::observation::{EntryStatistics, ObservedItem, ObservedScanEvent, ObservedView},
 };
+
+mod final_pages;
 
 const SPARSE_KEY_BYTES: usize = 16_384;
 
@@ -334,7 +338,16 @@ impl NativeScanAccess<'_> {
             .fetch_quorum_all::<Baseline>()
             .await?)
     }
-    pub async fn final_events(&self, time: i64) -> Result<Vec<ScanFinalEvent>> {
+    pub async fn final_events(&self, time: i64) -> Result<ScanFinalEvents> {
+        let scope = format!("{} AND toUnixTimestamp64Nano(create_at)>={time}", self.scope);
+        match self.small_final_events(&scope).await? {
+            Some(events) => Ok(ScanFinalEvents::small(events)),
+            None => self.stream_final_events(&scope).await,
+        }
+    }
+
+    // 每种事实最多多取一行判断溢出。任一集合超限就释放整个试读结果，不能据此局部判定。
+    async fn small_final_events(&self, event_scope: &str) -> Result<Option<Vec<ScanFinalEvent>>> {
         let columns = FILE_SCAN_COLUMNS_LIST;
         // 无删除的常见轮次只读去重所需列，避免解压整轮旧条目的全部元数据。
         let has_old = self
@@ -348,22 +361,27 @@ impl NativeScanAccess<'_> {
         let mut old = if has_old {
             // FINAL 后选出旧主键，再用 WHERE 键集合剪枝宽行；代次与墓碑仍在 FINAL 后复核。
             let keys = format!(
-                "SELECT relative_path,version_id FROM {} {} WHERE {} AND {} AND NOT ({})",
+                "SELECT relative_path,version_id FROM {} {} WHERE {} AND {} AND NOT ({}) LIMIT {PROBE_LIMIT}",
                 self.base, self.final_clause, self.scope, self.live, self.active
             );
-            self.read_query(&format!("SELECT {columns} FROM {} {} WHERE {} AND {} AND NOT ({}) AND (relative_path,version_id) IN ({keys}) ORDER BY relative_path,version_id LIMIT 1 BY relative_path,version_id",self.base,self.final_clause,self.scope,self.live,self.active))
+            self.read_query(&format!("SELECT {columns} FROM {} {} WHERE {} AND {} AND NOT ({}) AND (relative_path,version_id) IN ({keys}) ORDER BY relative_path,version_id LIMIT 1 BY relative_path,version_id LIMIT {PROBE_LIMIT}",self.base,self.final_clause,self.scope,self.live,self.active))
                 .fetch_quorum_all::<StorageEntryRecord>().await?
         } else {
             Vec::new()
         };
-        let event_scope = format!("{} AND toUnixTimestamp64Nano(create_at)>={time}", self.scope);
+        if old.len() > PAGE_SIZE {
+            return Ok(None);
+        }
         let displaced = self
             .read_query(&format!(
-                "SELECT {columns} FROM {} FINAL WHERE {event_scope} AND operation_type='displaced_old'",
+                "SELECT {columns} FROM {} FINAL WHERE {event_scope} AND operation_type='displaced_old' LIMIT {PROBE_LIMIT}",
                 self.events
             ))
             .fetch_quorum_all::<StorageEntryRecord>()
             .await?;
+        if old.len() + displaced.len() > PAGE_SIZE {
+            return Ok(None);
+        }
         let mut known: FxHashSet<_> = old
             .iter()
             .map(|row| {
@@ -381,7 +399,13 @@ impl NativeScanAccess<'_> {
                 row.file_handle.as_ref().map(SmolStr::new),
             ))
         }));
-        let candidates = self.candidate_rows(&event_scope).await?;
+        drop(known);
+        let Some(candidates) = self.candidate_rows(event_scope).await? else {
+            return Ok(None);
+        };
+        if candidates.len() + old.len() > PAGE_SIZE {
+            return Ok(None);
+        }
         let membership = format!(
             "SELECT file_handle FROM {} FINAL WHERE {event_scope} AND operation_type='candidate_new' AND file_handle IS NOT NULL",
             self.events
@@ -399,11 +423,14 @@ impl NativeScanAccess<'_> {
         };
         // 清理可能只移除了部分候选；已发布的 rename 必须独立于候选日志保留其来源。
         let history = if let Some(filter) = history_filter {
-            self.read_query(&format!("SELECT operation_type,relative_path,version_id,file_handle,comment FROM {} FINAL WHERE {event_scope} AND ({filter})",self.events))
+            self.read_query(&format!("SELECT operation_type,relative_path,version_id,file_handle,comment FROM {} FINAL WHERE {event_scope} AND ({filter}) LIMIT {PROBE_LIMIT}",self.events))
                 .fetch_quorum_all::<FinalHistory>().await?
         } else {
             Vec::new()
         };
+        if history.len() > PAGE_SIZE {
+            return Ok(None);
+        }
         let mut counts = FxHashMap::default();
         if typed_candidates {
             let originals: FxHashSet<_> = old
@@ -422,14 +449,17 @@ impl NativeScanAccess<'_> {
                     .as_deref()
                     .is_some_and(|handle| originals.contains(handle))
             }) {
-                let rows = self.read_query(&format!("SELECT assumeNotNull(file_handle),count() FROM {} {} WHERE {} AND {} AND {} AND file_handle IN ({membership}) GROUP BY file_handle",self.base,self.final_clause,self.scope,self.live,self.active)).fetch_quorum_all::<(String,u64)>().await?;
+                let rows = self.read_query(&format!("SELECT assumeNotNull(file_handle),count() FROM {} {} WHERE {} AND {} AND {} AND file_handle IN ({membership}) GROUP BY file_handle LIMIT {PROBE_LIMIT}",self.base,self.final_clause,self.scope,self.live,self.active)).fetch_quorum_all::<(String,u64)>().await?;
+                if rows.len() > PAGE_SIZE {
+                    return Ok(None);
+                }
                 counts.extend(rows.into_iter().map(|(handle, count)| (SmolStr::new(handle), count)));
             }
         }
-        resolve_final_events(old, candidates, &history, &counts)
+        resolve_final_events(old, candidates, &history, &counts).map(Some)
     }
 
-    async fn candidate_rows(&self, event_scope: &str) -> Result<Vec<StorageEntryRecord>> {
+    async fn candidate_rows(&self, event_scope: &str) -> Result<Option<Vec<StorageEntryRecord>>> {
         let columns = FILE_SCAN_COLUMNS_LIST;
         let scope = format!("{event_scope} AND operation_type='candidate_new'");
         let keys = format!(
@@ -438,29 +468,35 @@ impl NativeScanAccess<'_> {
         );
         let cached = self
             .read_query(&format!(
-                "SELECT {columns} FROM {} FINAL WHERE {scope} ORDER BY relative_path,version_id",
+                "SELECT {columns} FROM {} FINAL WHERE {scope} ORDER BY relative_path,version_id LIMIT {PROBE_LIMIT}",
                 self.events
             ))
             .fetch_quorum_all::<StorageEntryRecord>()
             .await?;
+        if cached.len() > PAGE_SIZE {
+            return Ok(None);
+        }
         if cached.is_empty() {
-            return Ok(Vec::new());
+            return Ok(Some(Vec::new()));
         }
         // 只在 FINAL 前过滤不可变主键；NULL 摘要也须保留到去重之后。
         let current = format!(
-            "SELECT relative_path,version_id,current_state,metadata_hash FROM {} {} PREWHERE {} AND (relative_path,version_id) IN ({keys}) WHERE {} AND {}",
+            "SELECT relative_path,version_id,current_state,metadata_hash FROM {} {} PREWHERE {} AND (relative_path,version_id) IN ({keys}) WHERE {} AND {} LIMIT {PROBE_LIMIT}",
             self.base, self.final_clause, self.scope, self.live, self.active
         );
         let references = self
             .read_query(&current)
             .fetch_quorum_all::<CandidateReference>()
             .await?;
+        if references.len() > PAGE_SIZE {
+            return Ok(None);
+        }
         if let Some(rows) = verified_candidates(cached, references).await? {
-            return Ok(rows);
+            return Ok(Some(rows));
         }
         // 缓存缺失、重复或内容已变化时，整批读取当前宽行，不能吞掉查询错误。
-        self.read_query(&format!("SELECT {columns} FROM {} {} PREWHERE {} AND (relative_path,version_id) IN ({keys}) WHERE {} AND {} ORDER BY relative_path,version_id LIMIT 1 BY relative_path,version_id",self.base,self.final_clause,self.scope,self.live,self.active))
-            .fetch_quorum_all().await
+        self.read_query(&format!("SELECT {columns} FROM {} {} PREWHERE {} AND (relative_path,version_id) IN ({keys}) WHERE {} AND {} ORDER BY relative_path,version_id LIMIT 1 BY relative_path,version_id LIMIT {PROBE_LIMIT}",self.base,self.final_clause,self.scope,self.live,self.active))
+            .fetch_quorum_all().await.map(Some)
     }
 }
 
@@ -815,7 +851,7 @@ mod tests {
         mock.add(handlers::provide(Vec::<StorageEntryRecord>::new()));
         mock.add(handlers::provide(Vec::<StorageEntryRecord>::new()));
         let client = Client::default().with_url(mock.url()).with_validation(false);
-        assert!(access(&client).final_events(1).await?.is_empty());
+        assert!(access(&client).final_events(1).await?.collect_all().await?.is_empty());
         Ok(())
     }
 
@@ -833,7 +869,7 @@ mod tests {
             mock.add(handlers::provide(Vec::<StorageEntryRecord>::new()));
             mock.add(handlers::provide(Vec::<FinalHistory>::new()));
             let client = Client::default().with_url(mock.url()).with_validation(false);
-            let events = access(&client).final_events(1).await?;
+            let events = access(&client).final_events(1).await?.collect_all().await?;
             assert!(matches!(events.as_slice(), [ScanFinalEvent::Deleted(entry)] if entry.relative_path == "old"));
         }
         Ok(())
@@ -856,13 +892,93 @@ mod tests {
             }
             mock.add(handlers::provide([history(&row("renamed")?, "rename", Some("old"))]));
             let client = Client::default().with_url(mock.url()).with_validation(false);
-            let events = access(&client).final_events(1).await?;
+            let events = access(&client).final_events(1).await?.collect_all().await?;
             if with_remaining_candidate {
                 assert!(matches!(events.as_slice(), [ScanFinalEvent::Added(row)] if row.relative_path == "other"));
             } else {
                 assert!(events.is_empty());
             }
         }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn finalization_bounds_a_single_identity_with_more_aliases_than_one_page() -> Result<()> {
+        let aliases = (0..4097)
+            .map(|index| row(&format!("alias/{index:04}")))
+            .collect::<Result<Vec<_>>>()?;
+        let mock = Mock::new();
+        mock.add(handlers::provide([0_u64]));
+        mock.add(handlers::provide(aliases.clone()));
+        mock.add(handlers::provide([0_u64]));
+        mock.add(handlers::provide(
+            aliases
+                .into_iter()
+                .map(|row| (row, 2_u8, None::<String>, String::new())),
+        ));
+        let client = Client::default().with_url(mock.url()).with_validation(false);
+        let mut pages = access(&client).final_events(1).await?;
+        let first = pages.next_page().await?;
+        assert_eq!(first.len(), 4096);
+        assert!(first.iter().all(|event| event.operation() == "deleted"));
+        let last = pages.next_page().await?;
+        assert!(matches!(last.as_slice(), [ScanFinalEvent::Deleted(row)] if row.relative_path == "alias/4096"));
+        assert!(pages.next_page().await?.is_empty());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn final_pages_keep_rename_source_and_deduplicate_only_the_same_version_across_boundaries() -> Result<()> {
+        let mock = Mock::new();
+        mock.add(handlers::provide([0_u64]));
+        let mut rows = Vec::new();
+        for index in 0..PAGE_SIZE - 1 {
+            let mut item = row(&format!("a/{index:04}"))?;
+            item.file_handle = Some("a".into());
+            rows.push((item, 0_u8, None, String::new()));
+        }
+        rows.push((row("new")?, 0, Some("old".to_owned()), "v1".to_owned()));
+        for version in ["v1", "v2"] {
+            let mut old = row("old")?;
+            old.version_id = version.into();
+            rows.push((old.clone(), 1, None, String::new()));
+            rows.push((old, 2, None, String::new()));
+        }
+        mock.add(handlers::provide(rows));
+        let client = Client::default().with_url(mock.url()).with_validation(false);
+        let mut pages = access(&client).stream_final_events("1").await?;
+        let first = pages.next_page().await?;
+        assert_eq!(first.len(), PAGE_SIZE);
+        assert!(matches!(first.last(), Some(ScanFinalEvent::Renamed {from_version,..}) if from_version=="v1"));
+        let cancel = CancellationToken::new();
+        cancel.cancel();
+        let cancelled = with_scan_cancellation(cancel, None, pages.next_page()).await;
+        assert!(matches!(cancelled, Err(DatabaseError::ScanCancelled)));
+        let rest = pages.next_page().await?;
+        assert!(matches!(rest.as_slice(), [ScanFinalEvent::Deleted(item)] if item.version_id=="v2"));
+        assert!(pages.next_page().await?.is_empty());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn oversized_history_cannot_be_resolved_from_a_truncated_prefix() -> Result<()> {
+        let mock = Mock::new();
+        mock.add(handlers::provide([1_u64]));
+        let old = row("old")?;
+        mock.add(handlers::provide([old.clone()]));
+        mock.add(handlers::provide(Vec::<StorageEntryRecord>::new()));
+        mock.add(handlers::provide(Vec::<StorageEntryRecord>::new()));
+        mock.add(handlers::provide(
+            (0..PROBE_LIMIT).map(move |_| history(&old, "rename", Some("other"))),
+        ));
+        mock.add(handlers::provide([0_u64]));
+        mock.add(handlers::exception(7));
+        let client = Client::default().with_url(mock.url()).with_validation(false);
+        let mut pages = access(&client).final_events(1).await?;
+        assert!(matches!(
+            pages.next_page().await,
+            Err(DatabaseError::ClickHouseError(_))
+        ));
         Ok(())
     }
 
@@ -1019,7 +1135,7 @@ mod tests {
         mock.add(handlers::provide(references));
         mock.add(handlers::provide(Vec::<FinalHistory>::new()));
         let client = Client::default().with_url(mock.url()).with_validation(false);
-        let events = access(&client).final_events(1).await?;
+        let events = access(&client).final_events(1).await?.collect_all().await?;
         assert_eq!(events.len(), 513);
         assert!(events.iter().all(|event| matches!(event, ScanFinalEvent::Added(_))));
         Ok(())
@@ -1049,7 +1165,7 @@ mod tests {
         mock.add(handlers::provide(Vec::<FinalHistory>::new()));
         mock.add(handlers::provide(counts));
         let client = Client::default().with_url(mock.url()).with_validation(false);
-        let events = access(&client).final_events(1).await?;
+        let events = access(&client).final_events(1).await?.collect_all().await?;
         assert_eq!(events.len(), 513);
         assert!(
             events
@@ -1068,7 +1184,7 @@ mod tests {
         mock.add(handlers::provide([row]));
         mock.add(handlers::provide([current]));
         let client = Client::default().with_url(mock.url()).with_validation(false);
-        let rows = access(&client).candidate_rows("1").await?;
+        let rows = access(&client).candidate_rows("1").await?.unwrap_or_default();
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].relative_path, "new");
         assert_eq!(rows[0].current_state, 7);
@@ -1117,7 +1233,7 @@ mod tests {
         let client = Client::default().with_url(mock.url()).with_validation(false);
         let mut access = access(&client);
         access.final_clause = "FINAL";
-        assert_eq!(access.candidate_rows("1").await?[0].size, 999);
+        assert_eq!(access.candidate_rows("1").await?.unwrap_or_default()[0].size, 999);
         let sql = query.query().await;
         assert!(sql.contains("SELECT relative_path,version_id,current_state,metadata_hash"));
         assert!(sql.contains("base FINAL PREWHERE"));
