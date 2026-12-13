@@ -6,7 +6,7 @@ use super::pipeline::{PipelineConfig, cleanup_check, read_policy};
 use db::{ClickHouseDatabase, INCREMENTAL_SCAN_TABLE_BASE_NAME};
 use task_model::StorageEntryMessage;
 use task_model::migration::{MigrationMode, TargetCleanupPolicy};
-use tokio::task::JoinHandle;
+use tokio::{sync::Mutex, task::JoinHandle};
 use tracing::{Instrument, error, info, info_span, trace};
 use utils::app_config::AppConfig;
 
@@ -31,6 +31,22 @@ use crate::migration::source_cleanup::{ReadyCleanupStage, finish_with_ready_clea
 use crate::migration::target_absence::SourceAbsenceCheck;
 use crate::storage_factory::{StorageContext, StorageRole, create_storage_for_role};
 use crate::task_stream::{combine_copy_results, finish_copy_phase};
+
+// 分派按路径固定 worker。只合并已完成所有整批的尾部，不拆分历史分段，
+// 也不把缺少稳定身份的观察混入另一种比对策略。
+fn merge_tail<T>(pending: &mut Vec<T>, tail: &mut Vec<T>, limit: usize, stable: impl Fn(&T) -> bool) {
+    if tail.is_empty() || tail.len() > limit.saturating_sub(pending.len()) {
+        return;
+    }
+    let class = stable(pending.first().unwrap_or(&tail[0]));
+    if tail.iter().all(|item| stable(item) == class) {
+        if pending.is_empty() {
+            std::mem::swap(pending, tail);
+        } else {
+            pending.append(tail);
+        }
+    }
+}
 
 impl LocalMigration {
     /// 增量同步 — 双阶段流水线：
@@ -147,7 +163,7 @@ impl LocalMigration {
         .await;
 
         // ── 启动 N 个 scan worker（walkdir → batch → DB compare → detect_broadcaster） ──
-        let database_clone = database.clone();
+        let pending_tail = Arc::new(Mutex::new(Vec::new()));
         let mut scan_worker_handles = Vec::new();
 
         let (scan_inputs, scan_dispatch) = partition_scan(
@@ -156,7 +172,8 @@ impl LocalMigration {
             DEFAULT_CHANNEL_CAPACITY / incremental_scan_concurrency.max(1),
         );
         for (worker_id, worker_walkdir_iter) in scan_inputs.into_iter().enumerate() {
-            let database_clone = database_clone.clone();
+            let database_clone = database.clone();
+            let pending_tail = pending_tail.clone();
             let detect_broadcaster = detect_broadcaster.clone();
             let broadcaster = broadcaster.clone();
             let execution = consumer_manager.copy_database_execution();
@@ -166,7 +183,7 @@ impl LocalMigration {
                 CopyDatabaseExecution::run_optional_child(execution, "incremental_compare", async move {
                     info!("Scan worker {}: Started processing", worker_id);
 
-                    let mut current_batch = Vec::with_capacity(batch_size);
+                    let mut current_batch = Vec::new();
 
                     while let Some(msg) = worker_walkdir_iter.next().await {
                         match msg {
@@ -183,17 +200,15 @@ impl LocalMigration {
                                 current_batch.push(entry.clone());
 
                                 if current_batch.len() >= batch_size {
-                                    let batch = std::mem::take(&mut current_batch);
-                                    let db = database_clone.clone();
-
                                     batch_processing_to_generate_message(
-                                        &db,
-                                        &batch,
+                                        &database_clone,
+                                        &current_batch,
                                         detect_broadcaster.clone(),
                                         false,
                                         false,
                                     )
                                     .await?;
+                                    current_batch.clear();
                                 }
                             }
                             StorageEntryMessage::Diagnostic { .. } => {
@@ -214,12 +229,21 @@ impl LocalMigration {
                         }
                     }
 
-                    // 处理最后一批数据
+                    {
+                        let mut pending = pending_tail.lock().await;
+                        merge_tail(&mut pending, &mut current_batch, batch_size, |entry| {
+                            entry.source_identity().stable_bytes().is_some()
+                        });
+                    }
                     if !current_batch.is_empty() {
-                        let db = database_clone.clone();
-                        let batch = current_batch;
-
-                        batch_processing_to_generate_message(&db, &batch, detect_broadcaster, true, false).await?;
+                        batch_processing_to_generate_message(
+                            &database_clone,
+                            &current_batch,
+                            detect_broadcaster,
+                            true,
+                            false,
+                        )
+                        .await?;
                     }
 
                     info!("Scan worker {}: Completed processing", worker_id);
@@ -232,7 +256,17 @@ impl LocalMigration {
         }
 
         // ── 14. 等待 scan workers 完成 ──
-        let scan_result = finish_copy_phase(scan_worker_handles).await;
+        let mut scan_result = finish_copy_phase(scan_worker_handles).await;
+        let tail = std::mem::take(&mut *pending_tail.lock().await);
+        if scan_result.is_ok() && !tail.is_empty() {
+            scan_result = CopyDatabaseExecution::run_optional_child(
+                consumer_manager.copy_database_execution(),
+                "incremental_compare",
+                batch_processing_to_generate_message(&database, &tail, detect_broadcaster.clone(), true, false),
+            )
+            .await;
+        }
+        drop(tail);
         walkdir_iter.close();
         let scan_dispatch_result = finish_copy_phase(vec![scan_dispatch]).await;
         walkdir_iter.wait_for_producer().await;
@@ -391,5 +425,36 @@ impl LocalMigration {
             c.job_id
         );
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn small_worker_tails_share_one_comparison_without_splitting_a_worker() {
+        let mut pending = Vec::new();
+        for worker in 0..16 {
+            let mut tail = vec![worker * 2, worker * 2 + 1];
+            merge_tail(&mut pending, &mut tail, 32, |_| true);
+            assert!(tail.is_empty());
+        }
+        assert_eq!(pending, (0..32).collect::<Vec<_>>());
+        let mut overflow = vec![32, 33];
+        merge_tail(&mut pending, &mut overflow, 33, |_| true);
+        assert_eq!(overflow, [32, 33]);
+        assert_eq!(pending.len(), 32);
+    }
+
+    #[test]
+    fn tails_with_different_identity_support_keep_separate_comparisons() {
+        let mut pending = vec![true];
+        for mut tail in [vec![false], vec![true, false], vec![]] {
+            let original = tail.clone();
+            merge_tail(&mut pending, &mut tail, 8, |stable| *stable);
+            assert_eq!(tail, original);
+            assert_eq!(pending, [true]);
+        }
     }
 }
