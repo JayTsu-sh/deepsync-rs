@@ -92,9 +92,13 @@ pub fn validate_qos_format(s: &str) -> Result<String> {
     }
 }
 
-/// 只用 trim 判断空输入，保留原始路径以免操作同名的其他文件。
-/// 位置分类由 app 的存储工厂负责；协议 URL 的解析由 data-mover backend 负责
+/// 其余命令保持原来的首尾空白处理。
 pub fn validate_storage_path(s: &str) -> Result<String> {
+    nonempty_path(s.trim())
+}
+
+/// 删除命令必须把用户指定的路径原样交给存储工厂。
+pub(super) fn nonempty_path(s: &str) -> Result<String> {
     if s.trim().is_empty() {
         return Err(CliError::InvalidParameter("路径不能为空".to_string()));
     }

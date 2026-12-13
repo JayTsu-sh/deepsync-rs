@@ -10,7 +10,8 @@ use clap::Subcommand;
 
 // 内部模块
 use crate::commands::{
-    validate_block_size, validate_iops, validate_peak_qos_rate, validate_qos_format, validate_storage_path,
+    nonempty_path, validate_block_size, validate_iops, validate_peak_qos_rate, validate_qos_format,
+    validate_storage_path,
 };
 
 #[cfg(feature = "remote")]
@@ -268,7 +269,7 @@ pub enum Commands {
     /// 删除指定路径下的所有文件和目录
     Rm {
         /// 要删除的目录或文件路径
-        #[arg(value_parser = validate_storage_path)]
+        #[arg(value_parser = nonempty_path)]
         path: String,
     },
 

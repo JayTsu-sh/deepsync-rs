@@ -24,8 +24,11 @@ use crate::error::{AppError, Result};
 pub async fn delete_tree(path: &str) -> Result<DeleteTreeCompletion> {
     // 本地文件名允许空白。URL 和 Windows 路径可能在解析时丢失首尾空白，拒绝歧义输入。
     let trimmed = path.trim();
-    if trimmed.is_empty() || (trimmed != path && (cfg!(windows) || path.contains("://"))) {
-        return Err(AppError::ConfigError("删除路径为空或包含无法可靠保留的首尾空白".into()));
+    let ambiguous_url = path.contains("://") && (trimmed != path || path.bytes().any(|b| b.is_ascii_control()));
+    if trimmed.is_empty() || ambiguous_url || (cfg!(windows) && trimmed != path) {
+        return Err(AppError::ConfigError(
+            "删除路径为空或包含无法可靠保留的空白或控制字符".into(),
+        ));
     }
 
     info!("开始删除路径: {}", redact_storage_url(path));
@@ -73,7 +76,15 @@ mod tests {
 
     #[tokio::test]
     async fn deletion_refuses_empty_or_ambiguous_locations() {
-        for input in ["", "  ", " s3://example/test", "nfs://example/test "] {
+        for input in [
+            "",
+            "  ",
+            " s3://example/test",
+            "nfs://example/test ",
+            "hdfs://example/re\tport",
+            "hdfs://example/re\nport",
+            "hdfs://example/re\rport",
+        ] {
             assert!(matches!(delete_tree(input).await, Err(AppError::ConfigError(_))));
         }
     }
