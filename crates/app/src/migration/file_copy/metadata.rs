@@ -131,8 +131,8 @@ pub(crate) fn copied_metadata_plan(destination: &Storage, entry: ObservedView<'_
 }
 
 pub(crate) async fn set_metadata(
-    storage: &Storage, value: &Path, atime: Option<i64>, mtime: Option<i64>, uid: Option<u32>, gid: Option<u32>,
-    mode: Option<u32>,
+    storage: &Storage, value: &Path, mtime: Option<i64>, uid: Option<u32>, gid: Option<u32>, mode: Option<u32>,
+    cancel: CancellationToken,
 ) -> Result<()> {
     let destination = storage.staged_destination()?;
     let capabilities = destination
@@ -140,7 +140,6 @@ pub(crate) async fn set_metadata(
         .ok_or_else(|| operation("destination does not advertise copied metadata support"))?;
     let metadata = storage.metadata()?;
     let p = path(value)?;
-    let cancel = CancellationToken::new();
     // 旧 NAS mode 包含文件类型位；角色层的修改接口只接受权限位。
     let mode = mode.map(|value| value & 0o7777);
     if let (CopiedOwnershipTarget::Numeric, Some(uid), Some(gid), Some(mode)) = (capabilities.ownership, uid, gid, mode)
@@ -159,7 +158,7 @@ pub(crate) async fn set_metadata(
         metadata.apply(&p, MetadataMutation::Mode(mode), cancel.clone()).await?;
     }
     if let CopiedTimestampTarget::Stored(precision) = capabilities.timestamps
-        && (atime.is_some() || mtime.is_some())
+        && mtime.is_some()
     {
         let aligned = |value: i64| {
             let quantum = precision.quantum_nanos();
@@ -170,7 +169,7 @@ pub(crate) async fn set_metadata(
             .apply(
                 &p,
                 MetadataMutation::Timestamps(TimestampMetadata {
-                    accessed: atime.map(aligned),
+                    accessed: None,
                     modified: mtime.map(aligned),
                     created: None,
                 }),

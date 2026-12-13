@@ -110,10 +110,9 @@ async fn successful_noop_cannot_confirm_mode_repair() -> Result<()> {
     let path = Path::new("file");
     let entry = observe_path(ctx.src_storage.storage(), path).await?;
     named(&mut ctx.dest_storage, "alice", "staff", true);
-    assert_eq!(
-        ctx.process_entry(&entry, path, "file").await?.0,
-        IntegrityOutcome::Mismatch(FixStatus::FixFailed)
-    );
+    let (outcome, reason) = ctx.process_entry(&entry, path, "file").await?;
+    assert_eq!(outcome, IntegrityOutcome::Mismatch(FixStatus::FixFailed));
+    assert!(reason.is_some_and(|reason| reason.contains("Mode")));
     Ok(())
 }
 

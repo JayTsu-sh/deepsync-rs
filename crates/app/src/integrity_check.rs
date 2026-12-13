@@ -169,7 +169,7 @@ impl<W: AsyncWrite + Unpin> CheckContext<W> {
     /// 只写入可修复的差异，并按原校验精度回读元数据。内容差异始终保留。
     async fn apply_auto_fix(
         &self, entry: &ObservedEntry, data: &[MismatchDataField], metadata: &[MismatchMetaField],
-    ) -> Result<FixStatus> {
+    ) -> crate::error::storage::Result<FixStatus> {
         if !self.auto_fix
             || data
                 .iter()
@@ -202,17 +202,18 @@ impl<W: AsyncWrite + Unpin> CheckContext<W> {
         }
         let path = entry.get_relative_path();
         if self.cancel.is_cancelled() {
-            return Err(StorageError::Cancelled.into());
+            return Err(StorageError::Cancelled);
         }
-        if let Err(error) =
-            copy_metadata::set_metadata(self.dest_storage.storage(), path, None, mtime, uid, gid, mode).await
-        {
-            if error.is_cancelled() {
-                return Err(error.into());
-            }
-            error!("Auto-fix failed for {:?}: {}", path, error);
-            return Ok(FixStatus::FixFailed);
-        }
+        copy_metadata::set_metadata(
+            self.dest_storage.storage(),
+            path,
+            mtime,
+            uid,
+            gid,
+            mode,
+            self.cancel.clone(),
+        )
+        .await?;
 
         // 元数据接口可因权限或目标能力跳过字段，写入返回成功不等于差异消失。
         let options = IntegrityCheckOptions {
@@ -231,7 +232,6 @@ impl<W: AsyncWrite + Unpin> CheckContext<W> {
         match verified {
             Ok(()) if data.is_empty() => Ok(FixStatus::Fixed),
             Ok(()) => Ok(FixStatus::PartiallyFixed),
-            Err(error) if error.is_cancelled() => Err(error.into()),
             Err(error) => {
                 if let Some((_, remaining)) = mismatch_fields(&error)
                     && metadata
@@ -240,8 +240,7 @@ impl<W: AsyncWrite + Unpin> CheckContext<W> {
                 {
                     return Ok(FixStatus::PartiallyFixed);
                 }
-                error!("Auto-fix verification failed for {:?}: {}", path, error);
-                Ok(FixStatus::FixFailed)
+                Err(error)
             }
         }
     }
@@ -265,7 +264,14 @@ impl<W: AsyncWrite + Unpin> CheckContext<W> {
             Err(error) => {
                 if let Some((data, metadata)) = mismatch_fields(&error) {
                     error!("Integrity mismatch for {:?}: {:?}", relative_path, error);
-                    let fix_status = self.apply_auto_fix(entry, data, metadata).await?;
+                    let (fix_status, failure) = match self.apply_auto_fix(entry, data, metadata).await {
+                        Ok(status) => (status, None),
+                        Err(error) if error.is_cancelled() => return Err(error.into()),
+                        Err(error) => {
+                            error!("Auto-fix failed for {:?}: {}", relative_path, error);
+                            (FixStatus::FixFailed, Some(format!("Auto-fix failed: {error}")))
+                        }
+                    };
                     self.issues
                         .record(
                             &IntegrityIssue {
@@ -278,7 +284,7 @@ impl<W: AsyncWrite + Unpin> CheckContext<W> {
                             &self.cancel,
                         )
                         .await?;
-                    Ok((IntegrityOutcome::Mismatch(fix_status), None))
+                    Ok((IntegrityOutcome::Mismatch(fix_status), failure))
                 } else if error.is_cancelled() {
                     Err(error.into())
                 } else {
