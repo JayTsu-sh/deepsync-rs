@@ -1,7 +1,6 @@
 //! Catalogue deletion and rename classification.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::Arc;
 use std::vec::IntoIter;
 
 use data_mover::model::{ObservedEntry, StoragePath};
@@ -96,7 +95,7 @@ pub(crate) fn classify_deletion_status(
 
 const PAGE_ROWS: usize = 256;
 
-/// 整轮只保留改名身份和目录路径。条目及其快照在消费时按页读取。
+/// 整轮只保留改名目录映射。条目及其快照在消费时按页读取。
 pub struct DeletionCandidates<'a> {
     pending: IntoIter<DeletionStatus>,
     pages: DeletionPages<'a>,
@@ -114,16 +113,15 @@ struct PlanRow {
 
 #[derive(Default)]
 struct RenamePlan {
-    handles: HashSet<Arc<str>>,
-    ordered: Vec<Arc<str>>,
     directories: HashMap<String, StoragePath>,
 }
 
 #[derive(PartialEq, Eq)]
 enum Phase {
-    Descendants,
+    All,
+    Files,
     Moves,
-    Remaining,
+    Directories,
 }
 
 struct DeletionPages<'a> {
@@ -136,7 +134,7 @@ struct DeletionPages<'a> {
     done: bool,
     plan: RenamePlan,
     phase: Phase,
-    moved: usize,
+    last_move: Option<(u64, String, String)>,
 }
 
 impl DeletionCandidates<'_> {
@@ -161,37 +159,39 @@ impl DeletionCandidates<'_> {
                 return Ok(Some(status));
             }
             let pages = &mut self.pages;
-            if pages.phase == Phase::Moves {
-                if pages.moved < pages.plan.ordered.len() {
-                    self.pending = pages.read_moves().await?.into_iter();
-                    continue;
-                }
-                pages.phase = Phase::Remaining;
-            }
             if pages.done {
-                if pages.phase == Phase::Remaining {
-                    return Ok(None);
-                }
+                pages.phase = match pages.phase {
+                    Phase::Files => Phase::Moves,
+                    Phase::Moves => Phase::Directories,
+                    Phase::Directories | Phase::All => return Ok(None),
+                };
                 pages.done = false;
                 pages.after = None;
-                pages.phase = Phase::Moves;
-                continue;
             }
-            self.pending = pages.read().await?.into_iter();
+            self.pending = match pages.phase {
+                Phase::Moves => pages.read_moves().await?,
+                _ => pages.read().await?,
+            }
+            .into_iter();
         }
     }
 }
 
 impl DeletionPages<'_> {
     async fn read_moves(&mut self) -> Result<Vec<DeletionStatus>> {
-        let end = self.plan.ordered.len().min(self.moved + PAGE_ROWS);
-        let keys = &self.plan.ordered[self.moved..end];
+        let page = self
+            .database
+            .move_page(&self.base, self.working, self.facts, self.last_move.as_ref(), false)
+            .await?;
+        let done = page.len() < PAGE_ROWS;
+        let last = page.last().map(|row| row.move_key.clone());
+        let keys: Vec<_> = page.iter().map(|row| row.move_key.2.as_str()).collect();
         let mut events = Vec::with_capacity(keys.len());
-        for handles in bounded_keys(keys, |key| key.len()) {
+        for handles in bounded_keys(&keys, |key| key.len()) {
             let sql = JoinStrategy::build_detect_deleted_sql(&self.base, handles.len(), self.facts);
             let mut query = self.database.sync_client.query(&sql).bind(1 - self.working);
             for key in handles {
-                query = query.bind(key.as_ref());
+                query = query.bind(*key);
             }
             let rows = query.fetch_quorum_all::<StorageEntryRecord>().await?;
             let matched = self
@@ -205,22 +205,9 @@ impl DeletionPages<'_> {
             }
             events.extend(matched);
         }
-        self.moved = end;
+        self.last_move = last;
+        self.done = done;
         Ok(events)
-    }
-
-    fn in_phase(&self, row: &DeletionRow) -> bool {
-        if row
-            .file_handle
-            .as_deref()
-            .is_some_and(|id| self.plan.handles.contains(id))
-        {
-            return false;
-        }
-        let path = &row.deletion_key.1;
-        let dirs = &self.plan.directories;
-        let descendant = !dirs.is_empty() && path.rmatch_indices('/').any(|(i, _)| dirs.contains_key(&path[..i]));
-        descendant == (self.phase == Phase::Descendants)
     }
 
     async fn read(&mut self) -> Result<Vec<DeletionStatus>> {
@@ -232,14 +219,28 @@ impl DeletionPages<'_> {
             ""
         };
         let facts = CopyFactRange::and_predicate(self.facts);
+        // 混合轮次先删未参与改名的文件，改名完成后再从深到浅删除空目录。
+        // 文件阶段尚未发布任何改名，无须在内存中保存整轮的文件身份。
+        let filter = match self.phase {
+            Phase::Files => format!(
+                " AND NOT is_dir AND (file_handle IS NULL OR file_handle GLOBAL NOT IN
+                (SELECT file_handle FROM {} FINAL WHERE file_handle IS NOT NULL AND {RENAME_OBSERVATION}{facts}))",
+                self.base
+            ),
+            Phase::Directories => " AND is_dir".to_owned(),
+            _ => String::new(),
+        };
         let sql = format!(
             "WITH if(is_dir AND endsWith(relative_path,'/'),substring(relative_path,1,length(relative_path)-1),relative_path) AS item_path,
                   tuple(-toInt64(length(splitByChar('/',item_path))),item_path,relative_path,version_id) AS deletion_key
-             SELECT deletion_key,backend_kind,backend_id,entry_snapshot,file_handle FROM {} FINAL
-             WHERE {MISSING_TARGET}{facts}{after}
+             SELECT deletion_key,backend_kind,backend_id,entry_snapshot FROM {} FINAL
+             WHERE {MISSING_TARGET}{facts}{filter}{after}
              ORDER BY deletion_key LIMIT {PAGE_ROWS}", self.base
         );
         let mut query = self.database.sync_client.query(&sql).bind(1 - self.working);
+        if self.phase == Phase::Files {
+            query = query.bind(self.working).bind(self.facts.is_none());
+        }
         if let Some(key) = &self.after {
             query = query.bind(key);
         }
@@ -254,7 +255,9 @@ impl DeletionPages<'_> {
                 .await?
         } else {
             rows.into_iter()
-                .filter(|row| self.in_phase(row))
+                .filter(|row| {
+                    self.phase != Phase::Directories || !self.plan.directories.contains_key(&row.deletion_key.1)
+                })
                 .map(|row| row.into_observation().map(DeletionStatus::Deleted))
                 .collect::<Result<Vec<_>>>()?
         };
@@ -271,15 +274,10 @@ impl ClickHouseDatabase {
         let working = self.get_cached_scan_state().await?;
         let facts = self.copy_fact_range().await?;
         let recovery = self.is_copy_recovery().await;
-        let plan = if recovery || !self.has_rename_candidates(&base, working, facts).await? {
-            RenamePlan::default()
+        let (phase, plan) = if recovery || !self.has_rename_candidates(&base, working, facts).await? {
+            (Phase::All, RenamePlan::default())
         } else {
-            self.rename_plan(&base, working, facts).await?
-        };
-        let phase = if plan.directories.is_empty() {
-            Phase::Moves
-        } else {
-            Phase::Descendants
+            (Phase::Files, self.rename_plan(&base, working, facts).await?)
         };
         Ok(DeletionCandidates {
             pending: Vec::new().into_iter(),
@@ -293,46 +291,21 @@ impl ClickHouseDatabase {
                 done: false,
                 plan,
                 phase,
-                moved: 0,
+                last_move: None,
             },
         })
     }
 
     /// 交付任何物理操作前检查整轮冲突。排序与分批取回宽行时使用同一个父目录优先顺序。
     async fn rename_plan(&self, base: &str, working: u8, facts: Option<CopyFactRange>) -> Result<RenamePlan> {
-        let range = CopyFactRange::and_predicate(facts);
         let mut plan = RenamePlan::default();
         let mut after = None;
         loop {
-            let cursor = if after.is_some() { " AND move_key > ?" } else { "" };
-            let sql = format!(
-                "SELECT tuple(length(splitByChar('/',old_path)),old_path,identity_key) AS move_key,
-                        new_path,old_count,new_count,old_kind,new_kind
-                 FROM (
-                   SELECT assumeNotNull(file_handle) AS identity_key,
-                     countIf(prior) AS old_count,countIf(NOT prior) AS new_count,
-                     minIf(relative_path,prior) AS old_path,minIf(relative_path,NOT prior) AS new_path,
-                     minIf(kind,prior) AS old_kind,minIf(kind,NOT prior) AS new_kind
-                   FROM (SELECT file_handle,relative_path,toUInt16(toUInt8(is_dir)+2*toUInt8(is_symlink)) AS kind,
-                                ({MISSING_TARGET}) AS prior
-                         FROM {base} FINAL WHERE file_handle IS NOT NULL AND (prior OR ({RENAME_OBSERVATION})){range})
-                   GROUP BY file_handle
-                 ) WHERE old_count>0 AND new_count>0{cursor} ORDER BY move_key LIMIT {PAGE_ROWS}"
-            );
-            let mut q = self
-                .sync_client
-                .query(&sql)
-                .bind(1 - working)
-                .bind(working)
-                .bind(facts.is_none());
-            if let Some(key) = &after {
-                q = q.bind(key);
-            }
-            let rows = q.fetch_quorum_all::<PlanRow>().await?;
+            let rows = self.move_page(base, working, facts, after.as_ref(), true).await?;
             let done = rows.len() < PAGE_ROWS;
             after = rows.last().map(|row| row.move_key.clone());
             for PlanRow {
-                move_key: (_, old, id),
+                move_key: (_, old, _),
                 new_path: new,
                 old_count: confirmed,
                 new_count: observed,
@@ -353,14 +326,48 @@ impl ClickHouseDatabase {
                         .map_err(|e| DatabaseError::ConversionError(e.to_string()))?;
                     plan.directories.insert(old.trim_end_matches('/').to_owned(), dest);
                 }
-                let handle: Arc<str> = id.into();
-                plan.handles.insert(handle.clone());
-                plan.ordered.push(handle);
             }
             if done {
                 return Ok(plan);
             }
         }
+    }
+
+    async fn move_page(
+        &self, base: &str, working: u8, facts: Option<CopyFactRange>, after: Option<&(u64, String, String)>,
+        preflight: bool,
+    ) -> Result<Vec<PlanRow>> {
+        let range = CopyFactRange::and_predicate(facts);
+        let criteria = if preflight {
+            " AND (old_kind=1 OR old_kind!=new_kind OR old_count!=1 OR new_count!=1 OR old_path=new_path)"
+        } else {
+            ""
+        };
+        let cursor = if after.is_some() { " AND move_key > ?" } else { "" };
+        let sql = format!(
+            "SELECT tuple(length(splitByChar('/',old_path)),old_path,identity_key) AS move_key,
+                        new_path,old_count,new_count,old_kind,new_kind
+                 FROM (
+                   SELECT assumeNotNull(file_handle) AS identity_key,
+                     countIf(prior) AS old_count,countIf(NOT prior) AS new_count,
+                     minIf(relative_path,prior) AS old_path,minIf(relative_path,NOT prior) AS new_path,
+                     minIf(kind,prior) AS old_kind,minIf(kind,NOT prior) AS new_kind
+                   FROM (SELECT file_handle,relative_path,toUInt16(toUInt8(is_dir)+2*toUInt8(is_symlink)) AS kind,
+                                ({MISSING_TARGET}) AS prior
+                         FROM {base} FINAL WHERE file_handle IS NOT NULL AND (prior OR ({RENAME_OBSERVATION})){range})
+                   GROUP BY file_handle
+                 ) WHERE old_count>0 AND new_count>0{criteria}{cursor} ORDER BY move_key LIMIT {PAGE_ROWS}"
+        );
+        let mut q = self
+            .sync_client
+            .query(&sql)
+            .bind(1 - working)
+            .bind(working)
+            .bind(facts.is_none());
+        if let Some(key) = after {
+            q = q.bind(key);
+        }
+        q.fetch_quorum_all::<PlanRow>().await
     }
 
     async fn has_rename_candidates(&self, base: &str, working: u8, facts: Option<CopyFactRange>) -> Result<bool> {

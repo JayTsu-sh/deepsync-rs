@@ -95,13 +95,13 @@ async fn late_rename(fixture: &Fixture, ambiguous: bool) -> Result<()> {
         ));
     } else {
         let mut candidates = result?;
+        for entry in &old[..256] {
+            assert!(matches!(candidates.next().await?, Some(DeletionStatus::Deleted(actual)) if actual == **entry));
+        }
         assert!(
             matches!(candidates.next().await?, Some(DeletionStatus::Renamed(from, to))
             if from.path().as_str() == "z" && to.path().as_str() == "new")
         );
-        for entry in &old[..256] {
-            assert!(matches!(candidates.next().await?, Some(DeletionStatus::Deleted(actual)) if actual == **entry));
-        }
         assert!(candidates.next().await?.is_none());
     }
     Ok(())

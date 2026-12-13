@@ -292,7 +292,7 @@ mod tests {
             None,
         )
         .await?;
-        copy_namespace::delete_file(destination.storage(), &entry).await?;
+        copy_namespace::delete_file(destination.storage(), entry.path()).await?;
         Ok(())
     }
 }

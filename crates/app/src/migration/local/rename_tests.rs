@@ -199,6 +199,8 @@ enum DirectoryCase {
     Parent,
     Nested,
     RecreatedIntermediate,
+    ChildOut,
+    ReplayedParent,
     QueryFailure,
 }
 
@@ -206,7 +208,7 @@ async fn directory_deletions(config: &ClickHouseConfig, case: DirectoryCase) -> 
     let query_failure = case == DirectoryCase::QueryFailure;
     let sub = match case {
         DirectoryCase::Nested | DirectoryCase::RecreatedIntermediate => "new/renamed",
-        DirectoryCase::Parent | DirectoryCase::QueryFailure => "new/sub",
+        _ => "new/sub",
     };
     let recreated = format!("{sub}/recreated");
     let job = format!("rename_deletions_{case:?}");
@@ -234,7 +236,24 @@ async fn directory_deletions(config: &ClickHouseConfig, case: DirectoryCase) -> 
     let mut current = vec![entry("new", EntryKind::Directory, "root")];
     fs::create_dir(source_path.join("new"))?;
     fs::create_dir_all(target_path.join("old/sub"))?;
-    if query_failure {
+    let child_out = matches!(case, DirectoryCase::ChildOut | DirectoryCase::ReplayedParent);
+    if child_out {
+        old.push(entry("old/sub", EntryKind::Directory, "sub"));
+        if case == DirectoryCase::ReplayedParent {
+            old.push(entry("old/sub/f", EntryKind::Directory, "leaf"));
+            current.push(entry("new/f", EntryKind::Directory, "leaf"));
+            fs::create_dir(source_path.join("new/f"))?;
+            fs::create_dir(target_path.join("old/sub/f"))?;
+            fs::write(target_path.join("old/sub/f/untracked"), b"payload")?;
+            // 模拟上轮物理移动后、确认前中断。当前轮没有重新移动父目录的证据。
+            fs::rename(target_path.join("old"), target_path.join("new"))?;
+        } else {
+            old.push(entry("old/sub/f", EntryKind::File, "leaf"));
+            current.push(entry("new/f", EntryKind::File, "leaf"));
+            fs::write(source_path.join("new/f"), b"payload")?;
+            fs::write(target_path.join("old/sub/f"), b"payload")?;
+        }
+    } else if query_failure {
         // 用真实 Local 非目录祖先阻断新源路径核验。
         fs::write(source_path.join("new/sub"), b"conflict")?;
         fs::write(target_path.join("old/sub/gone"), b"keep")?;
@@ -319,6 +338,25 @@ async fn directory_deletions(config: &ClickHouseConfig, case: DirectoryCase) -> 
     result?;
     assert!(!target_path.join("old").exists());
     assert!(!target_path.join("new/gone").exists());
+    if child_out {
+        if case == DirectoryCase::ReplayedParent {
+            assert!(target_path.join("new/f").is_dir());
+            assert_eq!(fs::read(target_path.join("new/sub/f/untracked"))?, b"payload");
+            assert!(messages.iter().any(|msg| matches!(msg,StorageEntryMessage::TargetPreserved{retention,..}
+                if retention.target_path.as_deref()==Some("new/sub/f") && retention.reason==TargetRetentionReason::StaleEvidence)));
+            assert!(messages.iter().any(|msg| matches!(msg,StorageEntryMessage::TargetPreserved{retention,..}
+                if retention.target_path.as_deref()==Some("new/sub") && retention.reason==TargetRetentionReason::StaleEvidence)));
+            assert!(
+                !messages
+                    .iter()
+                    .any(|msg| matches!(msg, StorageEntryMessage::Deleted(_)))
+            );
+        } else {
+            assert_eq!(fs::read(target_path.join("new/f"))?, b"payload");
+            assert!(!target_path.join("new/sub").try_exists()?);
+        }
+        return Ok(());
+    }
     if case == DirectoryCase::RecreatedIntermediate {
         assert!(target_path.join(sub).is_dir());
         assert_eq!(fs::read(target_path.join("new/sub/untracked"))?, b"untracked");
@@ -413,6 +451,8 @@ async fn real_retained_incremental_applies_confirmed_rename() -> Result<()> {
             .map_err(DatabaseError::from)?;
         let result: Result<()> = async {
             for case in [
+                DirectoryCase::ChildOut,
+                DirectoryCase::ReplayedParent,
                 DirectoryCase::Parent,
                 DirectoryCase::Nested,
                 DirectoryCase::RecreatedIntermediate,
