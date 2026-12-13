@@ -32,12 +32,13 @@ use data_mover::model::BackendKind;
 use std::mem::discriminant;
 use std::path::Path;
 use std::sync::Arc;
-use std::sync::Mutex;
 use std::time::Duration;
+use summary::IssueOutput;
 use task_model::ErrorEvent;
 use task_model::ObservedEntryExt;
 use task_model::integrity::IntegrityOutcome;
 pub use task_model::integrity::{FixStatus, IntegritySummary};
+use tokio::io::{AsyncWrite, Stdout, stdout};
 
 use crate::error::StorageError;
 use crate::storage_factory::StorageContext;
@@ -155,25 +156,16 @@ fn build_lookup_issue(entry_type: &'static str, relative_path: &Path, err: &Stor
 // ─────────────────────────────────────────────────
 
 /// 单个 worker 的运行时上下文（避免 16 个 Arc 在每个 helper 之间逐个传递）。
-struct CheckContext {
+struct CheckContext<W = Stdout> {
     cancel: CancellationToken,
     src_storage: Arc<StorageContext>,
     dest_storage: Arc<StorageContext>,
-    issues: Arc<Mutex<Vec<IntegrityIssue>>>,
+    issues: Arc<IssueOutput<W>>,
     options: IntegrityCheckOptions,
     auto_fix: bool,
 }
 
-impl CheckContext {
-    fn push_issue(&self, issue: IntegrityIssue) {
-        // 锁竞争极短（仅 push），unwrap 仅在 Mutex 被 poison 时触发——此时进程已无意义继续。
-        if let Ok(mut guard) = self.issues.lock() {
-            guard.push(issue);
-        } else {
-            error!("Issue mutex poisoned; dropping issue record");
-        }
-    }
-
+impl<W: AsyncWrite + Unpin> CheckContext<W> {
     /// 只写入可修复的差异，并按原校验精度回读元数据。内容差异始终保留。
     async fn apply_auto_fix(
         &self, entry: &ObservedEntry, data: &[MismatchDataField], metadata: &[MismatchMetaField],
@@ -274,13 +266,18 @@ impl CheckContext {
                 if let Some((data, metadata)) = mismatch_fields(&error) {
                     error!("Integrity mismatch for {:?}: {:?}", relative_path, error);
                     let fix_status = self.apply_auto_fix(entry, data, metadata).await?;
-                    self.push_issue(IntegrityIssue {
-                        path: relative_path.display().to_string(),
-                        entry_type,
-                        kind: IssueKind::Mismatch,
-                        mismatches: structured_mismatch_labels(data, metadata),
-                        fix_status,
-                    });
+                    self.issues
+                        .record(
+                            &IntegrityIssue {
+                                path: relative_path.display().to_string(),
+                                entry_type,
+                                kind: IssueKind::Mismatch,
+                                mismatches: structured_mismatch_labels(data, metadata),
+                                fix_status,
+                            },
+                            &self.cancel,
+                        )
+                        .await?;
                     Ok((IntegrityOutcome::Mismatch(fix_status), None))
                 } else if error.is_cancelled() {
                     Err(error.into())
@@ -291,7 +288,7 @@ impl CheckContext {
                     } else {
                         IntegrityOutcome::Unverified
                     };
-                    self.push_issue(issue);
+                    self.issues.record(&issue, &self.cancel).await?;
                     Ok((outcome, Some(error.to_string())))
                 }
             }
@@ -438,7 +435,7 @@ pub async fn integrity_check(
     consumer_manager.begin_lifecycle().await;
     let consumer_handles = consumer_manager.start_consumers(&mut broadcaster).await?;
 
-    let issues: Arc<Mutex<Vec<IntegrityIssue>>> = Arc::new(Mutex::new(Vec::new()));
+    let issues = Arc::new(IssueOutput::new(stdout()));
 
     let mut worker_handles = Vec::new();
     for worker_id in 0..check_concurrency {
@@ -517,11 +514,6 @@ pub async fn integrity_check(
     }
     walkdir_iter.wait_for_producer().await;
 
-    let issues = Arc::try_unwrap(issues)
-        .map_err(|_| AppError::ScanError("Failed to unwrap issues".to_string()))?
-        .into_inner()
-        .map_err(|e| AppError::ScanError(format!("Issue mutex poisoned: {e}")))?;
-
     drop(broadcaster);
 
     let result = workers_result.and(finish_phase(consumer_handles).await).and_then(|()| {
@@ -543,7 +535,7 @@ pub async fn integrity_check(
     result?;
 
     let summary = consumer_manager.task_statistics().integrity_summary().await?;
-    summary::print_integrity_check_result(&issues, summary, quick, auto_fix);
+    summary::print_integrity_check_result(issues.counts().await, summary, quick, auto_fix);
 
     info!("Integrity check completed");
     Ok(summary)
@@ -623,7 +615,7 @@ mod tests {
     use crate::scan::observe_path;
     use std::fs;
 
-    async fn local_check(source: &Path, target: &Path) -> Result<CheckContext> {
+    async fn local_check(source: &Path, target: &Path) -> Result<CheckContext<Vec<u8>>> {
         Ok(CheckContext {
             cancel: CancellationToken::new(),
             src_storage: Arc::new(
@@ -632,7 +624,7 @@ mod tests {
             dest_storage: Arc::new(
                 create_storage_for_role(&target.to_string_lossy(), None, false, StorageRole::Destination).await?,
             ),
-            issues: Arc::default(),
+            issues: Arc::new(IssueOutput::new(Vec::new())),
             options: IntegrityCheckOptions::new(IntegrityCheckMode::Quick),
             auto_fix: true,
         })
@@ -689,7 +681,7 @@ mod tests {
         ctx.cancel.cancel();
         let error = ctx.process_entry(&entry, path, "file").await.unwrap_err();
         assert!(error.is_confirmed_cancellation());
-        assert!(ctx.issues.lock().unwrap().is_empty());
+        assert!(ctx.issues.text().await.is_empty());
         Ok(())
     }
 

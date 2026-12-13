@@ -75,7 +75,7 @@ async fn named_owner_and_group_are_not_silently_passed_or_fixed() -> Result<()> 
     named(&mut ctx.dest_storage, "bob", "other", false);
     let (outcome, _) = ctx.process_entry(&entry, path, "file").await?;
     assert_eq!(outcome, IntegrityOutcome::Mismatch(FixStatus::NotAttempted));
-    assert_eq!(ctx.issues.lock().unwrap()[0].mismatches, ["hdfs_owner", "hdfs_group"]);
+    assert!(ctx.issues.text().await.contains("(hdfs_owner, hdfs_group)"));
     Ok(())
 }
 
@@ -92,7 +92,7 @@ async fn mixed_mode_and_named_group_are_only_partially_fixed() -> Result<()> {
     named(&mut ctx.dest_storage, "alice", "other", false);
     let (outcome, _) = ctx.process_entry(&entry, path, "file").await?;
     assert_eq!(outcome, IntegrityOutcome::Mismatch(FixStatus::PartiallyFixed));
-    assert_eq!(ctx.issues.lock().unwrap()[0].mismatches, ["mode", "hdfs_group"]);
+    assert!(ctx.issues.text().await.contains("(mode, hdfs_group)"));
     assert_eq!(
         fs::metadata(target.path().join(path))?.permissions().mode() & 0o7777,
         0o600
