@@ -1,4 +1,4 @@
-//! 轮次最终化。小集合复用候选缓存，大集合由 ClickHouse 按整轮身份归约后有序交付。
+//! 轮次最终化。小集合复用候选缓存，大集合由 `ClickHouse` 按整轮身份归约后有序交付。
 use super::{NativeScanAccess, PathKey, path_key};
 use crate::execution::queries::{check_scan_cancellation, execute_request};
 use crate::execution::read::QuorumRead;

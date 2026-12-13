@@ -608,8 +608,11 @@ async fn exercise_final_pages(fixture: &Fixture) -> Result<()> {
     assert_eq!(count, 4102);
     store.cleanup_candidates(time).await?;
     assert!(store.resolve_final_events(time).await?.next_page().await?.is_empty());
-    let stats = store.resume_statistics(state.generation, Some(time)).await?;
-    assert_eq!(stats.summary.files, 4103);
-    assert_eq!(stats.events.iter().map(|summary| summary.entries).sum::<u64>(), 8203);
+    let persisted = store.resume_statistics(state.generation, Some(time)).await?;
+    assert_eq!(persisted.summary.files, 4103);
+    assert_eq!(
+        persisted.events.iter().map(|summary| summary.entries).sum::<u64>(),
+        8203
+    );
     Ok(())
 }

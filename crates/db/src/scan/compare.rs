@@ -934,7 +934,7 @@ mod tests {
         let mut rows = Vec::new();
         for index in 0..PAGE_SIZE - 1 {
             let mut item = row(&format!("a/{index:04}"))?;
-            item.file_handle = Some("a".into());
+            item.file_handle = Some("0".into());
             rows.push((item, 0_u8, None, String::new()));
         }
         rows.push((row("new")?, 0, Some("old".to_owned()), "v1".to_owned()));
