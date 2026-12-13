@@ -513,8 +513,9 @@ already published certification with build evidence. The original caller owns th
 certification. For a fresh attempt use a new run ID.
 Use `hdfs_lab.py reconcile <run-id> --cancel --output <directory>` to stop
 and inspect an attempt, or omit `--cancel` to observe an active one.
-The recovery command performs local operations only. A receiver that had
-to be terminated leaves the remote scope for manual verification. For an
+The recovery command performs local operations only. The gate uses Linux
+pidfds to wait for and stop the original receiver. A terminated receiver or
+an unconfirmed exit leaves the remote scope for manual verification. For an
 unknown or failed HDFS cleanup, use the recorded scope and routing details to locate
 the original cluster and verify it independently before manual cleanup.
 A known alias or routing fingerprint alone does not prove cluster identity.
