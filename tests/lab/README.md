@@ -427,6 +427,13 @@ the gate. A managed gate has ten seconds to reap its receiver after losing
 the tunnel. Normal managed cancellation retains its 65-second deadline.
 The wrapper only tries another gateway before launching the workload.
 
+On a dual-KDC runner, the manual Nightly input `certify_hdfs_kdcs` checks
+both KDCs through the selected gateway before preparing fixtures. The
+wrapper's `--certify-kdcs` mode uses MIT `kinit`, separate single-endpoint
+configurations and a fresh in-memory ticket cache in each process. It
+reports each result and starts the command only after both checks pass.
+Hold the shared lab lock for manual calls to this mode.
+
 For the data-mover fault gate, `with-hdfs-tunnel.sh --client-faults <command>`
 attaches a fault proxy to the same firewall-guarded NameNode and DataNode
 listeners. It forwards through the selected gateway's private Unix socket and
@@ -513,8 +520,9 @@ already published certification with build evidence. The original caller owns th
 certification. For a fresh attempt use a new run ID.
 Use `hdfs_lab.py reconcile <run-id> --cancel --output <directory>` to stop
 and inspect an attempt, or omit `--cancel` to observe an active one.
-The recovery command performs local operations only. A receiver that had
-to be terminated leaves the remote scope for manual verification. For an
+The recovery command performs local operations only. The gate uses Linux
+pidfds to wait for and stop the original receiver. A terminated receiver or
+an unconfirmed exit leaves the remote scope for manual verification. For an
 unknown or failed HDFS cleanup, use the recorded scope and routing details to locate
 the original cluster and verify it independently before manual cleanup.
 A known alias or routing fingerprint alone does not prove cluster identity.

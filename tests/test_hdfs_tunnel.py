@@ -28,16 +28,40 @@ class HdfsTunnelTest(unittest.TestCase):
         nss.parent.mkdir(parents=True)
         nss.symlink_to("/usr/lib/x86_64-linux-gnu/libc.so.6")
         self.starts = self.root / "starts"
+        self.tickets = self.root / "tickets"
         self.env = {
             "PATH": f"{self.bin}:/usr/bin:/bin",
             "LAB_HDFS_CI_DIR": str(credentials),
             "RUNNER_TEMP": str(self.root),
             "STARTS": str(self.starts),
+            "TICKETS": str(self.tickets),
             "FAULT": "",
         }
 
         # 只有本地 Unix socket，SSH、宿主机防火墙和远端路由均由夹具模拟。
         self.install("id", "#!/bin/sh\necho 1000\n")
+        self.install(
+            "kinit",
+            f"#!{sys.executable}\n"
+            + """
+import os
+import sys
+from pathlib import Path
+
+assert os.environ["KRB5CCNAME"].startswith("MEMORY:")
+assert sys.argv[1:3] == ["-k", "-t"]
+assert Path(sys.argv[3]).name == "client.keytab"
+assert sys.argv[4] == "terrasync-lab-ci@HDFS.INTERNAL"
+config = Path(os.environ["KRB5_CONFIG"]).read_text()
+kdcs = [line.split("=", 1)[1].strip() for line in config.splitlines() if line.strip().startswith("kdc =")]
+assert len(kdcs) == 1
+with Path(os.environ["TICKETS"]).open("a") as log:
+    print(kdcs[0], file=log)
+if kdcs[0] == os.environ["REJECT_KDC"]:
+    print("private ticket diagnostic", file=sys.stderr)
+    sys.exit(1)
+""",
+        )
         self.install_firewall((LAB / "hdfs-runner/loopback.nft").read_text())
         self.install(
             "ssh",
@@ -98,8 +122,8 @@ with socket.socket(socket.AF_UNIX) as server:
         path.write_text(source)
         path.chmod(0o700)
 
-    def invoke(self, fault="", managed=False):
-        env = dict(self.env, FAULT=fault)
+    def invoke(self, fault="", managed=False, *, certify_kdcs=False, reject_kdc=""):
+        env = dict(self.env, FAULT=fault, REJECT_KDC=reject_kdc)
         wrapper = LAB / "with-hdfs-tunnel.sh"
         if managed:
             # 托管服务只暂存既有的隧道脚本、验收脚本和 common.sh。
@@ -110,6 +134,7 @@ with socket.socket(socket.AF_UNIX) as server:
         return subprocess.run(
             [
                 str(wrapper),
+                *(["--certify-kdcs"] if certify_kdcs else []),
                 sys.executable,
                 "-c",
                 (
@@ -142,6 +167,24 @@ with socket.socket(socket.AF_UNIX) as server:
             result.stdout.index("127.0.0.164:10088"),
             result.stdout.index("127.0.0.161:10088"),
         )
+        self.assertFalse(self.tickets.exists())
+
+    def test_dual_kdc_certification_uses_independent_tickets(self):
+        result = self.invoke(certify_kdcs=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.tickets.read_text().splitlines(), ["127.0.0.164:10088", "127.0.0.161:10088"])
+        self.assertIn("primary KDC ticket: passed", result.stderr)
+        self.assertIn("replica KDC ticket: passed", result.stderr)
+        self.assertIn(f"ssh-gateway-{PRIMARY}", result.stdout)
+
+    def test_primary_ticket_does_not_hide_replica_authentication_failure(self):
+        result = self.invoke(certify_kdcs=True, reject_kdc="127.0.0.161:10088")
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertEqual(self.tickets.read_text().splitlines(), ["127.0.0.164:10088", "127.0.0.161:10088"])
+        self.assertIn("primary KDC ticket: passed", result.stderr)
+        self.assertIn("replica KDC ticket: failed", result.stderr)
+        self.assertNotIn("private ticket diagnostic", result.stderr)
+        self.assertEqual(result.stdout, "")
 
     def test_missing_primary_name_node_route_uses_backup_in_managed_attempt(self):
         result = self.invoke("route", managed=True)
@@ -237,6 +280,11 @@ exec /usr/bin/grep "$@"
         self.assertEqual(self.starts.read_text().splitlines(), [PRIMARY])
         self.assertIn("127.0.0.164:10088", result.stdout)
         self.assertNotIn("127.0.0.161:10088", result.stdout)
+        result = self.invoke(certify_kdcs=True)
+        self.assertEqual(result.returncode, 2, result.stderr)
+        self.assertIn("requires the dual-KDC runner firewall", result.stderr)
+        self.assertEqual(self.starts.read_text().splitlines(), [PRIMARY])
+        self.assertFalse(self.tickets.exists())
 
     def test_fragmented_confirmation(self):
         result = self.invoke("fragmented")

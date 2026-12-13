@@ -5,10 +5,11 @@ umask 077
 
 managed=false
 client_faults=false
-if [[ "${1:-}" == --client-faults ]]; then
-  client_faults=true
-  shift
-fi
+certify_kdcs=false
+case "${1:-}" in
+  --client-faults) client_faults=true; shift ;;
+  --certify-kdcs) certify_kdcs=true; shift ;;
+esac
 launching=false
 cancel_pending=false
 script_dir="$(cd -- "$(dirname -- "$0")" && pwd)"
@@ -132,6 +133,10 @@ else
   echo 'HDFS tunnel firewall configuration differs from the approved rules' >&2
   exit 2
 fi
+if [[ "$certify_kdcs" == true ]]; then
+  (( ${#gateways[@]} == 2 )) || { echo 'HDFS KDC certification requires the dual-KDC runner firewall' >&2; exit 2; }
+  command -v kinit >/dev/null || { echo 'HDFS KDC certification requires kinit' >&2; exit 2; }
+fi
 ssh_forwards=()
 targets=()
 for forward in "${forwards[@]}"; do
@@ -162,7 +167,8 @@ cat >> "$runtime/hosts" <<'HOSTS'
 127.0.0.164 rocky97-no4-01.hdfs.internal rocky97-no4-01
 HOSTS
 write_krb5_config() {
-  local kdc
+  local output="$1" kdc
+  shift
   {
     cat <<'KRB'
 [libdefaults]
@@ -180,7 +186,7 @@ KRB
 [domain_realm]
  .hdfs.internal = HDFS.INTERNAL
 KRB
-  } > "$runtime/krb5.conf"
+  } > "$output"
 }
 cat > "$runtime/core-site.xml" <<'XML'
 <configuration>
@@ -342,12 +348,12 @@ for gateway in "${gateways[@]}"; do
 done
 [[ -n "$selected_gateway" ]] || exit 1
 if (( ${#gateways[@]} == 1 )); then
-  write_krb5_config "$primary_kdc_forward"
+  write_krb5_config "$runtime/krb5.conf" "$primary_kdc_forward"
 elif grep -Fxq -- "$primary_kdc" "$runtime/reachable-targets"; then
-  write_krb5_config "$primary_kdc_forward" "$replica_kdc_forward"
+  write_krb5_config "$runtime/krb5.conf" "$primary_kdc_forward" "$replica_kdc_forward"
 else
   grep -Fxq -- "$replica_kdc" "$runtime/reachable-targets" || exit 1
-  write_krb5_config "$replica_kdc_forward" "$primary_kdc_forward"
+  write_krb5_config "$runtime/krb5.conf" "$replica_kdc_forward" "$primary_kdc_forward"
 fi
 check_forwards() {
   if ! kill -0 "$tunnel_pid" 2>/dev/null ||
@@ -383,6 +389,27 @@ export LAB_HDFS_ADMIN_USER='terrasync-lab-ci@HDFS.INTERNAL' LAB_HDFS_CONFIG_DIR=
 export LAB_HDFS_KEYTAB="$ci_dir/client.keytab" LAB_HDFS_BASE_PATH='/tmp/terrasync-nightly/terrasync-lab-ci'
 export LAB_HDFS_FINGERPRINT="hdfscluster-kerberos/10.30.3.160+10.30.3.162/ssh-gateway-$selected_gateway"
 check_forwards
+if [[ "$certify_kdcs" == true ]]; then
+  certify_kdc() {
+    local role="$1" forward="$2" config="$runtime/krb5-$1.conf"
+    write_krb5_config "$config" "$forward" || return 1
+    # 单 KDC 配置和进程内票据让两个结果独立于回退路由及调用者的缓存。
+    if KRB5_CONFIG="$config" KRB5CCNAME=MEMORY:terrasync-kdc-check KRB5_TRACE=/dev/null \
+      timeout --foreground --kill-after=1s 5s kinit -k -t "$LAB_HDFS_KEYTAB" "$LAB_HDFS_ADMIN_USER" \
+      </dev/null >/dev/null 2>&1; then
+      echo "HDFS $role KDC ticket: passed" >&2
+    else
+      echo "HDFS $role KDC ticket: failed" >&2
+      return 1
+    fi
+  }
+  kdc_status=0
+  certify_kdc primary "$primary_kdc_forward" || kdc_status=1
+  check_forwards
+  certify_kdc replica "$replica_kdc_forward" || kdc_status=1
+  check_forwards
+  (( kdc_status == 0 )) || exit "$kdc_status"
+fi
 launching=true
 setsid "$@" &
 command_pid=$!

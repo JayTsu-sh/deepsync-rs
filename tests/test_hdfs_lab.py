@@ -718,7 +718,7 @@ if [ "$3" = scan ]; then
 fi
 """
 
-    def run_gate(self, cli_script, matrix_script=None, *, cancel_at_cleanup=False):
+    def run_gate(self, cli_script, matrix_script=None, *, cancel_at_cleanup=False, record_shell_signals=False):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             attempt = root / "attempt"
@@ -741,6 +741,18 @@ fi
             candidate = "a" * 40
             command = [str(LAB / "run-hdfs-e2e.sh"), "nightly-negative-timeout"]
             env = os.environ.copy()
+            if record_shell_signals:
+                bash_env = root / "record-shell-signals"
+                bash_env.write_text(
+                    "kill() {\n"
+                    '    if [[ "$1" == -TERM || "$1" == -KILL ]]; then\n'
+                    '        echo raw-receiver-signal >> "$LAB_PROBE_LOG"\n'
+                    "    fi\n"
+                    '    builtin kill "$@"\n'
+                    "}\n",
+                    encoding="utf-8",
+                )
+                env["BASH_ENV"] = str(bash_env)
             if cancel_at_cleanup:
                 python = root / "python3"
                 python.write_text(
@@ -852,10 +864,12 @@ else
   printf 'terrasync-hdfs-nightly-negative-timeout\\n' > "$6/payload.bin"
 fi
 """,
+            record_shell_signals=True,
         )
         self.assertEqual(result.returncode, 1, result.stderr)
         self.assertEqual(calls.count("sync"), 3, calls)
         self.assertIn("serve", calls)
+        self.assertNotIn("raw-receiver-signal", calls)
         self.assertNotIn("delete", calls)
         self.assertEqual(cleanup["status"], "unknown")
         self.assertEqual(cleanup["reason"], "receiver_terminated")
