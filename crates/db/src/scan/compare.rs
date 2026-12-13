@@ -17,7 +17,7 @@ use final_pages::{PAGE_SIZE, PROBE_LIMIT};
 use rustc_hash::{FxHashMap, FxHashSet};
 use serde::Deserialize;
 use smol_str::SmolStr;
-use std::{fmt, sync::Arc};
+use std::{borrow::Cow, fmt, sync::Arc};
 use task_model::metadata::metadata_digests;
 use tokio::task::yield_now;
 use tracing::warn;
@@ -142,6 +142,10 @@ async fn cache_checkpoint() -> Result<()> {
     check_scan_cancellation()
 }
 impl Baseline {
+    fn key(&self) -> (&str, &str) {
+        (&self.relative_path, &self.version_id)
+    }
+
     fn change(&self, item: &ObservedItem) -> Option<ChangeKind> {
         let marker = directory_marker_state(&item.entry);
         if self.is_dir && self.marker_state.is_some() && marker.is_none() {
@@ -164,11 +168,53 @@ impl Baseline {
         }
     }
 }
-fn baseline_index(rows: &[Baseline]) -> FxHashMap<(&str, &str), &Baseline> {
-    rows.iter()
-        .map(|row| ((row.relative_path.as_str(), row.version_id.as_str()), row))
-        .collect()
+enum BaselineIndex<'a> {
+    Ordered { rows: &'a [Baseline], next: usize },
+    Unordered(FxHashMap<(&'a str, &'a str), &'a Baseline>),
 }
+
+fn baseline_index(rows: &[Baseline]) -> BaselineIndex<'_> {
+    // 单次查询按主键排序去重。分块拼接或乱序交付仍沿用最后一行生效的语义。
+    if rows.is_sorted_by(|a, b| a.key() < b.key()) {
+        BaselineIndex::Ordered { rows, next: 0 }
+    } else {
+        BaselineIndex::Unordered(rows.iter().map(|row| (row.key(), row)).collect())
+    }
+}
+
+impl<'a> BaselineIndex<'a> {
+    fn get(&mut self, key: (&str, &str)) -> Option<&'a Baseline> {
+        match self {
+            Self::Unordered(index) => index.get(&key).copied(),
+            Self::Ordered { rows, next } => {
+                // 观察通常与基线同序；版本乱序、重复路径和缺失项均允许回查。
+                if rows.get(*next).is_none_or(|row| row.key() != key) {
+                    *next = rows.binary_search_by(|row| row.key().cmp(&key)).ok()?;
+                }
+                let row = &rows[*next];
+                *next += 1;
+                Some(row)
+            }
+        }
+    }
+}
+
+fn path_bounds(entries: &[Arc<ObservedEntry>]) -> Option<(Cow<'_, str>, Cow<'_, str>)> {
+    let mut paths = entries
+        .iter()
+        .flat_map(|entry| ObservedView::all(entry).map(|view| view.path_key()));
+    let path = paths.next()?;
+    let (mut first, mut last) = (path.clone(), path);
+    for path in paths {
+        if path < first {
+            first = path;
+        } else if path > last {
+            last = path;
+        }
+    }
+    Some((first, last))
+}
+
 impl NativeScanAccess<'_> {
     fn read_query(&self, sql: &str) -> Query {
         // 分摊并行读取，避免固定副本承担全部比较；保留 client 的 quorum 与取消设置。
@@ -176,25 +222,18 @@ impl NativeScanAccess<'_> {
     }
 
     pub async fn compare(&self, entries: &[Arc<ObservedEntry>]) -> Result<ComparedBatch> {
-        if entries.is_empty() {
+        let Some((first, last)) = path_bounds(entries) else {
             return Ok(ComparedBatch {
                 events: Vec::new(),
                 displaced: Vec::new(),
             });
-        }
-        let mut paths: Vec<_> = entries
-            .iter()
-            .flat_map(|entry| ObservedView::all(entry).map(|view| view.path_key()))
-            .collect();
-        paths.sort_unstable();
+        };
         let by_handle = self.typed_handles
             && entries
                 .iter()
                 .any(|entry| ObservedItem::all(entry).any(|item| has_cross_scan_identity(&item.entry)));
-        let rows = self
-            .baselines(paths[0].as_ref(), paths[paths.len() - 1].as_ref(), by_handle)
-            .await?;
-        let by_path = baseline_index(&rows);
+        let rows = self.baselines(&first, &last, by_handle).await?;
+        let mut by_path = baseline_index(&rows);
         let mut events = Vec::new();
         let mut absent = Vec::new();
         let mut path_only = Vec::new();
@@ -202,7 +241,7 @@ impl NativeScanAccess<'_> {
         for entry in entries {
             for item in ObservedItem::all(entry) {
                 let view = item.view();
-                if let Some(old) = by_path.get(&(view.path_key().as_ref(), view.version_id())) {
+                if let Some(old) = by_path.get((view.path_key().as_ref(), view.version_id())) {
                     let changed_identity = by_handle && old.identity_changed;
                     if changed_identity {
                         has_displaced |= old.previous_generation;
@@ -225,15 +264,16 @@ impl NativeScanAccess<'_> {
                 }
             }
         }
+        // 复核可能再次读取整批基线，先释放首轮结果。
+        drop(by_path);
+        drop(rows);
         if !path_only.is_empty() {
-            let checked = self
-                .confirm_paths(&path_only, &paths[0], &paths[paths.len() - 1], false)
-                .await?;
-            let checked = baseline_index(&checked);
+            let checked = self.confirm_paths(&path_only, &first, &last, false).await?;
+            let mut checked = baseline_index(&checked);
             let mut recovered = 0;
             for item in path_only {
                 let view = item.view();
-                if let Some(old) = checked.get(&(view.path_key().as_ref(), view.version_id())) {
+                if let Some(old) = checked.get((view.path_key().as_ref(), view.version_id())) {
                     recovered += 1;
                     if let Some(kind) = old.change(&item) {
                         events.push(ObservedScanEvent::Changed { item, kind });
@@ -248,14 +288,12 @@ impl NativeScanAccess<'_> {
         }
         if !absent.is_empty() {
             // 身份归属需要整轮命名空间；批内只复核路径，避免每批扫描整张基线。
-            let rechecked = self
-                .confirm_paths(&absent, &paths[0], &paths[paths.len() - 1], true)
-                .await?;
-            let rechecked_by_path = baseline_index(&rechecked);
+            let rechecked = self.confirm_paths(&absent, &first, &last, true).await?;
+            let mut rechecked_by_path = baseline_index(&rechecked);
             let mut recovered = 0;
             for item in absent {
                 let view = item.view();
-                if let Some(old) = rechecked_by_path.get(&(view.path_key().as_ref(), view.version_id())) {
+                if let Some(old) = rechecked_by_path.get((view.path_key().as_ref(), view.version_id())) {
                     if !old.identity_changed {
                         recovered += 1;
                         if let Some(kind) = old.change(&item) {
@@ -277,7 +315,7 @@ impl NativeScanAccess<'_> {
                 .map(|name| format!("b.{}", name.trim()))
                 .collect::<Vec<_>>()
                 .join(",");
-            self.read_query(&format!("SELECT {columns} FROM (SELECT {} FROM {} {} WHERE {} AND {} AND NOT ({}) AND relative_path BETWEEN ? AND ? AND (relative_path,version_id) IN (SELECT relative_path,version_id FROM {} WHERE {})) AS b INNER JOIN (SELECT relative_path,version_id,file_handle FROM {} WHERE {}) AS s USING(relative_path,version_id) WHERE b.file_handle IS NOT NULL AND startsWith(b.file_handle,'{PERSISTED_IDENTITY_PREFIX}') AND s.file_handle IS NOT NULL AND b.file_handle!=s.file_handle LIMIT 1 BY b.relative_path,b.version_id",FILE_SCAN_COLUMNS_LIST,self.base,self.final_clause,self.scope,self.live,self.active,self.stage,self.stage_scope,self.stage,self.stage_scope)).bind(&paths[0]).bind(&paths[paths.len()-1]).fetch_quorum_all::<StorageEntryRecord>().await?
+            self.read_query(&format!("SELECT {columns} FROM (SELECT {} FROM {} {} WHERE {} AND {} AND NOT ({}) AND relative_path BETWEEN ? AND ? AND (relative_path,version_id) IN (SELECT relative_path,version_id FROM {} WHERE {})) AS b INNER JOIN (SELECT relative_path,version_id,file_handle FROM {} WHERE {}) AS s USING(relative_path,version_id) WHERE b.file_handle IS NOT NULL AND startsWith(b.file_handle,'{PERSISTED_IDENTITY_PREFIX}') AND s.file_handle IS NOT NULL AND b.file_handle!=s.file_handle LIMIT 1 BY b.relative_path,b.version_id",FILE_SCAN_COLUMNS_LIST,self.base,self.final_clause,self.scope,self.live,self.active,self.stage,self.stage_scope,self.stage,self.stage_scope)).bind(&first).bind(&last).fetch_quorum_all::<StorageEntryRecord>().await?
         } else {
             Vec::new()
         };
@@ -988,6 +1026,22 @@ mod tests {
         mock.add(handlers::exception(7));
         let client = Client::default().with_url(mock.url()).with_validation(false);
         assert!(access(&client).final_events(1).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn ordered_baselines_need_no_hash_table_and_support_out_of_order_observations() -> Result<()> {
+        let entries = ["b", "c", "a"]
+            .into_iter()
+            .map(|path| observation(path, IdentityStrength::PathScoped).map(Arc::new))
+            .collect::<Result<Vec<_>>>()?;
+        assert_eq!(path_bounds(&entries), Some(("a".into(), "c".into())));
+        let rows = [baseline(&entries[2])?, baseline(&entries[0])?, baseline(&entries[1])?];
+        assert!(matches!(baseline_index(&rows), BaselineIndex::Ordered { .. }));
+        let mock = Mock::new();
+        mock.add(handlers::provide(rows));
+        let client = Client::default().with_url(mock.url()).with_validation(false);
+        assert!(access(&client).compare(&entries).await?.events.is_empty());
+        Ok(())
     }
 
     #[tokio::test]
