@@ -9,6 +9,7 @@
 // 标准库
 use std::collections::HashMap;
 use std::fmt;
+use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 use std::sync::{OnceLock, RwLock};
 
@@ -80,6 +81,13 @@ impl fmt::Display for ChecksumType {
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
 pub struct SyncConfig {
+    /// 无库受控复制的原生遍历状态、待收尾目录数量和身份字节预算。
+    #[serde(default = "default_traversal_budget_bytes")]
+    pub traversal_budget_bytes: NonZeroUsize,
+    #[serde(default = "default_pending_directory_limit")]
+    pub pending_directory_limit: NonZeroUsize,
+    #[serde(default = "default_pending_directory_bytes")]
+    pub pending_directory_bytes: NonZeroUsize,
     pub is_source_reserved: bool,
     pub concurrency: usize,
     #[serde(default)]
@@ -92,6 +100,18 @@ pub struct SyncConfig {
     pub peak_qos_rate: Option<f32>,
     #[serde(default)]
     pub block_size: Option<String>,
+}
+
+fn default_traversal_budget_bytes() -> NonZeroUsize {
+    NonZeroUsize::new(64 * 1024 * 1024).unwrap_or(NonZeroUsize::MIN)
+}
+
+fn default_pending_directory_limit() -> NonZeroUsize {
+    NonZeroUsize::new(65_536).unwrap_or(NonZeroUsize::MIN)
+}
+
+fn default_pending_directory_bytes() -> NonZeroUsize {
+    NonZeroUsize::new(32 * 1024 * 1024).unwrap_or(NonZeroUsize::MIN)
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone)]

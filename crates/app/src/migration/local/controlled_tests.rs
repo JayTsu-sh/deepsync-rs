@@ -2,7 +2,7 @@
 #![allow(clippy::unwrap_used)]
 
 use std::{
-    fs::{File, FileTimes, Permissions},
+    fs::{File, FileTimes, Permissions, create_dir_all, write},
     num::NonZeroUsize,
     os::unix::fs::PermissionsExt,
     path::Path,
@@ -24,6 +24,7 @@ use data_mover::{
         ListRequest, ListingStream, Metadata, MetadataMutation, Namespace, NamespaceReadPolicy, SourceDescriptor,
         StorageBuilder, StorageRoleFailure,
     },
+    traversal::TraversalTerminalFailure,
 };
 use futures::StreamExt;
 use task_model::{SourceCleanupPolicy, StorageEntryMessage, TransferMode};
@@ -48,28 +49,17 @@ use crate::{
     migration::local::sender::controlled::{self, ControlledCopyCounters, DirectoryBudget},
     migration::plan::MigrationPlan,
     migration::root::CopyRootMetadata,
+    migration::sync,
     scan::source::WalkOptions,
     storage_factory::{StorageRole, create_storage_for_role},
 };
 
-#[tokio::test]
-async fn nodb_recursive_copy_finishes_directory_metadata_after_children() -> Result<()> {
-    let source = tempfile::tempdir()?;
-    let target = tempfile::tempdir()?;
-    let job = tempfile::tempdir()?;
-    std::fs::create_dir_all(source.path().join("parent/empty"))?;
-    std::fs::write(source.path().join("parent/payload"), b"copied before directory mtime")?;
-    let expected = UNIX_EPOCH + Duration::from_nanos(1_700_000_000_123_456_789);
-    for directory in ["parent", "parent/empty"] {
-        let path = source.path().join(directory);
-        std::fs::set_permissions(&path, Permissions::from_mode(0o751))?;
-        File::open(path)?.set_times(FileTimes::new().set_modified(expected))?;
-    }
-    let config = SyncJobConfig {
+fn local_directory_job(job: &Path, source: &Path, target: &Path) -> SyncJobConfig {
+    SyncJobConfig {
         job_id: "nodb-directory-metadata".into(),
-        job_dir: job.path().to_string_lossy().into_owned(),
-        src_path: source.path().to_string_lossy().into_owned(),
-        dest_path: target.path().to_string_lossy().into_owned(),
+        job_dir: job.to_string_lossy().into_owned(),
+        src_path: source.to_string_lossy().into_owned(),
+        dest_path: target.to_string_lossy().into_owned(),
         source_cleanup: SourceCleanupPolicy::Retain,
         enable_integrity_check: false,
         enable_acl: false,
@@ -88,7 +78,82 @@ async fn nodb_recursive_copy_finishes_directory_metadata_after_children() -> Res
         transfer_mode: TransferMode::Direct,
         delete_target: false,
         concurrency: Some(2),
-    };
+    }
+}
+
+#[tokio::test]
+async fn local_directory_copy_enforces_configured_budgets() -> Result<()> {
+    let source = tempfile::tempdir()?;
+    create_dir_all(source.path().join("parent/child"))?;
+    for setting in [
+        "pending_directory_limit",
+        "pending_directory_bytes",
+        "traversal_budget_bytes",
+    ] {
+        let job = tempfile::tempdir()?;
+        let target = tempfile::tempdir()?;
+        let file = job.path().join("limits.toml");
+        write(&file, format!("[database]\nenabled = false\n[sync]\n{setting} = 1\n"))?;
+        let app = AppConfig::load(
+            Some(include_str!("../../../../cli/src/resources/default_config.toml")),
+            Some(&file),
+        )?;
+        let mut config = local_directory_job(job.path(), source.path(), target.path());
+        config.job_id = "nodb-directory-limit".into();
+        let result = timeout(
+            Duration::from_secs(10),
+            sync(config, CancellationToken::new(), &app, None),
+        )
+        .await
+        .unwrap();
+        let error = result.unwrap_err();
+        match setting {
+            "traversal_budget_bytes" => assert!(
+                matches!(
+                    error,
+                    AppError::TraversalTerminal(TraversalTerminalFailure::ConsumerCompletionBudgetExceeded {
+                        limit: 1,
+                        ..
+                    })
+                ),
+                "{error:?}"
+            ),
+            "pending_directory_bytes" => assert!(
+                matches!(error, AppError::CopyDirectoryBudget { byte_limit: 1, .. }),
+                "{error:?}"
+            ),
+            _ => assert!(
+                matches!(error, AppError::CopyDirectoryBudget { count_limit: 1, .. }),
+                "{error:?}"
+            ),
+        }
+        write(&file, format!("[sync]\n{setting} = 0\n"))?;
+        assert!(
+            AppConfig::load(
+                Some(include_str!("../../../../cli/src/resources/default_config.toml")),
+                Some(&file)
+            )
+            .is_err()
+        );
+        assert!(source.path().join("parent/child").is_dir());
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn nodb_recursive_copy_finishes_directory_metadata_after_children() -> Result<()> {
+    let source = tempfile::tempdir()?;
+    let target = tempfile::tempdir()?;
+    let job = tempfile::tempdir()?;
+    std::fs::create_dir_all(source.path().join("parent/empty"))?;
+    std::fs::write(source.path().join("parent/payload"), b"copied before directory mtime")?;
+    let expected = UNIX_EPOCH + Duration::from_nanos(1_700_000_000_123_456_789);
+    for directory in ["parent", "parent/empty"] {
+        let path = source.path().join(directory);
+        std::fs::set_permissions(&path, Permissions::from_mode(0o751))?;
+        File::open(path)?.set_times(FileTimes::new().set_modified(expected))?;
+    }
+    let config = local_directory_job(job.path(), source.path(), target.path());
     let app: AppConfig = serde_json::from_value(serde_json::json!({
         "log": {"max_size": 1, "max_backups": 1, "level": "error"},
         "scan": {"concurrency": 2, "include_tags": false},
