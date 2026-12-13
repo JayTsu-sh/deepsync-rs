@@ -35,16 +35,16 @@ use tracing::info;
 pub(super) const DISPATCH_BATCH: usize = 256;
 pub(super) type Entries = Arc<[Arc<ObservedEntry>]>;
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(super) enum SaveAction {
+enum SaveAction {
     Capture,
     Restore,
     ManifestOnly,
 }
 
 pub(super) struct SaveState {
-    pub(super) state: ScanResumeState,
-    pub(super) action: SaveAction,
-    pub(super) ack: oneshot::Sender<ScanResumeState>,
+    state: ScanResumeState,
+    action: SaveAction,
+    ack: oneshot::Sender<ScanResumeState>,
 }
 
 impl SaveState {
@@ -318,7 +318,10 @@ async fn deliver(forwarder: &ObservedForwarder<Entries>, pending: &mut Vec<Arc<O
     }
     Ok(())
 }
-async fn save(control: &mpsc::Sender<SaveState>, state: &mut ScanResumeState, action: SaveAction) -> Result<()> {
+/// 仅在数据库回执到达后才能复用快照。目录检查点和源末屏障共用此规则。
+async fn save(
+    control: &mpsc::Sender<SaveState>, state: &mut ScanResumeState, action: SaveAction,
+) -> Result<SaveAction> {
     let (tx, rx) = oneshot::channel();
     control
         .send(SaveState {
@@ -331,7 +334,7 @@ async fn save(control: &mpsc::Sender<SaveState>, state: &mut ScanResumeState, ac
     *state = rx
         .await
         .map_err(|_| AppError::ConsumerError("ClickHouse checkpoint was not acknowledged".into()))?;
-    Ok(())
+    Ok(SaveAction::ManifestOnly)
 }
 async fn produce(
     source: ResumableScan, state: &mut ScanResumeState, statistics: &TaskStatistics,
@@ -365,8 +368,7 @@ async fn produce_items(
     mut progress: ScanProgress,
 ) -> Result<()> {
     let mut pending = Vec::with_capacity(DISPATCH_BATCH);
-    // 仅在写入屏障和快照确认后置真；后续实际观察一旦交付，就必须重新封存事实。
-    let mut snapshot_matches_facts = false;
+    let mut next_save = SaveAction::Capture;
     let mut tick = interval(Duration::from_millis(100));
     tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
     loop {
@@ -384,13 +386,12 @@ async fn produce_items(
                 ResumableScanItem::Resumed(event) => {
                     pending.clear();
                     cancel.interrupt(forwarder.barrier()).await??;
-                    cancel.interrupt(save(&control, state, SaveAction::Restore)).await??;
-                    snapshot_matches_facts = true;
+                    next_save = cancel.interrupt(save(&control, state, SaveAction::Restore)).await??;
                     progress.resumed(&event, statistics).await?;
                     statistics.restore_scan_event_counts(&state.statistics).await?;
                 }
                 ResumableScanItem::Entry(entry) => {
-                    snapshot_matches_facts = false;
+                    next_save = SaveAction::Capture;
                     pending.push(Arc::from(entry));
                     if pending.len() >= DISPATCH_BATCH {
                         cancel.interrupt(deliver(&forwarder, &mut pending)).await??;
@@ -413,13 +414,7 @@ async fn produce_items(
                     state.observed_entries = prefix.scanned.total();
                     state.advance()?;
                     state.statistics = statistics.checkpoint_for_scan_prefix(&prefix).await?;
-                    let action = if snapshot_matches_facts {
-                        SaveAction::ManifestOnly
-                    } else {
-                        SaveAction::Capture
-                    };
-                    cancel.interrupt(save(&control, state, action)).await??;
-                    snapshot_matches_facts = true;
+                    next_save = cancel.interrupt(save(&control, state, next_save)).await??;
                     progress.confirm(checkpoint);
                     info!(
                         version = state.version,
@@ -453,13 +448,7 @@ async fn produce_items(
     state.observed_entries = statistics.scanned_entries().await;
     state.advance()?;
     state.statistics = statistics.statistics_checkpoint().await?;
-    // 最后一次 checkpoint 后没有新观察时，只更新 FINALIZING 统计和阶段，复用已确认事实。
-    let action = if snapshot_matches_facts {
-        SaveAction::ManifestOnly
-    } else {
-        SaveAction::Capture
-    };
-    cancel.interrupt(save(&control, state, action)).await??;
+    cancel.interrupt(save(&control, state, next_save)).await??;
     #[cfg(feature = "lab-fault-injection")]
     if std::env::var_os("TERRASYNC_LAB_SCAN_FAIL_AFTER_FINALIZING").is_some() {
         return Err(AppError::ScanError(
