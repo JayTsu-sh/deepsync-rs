@@ -15,6 +15,9 @@ matrix_paths() {
   export LAB_CIFS_NIGHTLY_USERNAME LAB_CIFS_NIGHTLY_PASSWORD
   export LAB_HDFS_LOCATION LAB_HDFS_ADMIN_USER LAB_HDFS_CONFIG_DIR LAB_HDFS_KEYTAB
   export LAB_HDFS_BASE_PATH
+  if [[ -z "${LAB_HDFS_NAMESPACE_ANCHOR:-}" && -z "${LAB_HDFS_BLOCK_POOL_ID:-}" ]]; then
+    unset LAB_HDFS_NAMESPACE_ANCHOR LAB_HDFS_BLOCK_POOL_ID
+  fi
   hdfs_scope="${run_id%%-*}-$(printf %s "$run_id" | sha256sum | cut -d' ' -f1)-matrix"
   matrix_prefix="ci/$run_id/single-process-matrix"
 }
@@ -31,13 +34,17 @@ watch_matrix_cancellation() {
 }
 
 run_bounded() {
-  local deadline="$1" parent="$BASHPID" pid status=0
+  local deadline="$1" parent="$BASHPID"
   shift
   [[ "$cancelled" == false ]] || return 143
   # 监督进程独立于调用方的进程组。即使调用方被杀，它仍持锁直到操作及 worker 退出。
   setsid python3 "$repo_root/tests/lab/run-single-matrix-operation.py" \
     "$parent" "$deadline" "${matrix_kill_grace:-4}" "$@" &
-  pid=$!
+  wait_matrix_child "$!"
+}
+
+wait_matrix_child() {
+  local pid="$1" status=0
   if [[ "$cancelled" == false ]]; then
     wait "$pid" || status=$?
   fi
@@ -60,8 +67,26 @@ record_operation() {
   attempt="$(evidence begin "$name" "$mutates" "${endpoints[@]}")" || return
   # 下游原始输出只进入私有临时文件。公开证据仅保留允许列表中的诊断字段。
   run_bounded "$deadline" "$@" >"$raw_log" 2>&1 || status=$?
+  if (( status == 0 )) && [[ "${2:-}" == --delete-verified-hdfs-run ]] &&
+    ! grep -Fxq -- 'HDFS_CLEANUP_VERIFIED' "$raw_log"; then
+    status=1
+  fi
   evidence finish "$attempt" "$status" "$raw_log" || return
   return "$status"
+}
+
+matrix_hdfs_base() {
+  local root
+  root="$(hdfs_run_root "$hdfs_scope")" || return
+  printf '%s\n' "${root%/$hdfs_scope/hdfs}"
+}
+
+matrix_driver_sha() {
+  sha256sum <"$binary" | cut -d' ' -f1
+}
+
+delete_matrix_hdfs() {
+  record_operation hdfs.delete true 45s hdfs:destination -- "$binary" "$1" "$hdfs_base" "$hdfs_scope"
 }
 
 cifs_action() {

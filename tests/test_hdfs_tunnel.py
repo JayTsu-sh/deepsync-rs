@@ -122,7 +122,7 @@ with socket.socket(socket.AF_UNIX) as server:
         path.write_text(source)
         path.chmod(0o700)
 
-    def invoke(self, fault="", managed=False, *, certify_kdcs=False, reject_kdc=""):
+    def invoke(self, fault="", managed=False, *, certify_kdcs=False, reject_kdc="", after_gateway=None):
         env = dict(self.env, FAULT=fault, REJECT_KDC=reject_kdc)
         wrapper = LAB / "with-hdfs-tunnel.sh"
         if managed:
@@ -135,6 +135,7 @@ with socket.socket(socket.AF_UNIX) as server:
             [
                 str(wrapper),
                 *(["--certify-kdcs"] if certify_kdcs else []),
+                *(["--after-gateway", after_gateway] if after_gateway else []),
                 sys.executable,
                 "-c",
                 (
@@ -158,6 +159,12 @@ with socket.socket(socket.AF_UNIX) as server:
             result.stdout.index("127.0.0.161:10088"),
             result.stdout.index("127.0.0.164:10088"),
         )
+
+    def test_recovery_starts_with_the_other_gateway(self):
+        result = self.invoke(after_gateway=PRIMARY)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.starts.read_text().splitlines(), [BACKUP])
+        self.assertIn(f"ssh-gateway-{BACKUP}", result.stdout)
 
     def test_primary_with_both_name_node_routes_keeps_primary(self):
         result = self.invoke()

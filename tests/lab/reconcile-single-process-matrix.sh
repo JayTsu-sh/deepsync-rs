@@ -7,11 +7,30 @@ mode="${2:---direct}"
 producer_outcome="${3:-}"
 lifecycle_outcome="${4:-}"
 finalizer_outcome="${5:-}"
-case "$mode" in --direct|--report-only) ;; *) exit 2 ;; esac
+case "$mode" in --direct|--hdfs-tunnel|--hdfs-worker|--report-only) ;; *) exit 2 ;; esac
 case "$producer_outcome" in ''|success|failure|cancelled) ;; *) exit 2 ;; esac
 case "$lifecycle_outcome" in ''|success|failure|cancelled) ;; *) exit 2 ;; esac
 case "$finalizer_outcome" in ''|success|failure|cancelled) ;; *) exit 2 ;; esac
 watch_matrix_cancellation
+
+if [[ "$mode" == --hdfs-worker ]]; then
+  # The parent owns the lock across tunnel startup, the delete and evidence publication.
+  [[ "/proc/$$/fd/9" -ef "$state_root/run.lock" ]] && flock --exclusive --nonblock 9 || exit 2
+  plan="$(evidence hdfs-recovery "$run_id")"
+  case "$plan" in 10.128.135.16[14]) ;; *) exit 2 ;; esac
+  case "${LAB_HDFS_TUNNEL_GATEWAY:-}" in 10.128.135.16[14]) ;; *) exit 2 ;; esac
+  hdfs_base="$(matrix_hdfs_base)"
+  driver_sha="$(matrix_driver_sha)"
+  evidence match-hdfs "$hdfs_scope" "$hdfs_base" "${LAB_HDFS_NAMESPACE_ANCHOR:-}" \
+    "${LAB_HDFS_BLOCK_POOL_ID:-}" "$driver_sha"
+  cleanup_runtime="$(mktemp -d "${RUNNER_TEMP:-/tmp}/terrasync-hdfs-recovery.XXXXXXXX")"
+  trap 'rm -rf -- "$cleanup_runtime"' EXIT
+  raw_log="$cleanup_runtime/operation.log"
+  export LAB_HDFS_DESTINATION_CCACHE="FILE:$cleanup_runtime/krb5cc"
+  delete_matrix_hdfs --delete-verified-hdfs-run
+  exit
+fi
+
 # Matrix may have been cancelled before creating any state.
 [[ -d "$state_root" ]] || exit 0
 exec 9>"$state_root/run.lock"
@@ -42,7 +61,7 @@ if [[ "${TS_SINGLE_WORKFLOW_CANCELLED:-false}" == true ||
 fi
 evidence interrupt
 evidence publish
-[[ "$mode" == --direct ]] || exit 0
+[[ "$mode" != --report-only ]] || exit 0
 
 check_cancelled() {
   [[ "$cancelled" == false ]] || exit 143
@@ -100,6 +119,25 @@ if evidence touched dxn && [[ "$(evidence status dxn.recheck):$(evidence status 
       check_cancelled
       if [[ "$operation" == recheck && "$status_dxn" != 0 ]]; then break; fi
     done
+  fi
+fi
+check_cancelled
+if [[ "$mode" == --hdfs-tunnel ]]; then
+  if plan="$(evidence hdfs-recovery "$run_id")"; then
+    case "$plan" in
+      legacy|done) ;;
+      blocked)
+        echo "HDFS recovery blocked for inspection of $run_id" >&2
+        status=1
+        ;;
+      *)
+        "$repo_root/tests/lab/with-hdfs-tunnel.sh" --after-gateway "$plan" \
+          "$repo_root/tests/lab/reconcile-single-process-matrix.sh" "$run_id" --hdfs-worker &
+        wait_matrix_child "$!" || status=1
+        ;;
+    esac
+  else
+    status=1
   fi
 fi
 check_cancelled

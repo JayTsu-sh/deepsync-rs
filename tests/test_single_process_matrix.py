@@ -1,3 +1,4 @@
+import hashlib
 import importlib.util
 import json
 import os
@@ -115,6 +116,60 @@ class SingleProcessMatrixTest(unittest.TestCase):
 
     def test_complete_64_cell_report_passes(self):
         self.validator.validate_report(self.report())
+
+    def test_hdfs_recovery_uses_private_intent_and_refuses_unknown_writes(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = pathlib.Path(directory) / "evidence"
+            root.mkdir()
+            script = ROOT / "tests/lab/single-matrix-evidence.py"
+
+            def evidence(*args, check=True):
+                return subprocess.run(
+                    [sys.executable, str(script), args[0], str(root), *args[1:]],
+                    check=check, capture_output=True, text=True,
+                )
+
+            run_id = "nightly-hdfs-recovery"
+            scope = f"nightly-{hashlib.sha256(run_id.encode()).hexdigest()}-matrix"
+            evidence("init", run_id, "a" * 40, "b" * 40, "clean", "hdfs", "")
+            self.assertEqual(evidence("hdfs-recovery", run_id).stdout.strip(), "legacy")
+            target = (scope, "hdfs://ci@hdfscluster/tmp/lab", "/anchor", "BP-test")
+            evidence("register-hdfs", *target, "10.128.135.164", "d" * 64)
+            self.assertEqual(evidence("hdfs-recovery", run_id).stdout.strip(), "10.128.135.164")
+            self.assertEqual(evidence("hdfs-recovery", "nightly-other").stdout.strip(), "blocked")
+            self.assertNotIn("BP-test", (root / "matrix.json").read_text())
+            evidence("match-hdfs", *target, "d" * 64)
+            self.assertNotEqual(evidence("match-hdfs", *target, "e" * 64, check=False).returncode, 0)
+            evidence("begin", "hdfs__local.copy", "true", "hdfs:source", "local:destination")
+            evidence("interrupt")
+            self.assertEqual(evidence("hdfs-recovery", run_id).stdout.strip(), "blocked")
+
+    def test_hdfs_recovery_blocks_authorization_errors_and_bounds_transport_retries(self):
+        script = ROOT / "tests/lab/single-matrix-evidence.py"
+        run_id = "nightly-hdfs-delete"
+        scope = f"nightly-{hashlib.sha256(run_id.encode()).hexdigest()}-matrix"
+        for failure, allowed in (("Connectivity", 3), ("PermissionDenied", 1), ("InvalidInput", 1)):
+            with self.subTest(failure=failure), tempfile.TemporaryDirectory() as directory:
+                root = pathlib.Path(directory) / "evidence"
+                root.mkdir()
+
+                def evidence(command, *args):
+                    return subprocess.run(
+                        [sys.executable, str(script), command, str(root), *args],
+                        check=True, capture_output=True, text=True,
+                    ).stdout.strip()
+
+                log = pathlib.Path(directory) / "private.log"
+                log.write_text(f"HDFS_CLEANUP_FAILURE={failure}\n")
+                evidence("init", run_id, "a" * 40, "b" * 40, "clean", "hdfs", "")
+                evidence("register-hdfs", scope, "hdfs://ci@hdfscluster/tmp/lab", "/anchor",
+                         "BP-test", "10.128.135.164", "d" * 64)
+                for _ in range(allowed):
+                    self.assertEqual(evidence("hdfs-recovery", run_id), "10.128.135.164")
+                    attempt = evidence("begin", "hdfs.delete", "true", "hdfs:destination")
+                    # An authority error in the log survives a watchdog exit.
+                    evidence("finish", attempt, "124", str(log))
+                self.assertEqual(evidence("hdfs-recovery", run_id), "blocked")
 
     def test_aggregate_requires_both_original_phases(self):
         for phase in ("execution", "cleanup"):
@@ -345,7 +400,8 @@ class SingleProcessMatrixTest(unittest.TestCase):
                 condition = workflow_text[step:].split("        if:", 1)[1].split("}}", 1)[0]
                 self.assertIn("steps.single_matrix.outputs.state_created == 'true'", condition)
             self.assertIn("steps.single_matrix.outputs.reconciled != 'true'", workflow_text[reconcile:finalize])
-            self.assertNotIn("--hdfs-tunnel", workflow_text[reconcile:upload])
+            self.assertIn('"$RUN_ID" --hdfs-tunnel', workflow_text[reconcile:finalize])
+            self.assertNotIn("--hdfs-tunnel", workflow_text[finalize:upload])
             self.assertEqual(workflow_text[reconcile:upload].count("steps.single_matrix.outputs.producer_outcome"), 2)
             self.assertEqual(workflow_text[reconcile:upload].count("steps.single_matrix.outputs.finalizer_outcome"), 2)
             self.assertEqual(workflow_text[reconcile:upload].count("LIFECYCLE_OUTCOME: ${{ steps.single_matrix.outcome }}"), 2)

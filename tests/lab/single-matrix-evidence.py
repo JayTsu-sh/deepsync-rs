@@ -2,6 +2,7 @@
 # TS-SINGLE matrix report v3
 """Durable progress and redacted evidence for the single-process lab matrix."""
 
+import hashlib
 import json
 import os
 import re
@@ -34,6 +35,9 @@ CAUSES = {
     "smb_transport",
 }
 OUTCOME_ORDER = ("not_indicated", "acknowledged", "published", "changed_or_unknown", "unknown")
+HDFS_GATEWAYS = {"10.128.135.164", "10.128.135.161"}
+HDFS_RETRYABLE = {"Connectivity", "Timeout", "Killed", "Cancelled"}
+HDFS_DELETE_ATTEMPTS = 3
 
 
 def read(path):
@@ -97,6 +101,76 @@ def mark(evidence, field, value):
     durable_write(path, run)
     if field == "touched":
         publish(evidence)
+
+
+def hdfs_intent(run, scope, base, anchor, block_pool, gateway, driver_sha):
+    run_id = run["run_id"]
+    expected = f"{run_id.split('-', 1)[0]}-{hashlib.sha256(run_id.encode()).hexdigest()}-matrix"
+    if (
+        run["source_state"] != "clean"
+        or scope != expected
+        or not base.startswith("hdfs://")
+        or not anchor.startswith("/")
+        or not block_pool
+        or gateway not in HDFS_GATEWAYS
+        or not re.fullmatch(r"[0-9a-f]{64}", driver_sha)
+    ):
+        raise SystemExit("Invalid HDFS cleanup intent")
+    return dict(scope=scope, base=base, anchor=anchor, block_pool=block_pool,
+                gateway=gateway, driver_sha=driver_sha)
+
+
+def register_hdfs(evidence, *values):
+    path = evidence.parent / "run.json"
+    run = read(path)
+    if "hdfs" in run["touched"]:
+        raise SystemExit("HDFS scope already registered")
+    run["hdfs_guard"] = hdfs_intent(run, *values)
+    run["touched"].append("hdfs")
+    durable_write(path, run)
+    publish(evidence)
+
+
+def hdfs_recovery(evidence, run_id):
+    run = read(evidence.parent / "run.json")
+    guard = run.get("hdfs_guard")
+    if guard is None:
+        return "legacy"
+    if run["run_id"] != run_id or run["source_state"] != "clean":
+        return "blocked"
+    deletes = []
+    for path in attempt_paths(evidence):
+        attempt = read(path)
+        if attempt["operation"] == "hdfs.delete":
+            deletes.append(attempt)
+        elif attempt["status"] != "passed" and any(
+            endpoint.startswith("hdfs:") for endpoint in attempt["endpoints"]
+        ):
+            # Even a source connection can create a directory (ensure_dir).
+            # A dead local process does not prove the remote mutation settled.
+            return "blocked"
+    if any(
+        any(item["class"] not in HDFS_RETRYABLE for item in attempt.get("diagnostics", []))
+        or not (
+            attempt["status"] in {"interrupted", "passed"}
+            or attempt["status"] == "failed" and attempt["cause"] in HDFS_RETRYABLE
+        )
+        for attempt in deletes
+    ):
+        return "blocked"
+    if deletes and deletes[-1]["status"] == "passed":
+        return "done"
+    if len(deletes) >= HDFS_DELETE_ATTEMPTS or guard.get("gateway") not in HDFS_GATEWAYS:
+        return "blocked"
+    return guard["gateway"]
+
+
+def match_hdfs(evidence, scope, base, anchor, block_pool, driver_sha):
+    run = read(evidence.parent / "run.json")
+    guard = run["hdfs_guard"]
+    candidate = hdfs_intent(run, scope, base, anchor, block_pool, guard["gateway"], driver_sha)
+    if candidate != guard:
+        raise SystemExit("HDFS recovery target or driver differs from the recorded run")
 
 
 def begin(evidence, operation, mutates, *endpoints):
@@ -285,7 +359,7 @@ def publish(evidence):
     report = read(evidence.parent / "run.json")
     overall = phase_status(report)
     touched = report.pop("touched")
-    for field in ("producer", "workflow_outcome", "hdfs_target", "dxn_target"):
+    for field in ("producer", "workflow_outcome", "hdfs_target", "dxn_target", "hdfs_guard"):
         report.pop(field, None)
     operations = [read(path) for path in attempt_paths(evidence)]
     latest = {op["operation"]: op for op in operations}
@@ -358,6 +432,12 @@ def main(args):
         record_phase(evidence, *values)
     elif command == "mark":
         mark(evidence, *values)
+    elif command == "register-hdfs":
+        register_hdfs(evidence, *values)
+    elif command == "hdfs-recovery":
+        print(hdfs_recovery(evidence, *values))
+    elif command == "match-hdfs":
+        match_hdfs(evidence, *values)
     elif command == "begin":
         begin(evidence, *values)
     elif command == "finish":

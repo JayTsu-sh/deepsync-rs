@@ -6,9 +6,15 @@ umask 077
 managed=false
 client_faults=false
 certify_kdcs=false
+after_gateway=""
 case "${1:-}" in
   --client-faults) client_faults=true; shift ;;
   --certify-kdcs) certify_kdcs=true; shift ;;
+  --after-gateway)
+    after_gateway="${2:-}"
+    case "$after_gateway" in 10.128.135.16[14]) ;; *) exit 2 ;; esac
+    shift 2
+    ;;
 esac
 launching=false
 cancel_pending=false
@@ -127,6 +133,9 @@ dual_rules="${single_rules/ip daddr 127.0.0.164 tcp dport 10088/$dual_kdc_rule}"
 if [[ "$normalized_rules" == "$dual_rules" ]]; then
   gateways+=(10.128.135.161)
   forwards+=("$replica_kdc_forward:$replica_kdc")
+  if [[ "$after_gateway" == "$primary_gateway" ]]; then
+    gateways=("${gateways[1]}" "${gateways[0]}")
+  fi
 elif [[ "$normalized_rules" == "$single_rules" ]]; then
   echo 'HDFS backup gateway and KDC require the updated runner firewall' >&2
 else
@@ -388,6 +397,7 @@ export LAB_HDFS_LOCATION='hdfs://terrasync-lab-ci%40HDFS.INTERNAL@hdfscluster/'
 export LAB_HDFS_ADMIN_USER='terrasync-lab-ci@HDFS.INTERNAL' LAB_HDFS_CONFIG_DIR="$runtime"
 export LAB_HDFS_KEYTAB="$ci_dir/client.keytab" LAB_HDFS_BASE_PATH='/tmp/terrasync-nightly/terrasync-lab-ci'
 export LAB_HDFS_FINGERPRINT="hdfscluster-kerberos/10.30.3.160+10.30.3.162/ssh-gateway-$selected_gateway"
+export LAB_HDFS_TUNNEL_GATEWAY="$selected_gateway"
 check_forwards
 if [[ "$certify_kdcs" == true ]]; then
   certify_kdc() {

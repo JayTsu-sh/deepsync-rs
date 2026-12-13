@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# TS-SINGLE lifecycle contract v5
+# TS-SINGLE lifecycle contract v6
 # The caller holds the shared lab lock until this command exits.
 set -euo pipefail
 run_id="${1:?run id required}"
@@ -53,7 +53,7 @@ if [[ ! -s "$TS_SINGLE_CLAIM_FILE" || "$(< "$TS_SINGLE_CLAIM_FILE")" != "$run_id
 fi
 
 reconcile_status=0
-TS_SINGLE_INITIAL_CLEANUP=true run_phase "$script_dir/reconcile-single-process-matrix.sh" "$run_id" --direct "$outcome" || reconcile_status=$?
+TS_SINGLE_INITIAL_CLEANUP=true run_phase "$script_dir/reconcile-single-process-matrix.sh" "$run_id" "$mode" "$outcome" || reconcile_status=$?
 case "$reconcile_status" in
   0) finalizer_outcome=success ;;
   130|143) finalizer_outcome=cancelled ;;
