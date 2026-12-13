@@ -527,6 +527,15 @@ unknown or failed HDFS cleanup, use the recorded scope and routing details to lo
 the original cluster and verify it independently before manual cleanup.
 A known alias or routing fingerprint alone does not prove cluster identity.
 
+For a scope recorded before writes on a guarded connection, the matrix
+driver supports explicit `--delete-verified-hdfs-run HDFS_BASE SCOPE`.
+Set both `LAB_HDFS_NAMESPACE_ANCHOR` to the administrator-owned identity
+file outside the scope and `LAB_HDFS_BLOCK_POOL_ID` to its independently
+recorded block pool ID. The same settings guard matrix writes, reads and
+cleanup. The verified command prints `HDFS_CLEANUP_VERIFIED` only after
+deletion or confirmed absence on a connection that verified the namespace.
+Apply it under the lab lock after confirming the previous writer stopped.
+
 The systemd stop hook records the actual worker exit before cleanup. The
 workflow publishes a diagnostic artifact for failures and cancellations,
 with a separate certification artifact only after the gate, local cleanup,
