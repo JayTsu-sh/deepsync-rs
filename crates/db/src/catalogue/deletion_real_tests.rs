@@ -183,3 +183,83 @@ async fn second_page_faults(fixture: &Fixture) -> Result<()> {
     }
     Ok(())
 }
+
+async fn recover_versions(fixture: &Fixture) -> Result<()> {
+    let descriptor = || {
+        let mut descriptor = request("versions", true);
+        descriptor.binding.target_history = true;
+        descriptor
+    };
+    let version = |path: &str, i| {
+        Arc::new(observation(
+            BackendKind::S3,
+            path.into(),
+            EntryKind::File,
+            1,
+            [1; 3],
+            None,
+            None,
+            None,
+            Some((Some(format!("v{i:03}")), i == 256, false)),
+        ))
+    };
+    let first = fixture.open("page_versions").await?;
+    first.begin_copy_generation(&descriptor()).await?;
+    let mut old = Vec::new();
+    for path in ["active", "gone"] {
+        old.extend((0..257).map(|i| version(path, i)));
+    }
+    old.push(version("tail", 0));
+    first.batch_insert_base_record(&old).await?;
+    first.commit_scan_generation().await?;
+    first
+        .finish_copy_generation(CopyGenerationPhase::Completed, None)
+        .await?;
+    let failed = first.new_execution_scope();
+    failed.begin_copy_generation(&descriptor()).await?;
+    let mut database = failed.new_execution_scope();
+    assert_eq!(
+        database.begin_copy_generation(&descriptor()).await?,
+        CopyGenerationStatus::Recovering
+    );
+    database.batch_insert_base_record(&[version("active", 999)]).await?;
+    database.sync_client = database.sync_client.with_option("max_result_rows", "256");
+
+    // 接续失败代次仍要返回每个未处理版本，不能把路径当作唯一游标。
+    let mut candidates = database.detect_deleted_items().await?;
+    for entry in old {
+        assert!(matches!(candidates.next().await?, Some(DeletionStatus::Deleted(actual)) if actual == *entry));
+    }
+    assert!(candidates.next().await?.is_none());
+
+    // 单独验证重放模式。第一页全部退役，第二页和第三页的同一路径只交付一次。
+    database.generation_lifecycle.lock().await.copy_recovery = true;
+    let mut candidates = database.detect_deleted_items().await?;
+    for path in ["gone", "tail"] {
+        assert!(
+            matches!(candidates.next().await?, Some(DeletionStatus::Deleted(actual)) if actual == *version(path, 0))
+        );
+    }
+    assert!(candidates.next().await?.is_none());
+    assert_eq!(database.get_count("base").await?, 259);
+    let active: Vec<String> = database
+        .sync_client
+        .query("SELECT version_id FROM base_page_versions FINAL WHERE relative_path='active'")
+        .fetch_all()
+        .await?;
+    assert_eq!(active, ["v999"]);
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "需使用隔离的 ClickHouse 单机和双副本集群"]
+async fn real_deletion_pages_retire_only_replayed_versions() -> Result<()> {
+    for cluster in [false, true] {
+        let fixture = Fixture::new(cluster).await?;
+        let result = recover_versions(&fixture).await;
+        let cleanup = fixture.cleanup().await;
+        result?;
+        cleanup?;
+    }
+    Ok(())
+}

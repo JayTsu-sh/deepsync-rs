@@ -139,16 +139,23 @@ impl SnapshotRow {
     }
 }
 
+/// 负深度、逻辑路径、持久路径和版本槽，与删除查询的排序元组一致。
+pub(crate) type DeletionKey = (i64, String, String, String);
+
 /// 删除页只读取排序键和原生快照，避免同时加载 tags、摘要等重复元数据。
 #[derive(Deserialize, clickhouse::Row)]
 pub(crate) struct DeletionRow {
-    pub deletion_key: (i64, String, String, String),
+    pub deletion_key: DeletionKey,
     backend_kind: String,
     backend_id: String,
     entry_snapshot: Vec<u8>,
 }
 
 impl DeletionRow {
+    pub(crate) fn path(&self) -> &str {
+        &self.deletion_key.2
+    }
+
     pub(crate) fn into_observation(self) -> Result<ObservedEntry> {
         SnapshotRow {
             relative_path: self.deletion_key.2,

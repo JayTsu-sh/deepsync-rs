@@ -440,6 +440,7 @@ def run_copy_generations():
         if "--rename-generations" in sys.argv:
             run_cases(
                 'real_deletion_pages_keep_unprocessed_candidates',
+                'real_deletion_pages_retire_only_replayed_versions',
                 'real_rename_after_failed_comparison_of_the_same_item',
                 cwd=ROOT, env=environment, package="db",
             )

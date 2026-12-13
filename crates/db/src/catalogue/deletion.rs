@@ -13,7 +13,7 @@ use super::lifecycle::CopyFactRange;
 use crate::execution::queries::check_scan_cancellation;
 use crate::execution::read::QuorumRead;
 use crate::get_scan_base_table_name;
-use crate::schema::records::{DeletionRow, StorageEntryRecord};
+use crate::schema::records::{DeletionKey, DeletionRow, StorageEntryRecord};
 use crate::{DatabaseError, Result};
 
 /// Represents the status of a deleted item, either a permanent deletion or a rename
@@ -106,7 +106,9 @@ struct DeletionPages<'a> {
     base: String,
     working: u8,
     facts: Option<CopyFactRange>,
-    after: Option<(i64, String, String, String)>,
+    after: Option<DeletionKey>,
+    recovery: bool,
+    done: bool,
 }
 
 impl DeletionCandidates<'_> {
@@ -128,19 +130,19 @@ impl DeletionCandidates<'_> {
     }
 
     pub async fn next(&mut self) -> Result<Option<DeletionStatus>> {
-        check_scan_cancellation()?;
-        if let Some(status) = self.pending.next() {
-            return Ok(Some(status));
+        loop {
+            check_scan_cancellation()?;
+            if let Some(status) = self.pending.next() {
+                return Ok(Some(status));
+            }
+            let Some(pages) = &mut self.pages else {
+                return Ok(None);
+            };
+            if pages.done {
+                return Ok(None);
+            }
+            self.pending = pages.read().await?.into_iter();
         }
-        let Some(pages) = &mut self.pages else {
-            return Ok(None);
-        };
-        let page = pages.read().await?;
-        if page.len() < PAGE_ROWS {
-            self.pages = None;
-        }
-        self.pending = page.into_iter();
-        Ok(self.pending.next())
     }
 }
 
@@ -166,12 +168,21 @@ impl DeletionPages<'_> {
             query = query.bind(key);
         }
         let rows = query.fetch_quorum_all::<DeletionRow>().await?;
+        // 整页都可能是已重放的版本。只按原始行判断结束，退役确认前不推进游标。
+        let done = rows.len() < PAGE_ROWS;
         let last = rows.last().map(|row| row.deletion_key.clone());
-        let statuses = rows
-            .into_iter()
-            .map(|row| row.into_observation().map(DeletionStatus::Deleted))
-            .collect::<Result<Vec<_>>>()?;
+        let statuses = if self.recovery {
+            let previous = self.after.as_ref().map(|(_, _, path, _)| path.as_str());
+            self.database
+                .copy_recovery_deletions(rows, self.working, self.facts, previous)
+                .await?
+        } else {
+            rows.into_iter()
+                .map(|row| row.into_observation().map(DeletionStatus::Deleted))
+                .collect::<Result<Vec<_>>>()?
+        };
         self.after = last;
+        self.done = done;
         Ok(statuses)
     }
 }
@@ -183,7 +194,7 @@ impl ClickHouseDatabase {
         let working = self.get_cached_scan_state().await?;
         let facts = self.copy_fact_range().await?;
         let recovery = self.is_copy_recovery().await;
-        if !recovery && !self.has_rename_candidates(&base, working, facts).await? {
+        if recovery || !self.has_rename_candidates(&base, working, facts).await? {
             return Ok(DeletionCandidates {
                 pending: Vec::new().into_iter(),
                 pages: Some(DeletionPages {
@@ -192,6 +203,8 @@ impl ClickHouseDatabase {
                     working,
                     facts,
                     after: None,
+                    recovery,
+                    done: false,
                 }),
             });
         }
@@ -202,11 +215,7 @@ impl ClickHouseDatabase {
             .bind(1 - working)
             .fetch_quorum_all::<StorageEntryRecord>()
             .await?;
-        let statuses = if recovery {
-            self.copy_recovery_deletions(rows, working).await?
-        } else {
-            self.classify_deleted_candidates(&base, rows, facts, working).await?
-        };
+        let statuses = self.classify_deleted_candidates(&base, rows, facts, working).await?;
         debug!("Found {} deleted or renamed entries", statuses.len());
         Ok(DeletionCandidates {
             pending: statuses.into_iter(),
