@@ -285,7 +285,7 @@ impl ClickHouseDatabase {
 }
 
 // SQL 参数经客户端转义后成为文本；同时约束键数和字节数，覆盖合法长路径。
-fn bounded_keys<T>(keys: &[T], size: impl Fn(&T) -> usize) -> Vec<&[T]> {
+pub(super) fn bounded_keys<T>(keys: &[T], size: impl Fn(&T) -> usize) -> Vec<&[T]> {
     let mut chunks = Vec::new();
     let mut start = 0;
     while start < keys.len() {

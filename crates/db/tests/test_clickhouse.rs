@@ -46,6 +46,15 @@ mod clickhouse_integration_tests {
         }
     }
 
+    async fn deleted_items(database: &ClickHouseDatabase) -> Vec<DeletionStatus> {
+        let mut candidates = database.detect_deleted_items().await.unwrap();
+        let mut items = Vec::new();
+        while let Some(status) = candidates.next().await.unwrap() {
+            items.push(status);
+        }
+        items
+    }
+
     fn generate_unique_job_id(prefix: &str) -> String {
         let counter = TEST_COUNTER.fetch_add(1, Ordering::SeqCst);
         let timestamp = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
@@ -844,7 +853,7 @@ mod clickhouse_integration_tests {
 
         database.begin_scan_generation().await.unwrap();
         database.create_scan_temporary_table().await.unwrap();
-        let deleted: Vec<_> = database.detect_deleted_items().await.unwrap().collect();
+        let deleted: Vec<_> = deleted_items(&database).await;
         assert!(matches!(&deleted[..], [DeletionStatus::Deleted(entry)] if entry == changed.as_ref()));
         database
             .batch_delete_base_record(&["nested/file".into()])
@@ -901,7 +910,7 @@ mod clickhouse_integration_tests {
         let adapter_b = ClickHouseDatabase::new(&config, &job_id).unwrap();
         assert_eq!(adapter_b.begin_scan_generation().await.unwrap(), 1);
         adapter_b.batch_insert_base_record(&[survivor]).await.unwrap();
-        let detected: Vec<_> = adapter_b.detect_deleted_items().await.unwrap().collect();
+        let detected: Vec<_> = deleted_items(&adapter_b).await;
 
         assert_eq!(detected.len(), 1);
         assert!(matches!(
@@ -1600,7 +1609,7 @@ mod clickhouse_integration_tests {
         db.drop_scan_temporary_table().await.unwrap();
 
         // detect_deleted
-        let deleted: Vec<_> = db.detect_deleted_items().await.unwrap().collect();
+        let deleted: Vec<_> = deleted_items(&db).await;
         assert_eq!(deleted.len(), 10);
         for status in &deleted {
             assert!(matches!(status, DeletionStatus::Deleted(_)));
@@ -1759,7 +1768,7 @@ mod clickhouse_integration_tests {
         db.drop_scan_temporary_table().await.unwrap();
 
         // detect_deleted: base 中 920 条 old-state 未被覆盖
-        let deleted: Vec<_> = db.detect_deleted_items().await.unwrap().collect();
+        let deleted: Vec<_> = deleted_items(&db).await;
         assert_eq!(deleted.len(), 920);
 
         cleanup_test_tables(&db, &job_id).await.unwrap();

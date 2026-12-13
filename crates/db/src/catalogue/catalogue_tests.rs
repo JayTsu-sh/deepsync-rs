@@ -232,7 +232,7 @@ async fn cluster_catalogue_copy_sync_and_delete_are_job_isolated() -> Result<()>
     );
     a.insert_temp_to_base_table(&[("added".into(), String::new(), false)])
         .await?;
-    let final_events: Vec<_> = a.detect_deleted_items().await?.collect();
+    let final_events = a.detect_deleted_items().await?.collect().await?;
     assert!(final_events.iter().any(
         |event| matches!(event, DeletionStatus::Deleted(entry) if entry.get_relative_path().to_string_lossy()=="gone")
     ));
@@ -326,7 +326,7 @@ async fn cluster_catalogue_versions_survive_reopening_an_uncommitted_generation(
     reopened.create_scan_temporary_table().await?;
     reopened.batch_insert_temp_record(&[version("v2", 13)]).await?;
     reopened.insert_temp_to_base_table(&[]).await?;
-    let deleted: Vec<_> = reopened.detect_deleted_items().await?.collect();
+    let deleted = reopened.detect_deleted_items().await?.collect().await?;
     assert!(matches!(deleted.as_slice(), [DeletionStatus::Deleted(entry)] if entry.get_version_id()==Some("v1")));
     reopened.commit_scan_generation().await?;
     reopened.drop_scan_temporary_table().await?;
@@ -378,7 +378,7 @@ async fn incomplete_copy_keeps_unacknowledged_rename_pending() -> Result<()> {
     assert!(replay.is_empty(), "可确认身份的 rename 延迟到命名空间收尾处理");
     assert_eq!(retry.detect_changed_items().await?.count(), 0);
     retry.insert_temp_to_base_table(&[]).await?;
-    let pending: Vec<_> = retry.detect_deleted_items().await?.collect();
+    let pending = retry.detect_deleted_items().await?.collect().await?;
     assert!(matches!(pending.as_slice(), [DeletionStatus::Renamed(from, to)]
         if from.path().as_str()=="old" && to.path().as_str()=="new" && to.get_size()==20));
     // 观察新路径不能代替物理复制 ACK；调用方复制完成后才确认并退休旧路径。
@@ -575,7 +575,7 @@ async fn history_copy_recovery_keeps_the_group_and_does_not_delete_the_replayed_
                 .collect::<Vec<_>>(),
         )
         .await?;
-    assert_eq!(database.detect_deleted_items().await?.count(), 0);
+    assert!(database.detect_deleted_items().await?.next().await?.is_none());
     let records = fixture.rows("history_copy").await?;
     assert_eq!(records.len(), 3);
     assert!(records.iter().any(|record| record.version_id == "z-old"));
@@ -746,7 +746,7 @@ async fn copy_comparison_binds_new_and_changed_versions_in_source_order() -> Res
     database
         .batch_insert_completed_records(&changes.into_iter().map(|change| change.item).collect::<Vec<_>>())
         .await?;
-    assert_eq!(database.detect_deleted_items().await?.count(), 0);
+    assert!(database.detect_deleted_items().await?.next().await?.is_none());
     database.commit_scan_generation().await?;
     database
         .finish_copy_generation(CopyGenerationPhase::Completed, None)

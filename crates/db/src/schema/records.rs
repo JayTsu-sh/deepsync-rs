@@ -139,6 +139,27 @@ impl SnapshotRow {
     }
 }
 
+/// 删除页只读取排序键和原生快照，避免同时加载 tags、摘要等重复元数据。
+#[derive(Deserialize, clickhouse::Row)]
+pub(crate) struct DeletionRow {
+    pub deletion_key: (i64, String, String, String),
+    backend_kind: String,
+    backend_id: String,
+    entry_snapshot: Vec<u8>,
+}
+
+impl DeletionRow {
+    pub(crate) fn into_observation(self) -> Result<ObservedEntry> {
+        SnapshotRow {
+            relative_path: self.deletion_key.2,
+            backend_kind: self.backend_kind,
+            backend_id: self.backend_id,
+            entry_snapshot: self.entry_snapshot,
+        }
+        .into_observation()
+    }
+}
+
 /// 每行只含一个已选源版本的快照和对应目标绑定，不重新拼造历史或推断目标版本。
 #[derive(Deserialize, clickhouse::Row)]
 pub(crate) struct CopySnapshotRow {

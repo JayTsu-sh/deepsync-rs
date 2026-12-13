@@ -27,6 +27,10 @@ use crate::{
     get_scan_base_table_name,
 };
 
+// 全局关联探测与实际回读必须使用同一组候选条件。
+pub(super) const MISSING_TARGET: &str = "current_state = ? AND copy_path_confirmed";
+pub(super) const RENAME_OBSERVATION: &str = "current_state = ? AND (? OR NOT copy_path_confirmed)";
+
 #[cfg(test)]
 #[path = "comparison/session_tests.rs"]
 mod session_tests;
@@ -472,7 +476,7 @@ impl JoinStrategy {
         let columns = &*FILE_SCAN_COLUMNS_LIST;
         format!(
             "SELECT {columns} FROM {base} FINAL \
-             WHERE current_state = ? AND copy_path_confirmed{facts} \
+             WHERE {MISSING_TARGET}{facts} \
              ORDER BY relative_path, version_id"
         )
     }
@@ -484,7 +488,7 @@ impl JoinStrategy {
         let placeholders = vec!["?"; batch_size].join(", ");
         format!(
             "SELECT {columns} FROM {base} FINAL \
-             WHERE file_handle IN ({placeholders}) AND current_state = ? AND (? OR NOT copy_path_confirmed){facts} \
+             WHERE file_handle IN ({placeholders}) AND {RENAME_OBSERVATION}{facts} \
              ORDER BY file_handle, relative_path, version_id \
              LIMIT 1 BY (relative_path, version_id)"
         )

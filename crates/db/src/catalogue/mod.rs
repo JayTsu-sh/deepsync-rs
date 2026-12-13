@@ -30,7 +30,7 @@ mod write;
 pub use comparison::{CatalogueChange, ComparisonMode};
 pub use copy_changes::{CopyChange, CopyChangeArchiveCoverage, CopyChangeCount, CopyChangePage};
 pub use copy_generation::CopyGenerationStatus;
-pub use deletion::DeletionStatus;
+pub use deletion::{DeletionCandidates, DeletionStatus};
 pub use notifications::{
     MAX_NOTIFICATION_BATCH_BYTES, MAX_NOTIFICATION_BATCH_RECORDS, MAX_NOTIFICATION_RECORD_BYTES, NotificationCursor,
     NotificationKind, NotificationRecord,

@@ -152,7 +152,7 @@ async fn moved_copy_is_retained(config: &ClickHouseConfig, incomplete: bool) -> 
         .await?;
     assert_eq!(database.current_copy_generation().await?.plan.mode, MigrationMode::Full);
     assert_eq!(database.get_count("base").await?, 0);
-    assert_eq!(database.detect_deleted_items().await?.count(), 0);
+    assert!(database.detect_deleted_items().await?.next().await?.is_none());
     database.commit_scan_generation().await?;
     database
         .finish_copy_generation(CopyGenerationPhase::Completed, None)

@@ -146,12 +146,12 @@ pub(super) async fn apply_deletions_and_renames(
 ) -> Result<()> {
     let broadcaster = copy.events;
     source_absence.check_active()?;
-    let deletion_iter = db.detect_deleted_items().await?;
+    let mut candidates = db.detect_deleted_items().await?;
     let mut failure: Option<AppError> = None;
 
-    let mut statuses: Vec<DeletionStatus> = deletion_iter.collect();
+    let statuses = candidates.rename_plan();
     let mut renamed_dirs = HashMap::new();
-    for status in &statuses {
+    for status in statuses.iter() {
         if let DeletionStatus::Renamed(from, to) = status
             && from.get_is_dir()
         {
@@ -171,7 +171,7 @@ pub(super) async fn apply_deletions_and_renames(
     // 无句柄的源历史按 path/version 连续返回；同一 key 的保留决定只交付一次。
     let mut last_preserved_path = None;
     let processing = async {
-        for status in statuses {
+        while let Some(status) = candidates.next().await? {
             source_absence.check_active()?;
             match status {
                 DeletionStatus::Deleted(entry) => {
