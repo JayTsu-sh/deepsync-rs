@@ -53,15 +53,15 @@ impl SourceAbsenceCheck {
 
     /// 这里只确认被查询的当前路径；历史行与虚拟目录不能升级为整 key／子树删除授权。
     pub async fn confirm(
-        &self, source: &StorageContext, entry: &ObservedEntry, renamed_source: Option<&StoragePath>,
-        events: &BroadcastForwarder<StorageEntryMessage>,
+        &self, source: &StorageContext, entry: &ObservedEntry, target: &StoragePath,
+        renamed_source: Option<&StoragePath>, events: &BroadcastForwarder<StorageEntryMessage>,
     ) -> Result<SourcePresence> {
         self.check_active()?;
         if entry.path().as_str().is_empty() || entry.history().is_some() || entry.directory_marker_object().is_some() {
             preserve(
                 events,
                 entry.path(),
-                entry.path(),
+                target,
                 SourcePresence::Unknown,
                 TargetRetentionReason::SourceDeletionUnconfirmed,
                 "未获得根目录、完整版本历史或目录对象的缺失证明，保留目标",
@@ -69,7 +69,7 @@ impl SourceAbsenceCheck {
             .await?;
             return Ok(SourcePresence::Unknown);
         }
-        // 目录将携带目标子项移动。旧、新源路径均缺失才可删除旧目标。
+        // 目录改名时，原路径与待核验的关联路径都缺失，才能清理或继续移动目标。
         for path in once(entry.path()).chain(renamed_source) {
             self.check_active()?;
             match read_namespace_entry(source.storage(), path, None, self.read_policy, &self.cancel).await {
@@ -78,7 +78,7 @@ impl SourceAbsenceCheck {
                     preserve(
                         events,
                         path,
-                        entry.path(),
+                        target,
                         SourcePresence::Present,
                         TargetRetentionReason::SourceDeletionUnconfirmed,
                         "源路径仍存在；本轮未命中不代表源端已删除，保留目标",
@@ -94,7 +94,7 @@ impl SourceAbsenceCheck {
                     preserve(
                         events,
                         path,
-                        entry.path(),
+                        target,
                         SourcePresence::Unknown,
                         TargetRetentionReason::SourceQueryFailed,
                         format!("源端存在性确认失败，保留目标并停止清理: {error}"),

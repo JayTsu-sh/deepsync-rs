@@ -1,5 +1,5 @@
 //! 普通增量条目的写入策略。历史版本由有序复制流程处理。
-use data_mover::model::ObservedEntry;
+use data_mover::model::{ObservedEntry, StoragePath};
 use std::sync::Arc;
 use task_model::{ChangeKind, ErrorEvent, ObservedEntryExt, StorageEntryMessage};
 use tokio_util::sync::CancellationToken;
@@ -130,7 +130,7 @@ impl EntryCopy<'_> {
     }
 
     pub(crate) async fn rename_or_copy(
-        &self, from: &ObservedEntry, to: &Arc<ObservedEntry>, source: &StorageContext, target: &StorageContext,
+        &self, from: &StoragePath, to: &Arc<ObservedEntry>, source: &StorageContext, target: &StorageContext,
     ) -> Result<RenameOutcome> {
         if self.options.cancel.as_ref().is_some_and(|cancel| cancel.is_cancelled()) {
             return Err(StorageError::Cancelled.into());
@@ -138,14 +138,14 @@ impl EntryCopy<'_> {
         match target
             .roles
             .namespace()?
-            .rename(from.path(), to.path())
+            .rename(from, to.path())
             .await
             .map_err(StorageError::from)
         {
             Ok(()) => return Ok(RenameOutcome::Moved),
             Err(error) if error.is_not_found() => {
                 // 前轮可能完成了物理移动但未记账；从当前源复制，避免假定新目标内容可靠。
-                warn!(from = %from.path(), to = %to.path(), %error, "Old target path missing; recovering rename by copying current source");
+                warn!(from = %from, to = %to.path(), %error, "Old target path missing; recovering rename by copying current source");
             }
             Err(error) => return Err(error.into()),
         }

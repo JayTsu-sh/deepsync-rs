@@ -10,7 +10,7 @@ use task_model::{
 use tracing::error;
 
 use crate::broadcast::BroadcastForwarder;
-use crate::error::{AppError, Result, StorageError};
+use crate::error::{AppError, Result, StorageError, storage};
 use crate::migration::entry::{EntryCopy, EntryScope, RenameOutcome};
 use crate::migration::file_copy::namespace as copy_namespace;
 use crate::migration::target_absence::{SourceAbsenceCheck, preserve};
@@ -65,7 +65,10 @@ async fn reconcile_target_deletion(
         .await?;
         return Ok(None);
     }
-    let source_presence = match source_absence.confirm(source, entry, renamed_source, events).await {
+    let source_presence = match source_absence
+        .confirm(source, entry, entry.path(), renamed_source, events)
+        .await
+    {
         Ok(presence) => presence,
         Err(error) => {
             if !source_absence.cancellation().is_cancelled() {
@@ -179,10 +182,10 @@ pub(super) async fn apply_deletions_and_renames(
                         continue;
                     }
                     last_preserved_path = Some(entry.path().clone());
-                    let renamed_source = renamed_ancestor(entry.path(), &renamed_dirs)
-                        .map(|(dir, suffix)| StoragePath::new(format!("{}{suffix}", dir.to)))
-                        .transpose()
-                        .map_err(StorageError::from)?;
+                    let renamed_source = ancestor_renames(entry.path(), &renamed_dirs)
+                        .next()
+                        .map(|(dir, suffix)| dir.descendant(suffix))
+                        .transpose()?;
                     if let Some(error) = reconcile_target_deletion(
                         src_storage,
                         dest_storage,
@@ -200,22 +203,20 @@ pub(super) async fn apply_deletions_and_renames(
                 DeletionStatus::Renamed(from, to) => {
                     let from_arc = Arc::new(*from);
                     let to_arc = Arc::new(*to);
+                    // 只跟随已确认的物理移动。子目录也改名时，原条目仍用于基线及通知。
+                    let moved_path = ancestor_renames(from_arc.path(), &renamed_dirs)
+                        .find(|(dir, _)| dir.moved)
+                        .map(|(dir, suffix)| dir.descendant(suffix))
+                        .transpose()?;
+                    let physical_from = moved_path.as_ref().unwrap_or(from_arc.path());
+                    let skip_physical = physical_from == to_arc.path();
+                    // 若还要移动，随父目录到达的中间路径也可能已在源端重建。
+                    let intermediate = moved_path.as_ref().filter(|_| !skip_physical);
                     let old_source_absent = source_absence
-                        .confirm(src_storage, &from_arc, None, broadcaster)
+                        .confirm(src_storage, &from_arc, physical_from, intermediate, broadcaster)
                         .await?
                         == SourcePresence::Absent;
                     source_absence.check_active()?;
-                    let skip_physical = from_arc
-                        .path()
-                        .as_str()
-                        .rsplit_once('/')
-                        .zip(to_arc.path().as_str().rsplit_once('/'))
-                        .is_some_and(|((old_parent, old_name), (new_parent, new_name))| {
-                            old_name == new_name
-                                && renamed_dirs
-                                    .get(old_parent)
-                                    .is_some_and(|dir| dir.moved && dir.to.as_str() == new_parent)
-                        });
 
                     let dest_op_result = if !old_source_absent {
                         // 同一身份也可能是硬链接；旧源仍在或证据不足时复制新路径并保留旧事实。
@@ -225,7 +226,8 @@ pub(super) async fn apply_deletions_and_renames(
                     } else if skip_physical {
                         Ok(RenameOutcome::Moved)
                     } else {
-                        copy.rename_or_copy(&from_arc, &to_arc, src_storage, dest_storage).await
+                        copy.rename_or_copy(physical_from, &to_arc, src_storage, dest_storage)
+                            .await
                     };
                     match dest_op_result {
                         Ok(outcome) => {
@@ -330,12 +332,18 @@ struct DirectoryRename {
     moved: bool,
 }
 
-/// 沿完整路径分量找最近一层目录计划，保留原始后缀，避免 old 与 old2 混淆。
-fn renamed_ancestor<'a>(
+impl DirectoryRename {
+    fn descendant(&self, suffix: &str) -> storage::Result<StoragePath> {
+        StoragePath::new(format!("{}{suffix}", self.to)).map_err(StorageError::from)
+    }
+}
+
+/// 从近到远列出祖先目录的计划，按完整路径分量匹配，保留原始后缀。
+fn ancestor_renames<'a>(
     path: &'a StoragePath, dirs: &'a HashMap<String, DirectoryRename>,
-) -> Option<(&'a DirectoryRename, &'a str)> {
+) -> impl Iterator<Item = (&'a DirectoryRename, &'a str)> {
     let path = path.as_str();
-    path.rmatch_indices('/').find_map(|(offset, _)| {
+    path.rmatch_indices('/').filter_map(move |(offset, _)| {
         let (parent, suffix) = path.split_at(offset);
         dirs.get(parent).map(|dir| (dir, suffix))
     })
@@ -347,7 +355,7 @@ fn reconciliation_order<'a>(
     match status {
         DeletionStatus::Renamed(from, _) => (1, from.path().as_str().split('/').count(), from.path().as_str()),
         DeletionStatus::Deleted(entry) => (
-            if !dirs.is_empty() && renamed_ancestor(entry.path(), dirs).is_some() {
+            if !dirs.is_empty() && ancestor_renames(entry.path(), dirs).next().is_some() {
                 0
             } else {
                 2

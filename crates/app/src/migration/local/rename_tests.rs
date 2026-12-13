@@ -194,8 +194,22 @@ async fn apply_case(config: &ClickHouseConfig, case: &str) -> Result<()> {
     Ok(())
 }
 
-async fn directory_deletions(config: &ClickHouseConfig, query_failure: bool) -> Result<()> {
-    let job = format!("rename_deletions_{query_failure}");
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DirectoryCase {
+    Parent,
+    Nested,
+    RecreatedIntermediate,
+    QueryFailure,
+}
+
+async fn directory_deletions(config: &ClickHouseConfig, case: DirectoryCase) -> Result<()> {
+    let query_failure = case == DirectoryCase::QueryFailure;
+    let sub = match case {
+        DirectoryCase::Nested | DirectoryCase::RecreatedIntermediate => "new/renamed",
+        DirectoryCase::Parent | DirectoryCase::QueryFailure => "new/sub",
+    };
+    let recreated = format!("{sub}/recreated");
+    let job = format!("rename_deletions_{case:?}");
     let database = ClickHouseDatabase::connect(config, &job).await?;
     database.initialize().await?;
     database.begin_copy_generation(&request("same-plan", true)).await?;
@@ -226,17 +240,20 @@ async fn directory_deletions(config: &ClickHouseConfig, query_failure: bool) -> 
         fs::write(target_path.join("old/sub/gone"), b"keep")?;
         old.push(entry("old/sub/gone", EntryKind::File, "gone"));
     } else {
-        fs::create_dir(source_path.join("new/sub"))?;
+        fs::create_dir(source_path.join(sub))?;
+        if case == DirectoryCase::RecreatedIntermediate {
+            fs::create_dir(source_path.join("new/sub"))?;
+        }
         fs::create_dir(target_path.join("old/sub/removed"))?;
         old.push(entry("old/sub", EntryKind::Directory, "sub"));
-        current.push(entry("new/sub", EntryKind::Directory, "sub"));
+        current.push(entry(sub, EntryKind::Directory, "sub"));
         old.push(entry("old/sub/removed", EntryKind::Directory, "removed"));
         for path in ["old/gone", "old/sub/removed/gone", "old/sub/recreated"] {
             fs::write(target_path.join(path), b"payload")?;
             old.push(entry(path, EntryKind::File, path));
         }
         // 比对未命中的同名重建项和无基线的目标项都必须保留。
-        fs::write(source_path.join("new/sub/recreated"), b"new source")?;
+        fs::write(source_path.join(&recreated), b"new source")?;
         fs::write(target_path.join("old/sub/untracked"), b"untracked")?;
     }
     database.batch_insert_base_record(&old).await?;
@@ -302,14 +319,36 @@ async fn directory_deletions(config: &ClickHouseConfig, query_failure: bool) -> 
     result?;
     assert!(!target_path.join("old").exists());
     assert!(!target_path.join("new/gone").exists());
-    assert!(!target_path.join("new/sub/removed").exists());
-    assert_eq!(fs::read(target_path.join("new/sub/untracked"))?, b"untracked");
-    assert_eq!(fs::read(target_path.join("new/sub/recreated"))?, b"payload");
-    assert_eq!(fs::read(source_path.join("new/sub/recreated"))?, b"new source");
+    if case == DirectoryCase::RecreatedIntermediate {
+        assert!(target_path.join(sub).is_dir());
+        assert_eq!(fs::read(target_path.join("new/sub/untracked"))?, b"untracked");
+        assert_eq!(fs::read(target_path.join("new/sub/recreated"))?, b"payload");
+        assert!(messages.iter().any(|message| matches!(
+            message, StorageEntryMessage::TargetPreserved { retention, .. }
+                if retention.source_presence == SourcePresence::Present
+                    && retention.source_path.as_deref() == Some("new/sub")
+                    && retention.target_path.as_deref() == Some("new/sub")
+        )));
+        return Ok(());
+    }
+    if case == DirectoryCase::Nested {
+        assert!(
+            !target_path.join("new/sub").exists(),
+            "子目录必须从父目录移动后的位置继续改名"
+        );
+    }
+    assert!(messages.iter().any(|message| matches!(
+        message, StorageEntryMessage::Renamed((from, to))
+            if from.path().as_str() == "old/sub" && to.path().as_str() == sub
+    )));
+    assert!(!target_path.join(sub).join("removed").exists());
+    assert_eq!(fs::read(target_path.join(sub).join("untracked"))?, b"untracked");
+    assert_eq!(fs::read(target_path.join(&recreated))?, b"payload");
+    assert_eq!(fs::read(source_path.join(&recreated))?, b"new source");
     assert!(messages.iter().any(|message| matches!(
         message, StorageEntryMessage::TargetPreserved { retention, .. }
             if retention.source_presence == SourcePresence::Present
-                && retention.source_path.as_deref() == Some("new/sub/recreated")
+                && retention.source_path.as_deref() == Some(recreated.as_str())
                 && retention.target_path.as_deref() == Some("old/sub/recreated")
                 && retention.reason == TargetRetentionReason::SourceDeletionUnconfirmed
     )));
@@ -373,8 +412,14 @@ async fn real_retained_incremental_applies_confirmed_rename() -> Result<()> {
             .await
             .map_err(DatabaseError::from)?;
         let result: Result<()> = async {
-            directory_deletions(&config, false).await?;
-            directory_deletions(&config, true).await?;
+            for case in [
+                DirectoryCase::Parent,
+                DirectoryCase::Nested,
+                DirectoryCase::RecreatedIntermediate,
+                DirectoryCase::QueryFailure,
+            ] {
+                directory_deletions(&config, case).await?;
+            }
             for case in ["file", "directory", "change_failed", "rename_failed", "cancelled"] {
                 apply_case(&config, case).await?;
             }
