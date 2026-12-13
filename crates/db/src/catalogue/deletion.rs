@@ -1,10 +1,11 @@
 //! Catalogue deletion and rename classification.
 
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 use std::vec::IntoIter;
 
-use data_mover::model::ObservedEntry;
-use tracing::{debug, trace};
+use data_mover::model::{ObservedEntry, StoragePath};
+use tracing::trace;
 
 use super::ClickHouseDatabase;
 use super::comparison::{JoinStrategy, MISSING_TARGET, RENAME_OBSERVATION};
@@ -95,10 +96,34 @@ pub(crate) fn classify_deletion_status(
 
 const PAGE_ROWS: usize = 256;
 
-/// 只有存在潜在重命名时才一次交付完整计划。纯删除在调用方的执行域内按需取页。
+/// 整轮只保留改名身份和目录路径。条目及其快照在消费时按页读取。
 pub struct DeletionCandidates<'a> {
     pending: IntoIter<DeletionStatus>,
-    pages: Option<DeletionPages<'a>>,
+    pages: DeletionPages<'a>,
+}
+
+#[derive(serde::Deserialize, clickhouse::Row)]
+struct PlanRow {
+    move_key: (u64, String, String),
+    new_path: String,
+    old_count: u64,
+    new_count: u64,
+    old_kind: u16,
+    new_kind: u16,
+}
+
+#[derive(Default)]
+struct RenamePlan {
+    handles: HashSet<Arc<str>>,
+    ordered: Vec<Arc<str>>,
+    directories: HashMap<String, StoragePath>,
+}
+
+#[derive(PartialEq, Eq)]
+enum Phase {
+    Descendants,
+    Moves,
+    Remaining,
 }
 
 struct DeletionPages<'a> {
@@ -109,15 +134,15 @@ struct DeletionPages<'a> {
     after: Option<DeletionKey>,
     recovery: bool,
     done: bool,
+    plan: RenamePlan,
+    phase: Phase,
+    moved: usize,
 }
 
 impl DeletionCandidates<'_> {
-    /// 供任务层在首次消费前排序并建立目录映射。纯删除的顺序已由查询保证。
-    pub fn rename_plan(&mut self) -> &mut [DeletionStatus] {
-        if self.pages.is_some() {
-            return &mut [];
-        }
-        self.pending.as_mut_slice()
+    /// 目录计划仅用于源缺失复核。移动是否成功由执行方独立确认。
+    pub fn directory_moves(&self) -> impl Iterator<Item = (&str, &StoragePath)> {
+        self.pages.plan.directories.iter().map(|(k, v)| (k.as_str(), v))
     }
 
     #[cfg(test)]
@@ -135,11 +160,22 @@ impl DeletionCandidates<'_> {
             if let Some(status) = self.pending.next() {
                 return Ok(Some(status));
             }
-            let Some(pages) = &mut self.pages else {
-                return Ok(None);
-            };
+            let pages = &mut self.pages;
+            if pages.phase == Phase::Moves {
+                if pages.moved < pages.plan.ordered.len() {
+                    self.pending = pages.read_moves().await?.into_iter();
+                    continue;
+                }
+                pages.phase = Phase::Remaining;
+            }
             if pages.done {
-                return Ok(None);
+                if pages.phase == Phase::Remaining {
+                    return Ok(None);
+                }
+                pages.done = false;
+                pages.after = None;
+                pages.phase = Phase::Moves;
+                continue;
             }
             self.pending = pages.read().await?.into_iter();
         }
@@ -147,6 +183,46 @@ impl DeletionCandidates<'_> {
 }
 
 impl DeletionPages<'_> {
+    async fn read_moves(&mut self) -> Result<Vec<DeletionStatus>> {
+        let end = self.plan.ordered.len().min(self.moved + PAGE_ROWS);
+        let keys = &self.plan.ordered[self.moved..end];
+        let mut events = Vec::with_capacity(keys.len());
+        for handles in bounded_keys(keys, |key| key.len()) {
+            let sql = JoinStrategy::build_detect_deleted_sql(&self.base, handles.len(), self.facts);
+            let mut query = self.database.sync_client.query(&sql).bind(1 - self.working);
+            for key in handles {
+                query = query.bind(key.as_ref());
+            }
+            let rows = query.fetch_quorum_all::<StorageEntryRecord>().await?;
+            let matched = self
+                .database
+                .classify_deleted_candidates(&self.base, rows, self.facts, self.working)
+                .await?;
+            if matched.len() != handles.len() || matched.iter().any(|item| matches!(item, DeletionStatus::Deleted(_))) {
+                return Err(DatabaseError::ConversionError(
+                    "Rename observations changed after planning".into(),
+                ));
+            }
+            events.extend(matched);
+        }
+        self.moved = end;
+        Ok(events)
+    }
+
+    fn in_phase(&self, row: &DeletionRow) -> bool {
+        if row
+            .file_handle
+            .as_deref()
+            .is_some_and(|id| self.plan.handles.contains(id))
+        {
+            return false;
+        }
+        let path = &row.deletion_key.1;
+        let dirs = &self.plan.directories;
+        let descendant = !dirs.is_empty() && path.rmatch_indices('/').any(|(i, _)| dirs.contains_key(&path[..i]));
+        descendant == (self.phase == Phase::Descendants)
+    }
+
     async fn read(&mut self) -> Result<Vec<DeletionStatus>> {
         // 消费者会删除已交付的路径。游标取自原始行的严格全序，不能以剩余行的偏移量推进。
         // 历史目录键多一个尾斜线，先按原生路径排序，再用持久键及版本区分同一路径的记录。
@@ -159,7 +235,7 @@ impl DeletionPages<'_> {
         let sql = format!(
             "WITH if(is_dir AND endsWith(relative_path,'/'),substring(relative_path,1,length(relative_path)-1),relative_path) AS item_path,
                   tuple(-toInt64(length(splitByChar('/',item_path))),item_path,relative_path,version_id) AS deletion_key
-             SELECT deletion_key,backend_kind,backend_id,entry_snapshot FROM {} FINAL
+             SELECT deletion_key,backend_kind,backend_id,entry_snapshot,file_handle FROM {} FINAL
              WHERE {MISSING_TARGET}{facts}{after}
              ORDER BY deletion_key LIMIT {PAGE_ROWS}", self.base
         );
@@ -178,6 +254,7 @@ impl DeletionPages<'_> {
                 .await?
         } else {
             rows.into_iter()
+                .filter(|row| self.in_phase(row))
                 .map(|row| row.into_observation().map(DeletionStatus::Deleted))
                 .collect::<Result<Vec<_>>>()?
         };
@@ -194,33 +271,96 @@ impl ClickHouseDatabase {
         let working = self.get_cached_scan_state().await?;
         let facts = self.copy_fact_range().await?;
         let recovery = self.is_copy_recovery().await;
-        if recovery || !self.has_rename_candidates(&base, working, facts).await? {
-            return Ok(DeletionCandidates {
-                pending: Vec::new().into_iter(),
-                pages: Some(DeletionPages {
-                    database: self,
-                    base,
-                    working,
-                    facts,
-                    after: None,
-                    recovery,
-                    done: false,
-                }),
-            });
-        }
-
-        let rows = self
-            .sync_client
-            .query(&JoinStrategy::build_detect_deleted_sql(&base, facts))
-            .bind(1 - working)
-            .fetch_quorum_all::<StorageEntryRecord>()
-            .await?;
-        let statuses = self.classify_deleted_candidates(&base, rows, facts, working).await?;
-        debug!("Found {} deleted or renamed entries", statuses.len());
+        let plan = if recovery || !self.has_rename_candidates(&base, working, facts).await? {
+            RenamePlan::default()
+        } else {
+            self.rename_plan(&base, working, facts).await?
+        };
+        let phase = if plan.directories.is_empty() {
+            Phase::Moves
+        } else {
+            Phase::Descendants
+        };
         Ok(DeletionCandidates {
-            pending: statuses.into_iter(),
-            pages: None,
+            pending: Vec::new().into_iter(),
+            pages: DeletionPages {
+                database: self,
+                base,
+                working,
+                facts,
+                after: None,
+                recovery,
+                done: false,
+                plan,
+                phase,
+                moved: 0,
+            },
         })
+    }
+
+    /// 交付任何物理操作前检查整轮冲突。排序与分批取回宽行时使用同一个父目录优先顺序。
+    async fn rename_plan(&self, base: &str, working: u8, facts: Option<CopyFactRange>) -> Result<RenamePlan> {
+        let range = CopyFactRange::and_predicate(facts);
+        let mut plan = RenamePlan::default();
+        let mut after = None;
+        loop {
+            let cursor = if after.is_some() { " AND move_key > ?" } else { "" };
+            let sql = format!(
+                "SELECT tuple(length(splitByChar('/',old_path)),old_path,identity_key) AS move_key,
+                        new_path,old_count,new_count,old_kind,new_kind
+                 FROM (
+                   SELECT assumeNotNull(file_handle) AS identity_key,
+                     countIf(prior) AS old_count,countIf(NOT prior) AS new_count,
+                     minIf(relative_path,prior) AS old_path,minIf(relative_path,NOT prior) AS new_path,
+                     minIf(kind,prior) AS old_kind,minIf(kind,NOT prior) AS new_kind
+                   FROM (SELECT file_handle,relative_path,toUInt16(toUInt8(is_dir)+2*toUInt8(is_symlink)) AS kind,
+                                ({MISSING_TARGET}) AS prior
+                         FROM {base} FINAL WHERE file_handle IS NOT NULL AND (prior OR ({RENAME_OBSERVATION})){range})
+                   GROUP BY file_handle
+                 ) WHERE old_count>0 AND new_count>0{cursor} ORDER BY move_key LIMIT {PAGE_ROWS}"
+            );
+            let mut q = self
+                .sync_client
+                .query(&sql)
+                .bind(1 - working)
+                .bind(working)
+                .bind(facts.is_none());
+            if let Some(key) = &after {
+                q = q.bind(key);
+            }
+            let rows = q.fetch_quorum_all::<PlanRow>().await?;
+            let done = rows.len() < PAGE_ROWS;
+            after = rows.last().map(|row| row.move_key.clone());
+            for PlanRow {
+                move_key: (_, old, id),
+                new_path: new,
+                old_count: confirmed,
+                new_count: observed,
+                old_kind,
+                new_kind,
+            } in rows
+            {
+                if confirmed != 1 || observed != 1 || old == new || old_kind != new_kind {
+                    return Err(DatabaseError::RenameAssociationInvalid {
+                        path: old,
+                        reason: "stable identity does not uniquely associate a confirmed old path with a different current path of the same kind",
+                        confirmed_paths: confirmed as usize,
+                        observed_paths: observed as usize,
+                    });
+                }
+                if old_kind == 1 {
+                    let dest = StoragePath::new(new.trim_end_matches('/'))
+                        .map_err(|e| DatabaseError::ConversionError(e.to_string()))?;
+                    plan.directories.insert(old.trim_end_matches('/').to_owned(), dest);
+                }
+                let handle: Arc<str> = id.into();
+                plan.handles.insert(handle.clone());
+                plan.ordered.push(handle);
+            }
+            if done {
+                return Ok(plan);
+            }
+        }
     }
 
     async fn has_rename_candidates(&self, base: &str, working: u8, facts: Option<CopyFactRange>) -> Result<bool> {

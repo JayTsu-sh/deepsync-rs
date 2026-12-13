@@ -152,24 +152,18 @@ pub(super) async fn apply_deletions_and_renames(
     let mut candidates = db.detect_deleted_items().await?;
     let mut failure: Option<AppError> = None;
 
-    let statuses = candidates.rename_plan();
-    let mut renamed_dirs = HashMap::new();
-    for status in statuses.iter() {
-        if let DeletionStatus::Renamed(from, to) = status
-            && from.get_is_dir()
-        {
-            renamed_dirs.insert(
-                from.path().as_str().to_owned(),
+    let mut renamed_dirs: HashMap<_, _> = candidates
+        .directory_moves()
+        .map(|(from, to)| {
+            (
+                from.to_owned(),
                 DirectoryRename {
-                    to: to.path().clone(),
+                    to: to.clone(),
                     moved: false,
                 },
-            );
-        }
-    }
-    statuses.sort_unstable_by(|left, right| {
-        reconciliation_order(left, &renamed_dirs).cmp(&reconciliation_order(right, &renamed_dirs))
-    });
+            )
+        })
+        .collect();
 
     // 无句柄的源历史按 path/version 连续返回；同一 key 的保留决定只交付一次。
     let mut last_preserved_path = None;
@@ -347,21 +341,4 @@ fn ancestor_renames<'a>(
         let (parent, suffix) = path.split_at(offset);
         dirs.get(parent).map(|dir| (dir, suffix))
     })
-}
-
-fn reconciliation_order<'a>(
-    status: &'a DeletionStatus, dirs: &HashMap<String, DirectoryRename>,
-) -> (u8, usize, &'a str) {
-    match status {
-        DeletionStatus::Renamed(from, _) => (1, from.path().as_str().split('/').count(), from.path().as_str()),
-        DeletionStatus::Deleted(entry) => (
-            if !dirs.is_empty() && ancestor_renames(entry.path(), dirs).next().is_some() {
-                0
-            } else {
-                2
-            },
-            usize::MAX - entry.path().as_str().split('/').count(),
-            entry.path().as_str(),
-        ),
-    }
 }

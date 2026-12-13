@@ -149,6 +149,7 @@ pub(crate) struct DeletionRow {
     backend_kind: String,
     backend_id: String,
     entry_snapshot: Vec<u8>,
+    pub file_handle: Option<String>,
 }
 
 impl DeletionRow {

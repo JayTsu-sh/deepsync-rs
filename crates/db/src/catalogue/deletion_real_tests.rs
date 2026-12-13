@@ -46,6 +46,7 @@ async fn real_deletion_pages_keep_unprocessed_candidates() -> Result<()> {
             delete_while_reading(&fixture).await?;
             late_rename(&fixture, false).await?;
             late_rename(&fixture, true).await?;
+            multiple_rename_pages(&fixture).await?;
             second_page_faults(&fixture).await
         }
         .await;
@@ -76,11 +77,12 @@ async fn late_rename(fixture: &Fixture, ambiguous: bool) -> Result<()> {
     if ambiguous {
         old.push(rename_entry("a", false));
     }
-    let database = incremental(fixture, &format!("late_{ambiguous}"), &old).await?;
+    let mut database = incremental(fixture, &format!("late_{ambiguous}"), &old).await?;
     let changes = database
         .compare_catalogue_batch(&[rename_entry("new", false)], ComparisonMode::AwaitCopyAcknowledgement)
         .await?;
     assert!(changes.is_empty());
+    database.sync_client = database.sync_client.with_option("max_result_rows", "256");
     let result = database.detect_deleted_items().await;
     if ambiguous {
         assert!(matches!(
@@ -93,12 +95,55 @@ async fn late_rename(fixture: &Fixture, ambiguous: bool) -> Result<()> {
         ));
     } else {
         let mut candidates = result?;
-        let plan = candidates.rename_plan();
-        assert_eq!(plan.len(), old.len());
-        assert!(plan.iter().any(|status| matches!(status,
-            DeletionStatus::Renamed(from, to) if from.path().as_str() == "z" && to.path().as_str() == "new"
-        )));
+        assert!(
+            matches!(candidates.next().await?, Some(DeletionStatus::Renamed(from, to))
+            if from.path().as_str() == "z" && to.path().as_str() == "new")
+        );
+        for entry in &old[..256] {
+            assert!(matches!(candidates.next().await?, Some(DeletionStatus::Deleted(actual)) if actual == **entry));
+        }
+        assert!(candidates.next().await?.is_none());
     }
+    Ok(())
+}
+
+async fn multiple_rename_pages(fixture: &Fixture) -> Result<()> {
+    let entries = |prefix: &str| {
+        (0..257)
+            .map(|index| {
+                Arc::new(observation(
+                    BackendKind::Nfs,
+                    format!("{prefix}/{index:03}").into(),
+                    EntryKind::File,
+                    7,
+                    [0, 11, 0],
+                    None,
+                    Some(format!("move-{index:03}").into_bytes()),
+                    None,
+                    None,
+                ))
+            })
+            .collect::<Vec<_>>()
+    };
+    let old = entries("old");
+    let new = entries("new");
+    let mut database = incremental(fixture, "move_pages", &old).await?;
+    for batch in new.chunks(128) {
+        assert!(
+            database
+                .compare_catalogue_batch(batch, ComparisonMode::AwaitCopyAcknowledgement)
+                .await?
+                .is_empty()
+        );
+    }
+    database.sync_client = database.sync_client.with_option("max_result_rows", "256");
+    let mut candidates = database.detect_deleted_items().await?;
+    for (old, new) in old.iter().zip(new.iter()) {
+        assert!(
+            matches!(candidates.next().await?,Some(DeletionStatus::Renamed(from,to)) if *from==**old && *to==**new)
+        );
+    }
+    assert!(candidates.next().await?.is_none());
     Ok(())
 }
 

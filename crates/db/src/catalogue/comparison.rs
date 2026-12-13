@@ -471,13 +471,13 @@ impl JoinStrategy {
 
     /// 构建 `detect_deleted` SQL：base 中 old-state 的记录
     /// 使用 FINAL 确保 `ReplacingMergeTree` 去重后再按 `current_state` 过滤
-    pub(super) fn build_detect_deleted_sql(base: &str, facts: Option<CopyFactRange>) -> String {
+    pub(super) fn build_detect_deleted_sql(base: &str, batch_size: usize, facts: Option<CopyFactRange>) -> String {
         let facts = CopyFactRange::and_predicate(facts);
         let columns = &*FILE_SCAN_COLUMNS_LIST;
+        let placeholders = vec!["?"; batch_size].join(",");
         format!(
-            "SELECT {columns} FROM {base} FINAL \
-             WHERE {MISSING_TARGET}{facts} \
-             ORDER BY relative_path, version_id"
+            "SELECT {columns} FROM {base} FINAL WHERE {MISSING_TARGET}{facts} AND file_handle IN ({placeholders})
+             ORDER BY length(splitByChar('/',relative_path)),relative_path,file_handle"
         )
     }
 
