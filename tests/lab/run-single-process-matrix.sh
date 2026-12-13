@@ -1,178 +1,141 @@
 #!/usr/bin/env bash
-# TS-SINGLE matrix report v2
+# TS-SINGLE matrix report v3
 set -euo pipefail
 umask 077
-source "$(dirname "$0")/common.sh"
+source "$(dirname "$0")/single-process-matrix-common.sh"
+matrix_paths "${1:?run id required}"
+cd "$repo_root"
 
-run_id="${1:?run id required}"
-validate_run_id "$run_id"
-export LAB_HDFS_LOCATION LAB_HDFS_ADMIN_USER LAB_HDFS_CONFIG_DIR LAB_HDFS_KEYTAB
-export LAB_HDFS_BASE_PATH
 profiles=(local nfs3 nfs40 nfs41 cifs_fas2750 s3_standard s3_dxn hdfs)
 deferred_profiles=()
 cifs_enabled=true
 if [[ "${TS_SINGLE_DEFER_CIFS:-false}" == true ]]; then
-  # Temporary lab policy: exercise every non-CIFS direction while FAS2750
-  # root provisioning is deferred. The evidence validator records this as a
-  # 49-cell degraded run, never as the full 64-cell acceptance gate.
+  # 显式降级诊断覆盖其余七种存储配置。
   profiles=(local nfs3 nfs40 nfs41 s3_standard s3_dxn hdfs)
   deferred_profiles=(cifs_fas2750)
   cifs_enabled=false
 fi
-# The matrix driver is a separate process.  Export explicit, already-validated lab endpoints
-# and credentials rather than reconstructing them from a legacy storage URL in its argv.
-export LAB_SOURCE_DATA LAB_DEST_DATA LAB_CIFS_SOURCE_DATA LAB_CIFS_DEST_DATA LAB_CIFS_SHARE LAB_CIFS_WRITABLE_ROOT
-export LAB_CIFS_USERNAME LAB_CIFS_PASSWORD LAB_S3_BUCKET LAB_S3_ACCESS_KEY LAB_S3_SECRET_KEY
+export LAB_NFS40_DATA LAB_NFS40_EXPORT LAB_HDFS_FINGERPRINT
+export LAB_SOURCE_DATA LAB_DEST_DATA LAB_S3_BUCKET LAB_S3_ACCESS_KEY LAB_S3_SECRET_KEY
 export LAB_DXN_S3_BUCKET LAB_DXN_S3_ENDPOINT LAB_DXN_S3_ACCESS_KEY LAB_DXN_S3_SECRET_KEY
-export LAB_HDFS_ADMIN_USER LAB_HDFS_CONFIG_DIR LAB_HDFS_KEYTAB
 
-repo_root="$(cd "$(dirname "$0")/../.." && pwd)"
-lab_root="/tmp/terrasync-lab/$run_id/single-process-matrix"
 runtime_root="$lab_root/runtime"
-results_root="${RUNNER_TEMP:-/tmp}/terrasync-harness-results/$run_id-single-process"
-aggregate="$results_root/matrix.json"
-hdfs_scope="${run_id%%-*}-$(printf %s "$run_id" | sha256sum | cut -d' ' -f1)-matrix"
-matrix_prefix="ci/$run_id/single-process-matrix"
-dxn_touched=false
+raw_log="$runtime_root/operation.log"
 hdfs_touched=false
-matrix_failed=false
-interrupted=false
+cell_status=0
+watch_matrix_cancellation
 
-hdfs_cleanup=not_attempted
-dxn_cleanup=not_attempted
-shielded_cleanup() (
+cleanup_hdfs() (
+  # HDFS 只在生产进程退出时清理一次，沿用当前隧道和凭据。
   trap '' INT TERM HUP
-  "$@"
+  cancelled=false
+  matrix_kill_grace=5
+  record_operation hdfs.delete true 45s hdfs:destination -- \
+    "$binary" --delete-hdfs-run "$hdfs_base" "$hdfs_scope"
 )
-cleanup_resources() {
-  local status=0 cleanup_exit
-  if [[ "$hdfs_touched" == true ]]; then
-    if shielded_cleanup timeout --foreground --kill-after=5s 45s "$binary" --delete-hdfs-run "$hdfs_base" "$hdfs_scope" >"$runtime_root/hdfs-cleanup.log" 2>&1; then
-      hdfs_cleanup=passed
-    else
-      cleanup_exit=$?
-      report_hdfs_cleanup_failure "$cleanup_exit" "$runtime_root/hdfs-cleanup.log"
-      hdfs_cleanup=failed
+
+check_cancelled() {
+  [[ "$cancelled" == false ]] || exit 143
+}
+
+cleanup() {
+  local status="$?"
+  trap - EXIT
+  if [[ -f "$state_root/run.json" ]]; then
+    local execution="$status"
+    if [[ "$cancelled" == true ]]; then execution=143; fi
+    if (( execution == 0 )); then execution="$cell_status"; fi
+    evidence phase execution "$execution" || status=1
+    local cleanup_failed=false
+    if [[ "$hdfs_touched" == true ]] && ! cleanup_hdfs; then cleanup_failed=true; fi
+    if ! rm -rf -- "$lab_root"; then cleanup_failed=true; fi
+    if [[ "$cleanup_failed" == true ]]; then
+      evidence phase cleanup 1 || true
       status=1
     fi
-    hdfs_touched=false
+    if [[ "$cancelled" == true ]] || (( status == 130 || status == 143 )); then
+      status=143
+      evidence mark producer cancelled || status=143
+    elif (( status != 0 )); then
+      evidence mark producer failed || true
+    fi
+    evidence publish || { if (( status == 0 )); then status=1; fi; }
+  else
+    rm -rf -- "$lab_root"
   fi
-  if [[ "$dxn_touched" == true ]]; then
-    dxn_cleanup=passed
-    for operation in abort-multipart-prefix delete-prefix verify-clean-prefix; do
-      LAB_S3_ACCESS_KEY="$LAB_DXN_S3_ACCESS_KEY" LAB_S3_SECRET_KEY="$LAB_DXN_S3_SECRET_KEY" \
-        shielded_cleanup timeout --foreground --kill-after=5s 45s python3 "$repo_root/tests/lab/s3_helper.py" "$operation" \
-          --endpoint "$LAB_DXN_S3_ENDPOINT" --bucket "$LAB_DXN_S3_BUCKET" --prefix "$matrix_prefix/" || {
-          echo "DXN $operation cleanup failed for $matrix_prefix/" >&2
-          dxn_cleanup=failed
-          status=1
-        }
-    done
-    dxn_touched=false
+  # 全部格子采集结束后，将传输失败归还给生产阶段。
+  if (( status == 0 )); then status="$cell_status"; fi
+  exit "$status"
+}
+
+clean_source() {
+  local changes head
+  changes="$(git --no-optional-locks status --porcelain --untracked-files=all)" || return
+  head="$(git rev-parse HEAD)" || return
+  [[ -z "$changes" && "$head" == "$source_commit" ]]
+}
+
+mkdir -p "$state_home"
+# 同一 run ID 不覆盖证据或回执。锁跨越所有可能改变存储的子进程。
+mkdir "$state_root"
+if [[ -n "${TS_SINGLE_CLAIM_FILE:-}" ]]; then
+  printf '%s\n' "$run_id" > "$TS_SINGLE_CLAIM_FILE"
+  # 在任何远端操作之前通知工作流，即使包装脚本被强杀也可恢复。
+  if [[ -n "${GITHUB_OUTPUT:-}" ]]; then
+    printf 'state_created=true\n' >> "$GITHUB_OUTPUT"
   fi
-  return "$status"
-}
-publish_report() {
-  python3 - "$aggregate" "$run_id" "$terrasync_commit" "$data_mover_commit" \
-    "$profiles_csv" "$deferred_profiles_csv" "$hdfs_cleanup" "$dxn_cleanup" "$1" "$2" <<'PY_REPORT'
-import json
-import os
-import sys
-import tempfile
-from pathlib import Path
-
-output, run_id, terrasync, data_mover, profiles, deferred, hdfs, dxn, execution, cleanup = sys.argv[1:]
-path = Path(output)
-report = {
-    "schema_version": 2,
-    "repository": "JayTsu-sh/terrasync-rs",
-    "exact_commit": terrasync,
-    "dependency_commits": {"data-mover-rs": data_mover},
-    "run_id": run_id,
-    "mode": "terrasync_single_process",
-    "profiles": profiles.split(",") if profiles else [],
-    "deferred_profiles": deferred.split(",") if deferred else [],
-    "phases": {"execution": json.loads(execution), "cleanup": json.loads(cleanup)},
-    "cleanup": {"hdfs": hdfs, "s3_dxn": dxn},
-    "cells": [json.loads(cell.read_text()) for cell in sorted(path.parent.glob("*__*.json"))],
-}
-with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent, delete=False) as handle:
-    temporary = Path(handle.name)
-    try:
-        json.dump(report, handle, indent=2, sort_keys=True)
-        handle.write("\n")
-        handle.flush()
-        os.fsync(handle.fileno())
-        temporary.replace(path)
-        directory = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
-        try:
-            os.fsync(directory)
-        finally:
-            os.close(directory)
-    finally:
-        temporary.unlink(missing_ok=True)
-PY_REPORT
-}
-
-finish_matrix() {
-  local execution_status=$? cleanup_status=0 evidence_status=0 status
-  trap - EXIT
-  trap 'interrupted=true' INT TERM HUP
-  # 保留执行结果，即使 runner 在外部清理期间强制终止。
-  publish_report "$execution_status" null || evidence_status=1
-  cleanup_resources || cleanup_status=$?
-  if ! rm -rf -- "$lab_root" && (( cleanup_status == 0 )); then cleanup_status=1; fi
-  trap '' INT TERM HUP
-  if [[ "$interrupted" == true ]]; then cleanup_status=143; fi
-  publish_report "$execution_status" "$cleanup_status" || evidence_status=1
-
-  status="$execution_status"
-  if (( execution_status == 130 || execution_status == 143 || cleanup_status == 143 )); then
-    status=143
-  elif (( status == 0 && cleanup_status != 0 )); then
-    status="$cleanup_status"
-  elif (( status == 0 && evidence_status != 0 )); then
-    status="$evidence_status"
-  fi
-  (( status == 0 )) || exit "$status"
-  python3 "$repo_root/tests/lab/validate-single-process-matrix.py" "$aggregate" || exit "$?"
-  echo "TS-SINGLE ${#profiles[@]}-profile matrix passed: $aggregate"
-}
-
-terrasync_commit="$(git -C "$repo_root" rev-parse HEAD)"
-data_mover_commit="$(sed -n 's/.*data-mover-rs\.git?rev=\([0-9a-f]*\)#.*/\1/p' "$repo_root/Cargo.lock" | head -1)"
+fi
+exec 9>"$state_root/run.lock"
+flock --exclusive 9
+mkdir "$results_root"
+mkdir -p "${lab_root%/*}"
+mkdir "$lab_root" "$runtime_root"
+trap cleanup EXIT
+source_commit="$(git rev-parse HEAD)"
+source_state=clean
+if ! clean_source; then source_state=dirty; fi
+data_mover_commit="$(sed -n 's/.*data-mover-rs\.git?rev=[0-9a-f]*#\([0-9a-f]*\)".*/\1/p' Cargo.lock | head -1)"
 profiles_csv="$(IFS=,; printf '%s' "${profiles[*]}")"
 deferred_profiles_csv="$(IFS=,; printf '%s' "${deferred_profiles[*]}")"
-mkdir -p -- "$(dirname -- "$results_root")"
-# 每个运行标识只写一次，避免从上次失败混入旧矩阵单元或覆盖原结果。
-mkdir -- "$results_root"
-trap finish_matrix EXIT
-trap 'exit 143' INT TERM HUP
-publish_report null null
+reported_commit=""
+if [[ "$source_state" == clean ]]; then reported_commit="$source_commit"; fi
+evidence init "$run_id" "$reported_commit" "$data_mover_commit" "$source_state" "$profiles_csv" "$deferred_profiles_csv"
+if [[ "$source_state" != clean ]]; then
+  echo "TS-SINGLE exact-commit evidence requires a clean source checkout" >&2
+  exit 2
+fi
 
 require_single_matrix_credentials "$cifs_enabled"
 if [[ ! "$LAB_DXN_S3_ENDPOINT" =~ ^http://[a-zA-Z0-9.-]+(:[0-9]+)?$ ]]; then
   echo "LAB_DXN_S3_ENDPOINT must be an HTTP origin without credentials or a path" >&2
   exit 2
 fi
-
 target_root="$(cargo metadata --format-version 1 --no-deps --manifest-path "$repo_root/Cargo.toml" | \
   python3 -c 'import json,sys; print(json.load(sys.stdin)["target_directory"])')"
-binary="${TERRASYNC_SINGLE_MATRIX_BINARY:-$target_root/release/examples/single_process_matrix}"
-hdfs_run_root="$(hdfs_run_root "$hdfs_scope")"
-hdfs_base="${hdfs_run_root%/$hdfs_scope/hdfs}"
-hdfs_root="$hdfs_run_root/single-process-matrix"
-mkdir -p "$runtime_root"
+check_cancelled
 LAB_S3_ACCESS_KEY="$LAB_DXN_S3_ACCESS_KEY" LAB_S3_SECRET_KEY="$LAB_DXN_S3_SECRET_KEY" \
-  timeout --foreground --kill-after=5s 45s python3 "$repo_root/tests/lab/s3_helper.py" assert-unversioned \
+  record_operation dxn.preflight false 45s s3_dxn -- \
+    python3 "$repo_root/tests/lab/s3_helper.py" assert-unversioned \
     --endpoint "$LAB_DXN_S3_ENDPOINT" --bucket "$LAB_DXN_S3_BUCKET"
 export LAB_HDFS_SOURCE_CCACHE="FILE:$runtime_root/source.ccache"
 export LAB_HDFS_DESTINATION_CCACHE="FILE:$runtime_root/destination.ccache"
-# Evidence is attributed to the current checkout and locked dependency graph. Rebuilding is
-# mandatory: accepting an executable left by another checkout would forge those commit identities.
+# 用当前锁定源码构建，并为下一步保留同一个可执行文件。
 env -u LAB_DXN_S3_ACCESS_KEY -u LAB_DXN_S3_SECRET_KEY -u LAB_S3_ACCESS_KEY -u LAB_S3_SECRET_KEY \
   -u LAB_CIFS_USERNAME -u LAB_CIFS_PASSWORD -u LAB_HDFS_KEYTAB \
+  -u LAB_CIFS_NIGHTLY_USERNAME -u LAB_CIFS_NIGHTLY_PASSWORD \
   cargo build --release --locked --manifest-path "$repo_root/Cargo.toml" -p app --example single_process_matrix
+if ! clean_source; then
+  evidence mark source_state dirty
+  echo "TS-SINGLE source changed during the build" >&2
+  exit 2
+fi
+cp --reflink=auto "$target_root/release/examples/single_process_matrix" "$binary"
+sync "$binary"
+check_cancelled
+hdfs_run_root="$(hdfs_run_root "$hdfs_scope")"
+hdfs_base="${hdfs_run_root%/$hdfs_scope/hdfs}"
+hdfs_root="$hdfs_run_root/single-process-matrix"
+evidence mark dxn_target "$LAB_DXN_S3_ENDPOINT/$LAB_DXN_S3_BUCKET"
 
 profile_root_url() {
   local role="$1" profile="$2" host
@@ -182,9 +145,6 @@ profile_root_url() {
     nfs3) printf 'nfs://%s%s:/%s?version=3&noresvport=true' "$host" "$LAB_NFS3_EXPORT" "$matrix_prefix" ;;
     nfs40) printf 'nfs://%s%s:/%s?version=4.0&noresvport=true&uid=0&gid=0' "$LAB_NFS40_DATA" "$LAB_NFS40_EXPORT" "$matrix_prefix" ;;
     nfs41) printf 'nfs://%s%s:/%s?version=4.1&noresvport=true' "$host" "$LAB_NFS41_EXPORT" "$matrix_prefix" ;;
-    cifs_fas2750)
-      printf '%s/%s/single-process-matrix' "$LAB_CIFS_WRITABLE_ROOT" "$run_id"
-      ;;
     s3_standard|s3_dxn) printf '%s' "$matrix_prefix" ;;
     hdfs) printf '%s' "$hdfs_root" ;;
     *) echo "unknown matrix profile: $profile" >&2; return 2 ;;
@@ -193,6 +153,10 @@ profile_root_url() {
 
 storage_url() {
   local role="$1" profile="$2" cell="$3" root path query
+  if [[ "$profile" == cifs_fas2750 ]]; then
+    printf '%s' "$cell"
+    return
+  fi
   root="$(profile_root_url "$role" "$profile")"
   case "$profile" in
     local) printf '%s/%s/%s' "$lab_root" "$cell" "$role" ;;
@@ -208,52 +172,17 @@ storage_url() {
   esac
 }
 
-run_matrix_transfer() {
-  "$binary" "$@"
-}
-
-write_cell_result() {
-  local source="$1" destination="$2" outcome="$3" started="$4" completed="$5" artifact="$6"
-  python3 - "$artifact" "$source" "$destination" "$outcome" "$started" "$completed" \
-    "$(profile_fingerprint "$source") -> $(profile_fingerprint "$destination")" <<'PY'
-import json, os, sys
-path, source, destination, outcome, started, completed, fingerprint = sys.argv[1:]
-with open(path + ".tmp", "w", encoding="utf-8") as handle:
-    json.dump({
-        "gate_id": f"TS-SINGLE/{source}__{destination}",
-        "source_profile": source,
-        "destination_profile": destination,
-        "outcome": outcome,
-        "fixture_set": "single-process-functional-v1",
-        "started_at": started,
-        "completed_at": completed,
-        "environment_fingerprint": fingerprint,
-        "artifact_links": [f"artifact:{os.path.basename(path)}"],
-    }, handle, sort_keys=True)
-    handle.write("\n")
-os.replace(path + ".tmp", path)
-PY
-}
-
-profile_fingerprint() {
-  case "$1" in
-    local) printf '%s' 'vm102-data-mover-rs/local-filesystem' ;;
-    nfs3) printf '%s' 'shared-nfs3/10.10.1.12-to-10.10.1.13' ;;
-    nfs40) printf 'dxn-nfs40/%s%s' "$LAB_NFS40_DATA" "$LAB_NFS40_EXPORT" ;;
-    nfs41) printf '%s' 'shared-nfs41/10.10.1.12-to-10.10.1.13' ;;
-    cifs_fas2750) printf 'fas2750/%s+%s/%s' "$LAB_CIFS_SOURCE_DATA" "$LAB_CIFS_DEST_DATA" "$LAB_CIFS_SHARE" ;;
-    s3_standard) printf '%s' 'shared-standard-s3/10.10.1.12-to-10.10.1.13' ;;
-    s3_dxn) printf 'shared-real-dxn/%s' "$LAB_DXN_S3_ENDPOINT" ;;
-    hdfs) printf '%s' "${LAB_HDFS_FINGERPRINT:-hdfs-kerberos/direct}" ;;
-    *) echo "unknown matrix profile: $1" >&2; return 2 ;;
-  esac
+cell_transfer() {
+  local operation="$1"
+  shift
+  record_operation "$operation" true 120s "$1:$2" "$4:$5" -- "$binary" "$@"
 }
 
 run_cell() {
   local source="$1" destination="$2"
   local cell="${source}__${destination}"
   local fixture="$lab_root/$cell-fixture" readback="$lab_root/$cell-readback"
-  local source_root destination_root expected actual started completed artifact
+  local source_root destination_root expected actual="" started completed phase_outcome=failed
   fixture="$fixture/payload.bin"
   readback="$readback/payload.bin"
   mkdir -p "$(dirname "$fixture")" "$(dirname "$readback")"
@@ -267,14 +196,11 @@ PY
   source_root="$(storage_url source "$source" "$cell")"
   destination_root="$(storage_url destination "$destination" "$cell")"
   if [[ "$hdfs_touched" == false && ( "$source" == hdfs || "$destination" == hdfs ) ]]; then
-    hdfs_cleanup=unknown
-    publish_report null null
+    evidence mark touched hdfs
     hdfs_touched=true
   fi
-  if [[ "$dxn_touched" == false && ( "$source" == s3_dxn || "$destination" == s3_dxn ) ]]; then
-    dxn_cleanup=unknown
-    publish_report null null
-    dxn_touched=true
+  if [[ "$source" == s3_dxn || "$destination" == s3_dxn ]]; then
+    evidence mark touched dxn
   fi
 
   # The local backend treats its configured root as an existing storage
@@ -288,34 +214,41 @@ PY
     mkdir -p "$destination_root"
   fi
 
-  artifact="$results_root/$cell.json"
   started="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
-
-  if run_matrix_transfer local source "$(dirname "$fixture")" "$source" source "$source_root" "matrix-preload-$cell" && \
-    run_matrix_transfer "$source" source "$source_root" "$destination" destination "$destination_root" "matrix-copy-$cell" && \
-    run_matrix_transfer "$destination" destination "$destination_root" local destination "$(dirname "$readback")" "matrix-readback-$cell"; then
-    if ! actual="$(sha256sum "$readback" | cut -d' ' -f1)" || [[ "$actual" != "$expected" ]]; then
-      completed="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
-      matrix_failed=true
-      write_cell_result "$source" "$destination" failed "$started" "$completed" "$artifact"
+  if cell_transfer "$cell.preload" local source "$(dirname "$fixture")" "$source" source "$source_root" "matrix-preload-$cell" &&
+    cell_transfer "$cell.copy" "$source" source "$source_root" "$destination" destination "$destination_root" "matrix-copy-$cell" &&
+    cell_transfer "$cell.readback" "$destination" destination "$destination_root" local destination "$(dirname "$readback")" "matrix-readback-$cell"; then
+    if actual="$(sha256sum "$readback" | cut -d' ' -f1)" && [[ "$actual" == "$expected" ]]; then
+      phase_outcome=passed
+    else
       echo "$cell readback missing, unreadable, or checksum mismatch" >&2
-      return 0
     fi
-    completed="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
-    write_cell_result "$source" "$destination" passed "$started" "$completed" "$artifact"
-    echo "TS-SINGLE/$cell passed"
-  else
-    matrix_failed=true
-    completed="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
-    write_cell_result "$source" "$destination" failed "$started" "$completed" "$artifact"
-    echo "TS-SINGLE/$cell failed" >&2
   fi
+  completed="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+  evidence cell "$source" "$destination" "$phase_outcome" "$started" "$completed" \
+    "$expected" "$actual"
+  if [[ "$phase_outcome" != passed ]]; then cell_status=1; fi
+  echo "TS-SINGLE/$cell $phase_outcome"
 }
+
+if [[ "$cifs_enabled" == true ]]; then
+  cifs_action prepare source 5s
+  cifs_action claim source 20s
+  cifs_action verify destination 20s
+  evidence publish
+fi
 
 for source in "${profiles[@]}"; do
   for destination in "${profiles[@]}"; do
+    check_cancelled
     run_cell "$source" "$destination"
   done
 done
 
-[[ "$matrix_failed" == false ]]
+check_cancelled
+if ! clean_source; then
+  evidence mark source_state dirty
+  echo "TS-SINGLE source changed during the run" >&2
+  exit 2
+fi
+evidence mark producer finished

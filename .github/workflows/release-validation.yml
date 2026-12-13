@@ -4,9 +4,8 @@ on:
   workflow_dispatch:
     inputs:
       ref:
-        description: Commit or tag to validate
-        required: true
-        default: main
+        description: Branch, commit, or tag with TS-SINGLE lifecycle contract v5 (defaults to the dispatch commit)
+        required: false
 
 permissions:
   contents: read
@@ -17,6 +16,8 @@ concurrency:
 
 jobs:
   release:
+    # Runner access must also enforce the trusted workflow ref.
+    if: ${{ always() && github.ref == 'refs/heads/main' }}
     runs-on: [self-hosted, linux, x64, terrasync-lab, terrasync-rs]
     environment: release
     timeout-minutes: 360
@@ -25,14 +26,31 @@ jobs:
     steps:
       - uses: actions/checkout@v5
         with:
-          ref: ${{ inputs.ref }}
-      - name: Check HDFS matrix prerequisites
+          ref: ${{ inputs.ref || github.sha }}
+          fetch-depth: 0
+      - name: Verify release ref belongs to main
+        shell: bash
         run: |
-          if [[ ! -x tests/lab/with-hdfs-tunnel.sh || ! -x tests/lab/run-single-process-matrix.sh ]] ||
+          git fetch --no-tags origin +refs/heads/main:refs/remotes/origin/main
+          if ! git merge-base --is-ancestor HEAD refs/remotes/origin/main; then
+            echo '::error::Release validation requires a commit reachable from the main branch.'
+            exit 2
+          fi
+      - name: Verify release ref supports the matrix lifecycle
+        shell: bash
+        run: |
+          lifecycle=tests/lab/run-and-reconcile-single-process-matrix.sh
+          if [[ ! -x "$lifecycle" || ! -x tests/lab/run-single-process-matrix.sh ||
+                ! -x tests/lab/reconcile-single-process-matrix.sh || ! -x tests/lab/validate-single-process-matrix.py ||
+                ! -x tests/lab/with-hdfs-tunnel.sh || ! -r tests/lab/single-matrix-evidence.py ||
+                ! -r tests/lab/common.sh || ! -r tests/lab/single-process-matrix-common.sh ||
+                ! -r tests/lab/run-single-matrix-operation.py ]] ||
              ! grep -Fxq '# HDFS matrix tunnel v2' tests/lab/with-hdfs-tunnel.sh ||
-             ! grep -Fxq '# TS-SINGLE matrix report v2' tests/lab/run-single-process-matrix.sh ||
-             ! grep -Fxq '# TS-SINGLE matrix report v2' tests/lab/validate-single-process-matrix.py; then
-            echo '::error::Select a ref with the HDFS v2 tunnel and matching v2 matrix runner and validator.'
+             ! grep -Fxq '# TS-SINGLE matrix report v3' tests/lab/run-single-process-matrix.sh ||
+             ! grep -Fxq '# TS-SINGLE matrix report v3' tests/lab/validate-single-process-matrix.py ||
+             ! grep -Fxq '# TS-SINGLE matrix report v3' tests/lab/single-matrix-evidence.py ||
+             ! grep -Fxq '# TS-SINGLE lifecycle contract v5' "$lifecycle"; then
+            echo '::error::The selected release ref does not support TS-SINGLE lifecycle contract v5. Select a ref containing the current matrix producer and reconciler.'
             exit 2
           fi
       - uses: dtolnay/rust-toolchain@stable
@@ -40,7 +58,8 @@ jobs:
         with:
           cache-targets: false
       - run: tests/lab/health-check.sh
-      - id: prepare
+      - name: Prepare lab fixtures
+        id: prepare
         run: tests/lab/prepare-run.sh "$RUN_ID"
       - name: Start from a clean release build
         run: cargo clean
@@ -51,22 +70,54 @@ jobs:
       - run: cargo build --release --all-features --locked
       - name: TS-SINGLE 64-cell matrix
         id: single_matrix
+        if: ${{ success() && !cancelled() }}
         env:
           TS_SINGLE_DEFER_CIFS: "false"
-          LAB_CIFS_USERNAME: ${{ secrets.LAB_CIFS_NIGHTLY_USERNAME }}
-          LAB_CIFS_PASSWORD: ${{ secrets.LAB_CIFS_NIGHTLY_PASSWORD }}
+          LAB_CIFS_NIGHTLY_USERNAME: ${{ secrets.LAB_CIFS_NIGHTLY_USERNAME }}
+          LAB_CIFS_NIGHTLY_PASSWORD: ${{ secrets.LAB_CIFS_NIGHTLY_PASSWORD }}
           LAB_DXN_S3_ENDPOINT: ${{ vars.LAB_DXN_NIGHTLY_ENDPOINT }}
           LAB_DXN_S3_BUCKET: ${{ vars.LAB_DXN_NIGHTLY_BUCKET }}
           LAB_DXN_S3_ACCESS_KEY: ${{ secrets.LAB_DXN_NIGHTLY_ACCESS_KEY }}
           LAB_DXN_S3_SECRET_KEY: ${{ secrets.LAB_DXN_NIGHTLY_SECRET_KEY }}
-        run: exec flock --no-fork --wait 10800 /tmp/terrasync-lab-tests.lock tests/lab/with-hdfs-tunnel.sh tests/lab/run-single-process-matrix.sh "$RUN_ID"
-      - name: Upload TS-SINGLE matrix evidence after failure or cancellation
-        if: ${{ always() && (steps.single_matrix.outcome == 'failure' || steps.single_matrix.outcome == 'cancelled') }}
+        run: |
+          : "${LAB_DXN_S3_ENDPOINT:?Set the LAB_DXN_NIGHTLY_ENDPOINT repository variable}"
+          : "${LAB_DXN_S3_BUCKET:?Set the LAB_DXN_NIGHTLY_BUCKET repository variable}"
+          exec flock --no-fork --wait 10800 /tmp/terrasync-lab-tests.lock tests/lab/run-and-reconcile-single-process-matrix.sh "$RUN_ID" --hdfs-tunnel
+      - name: Recover interrupted TS-SINGLE reconciliation
+        id: reconcile_matrix
+        if: ${{ always() && steps.single_matrix.outputs.state_created == 'true' && steps.single_matrix.outputs.reconciled != 'true' }}
+        timeout-minutes: 9
+        env:
+          MATRIX_OUTCOME: ${{ steps.single_matrix.outputs.producer_outcome }}
+          LIFECYCLE_OUTCOME: ${{ steps.single_matrix.outcome }}
+          TS_SINGLE_WORKFLOW_CANCELLED: ${{ job.status == 'cancelled' }}
+          FINALIZER_OUTCOME: ${{ steps.single_matrix.outputs.finalizer_outcome }}
+          LAB_CIFS_NIGHTLY_USERNAME: ${{ secrets.LAB_CIFS_NIGHTLY_USERNAME }}
+          LAB_CIFS_NIGHTLY_PASSWORD: ${{ secrets.LAB_CIFS_NIGHTLY_PASSWORD }}
+          LAB_DXN_S3_ENDPOINT: ${{ vars.LAB_DXN_NIGHTLY_ENDPOINT }}
+          LAB_DXN_S3_BUCKET: ${{ vars.LAB_DXN_NIGHTLY_BUCKET }}
+          LAB_DXN_S3_ACCESS_KEY: ${{ secrets.LAB_DXN_NIGHTLY_ACCESS_KEY }}
+          LAB_DXN_S3_SECRET_KEY: ${{ secrets.LAB_DXN_NIGHTLY_SECRET_KEY }}
+        run: exec flock --no-fork --wait 60 /tmp/terrasync-lab-tests.lock tests/lab/reconcile-single-process-matrix.sh "$RUN_ID" --direct "$MATRIX_OUTCOME" "$LIFECYCLE_OUTCOME" "$FINALIZER_OUTCOME"
+      - name: Finalize interrupted TS-SINGLE evidence
+        if: >-
+          ${{ always() && steps.single_matrix.outputs.state_created == 'true' &&
+              (cancelled() || (steps.reconcile_matrix.outcome != 'success' &&
+                               steps.reconcile_matrix.outcome != 'skipped' && steps.reconcile_matrix.outcome != '')) }}
+        timeout-minutes: 1
+        env:
+          MATRIX_OUTCOME: ${{ steps.single_matrix.outputs.producer_outcome }}
+          LIFECYCLE_OUTCOME: ${{ steps.single_matrix.outcome }}
+          TS_SINGLE_WORKFLOW_CANCELLED: ${{ job.status == 'cancelled' }}
+          FINALIZER_OUTCOME: ${{ steps.single_matrix.outputs.finalizer_outcome }}
+        run: tests/lab/reconcile-single-process-matrix.sh "$RUN_ID" --report-only "$MATRIX_OUTCOME" "$LIFECYCLE_OUTCOME" "$FINALIZER_OUTCOME"
+      - name: Upload TS-SINGLE matrix evidence
+        if: ${{ always() && steps.single_matrix.outputs.state_created == 'true' }}
         uses: actions/upload-artifact@v4
         with:
           name: single-process-matrix-${{ env.RUN_ID }}
-          path: ${{ runner.temp }}/terrasync-harness-results/${{ env.RUN_ID }}-single-process
-          if-no-files-found: warn
+          path: ~/.local/state/terrasync-single-matrix/${{ env.RUN_ID }}/evidence
+          if-no-files-found: ${{ steps.single_matrix.outcome == 'success' && 'error' || 'warn' }}
       - name: Checksums
         run: sha256sum target/release/terrasync | tee release-sha256.txt
       - name: Build manifest
@@ -82,7 +133,6 @@ jobs:
             target/release/terrasync
             release-sha256.txt
             build-manifest.txt
-            ${{ runner.temp }}/terrasync-harness-results/${{ env.RUN_ID }}-single-process
       - name: Cleanup
         if: ${{ always() && steps.prepare.outcome != 'skipped' && steps.prepare.outcome != '' }}
         run: tests/lab/cleanup-run.sh "$RUN_ID"

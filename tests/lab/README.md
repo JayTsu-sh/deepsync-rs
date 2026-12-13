@@ -391,12 +391,12 @@ HTTP proxy. Rust 1.95.0 with Clippy and rustfmt must be preinstalled; nightly
 sets `RUSTUP_TOOLCHAIN=1.95.0` and verifies it instead of downloading tools at
 runtime.
 
-The DXN-1 matrix uses its private NFSv4.0 export `/deepsync_nightly`
-and unversioned S3 bucket `deepsync-rs-nightly-dxn` at `10.131.7.201:8184`.
-The dedicated FAS2750 share `deepsync_nightly` is available on
-`10.128.61.102` and `10.128.61.103`. Release passes the dedicated
-`LAB_CIFS_NIGHTLY_USERNAME` and `LAB_CIFS_NIGHTLY_PASSWORD` secrets
-only to the matrix step.
+The DXN-1 matrix uses the dedicated NFSv4.0 export `/deepsync_nightly`
+and private unversioned bucket `deepsync-rs-nightly-dxn` at `10.131.7.201:8184`.
+The full `TS-SINGLE` matrix reads the dedicated CIFS identity from
+`LAB_CIFS_NIGHTLY_USERNAME` and `LAB_CIFS_NIGHTLY_PASSWORD`. Nightly and Release
+validation bind these Actions secrets to the matrix and its recovery step. The DXN profile
+also requires `LAB_DXN_S3_ACCESS_KEY` and `LAB_DXN_S3_SECRET_KEY`.
 
 `run-e2e.sh` retains the directed 4-by-4 compatibility suite across Local,
 NFSv3, NFSv4.1, and standard S3, verifies every destination by
@@ -461,8 +461,8 @@ boundary.
 The HDFS connector currently does not expose a typed cause for every
 connection-stage failure, so cleanup reports `connection_unknown` when that
 cause is unavailable; operation-stage failures retain their typed class.
-Release checks that the selected ref includes the v2 tunnel, matrix
-runner and matching report validator before preparing fixtures. Both workflows hold the same lock through
+Release checks that the selected ref includes the v2 tunnel, v5 lifecycle, v3 matrix
+runner, evidence writer and matching validator before preparing fixtures. Both workflows hold the same lock through
 matrix cleanup. Direct callers can set their own HDFS location, principal,
 configuration directory, keytab, `LAB_HDFS_BASE_PATH` and routing fingerprint.
 The default principal and base path match the isolated CI directory.
@@ -527,33 +527,149 @@ and ClickHouse tests continue to exercise their existing database endpoints.
 Previously leaked databases on shared ClickHouse require a separate
 operator review.
 
-`run-single-process-matrix.sh` is the authoritative `TS-SINGLE` evidence gate.
-It emits 64 independent cell records for Local, NFSv3, NFSv4.0, NFSv4.1,
-FAS2750 CIFS, standard S3, DXN S3, and HDFS. Every cell preloads its source,
-runs the protocol-neutral `Storage + run_local_transfer` single-process path,
-verifies every stream with copy-time BLAKE3, reads the destination back, and
-records the exact terrasync and data-mover commits. Its aggregate also requires
-successful HDFS and DXN prefix cleanup; the dedicated DXN test bucket must have
-versioning disabled and its object/multipart prefix is checked afterward. This runner intentionally
-does not route through the legacy URL-dispatching CLI. FAS2750 and DXN
-credentials are CI secrets; reports contain only profile-level environment
-fingerprints.
+`run-single-process-matrix.sh` produces the `TS-SINGLE` cell evidence.
+`reconcile-single-process-matrix.sh` finalizes and validates the gate. The full
+matrix covers 64 ordered pairs of Local, NFSv3, NFSv4.0, NFSv4.1, FAS2750 CIFS,
+standard S3, DXN S3, and HDFS. Each cell preloads its source, uses the
+protocol-neutral `Storage + run_local_transfer` path, verifies the copy with
+BLAKE3 and compares the fixture and destination readback SHA-256 digests.
+Nightly and Release require all 64 cells. The latest preload, copy and readback
+attempts must succeed for each cell with the expected endpoints. The latest
+attempts must also confirm CIFS setup and HDFS, CIFS and DXN cleanup.
+`TS_SINGLE_DEFER_CIFS=true` runs the 49 non-CIFS pairs as a diagnostic.
 
-Until the matrix supports ownership-checked CIFS cleanup, Nightly sets
-`TS_SINGLE_DEFER_CIFS=true`. This emits and validates the 49-cell product of
-the remaining seven profiles, with `cifs_fas2750` recorded in
-`deferred_profiles`; it is not a substitute for the 64-cell acceptance gate.
-Release validation remains on the full matrix.
+Recovery reports retain the producer outcome, the initial finalizer outcome,
+and the lifecycle step outcome separately when known. The wrapper records the
+initial finalizer's exit outcome before releasing the lab lock. A finished,
+successful producer with a failed lifecycle or initial finalizer reports
+`failed`, even if cleanup eventually passes.
+A producer that stops before finishing the matrix reports `incomplete`.
+A completed collection with failed cells reports `failed` and a nonzero
+execution code. An unexpected tunnel exit reports failure even when its
+child receives TERM. Explicit workflow cancellation takes precedence. Known phase outcomes are persisted and cannot be downgraded by later
+reconciliation; unknown outcomes are omitted and unconfirmed exit codes remain null.
 
-Nightly sets the DXN S3 endpoint and private test bucket through
+Dispatch Release validation from `main`. It defaults to the dispatch commit.
+A supplied branch, commit or tag must resolve to a commit reachable from
+`main` and include `TS-SINGLE lifecycle contract v5`. The job checks the
+selected checkout before starting lab checks or fixture setup.
+
+Enforcing the dispatch ref at runner admission requires GitHub runner-group
+policy that allows only trusted workflow paths pinned to protected refs.
+Workflow YAML guards can be edited on other dispatch refs. Verify this policy
+for every runner with lab access before relying on the workflow as a security
+boundary.
+[GitHub runner-group policy](https://docs.github.com/en/rest/actions/self-hosted-runner-groups#update-a-self-hosted-runner-group-for-an-organization)
+
+The producer requires a clean checkout, including untracked files. It captures
+HEAD and the resolved data-mover commit from the lockfile before building, then
+checks the source again after building and before finishing. A dirty source
+report has no exact commit and cannot pass validation.
+
+The CIFS profile pins the `deepsync_nightly` share at source `10.128.61.102`
+and destination `10.128.61.103`. Both LIFs serve the same private namespace.
+Keep the UNIX volume root owned by UID/GID 32001 with mode 0700, restrict the
+share ACL to `USMP_TEST\dsnightly`, and keep `unix_symlink` disabled. The client
+requires signed, authenticated sessions. Protect the volume from other writers
+through SMB, alternate exports and local access. Trusted CI uses the shared lab
+lock. Path-based ownership checks depend on this exclusive-writer property.
+
+Before the first CIFS mutation, the driver durably records a receipt with the
+run ID, a random share-relative scope and a private marker token. It records
+the create intent before sending the request and the acknowledged exclusive
+scope create before creating the marker. Cell writes require a record of the
+destination's marker verification.
+The driver derives each CIFS path from that receipt, the cell ID and the role.
+
+Reconciliation checks each endpoint with a fresh connection. It recursively
+removes only the matrix data subtree. Before deleting the marker, the driver
+records whether the marker was verified on both endpoints during setup and
+still present when cleanup began. This evidence lets a retry remove a late
+cell create under the exact scope even after the marker is gone. Cell requests
+can only create descendants of the scope. Removing the empty scope prevents
+them from creating paths there afterward. Fresh checks confirm absence on both
+endpoints. An unconfirmed scope create leaves cleanup failed and retains the
+receipt and driver even when both endpoints currently show no directory. The
+pinned CIFS namespace API cannot establish whether the create may still commit
+or prove that a directory appearing later belongs to the run. A collision
+leaves the scope for inspection. If either endpoint denies a cleanup check or
+reports an ownership conflict, including an unexpectedly missing marker, the
+reconciler stops CIFS cleanup on both endpoints. The block survives manual
+and automatic retries. Transport failures and timeouts still allow recovery.
+Finalization without two-endpoint verification authorizes only non-recursive
+deletion of the private marker and empty scope.
+
+The receipt, exact driver and incrementally written evidence live in the
+self-hosted runner account's persistent
+`~/.local/state/terrasync-single-matrix/<run-id>/` directory.
+`TS_SINGLE_STATE_ROOT` overrides the parent directory for manual runs. Each
+new run requires a fresh ID. A duplicate start fails and leaves the existing
+state untouched. Automatic recovery, report publication and artifact upload
+require confirmation that this attempt created the state directory. Use the
+manual reconciliation command below to recover an existing run.
+The run's temporary payloads and Kerberos caches are separate. Both workflows hold
+the shared lab lock from production through reconciliation. A bounded
+`always()` step tries to recover unfinished reconciliation. The workflows upload
+the `evidence/` subdirectory on failure and cancellation. It includes operation
+attempts, interrupted or unknown write outcomes, and allowlisted role, phase and
+cause fields. Acknowledged mutations are recorded alongside any later error in
+the same attempt. The private receipt and raw backend output stay on the runner. The pinned
+data-mover CIFS connector formats SMB connect errors as text. The report
+identifies known SMB statuses and transport errors with `adapter_diagnostic`
+provenance and leaves other connect causes unclassified.
+
+Claim and peer verification each have a 20-second deadline. Cell operations
+have 120 seconds, with four seconds after TERM before forced exit. CIFS cell
+preparation checks cancellation before directory creation and stops waiting
+when cancelled. The pinned API cannot withdraw a pending create, so an
+interrupted request has an unknown outcome and the owned scope remains subject
+to reconciliation. The driver records successful cell preparation before
+connecting to the cell, preserving the acknowledgement if that connection
+fails. CIFS cleanup allows 30 seconds per endpoint. When one endpoint
+confirms absence, the reconciler makes one fresh read-only check through the
+other endpoint after a transport failure, timeout or unknown mutation outcome.
+The operation supervisor holds the locks through cancellation, the kill grace
+period and worker reaping. The producer performs the existing one-time HDFS
+cleanup with its active credentials and tunnel. Recovery handles CIFS and DXN
+only. A failed or interrupted HDFS cleanup stays visible in the gate evidence.
+
+Recorded cancellation remains in effect even if reconciliation succeeds.
+Cancelling a recovery changes the report status and preserves the original
+phase outcomes. If Actions force-stops the job or the runner goes offline,
+use the same runner account, run ID, credentials and endpoints to rerun
+reconciliation under the lab lock.
+Use the outcomes already stored for the run by omitting all three outcome
+arguments.
+
+```sh
+flock --no-fork --wait 60 /tmp/terrasync-lab-tests.lock \
+  tests/lab/reconcile-single-process-matrix.sh "$RUN_ID" --direct
+```
+
+After `--direct`, the optional arguments are producer outcome, original
+lifecycle step outcome, and initial finalizer outcome, in that order. Each
+accepts `success`, `failure`, or `cancelled`. Pass `""` for each unknown
+outcome when supplying another one. This command records a known failure of
+the original Actions lifecycle step.
+
+```sh
+flock --no-fork --wait 60 /tmp/terrasync-lab-tests.lock \
+  tests/lab/reconcile-single-process-matrix.sh "$RUN_ID" --direct "" failure ""
+```
+
+These commands apply to Nightly and Release. Keep the private run state
+across retries and until the cleanup result has been verified.
+
+Nightly and Release set the DXN S3 endpoint and private test bucket through
 `LAB_DXN_NIGHTLY_ENDPOINT` and `LAB_DXN_NIGHTLY_BUCKET` repository variables.
 The DXN test identity is supplied through `LAB_DXN_NIGHTLY_ACCESS_KEY` and
 `LAB_DXN_NIGHTLY_SECRET_KEY` Actions secrets. Its RGW HTTP endpoint must be
 reachable from the runner. The matrix cleans up objects and unfinished uploads
-under its own DXN prefix and records the configured endpoint in the evidence.
+under its own DXN prefix and records the configured endpoint and bucket in the evidence.
+Each cleanup attempt rechecks bucket versioning before any DXN mutation.
 If a transfer cell fails, the matrix records that failure and continues to
 collect results. The validator requires every active cell and both run phases
-to pass. The v2 `matrix.json` records execution and initial cleanup exit codes
+to pass. The v3 `matrix.json` records execution and initial cleanup exit codes
 independently. The runner replaces it atomically at phase boundaries. A null
 exit code means the corresponding phase has no confirmed result. A backend
 marked `unknown` may have received writes or cleanup requests. Treat an
