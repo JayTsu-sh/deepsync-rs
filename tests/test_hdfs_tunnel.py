@@ -79,6 +79,7 @@ Path(os.environ["STARTS"]).with_suffix(".pid").write_text(str(os.getpid()))
 with Path(os.environ["STARTS"]).open("a") as log:
     print(gateway, file=log)
 fault = os.environ["FAULT"]
+unreachable = set(os.environ.get("UNREACHABLE", "").split())
 if gateway == "10.128.135.164" and fault == "startup":
     sys.exit(255)
 with socket.socket(socket.AF_UNIX) as server:
@@ -90,7 +91,7 @@ with socket.socket(socket.AF_UNIX) as server:
             request = connection.makefile("rb").read(9)
             port, address = struct.unpack("!H4s", request[2:8])
             endpoint = socket.inet_ntoa(address)
-            unavailable = fault == "both" or (
+            unavailable = f"{endpoint}:{port}" in unreachable or fault == "both" or (
                 fault == "route" and gateway == "10.128.135.164" and endpoint.endswith(".162")
             ) or (
                 gateway == "10.128.135.161" and port == 88 and endpoint.endswith(".164")
@@ -199,6 +200,34 @@ with socket.socket(socket.AF_UNIX) as server:
         self.assertEqual(self.starts.read_text().splitlines(), [PRIMARY, BACKUP])
         self.assertIn(f"ssh-gateway-{BACKUP}", result.stdout)
         self.assertEqual(list((self.root / "attempt").iterdir()), [])
+
+    def test_single_name_node_route_rejects_both_gateways(self):
+        self.env["UNREACHABLE"] = "10.30.3.160:8020"
+        result = self.invoke()
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn("NameNode routes: 1 reachable, need 2", result.stderr)
+        self.assertEqual(self.starts.read_text().splitlines(), [PRIMARY, BACKUP])
+        self.assertEqual(result.stdout, "")
+
+    def test_no_kdc_route_rejects_both_gateways(self):
+        self.env["UNREACHABLE"] = "10.30.3.164:88 10.30.3.161:88"
+        result = self.invoke()
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn("KDC routes: 0 reachable, need 1", result.stderr)
+        self.assertEqual(self.starts.read_text().splitlines(), [PRIMARY, BACKUP])
+        self.assertEqual(result.stdout, "")
+
+    def test_missing_replica_kdc_keeps_primary_gateway_and_primary_kdc_first(self):
+        self.env["UNREACHABLE"] = "10.30.3.161:88"
+        result = self.invoke()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("forwarded target 10.30.3.161:88 unavailable", result.stderr)
+        self.assertEqual(self.starts.read_text().splitlines(), [PRIMARY])
+        self.assertIn(f"ssh-gateway-{PRIMARY}", result.stdout)
+        self.assertLess(
+            result.stdout.index("127.0.0.164:10088"),
+            result.stdout.index("127.0.0.161:10088"),
+        )
 
     def test_cancel_fast_exit_reaps_watchdog_and_releases_lock(self):
         lock = self.root / "lock"
