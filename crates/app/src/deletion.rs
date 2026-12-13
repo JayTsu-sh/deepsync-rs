@@ -24,10 +24,11 @@ use crate::error::{AppError, Result};
 pub async fn delete_tree(path: &str) -> Result<DeleteTreeCompletion> {
     // 本地文件名允许空白。URL 和 Windows 路径可能在解析时丢失首尾空白，拒绝歧义输入。
     let trimmed = path.trim();
-    let ambiguous_url = path.contains("://") && (trimmed != path || path.bytes().any(|b| b.is_ascii_control()));
+    let ambiguous_url =
+        path.contains("://") && (trimmed != path || path.contains('#') || path.bytes().any(|b| b.is_ascii_control()));
     if trimmed.is_empty() || ambiguous_url || (cfg!(windows) && trimmed != path) {
         return Err(AppError::ConfigError(
-            "删除路径为空或包含无法可靠保留的空白或控制字符".into(),
+            "删除路径为空或包含无法可靠保留的空白、控制字符或 URL 片段".into(),
         ));
     }
 
@@ -81,6 +82,7 @@ mod tests {
             "  ",
             " s3://example/test",
             "nfs://example/test ",
+            "nfs://example/report#old",
             "hdfs://example/re\tport",
             "hdfs://example/re\nport",
             "hdfs://example/re\rport",

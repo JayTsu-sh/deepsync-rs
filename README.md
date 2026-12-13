@@ -447,7 +447,7 @@ terrasync integrity-check [OPTIONS] <SRC_PATH> <DEST_PATH>
 terrasync rm <PATH>
 ```
 
-在 Unix 本地文件系统上，`rm` 会保留路径首尾空白。`"report "` 和 `"report"` 指向不同目录。纯空白路径、含首尾空白或原始控制字符的存储 URL、含首尾空白的 Windows 路径都会在打开存储前被拒绝。
+在 Unix 本地文件系统上，`rm` 会保留路径首尾空白。`"report "` 和 `"report"` 指向不同目录。纯空白路径、含首尾空白、原始控制字符或片段标记 `#` 的存储 URL、含首尾空白的 Windows 路径都会在打开存储前被拒绝。
 
 **示例：**
 ```bash
