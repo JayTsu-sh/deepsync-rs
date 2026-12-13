@@ -777,7 +777,12 @@ def run_copy_data_cancellation(environment, file_list=False):
             ), failed_report
             causes = [event for report in attempt_reports
                       for event in (report.get("diagnostics") or {}).get("events", [])]
-            assert any("ClickHouse unavailable after" in event["message"] for event in causes), causes
+            # 迁移诊断按根因去重，回调保留探测阶段和类型码，不携带外层恢复错误的文案。
+            fault = failed_report["job_id"].rsplit("_", 1)[-1]
+            expected_code = {"disconnect": "clickhouse_request_unconfirmed",
+                             "stall": "clickhouse_probe_timeout"}[fault]
+            assert any(event["origin"] == "database_monitor" and event["code"] == expected_code
+                       for event in causes), (failed_report["job_id"], causes)
         resumed = [report for report in summaries if report["migration"]["generation"] >= 2 and report["task_error_count"] == 0]
         # 增量基线轮只有 generation=1，成功的后续轮都来自检查点恢复。
         assert len(resumed) == 8 and all(report["detail"]["transferred_bytes"] < 256 * 1024 * 1024 for report in resumed), resumed
