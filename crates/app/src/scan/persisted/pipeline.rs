@@ -49,6 +49,7 @@ pub(super) struct SaveState {
 
 impl SaveState {
     pub(super) async fn execute(mut self, database: &ScanStore) -> Result<()> {
+        let started = Instant::now();
         match self.action {
             SaveAction::Restore => {
                 database
@@ -62,6 +63,10 @@ impl SaveState {
             SaveAction::Capture => database.seal_resume_state(&mut self.state).await?,
             SaveAction::ManifestOnly => database.save_resume_state(&self.state).await?,
         }
+        info!(
+            action = ?self.action, checkpoint_ms = started.elapsed().as_millis(),
+            entries = self.state.observed_entries, "Scan checkpoint persisted"
+        );
         let _ = self.ack.send(self.state);
         Ok(())
     }

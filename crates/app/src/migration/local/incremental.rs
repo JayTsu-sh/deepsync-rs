@@ -1,6 +1,6 @@
 //! 增量迁移，先确认观察和更新，再判定目标删除与重命名。
 
-use std::sync::Arc;
+use std::{sync::Arc, time::Instant};
 
 use super::pipeline::{PipelineConfig, cleanup_check, read_policy};
 use db::{ClickHouseDatabase, INCREMENTAL_SCAN_TABLE_BASE_NAME};
@@ -79,6 +79,7 @@ impl LocalMigration {
 
         // 枚举初始化失败时尚未启动 Phase A 的后台任务。
         let incremental_scan_concurrency = scan_config.concurrency;
+        let walking = Instant::now();
         let walkdir_iter = DirectoryWalker::new(scan_config)
             .with_cancellation(
                 consumer_manager
@@ -229,6 +230,11 @@ impl LocalMigration {
                         }
                     }
 
+                    info!(
+                        walk_and_dispatch_ms = walking.elapsed().as_millis(),
+                        tail_entries = current_batch.len(),
+                        "Scan worker input exhausted"
+                    );
                     {
                         let mut pending = pending_tail.lock().await;
                         merge_tail(&mut pending, &mut current_batch, batch_size, |entry| {
@@ -329,7 +335,11 @@ impl LocalMigration {
                 return Err(error);
             }
         };
-        info!("Phase A complete; base table ready for delete/rename detection");
+        info!(
+            phase_a_ms = walking.elapsed().as_millis(),
+            "Phase A complete; base table ready for delete/rename detection"
+        );
+        let reconciling = Instant::now();
 
         // ── Phase B：在 Phase A 屏障之后，起一轮新的 broadcaster + 同一组 consumer 任务 ──
         // `apply_deletions_and_renames` 只负责「检测 + 执行物理操作 + 广播结果消息」，
@@ -387,6 +397,7 @@ impl LocalMigration {
         .await;
 
         // ── 关闭 Phase B 广播器 → 等待 Phase B 消费者完成（incremental 表冲刷完毕） ──
+        let flushing = Instant::now();
         drop(broadcaster_b);
         let phase_b_consumers = finish_copy_phase(phase_b_handles)
             .await
@@ -399,6 +410,7 @@ impl LocalMigration {
             qos_mgr.shutdown();
         }
 
+        let completing = Instant::now();
         let result: Result<()> = async {
             let destination = match (phase_b_dest_storage, phase_b_consumers) {
                 (Ok(destination), Ok(())) => destination,
@@ -421,6 +433,9 @@ impl LocalMigration {
         result?;
 
         info!(
+            reconciliation_ms = (flushing - reconciling).as_millis(),
+            flush_ms = (completing - flushing).as_millis(),
+            completion_ms = completing.elapsed().as_millis(),
             "Incremental sync job {} completed successfully via orchestrator",
             c.job_id
         );

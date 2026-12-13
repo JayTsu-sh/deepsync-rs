@@ -4,7 +4,7 @@ use crate::job_execution::JobLease;
 use std::{
     mem::take,
     sync::Arc,
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use super::source::{ScanSourceMode, WalkOptions};
@@ -86,8 +86,10 @@ pub(super) async fn run_persisted(request: ScanRequest<'_>, config: AppConfig) -
             options.include_tags,
             resume,
         )?;
+        let initializing = Instant::now();
         cancellation.operation(database.ping()).await?;
         let mut old = cancellation.operation(database.load_resume_state()).await?;
+        let loaded = Instant::now();
         let resuming = resume && old.as_ref().is_some_and(ScanResumeState::active);
         let incremental = if let Some(state) = old.as_ref().filter(|_| resuming) {
             state.validate(&request_key)?;
@@ -133,6 +135,13 @@ pub(super) async fn run_persisted(request: ScanRequest<'_>, config: AppConfig) -
             initialize_report(consumers, &state, &storage, options.include_tags).await?;
             state
         };
+        info!(
+            load_ms = (loaded - initializing).as_millis(),
+            prepare_ms = loaded.elapsed().as_millis(),
+            incremental,
+            resuming,
+            "Scan generation ready"
+        );
         consumers.begin_lifecycle().await;
         if outcome == GenerationCommitResult::Committed {
             info!("Recovered the previous scan's completed generation commit");
@@ -170,9 +179,14 @@ pub(super) async fn run_persisted(request: ScanRequest<'_>, config: AppConfig) -
     if report_generation {
         consumers.set_generation_commit_result(outcome).await;
     }
+    let notifying = Instant::now();
     consumers
         .end_lifecycle(cancel.is_cancelled() && result.as_ref().is_err_and(AppError::is_confirmed_cancellation))
         .await;
+    info!(
+        notification_ms = notifying.elapsed().as_millis(),
+        "Scan lifecycle finished"
+    );
     result
 }
 
@@ -293,6 +307,7 @@ async fn run(
         pipeline::consume(source, database, state, consumers, batch_size, cancel.clone(), resume).await?;
     }
     cancel.check()?;
+    let finalizing = Instant::now();
     let statistics = final_statistics(database, state, consumers, batch_size, &cancel).await?;
     cancel.check()?;
     consumers.reconcile_scan_statistics(statistics).await;
@@ -300,6 +315,7 @@ async fn run(
     state.statistics = consumers.statistics_checkpoint().await?;
     state.phase = FINALIZING;
     state.advance()?;
+    let sealing = Instant::now();
     if state.incremental {
         cancel.operation(database.seal_resume_state(state)).await?;
     } else {
@@ -307,10 +323,20 @@ async fn run(
         cancel.operation(database.save_resume_state(state)).await?;
     }
     cancel.check()?;
+    let committing = Instant::now();
     cancel
         .operation(database.commit_scan_generation(state, outcome))
         .await?;
-    finish_generation(database, state, &cancel).await
+    let finishing = Instant::now();
+    let result = finish_generation(database, state, &cancel).await;
+    info!(
+        finalize_ms = (sealing - finalizing).as_millis(),
+        seal_ms = (committing - sealing).as_millis(),
+        commit_ms = (finishing - committing).as_millis(),
+        cleanup_ms = finishing.elapsed().as_millis(),
+        "Scan generation committed"
+    );
+    result
 }
 
 async fn complete_manifest(database: &ScanStore, state: &mut ScanResumeState, cancel: &ScanCancellation) -> Result<()> {
@@ -360,13 +386,26 @@ async fn flush_batch(
     }
     cancel.check()?;
     let mut events = Vec::new();
+    let writing = Instant::now();
+    tracing::debug!(
+        entries = batch.len(),
+        incremental = state.incremental,
+        "Scan batch started"
+    );
     if state.incremental {
         database.begin_resume_batch().await?;
         cancel.check()?;
         database.write_observation_keys(batch).await?;
         cancel.check()?;
+        let comparing = Instant::now();
         events = database.detect_resume_batch_events(batch).await?;
         cancel.check()?;
+        tracing::debug!(
+            keys_ms = (comparing - writing).as_millis(),
+            compare_ms = comparing.elapsed().as_millis(),
+            events = events.len(),
+            "Scan batch compared"
+        );
         database.write_resume_events(&events, state.event_time).await?;
         cancel.check()?;
         #[cfg(feature = "lab-fault-injection")]
@@ -380,6 +419,12 @@ async fn flush_batch(
         cancel.check()?;
         database.write_observations(batch, false).await?;
     }
+    tracing::debug!(
+        batch_ms = writing.elapsed().as_millis(),
+        entries = batch.len(),
+        events = events.len(),
+        "Scan batch acknowledged"
+    );
     consumers.record_observed_events(&events).await;
     batch.clear();
     Ok(())

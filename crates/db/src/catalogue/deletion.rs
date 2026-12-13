@@ -116,7 +116,7 @@ struct RenamePlan {
     directories: HashMap<String, StoragePath>,
 }
 
-#[derive(PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq)]
 enum Phase {
     All,
     Files,
@@ -168,11 +168,16 @@ impl DeletionCandidates<'_> {
                 pages.done = false;
                 pages.after = None;
             }
+            let started = std::time::Instant::now();
             self.pending = match pages.phase {
                 Phase::Moves => pages.read_moves().await?,
                 _ => pages.read().await?,
             }
             .into_iter();
+            tracing::debug!(
+                phase = ?pages.phase, page_ms = started.elapsed().as_millis(),
+                candidates = self.pending.len(), "Catalogue deletion page read"
+            );
         }
     }
 }
