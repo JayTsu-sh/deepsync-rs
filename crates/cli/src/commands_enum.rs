@@ -280,11 +280,11 @@ pub enum Commands {
         #[arg(short, long)]
         id: Option<String>,
 
-        /// 快速校验模式：仅比较文件大小，不做数据哈希校验
+        /// 快速校验模式比较可用的元数据，跳过内容读取
         #[arg(long, default_value_t = false)]
         quick: bool,
 
-        /// 自动修复模式：对 uid/gid/mode（文件）、mtime/uid/gid/mode（目录）、mtime/uid/gid（软链接）的不一致进行自动修复
+        /// 尝试修复文件及目录的 uid/gid/mode，以及目录和软链接的 mtime，回读确认结果
         #[arg(long, default_value_t = false)]
         auto_fix: bool,
 
