@@ -385,7 +385,10 @@ pub async fn integrity_check_cmd(
 
     info!(
         "执行完整性检查命令，源路径: {}, 目标路径: {}, 快速模式: {}, 自动修复: {}",
-        src_path, dest_path, quick, auto_fix
+        redact_storage_url(src_path),
+        redact_storage_url(dest_path),
+        quick,
+        auto_fix
     );
 
     integrity_check(
