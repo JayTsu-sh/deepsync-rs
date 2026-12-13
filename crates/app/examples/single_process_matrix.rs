@@ -41,7 +41,7 @@ enum MatrixError {
     #[error("matrix profile is not one of the supported lab profiles")]
     UnknownProfile,
     #[error(
-        "usage: single_process_matrix SOURCE_PROFILE SOURCE_ROLE SOURCE_ROOT DESTINATION_PROFILE DESTINATION_ROLE DESTINATION_ROOT JOB_ID, --delete-hdfs-run HDFS_BASE RUN_ID, or a CIFS run command with RUN_ID ROLE"
+        "usage: single_process_matrix SOURCE_PROFILE SOURCE_ROLE SOURCE_ROOT DESTINATION_PROFILE DESTINATION_ROLE DESTINATION_ROOT JOB_ID, --delete-hdfs-run or --delete-verified-hdfs-run with HDFS_BASE RUN_ID, or a CIFS run command with RUN_ID ROLE"
     )]
     Usage,
     #[error("matrix transfer did not complete exactly one file without failures")]
@@ -156,7 +156,21 @@ fn role_host(role: &str) -> Result<String, MatrixError> {
     }
 }
 
-fn hdfs_client(role: &str) -> Result<HdfsConfig, MatrixError> {
+fn hdfs_client(role: &str, require_guard: bool) -> Result<HdfsConfig, MatrixError> {
+    let mut overrides = HashMap::new();
+    if require_guard
+        || env::var_os("LAB_HDFS_NAMESPACE_ANCHOR").is_some()
+        || env::var_os("LAB_HDFS_BLOCK_POOL_ID").is_some()
+    {
+        overrides.insert(
+            "hdfs-native.namespace.anchor".to_owned(),
+            required("LAB_HDFS_NAMESPACE_ANCHOR")?,
+        );
+        overrides.insert(
+            "hdfs-native.namespace.block-pool-id".to_owned(),
+            required("LAB_HDFS_BLOCK_POOL_ID")?,
+        );
+    }
     let config_dir = env::var("LAB_HDFS_CONFIG_DIR")
         .ok()
         .filter(|value| !value.is_empty())
@@ -170,7 +184,7 @@ fn hdfs_client(role: &str) -> Result<HdfsConfig, MatrixError> {
     })?;
     Ok(HdfsConfig {
         config_dir,
-        overrides: HashMap::new(),
+        overrides,
         kerberos_credentials: Some(data_mover::storage::HdfsKerberosCredentials {
             principal: Some(principal),
             keytab: Some(keytab),
@@ -225,7 +239,7 @@ async fn connect(
         }),
         "hdfs" => BackendConfig::Hdfs(HdfsBackendConfig {
             location: root.to_owned(),
-            client: hdfs_client(role)?,
+            client: hdfs_client(role, false)?,
             block_size: None,
             ensure_dir: true,
         }),
@@ -344,7 +358,8 @@ async fn main() -> Result<(), MatrixError> {
         return Ok(action.run(run_id, role).await?);
     }
     if let [command, root, run_id] = args.as_slice() {
-        if command == "--delete-hdfs-run" {
+        let verified = command == "--delete-verified-hdfs-run";
+        if command == "--delete-hdfs-run" || verified {
             let (location, path) = hdfs_cleanup_target(
                 root,
                 run_id,
@@ -353,7 +368,7 @@ async fn main() -> Result<(), MatrixError> {
             )?;
             let storage = match connect_backend(BackendConfig::Hdfs(HdfsBackendConfig {
                 location: location.to_string(),
-                client: hdfs_client("destination")?,
+                client: hdfs_client("destination", verified)?,
                 block_size: None,
                 ensure_dir: false,
             }))
@@ -370,10 +385,8 @@ async fn main() -> Result<(), MatrixError> {
                 }
             };
             match storage.namespace()?.delete_subtree(&path, false).await {
-                Ok(()) => return Ok(()),
-                Err(StorageRoleFailure::Entry(error)) if error.class() == FailureClass::NotFound => {
-                    return Ok(());
-                }
+                Ok(()) => {}
+                Err(StorageRoleFailure::Entry(error)) if error.class() == FailureClass::NotFound => {}
                 Err(error) => {
                     let class = match &error {
                         StorageRoleFailure::Entry(failure) => failure.class(),
@@ -383,6 +396,10 @@ async fn main() -> Result<(), MatrixError> {
                     return Err(error.into());
                 }
             }
+            if verified {
+                println!("HDFS_CLEANUP_VERIFIED");
+            }
+            return Ok(());
         }
     }
     if args.len() != 7 {
