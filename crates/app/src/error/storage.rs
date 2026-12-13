@@ -136,6 +136,18 @@ pub enum StorageError {
     DirectoryNotFound(String),
     #[error("transfer cancelled by caller")]
     Cancelled,
+    #[error("Integrity check missing entry: {path}, side={side:?}")]
+    IntegrityMissing {
+        path: StoragePath,
+        side: NativeIntegritySide,
+    },
+    #[error("Integrity check failed: {path}, side={side:?}: {source}; {}", safe_diagnostic_text(role_diagnostic(.source)))]
+    IntegrityComparison {
+        path: StoragePath,
+        side: NativeIntegritySide,
+        #[source]
+        source: StorageRoleFailure,
+    },
     #[error("Data mismatch: {0:?}")]
     MismatchData(Vec<MismatchDataField>),
     #[error("Metadata mismatch: {0:?}")]
@@ -208,7 +220,16 @@ impl StorageError {
     }
     pub fn is_not_found(&self) -> bool {
         matches!(self, Self::FileNotFound(_) | Self::DirectoryNotFound(_))
-            || matches!(self, Self::Role(StorageRoleFailure::Entry(error)) if error.class() == FailureClass::NotFound)
+            || matches!(
+                self,
+                Self::IntegrityMissing {
+                    side: NativeIntegritySide::Destination,
+                    ..
+                }
+            )
+            || matches!(self, Self::Role(StorageRoleFailure::Entry(error))
+                | Self::IntegrityComparison { side: NativeIntegritySide::Destination, source: StorageRoleFailure::Entry(error), .. }
+                if error.class() == FailureClass::NotFound)
     }
     pub fn is_cancelled(&self) -> bool {
         matches!(
@@ -218,11 +239,13 @@ impl StorageError {
             || matches!(self, Self::NamespaceRead(NamespaceReadFailure::Cancelled { .. }))
             || matches!(self,
                 Self::Role(StorageRoleFailure::Entry(error))
+                | Self::IntegrityComparison { source: StorageRoleFailure::Entry(error), .. }
                 | Self::TargetPersistenceUnconfirmed { source: StorageRoleFailure::Entry(error), .. }
                 | Self::SourceCleanupContentUnverified { source: StorageRoleFailure::Entry(error), .. }
                 if error.class() == FailureClass::Cancelled)
             || matches!(self,
-                Self::SourceCleanupContentUnverified { source: StorageRoleFailure::Session(error), .. }
+                Self::IntegrityComparison { source: StorageRoleFailure::Session(error), .. }
+                | Self::SourceCleanupContentUnverified { source: StorageRoleFailure::Session(error), .. }
                 if error.class() == FailureClass::Cancelled)
             || matches!(self, Self::SourcePurgeRefused { source, .. } if
             iter::once(source.source.as_ref()).chain(source.additional.iter().map(|(_, cause)| cause))

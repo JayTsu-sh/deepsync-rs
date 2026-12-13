@@ -1,7 +1,6 @@
 use crate::error::storage::operation;
 use crate::error::storage::{Result, StorageError};
 use crate::storage_factory::StorageContext;
-use crate::storage_factory::path;
 use data_mover::integrity::MtimePrecision as NativeMtimePrecision;
 use data_mover::integrity::{
     self, IntegrityDifference, IntegrityMode, IntegrityOptions, IntegrityPlan, IntegrityRequest,
@@ -120,12 +119,16 @@ pub async fn compare_entry(
     src: &StorageContext, dest: &StorageContext, entry: &ObservedEntry, options: IntegrityCheckOptions,
     cancel: Option<&CancellationToken>,
 ) -> Result<()> {
-    let p = path(entry.get_relative_path())?;
+    let cancel = cancel.cloned().unwrap_or_default();
+    if cancel.is_cancelled() {
+        return Err(StorageError::Cancelled);
+    }
     let report = integrity::compare(IntegrityRequest {
         source: src.storage().clone(),
-        source_path: p.clone(),
+        // 复核扫描时的源观察，避免把已删除或替换的源项归因到目标。
+        source_path: entry.clone(),
         destination: dest.storage().clone(),
-        destination_path: p,
+        destination_path: entry.path().clone(),
         plan: IntegrityPlan::default(),
         options: IntegrityOptions {
             mode: match options.mode {
@@ -138,18 +141,27 @@ pub async fn compare_entry(
             },
             mtime_tolerance: options.mtime_tolerance,
         },
-        cancel: cancel.cloned().unwrap_or_default(),
+        cancel: cancel.clone(),
     })
     .await
-    .map_err(|failure| StorageError::from(failure.failure))?;
+    .map_err(|failure| StorageError::IntegrityComparison {
+        path: entry.path().clone(),
+        side: failure.side,
+        source: failure.failure,
+    })?;
+    // 快速校验的元数据查询可能不读取取消令牌。
+    if cancel.is_cancelled() {
+        return Err(StorageError::Cancelled);
+    }
     let mut data = Vec::new();
     let mut metadata = Vec::new();
     for difference in report.differences() {
         match difference {
-            IntegrityDifference::Missing { .. } => {
-                return Err(StorageError::FileNotFound(
-                    entry.get_relative_path().display().to_string(),
-                ));
+            IntegrityDifference::Missing { side } => {
+                return Err(StorageError::IntegrityMissing {
+                    path: entry.path().clone(),
+                    side: *side,
+                });
             }
             // 目录分配大小取决于文件系统，不代表内容长度。
             IntegrityDifference::Size { .. } if entry.get_is_dir() => {}

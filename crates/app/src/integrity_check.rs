@@ -69,9 +69,7 @@ pub enum IssueKind {
     Missing,
     /// 元数据/内容不匹配
     Mismatch,
-    /// 无法验证（瞬时 NFS 错误，如 `NFS4ERR_DELAY` 重试耗尽、连接断开）。
-    /// 与 `Missing` 区分：源端列出该条目，但因服务端瞬时故障无法确认目标端是否存在。
-    /// 不能直接判定"缺失"——很可能文件存在，只是这次 LOOKUP 没成功。
+    /// 源端观察失效或查询失败，无法确认校验结果。
     Error,
 }
 
@@ -92,9 +90,7 @@ pub struct IntegrityIssue {
 
 /// 判断 integrity-check 期间 dest 元数据查询失败是否为"目标确实不存在"。
 ///
-/// 旧 `FileNotFound` / `DirectoryNotFound` 和角色原始错误中的 `NotFound` 均视为缺失。
-/// 其他错误（NFS 瞬时繁忙、连接断开等）
-/// 应归为 [`IssueKind::Error`]，避免误报为 `Missing`。
+/// 比较错误保留端别，源端缺失不计入目标缺失。
 fn is_truly_missing(err: &StorageError) -> bool {
     err.is_not_found()
 }
@@ -152,10 +148,7 @@ fn classify_lookup_error(entry_type: &'static str, relative_path: &Path, err: &S
         error!("{} missing in destination {:?}: {}", entry_type, relative_path, err);
         IssueKind::Missing
     } else {
-        error!(
-            "Transient error checking {} {:?}: {} (not counted as Missing)",
-            entry_type, relative_path, err
-        );
+        error!("Unable to verify {} {:?}: {}", entry_type, relative_path, err);
         IssueKind::Error
     }
 }
@@ -608,10 +601,87 @@ pub(crate) async fn verify_storage_time(dest_path: &str) -> Result<()> {
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
-    use data_mover::model::{EntryOperationFailure, FailureClass, Operation, StoragePath, Transience};
+    use data_mover::integrity::IntegritySide as NativeSide;
+    use data_mover::model::{
+        BackendSessionFailure, EntryOperationFailure, FailureClass, Operation, StoragePath, Transience,
+    };
     use data_mover::storage::StorageRoleFailure;
+    use std::error::Error;
 
     use super::*;
+
+    use crate::scan::observe_path;
+    use std::fs;
+
+    async fn local_check(source: &Path, target: &Path) -> Result<CheckContext> {
+        Ok(CheckContext {
+            cancel: CancellationToken::new(),
+            src_storage: Arc::new(
+                create_storage_for_role(&source.to_string_lossy(), None, false, StorageRole::Source).await?,
+            ),
+            dest_storage: Arc::new(
+                create_storage_for_role(&target.to_string_lossy(), None, false, StorageRole::Destination).await?,
+            ),
+            issues: Arc::default(),
+            options: IntegrityCheckOptions::new(IntegrityCheckMode::Quick),
+            auto_fix: true,
+        })
+    }
+
+    #[tokio::test]
+    async fn vanished_source_is_unverified_even_if_target_is_missing() -> Result<()> {
+        let source = tempfile::tempdir()?;
+        let target = tempfile::tempdir()?;
+        let ctx = local_check(source.path(), target.path()).await?;
+        let path = Path::new("file");
+        fs::write(source.path().join(path), b"original")?;
+        let entry = observe_path(ctx.src_storage.storage(), path).await?;
+        fs::remove_file(source.path().join(path))?;
+        for target_exists in [false, true] {
+            if target_exists {
+                fs::write(target.path().join(path), b"copy")?;
+            }
+            let (outcome, reason) = ctx.process_entry(&entry, path, "file").await?;
+            assert_eq!(outcome, IntegrityOutcome::Unverified);
+            assert!(reason.unwrap().contains("Source"));
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn changed_source_invalidates_scan_before_reporting_missing_target() -> Result<()> {
+        let source = tempfile::tempdir()?;
+        let target = tempfile::tempdir()?;
+        let ctx = local_check(source.path(), target.path()).await?;
+        let path = Path::new("file");
+        fs::write(source.path().join(path), b"original")?;
+        let entry = observe_path(ctx.src_storage.storage(), path).await?;
+        assert_eq!(
+            ctx.process_entry(&entry, path, "file").await?.0,
+            IntegrityOutcome::Missing
+        );
+        fs::write(source.path().join(path), b"new")?;
+        assert_eq!(
+            ctx.process_entry(&entry, path, "file").await?.0,
+            IntegrityOutcome::Unverified
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn cancelled_quick_comparison_does_not_report_missing() -> Result<()> {
+        let source = tempfile::tempdir()?;
+        let target = tempfile::tempdir()?;
+        let ctx = local_check(source.path(), target.path()).await?;
+        let path = Path::new("file");
+        fs::write(source.path().join(path), b"original")?;
+        let entry = observe_path(ctx.src_storage.storage(), path).await?;
+        ctx.cancel.cancel();
+        let error = ctx.process_entry(&entry, path, "file").await.unwrap_err();
+        assert!(error.is_confirmed_cancellation());
+        assert!(ctx.issues.lock().unwrap().is_empty());
+        Ok(())
+    }
 
     #[tokio::test]
     async fn cancelled_check_does_not_open_either_endpoint() -> Result<()> {
@@ -693,6 +763,51 @@ mod tests {
         assert!(!detect_content_mismatch(&["uid".to_string()]));
         assert!(!detect_content_mismatch(&["mode".to_string()]));
         assert!(!detect_content_mismatch(&[]));
+    }
+
+    #[test]
+    fn comparison_preserves_failure_side_and_cancellation() {
+        let path = StoragePath::new("file").unwrap();
+        for side in [NativeSide::Source, NativeSide::Destination] {
+            let missing = side == NativeSide::Destination;
+            assert_eq!(
+                is_truly_missing(&StorageError::IntegrityMissing {
+                    side,
+                    path: path.clone()
+                }),
+                missing
+            );
+            for class in [
+                FailureClass::NotFound,
+                FailureClass::Cancelled,
+                FailureClass::PermissionDenied,
+            ] {
+                let cause =
+                    EntryOperationFailure::new(path.clone(), Operation::Read, class, Transience::Permanent, "failure")
+                        .unwrap();
+                let error = StorageError::IntegrityComparison {
+                    path: path.clone(),
+                    side,
+                    source: StorageRoleFailure::Entry(cause),
+                };
+                assert!(error.source().unwrap().is::<StorageRoleFailure>());
+                assert_eq!(is_truly_missing(&error), missing && class == FailureClass::NotFound);
+                assert_eq!(error.is_cancelled(), class == FailureClass::Cancelled);
+            }
+            let cause = BackendSessionFailure::new(
+                Operation::Observe,
+                FailureClass::Cancelled,
+                Transience::Permanent,
+                "cancelled",
+            )
+            .unwrap();
+            let error = StorageError::IntegrityComparison {
+                path: path.clone(),
+                side,
+                source: StorageRoleFailure::Session(cause),
+            };
+            assert!(AppError::from(error).is_confirmed_cancellation());
+        }
     }
 
     #[test]
