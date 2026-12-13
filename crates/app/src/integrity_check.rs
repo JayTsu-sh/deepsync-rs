@@ -3,8 +3,8 @@
 //! 该模块提供源/目标存储之间的一致性验证：
 //! 1. 扫描源路径全部条目
 //! 2. 由 data-mover 统一解析目标 metadata、重试并归因错误
-//! 3. 使用结构化 mismatch 比对类型、size、mtime、uid、gid、mode
-//! 4. quick 模式跳过内容读取，full 模式流式逐字节比较并报告偏移
+//! 3. 使用结构化 mismatch 比对类型、size、mtime、数字或命名身份、mode
+//! 4. quick 模式跳过内容读取，full 模式比较文件内容摘要
 //! 5. 可选 auto-fix：仅修可修的元数据字段（mode/uid/gid 等）
 //!
 //! 与 [`crate::migration::sync`] 解耦：此处不依赖 sync 主流程，仅复用通用 storage / broadcast / consumer 设施。
@@ -29,6 +29,7 @@ pub use comparison::{
 };
 #[cfg(feature = "license")]
 use data_mover::model::BackendKind;
+use std::mem::discriminant;
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::Mutex;
@@ -99,47 +100,32 @@ fn is_truly_missing(err: &StorageError) -> bool {
 // Auto-fix 与 issue 构造辅助函数
 // ─────────────────────────────────────────────────
 
-/// 决定 mismatch 是否含「内容差异」（不可通过 `set_metadata` 修复）。
-fn detect_content_mismatch(mismatches: &[String]) -> bool {
-    mismatches.iter().any(|m| {
-        matches!(
-            m.as_str(),
-            "entry_kind" | "size" | "read_length" | "stream_offset" | "content" | "mtime"
-        )
-    })
-}
-
-fn structured_mismatch_labels(error: &StorageError) -> Option<Vec<String>> {
+fn mismatch_fields(error: &StorageError) -> Option<(&[MismatchDataField], &[MismatchMetaField])> {
     match error {
-        StorageError::MismatchData(fields) => Some(
-            fields
-                .iter()
-                .map(|field| match field {
-                    MismatchDataField::EntryKind { .. } => "entry_kind",
-                    MismatchDataField::Size { .. } => "size",
-                    MismatchDataField::ReadLength { .. } => "read_length",
-                    MismatchDataField::StreamOffset { .. } => "stream_offset",
-                    MismatchDataField::Content { .. } => "content",
-                })
-                .map(str::to_string)
-                .collect(),
-        ),
-        StorageError::MismatchMeta(fields) => Some(
-            fields
-                .iter()
-                .map(|field| match field {
-                    MismatchMetaField::Mtime { .. } => "mtime",
-                    MismatchMetaField::Uid { .. } => "uid",
-                    MismatchMetaField::Gid { .. } => "gid",
-                    MismatchMetaField::Mode { .. } => "mode",
-                    MismatchMetaField::HdfsOwner { .. } => "hdfs_owner",
-                    MismatchMetaField::HdfsGroup { .. } => "hdfs_group",
-                })
-                .map(str::to_string)
-                .collect(),
-        ),
+        StorageError::MismatchData(data) => Some((data, &[])),
+        StorageError::MismatchMeta(metadata) => Some((&[], metadata)),
+        StorageError::MismatchDataAndMeta { data, metadata } => Some((data, metadata)),
         _ => None,
     }
+}
+
+fn structured_mismatch_labels(data: &[MismatchDataField], metadata: &[MismatchMetaField]) -> Vec<String> {
+    let data = data.iter().map(|field| match field {
+        MismatchDataField::EntryKind { .. } => "entry_kind",
+        MismatchDataField::Size { .. } => "size",
+        MismatchDataField::ReadLength { .. } => "read_length",
+        MismatchDataField::StreamOffset { .. } => "stream_offset",
+        MismatchDataField::Content { .. } => "content",
+    });
+    let metadata = metadata.iter().map(|field| match field {
+        MismatchMetaField::Mtime { .. } => "mtime",
+        MismatchMetaField::Uid { .. } => "uid",
+        MismatchMetaField::Gid { .. } => "gid",
+        MismatchMetaField::Mode { .. } => "mode",
+        MismatchMetaField::HdfsOwner { .. } => "hdfs_owner",
+        MismatchMetaField::HdfsGroup { .. } => "hdfs_group",
+    });
+    data.chain(metadata).map(str::to_string).collect()
 }
 
 /// 把瞬时错误 / `NotFound` 错误归类为 `IssueKind` 并记录 error log。
@@ -150,62 +136,6 @@ fn classify_lookup_error(entry_type: &'static str, relative_path: &Path, err: &S
     } else {
         error!("Unable to verify {} {:?}: {}", entry_type, relative_path, err);
         IssueKind::Error
-    }
-}
-
-/// 对单个条目尝试 auto-fix；返回最终 `FixStatus` 和 issue 应填充的 mismatches 标签。
-async fn apply_auto_fix(
-    dest_storage: &StorageContext, relative_path: &Path, entry_type: &'static str, src: &ObservedEntry,
-    has_content_mismatch: bool,
-) -> FixStatus {
-    // 文件 auto-fix 只改 uid/gid/mode；目录额外尝试改 mtime；symlink 改 mtime/uid/gid（mode 无效）。
-    let (atime, mtime, mode) = match entry_type {
-        "file" => (None, None, src.get_mode()),
-        "dir" => (Some(src.get_mtime()), Some(src.get_mtime()), src.get_mode()),
-        "symlink" => (Some(src.get_mtime()), Some(src.get_mtime()), None),
-        _ => (None, None, None),
-    };
-
-    if let Err(e) = copy_metadata::set_metadata(
-        dest_storage.storage(),
-        relative_path,
-        atime,
-        mtime,
-        src.get_uid(),
-        src.get_gid(),
-        mode,
-    )
-    .await
-    {
-        error!("Auto-fix failed for {} {:?}: {}", entry_type, relative_path, e);
-        FixStatus::FixFailed
-    } else {
-        info!("Auto-fix applied metadata for {} {:?}", entry_type, relative_path);
-        if has_content_mismatch {
-            FixStatus::PartiallyFixed
-        } else {
-            FixStatus::Fixed
-        }
-    }
-}
-
-/// 构造一条 mismatch issue（按 `auto_fix` 决定 `FixStatus`）。
-async fn build_mismatch_issue(
-    dest_storage: &StorageContext, relative_path: &Path, entry_type: &'static str, src: &ObservedEntry,
-    mismatches: Vec<String>, auto_fix: bool,
-) -> IntegrityIssue {
-    let has_content_mismatch = detect_content_mismatch(&mismatches);
-    let fix_status = if auto_fix {
-        apply_auto_fix(dest_storage, relative_path, entry_type, src, has_content_mismatch).await
-    } else {
-        FixStatus::NotAttempted
-    };
-    IntegrityIssue {
-        path: relative_path.display().to_string(),
-        entry_type,
-        kind: IssueKind::Mismatch,
-        mismatches,
-        fix_status,
     }
 }
 
@@ -244,6 +174,86 @@ impl CheckContext {
         }
     }
 
+    /// 只写入可修复的差异，并按原校验精度回读元数据。内容差异始终保留。
+    async fn apply_auto_fix(
+        &self, entry: &ObservedEntry, data: &[MismatchDataField], metadata: &[MismatchMetaField],
+    ) -> Result<FixStatus> {
+        if !self.auto_fix
+            || data
+                .iter()
+                .any(|field| matches!(field, MismatchDataField::EntryKind { .. }))
+        {
+            return Ok(FixStatus::NotAttempted);
+        }
+        let mut mtime = None;
+        let mut mode = None;
+        let mut ownership = false;
+        for field in metadata {
+            match field {
+                MismatchMetaField::Mtime { src, .. } if entry.get_is_dir() || entry.get_is_symlink() => {
+                    mtime = Some(*src);
+                }
+                MismatchMetaField::Mode { src, .. } if !entry.get_is_symlink() => mode = Some(*src),
+                MismatchMetaField::Uid { .. } | MismatchMetaField::Gid { .. } => ownership = true,
+                // 无命名身份映射，不能用数字 uid/gid 代替。
+                _ => {}
+            }
+        }
+        let (uid, gid) = if ownership && !entry.get_is_symlink() {
+            mode = mode.or_else(|| entry.get_mode());
+            (entry.get_uid(), entry.get_gid())
+        } else {
+            (None, None)
+        };
+        if mtime.is_none() && mode.is_none() {
+            return Ok(FixStatus::NotAttempted);
+        }
+        let path = entry.get_relative_path();
+        if self.cancel.is_cancelled() {
+            return Err(StorageError::Cancelled.into());
+        }
+        if let Err(error) =
+            copy_metadata::set_metadata(self.dest_storage.storage(), path, None, mtime, uid, gid, mode).await
+        {
+            if error.is_cancelled() {
+                return Err(error.into());
+            }
+            error!("Auto-fix failed for {:?}: {}", path, error);
+            return Ok(FixStatus::FixFailed);
+        }
+
+        // 元数据接口可因权限或目标能力跳过字段，写入返回成功不等于差异消失。
+        let options = IntegrityCheckOptions {
+            mode: IntegrityCheckMode::Quick,
+            ..self.options
+        };
+        let verified = comparison::compare_with_required_metadata(
+            &self.src_storage,
+            &self.dest_storage,
+            entry,
+            options,
+            Some(&self.cancel),
+            metadata,
+        )
+        .await;
+        match verified {
+            Ok(()) if data.is_empty() => Ok(FixStatus::Fixed),
+            Ok(()) => Ok(FixStatus::PartiallyFixed),
+            Err(error) if error.is_cancelled() => Err(error.into()),
+            Err(error) => {
+                if let Some((_, remaining)) = mismatch_fields(&error)
+                    && metadata
+                        .iter()
+                        .any(|field| !remaining.iter().any(|other| discriminant(field) == discriminant(other)))
+                {
+                    return Ok(FixStatus::PartiallyFixed);
+                }
+                error!("Auto-fix verification failed for {:?}: {}", path, error);
+                Ok(FixStatus::FixFailed)
+            }
+        }
+    }
+
     async fn process_entry(
         &self, entry: &ObservedEntry, relative_path: &Path, entry_type: &'static str,
     ) -> Result<(IntegrityOutcome, Option<String>)> {
@@ -261,20 +271,17 @@ impl CheckContext {
                 Ok((IntegrityOutcome::Passed, None))
             }
             Err(error) => {
-                if let Some(labels) = structured_mismatch_labels(&error) {
+                if let Some((data, metadata)) = mismatch_fields(&error) {
                     error!("Integrity mismatch for {:?}: {:?}", relative_path, error);
-                    let issue = build_mismatch_issue(
-                        &self.dest_storage,
-                        relative_path,
+                    let fix_status = self.apply_auto_fix(entry, data, metadata).await?;
+                    self.push_issue(IntegrityIssue {
+                        path: relative_path.display().to_string(),
                         entry_type,
-                        entry,
-                        labels,
-                        self.auto_fix,
-                    )
-                    .await;
-                    let outcome = IntegrityOutcome::Mismatch(issue.fix_status);
-                    self.push_issue(issue);
-                    Ok((outcome, None))
+                        kind: IssueKind::Mismatch,
+                        mismatches: structured_mismatch_labels(data, metadata),
+                        fix_status,
+                    });
+                    Ok((IntegrityOutcome::Mismatch(fix_status), None))
                 } else if error.is_cancelled() {
                     Err(error.into())
                 } else {
@@ -341,7 +348,7 @@ impl CheckContext {
 /// - `src_path`: 源路径，指定要检查的源文件位置
 /// - `dest_path`: 目标路径，指定要检查的目标文件位置
 /// - `quick`: 是否启用快速模式（跳过内容哈希，只比对元数据）
-/// - `auto_fix`: 是否自动修复可修复的元数据；内容差异仅标记为 partially fixed
+/// - `auto_fix`: 是否自动修复可修的元数据，只有复核通过的修复才计入修复数
 /// - `raw_command_line`: 原始命令行，用于记录和调试
 /// - `progress_callback_url`: 进度回调 URL（web 层传入，CLI 传 `None`）
 #[instrument(skip_all, fields(
@@ -601,6 +608,9 @@ pub(crate) async fn verify_storage_time(dest_path: &str) -> Result<()> {
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
+    #[cfg(unix)]
+    mod permissions;
+
     use data_mover::integrity::IntegritySide as NativeSide;
     use data_mover::model::{
         BackendSessionFailure, EntryOperationFailure, FailureClass, Operation, StoragePath, Transience,
@@ -741,7 +751,8 @@ mod tests {
             MismatchDataField::Size { src: 1, dest: 2 },
             MismatchDataField::Content { offset: 7 },
         ]);
-        assert_eq!(structured_mismatch_labels(&error).unwrap(), vec!["size", "content"]);
+        let (data, metadata) = mismatch_fields(&error).unwrap();
+        assert_eq!(structured_mismatch_labels(data, metadata), vec!["size", "content"]);
     }
 
     #[test]
@@ -753,16 +764,21 @@ mod tests {
                 dest: 0o755,
             },
         ]);
-        assert_eq!(structured_mismatch_labels(&error).unwrap(), vec!["mtime", "mode"]);
+        let (data, metadata) = mismatch_fields(&error).unwrap();
+        assert_eq!(structured_mismatch_labels(data, metadata), vec!["mtime", "mode"]);
     }
 
     #[test]
-    fn detect_content_mismatch_ignores_metadata_only() {
-        assert!(detect_content_mismatch(&["size".to_string()]));
-        assert!(detect_content_mismatch(&["content".to_string()]));
-        assert!(!detect_content_mismatch(&["uid".to_string()]));
-        assert!(!detect_content_mismatch(&["mode".to_string()]));
-        assert!(!detect_content_mismatch(&[]));
+    fn mixed_mismatches_retain_both_kinds_of_evidence() {
+        let error = StorageError::MismatchDataAndMeta {
+            data: vec![MismatchDataField::Content { offset: 0 }],
+            metadata: vec![MismatchMetaField::Mode {
+                src: 0o600,
+                dest: 0o644,
+            }],
+        };
+        let (data, metadata) = mismatch_fields(&error).unwrap();
+        assert_eq!(structured_mismatch_labels(data, metadata), ["content", "mode"]);
     }
 
     #[test]

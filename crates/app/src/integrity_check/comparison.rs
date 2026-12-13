@@ -3,7 +3,7 @@ use crate::error::storage::{Result, StorageError};
 use crate::storage_factory::StorageContext;
 use data_mover::integrity::MtimePrecision as NativeMtimePrecision;
 use data_mover::integrity::{
-    self, IntegrityDifference, IntegrityMode, IntegrityOptions, IntegrityPlan, IntegrityRequest,
+    self, IntegrityDifference, IntegrityIgnored, IntegrityMode, IntegrityOptions, IntegrityPlan, IntegrityRequest,
 };
 use data_mover::model::EntryKind;
 use data_mover::model::ObservedEntry;
@@ -119,6 +119,14 @@ pub async fn compare_entry(
     src: &StorageContext, dest: &StorageContext, entry: &ObservedEntry, options: IntegrityCheckOptions,
     cancel: Option<&CancellationToken>,
 ) -> Result<()> {
+    compare_with_required_metadata(src, dest, entry, options, cancel, &[]).await
+}
+
+/// 修复复核时要求原有差异字段仍可比较，不能将缺乏证据当成已一致。
+pub(super) async fn compare_with_required_metadata(
+    src: &StorageContext, dest: &StorageContext, entry: &ObservedEntry, options: IntegrityCheckOptions,
+    cancel: Option<&CancellationToken>, required: &[MismatchMetaField],
+) -> Result<()> {
     let cancel = cancel.cloned().unwrap_or_default();
     if cancel.is_cancelled() {
         return Err(StorageError::Cancelled);
@@ -153,6 +161,20 @@ pub async fn compare_entry(
     if cancel.is_cancelled() {
         return Err(StorageError::Cancelled);
     }
+    for field in required {
+        let fact = match field {
+            MismatchMetaField::Mode { .. } => IntegrityIgnored::Mode,
+            MismatchMetaField::Mtime { .. } => IntegrityIgnored::Modified,
+            MismatchMetaField::Uid { .. } | MismatchMetaField::HdfsOwner { .. } => IntegrityIgnored::Owner,
+            MismatchMetaField::Gid { .. } | MismatchMetaField::HdfsGroup { .. } => IntegrityIgnored::Group,
+        };
+        if report.ignored().contains(&fact) {
+            return Err(StorageError::IntegrityMetadataUnverified {
+                path: entry.path().clone(),
+                field: fact,
+            });
+        }
+    }
     let mut data = Vec::new();
     let mut metadata = Vec::new();
     for difference in report.differences() {
@@ -179,30 +201,44 @@ pub async fn compare_entry(
                 dest: nanos(*destination),
             }),
             IntegrityDifference::Permissions { source, destination } => {
-                if let (Some(src), Some(dest)) = (source.mode, destination.mode) {
-                    if src != dest {
-                        metadata.push(MismatchMetaField::Mode { src, dest });
-                    }
-                }
-                if let (Some(PrincipalIdentity::Numeric(src)), Some(PrincipalIdentity::Numeric(dest))) =
-                    (&source.owner, &destination.owner)
+                if let (Some(src), Some(dest)) = (source.mode, destination.mode)
+                    && src != dest
+                    && !report.ignored().contains(&IntegrityIgnored::Mode)
                 {
-                    if src != dest {
+                    metadata.push(MismatchMetaField::Mode { src, dest });
+                }
+                match (&source.owner, &destination.owner) {
+                    (Some(PrincipalIdentity::Numeric(src)), Some(PrincipalIdentity::Numeric(dest))) if src != dest => {
                         metadata.push(MismatchMetaField::Uid { src: *src, dest: *dest });
                     }
+                    (Some(PrincipalIdentity::Named(src)), Some(PrincipalIdentity::Named(dest))) if src != dest => {
+                        metadata.push(MismatchMetaField::HdfsOwner {
+                            src: src.clone(),
+                            dest: dest.clone(),
+                        });
+                    }
+                    _ => {}
                 }
-                if let (Some(PrincipalIdentity::Numeric(src)), Some(PrincipalIdentity::Numeric(dest))) =
-                    (&source.group, &destination.group)
-                {
-                    if src != dest {
+                match (&source.group, &destination.group) {
+                    (Some(PrincipalIdentity::Numeric(src)), Some(PrincipalIdentity::Numeric(dest))) if src != dest => {
                         metadata.push(MismatchMetaField::Gid { src: *src, dest: *dest });
                     }
+                    (Some(PrincipalIdentity::Named(src)), Some(PrincipalIdentity::Named(dest))) if src != dest => {
+                        metadata.push(MismatchMetaField::HdfsGroup {
+                            src: src.clone(),
+                            dest: dest.clone(),
+                        });
+                    }
+                    _ => {}
                 }
             }
             _ => {
                 return Err(operation(format!("unsupported integrity difference: {difference:?}")));
             }
         }
+    }
+    if !data.is_empty() && !metadata.is_empty() {
+        return Err(StorageError::MismatchDataAndMeta { data, metadata });
     }
     if !data.is_empty() {
         return Err(StorageError::MismatchData(data));

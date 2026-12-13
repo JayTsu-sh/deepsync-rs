@@ -1,7 +1,7 @@
 use std::iter;
 
 use data_mover::error::StorageError as NativeStorageError;
-use data_mover::integrity::IntegritySide as NativeIntegritySide;
+use data_mover::integrity::{IntegrityIgnored, IntegritySide as NativeIntegritySide};
 use data_mover::metadata::MetadataVerificationError;
 use data_mover::model::MetadataFamily;
 use data_mover::model::MetadataObservationFailure;
@@ -152,6 +152,13 @@ pub enum StorageError {
     MismatchData(Vec<MismatchDataField>),
     #[error("Metadata mismatch: {0:?}")]
     MismatchMeta(Vec<MismatchMetaField>),
+    #[error("Cannot verify repaired metadata: {path}, field={field:?}")]
+    IntegrityMetadataUnverified { path: StoragePath, field: IntegrityIgnored },
+    #[error("Data mismatch: {data:?}, metadata mismatch: {metadata:?}")]
+    MismatchDataAndMeta {
+        data: Vec<MismatchDataField>,
+        metadata: Vec<MismatchMetaField>,
+    },
     #[error(transparent)]
     IoError(#[from] std::io::Error),
     #[error(transparent)]
