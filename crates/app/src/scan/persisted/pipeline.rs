@@ -67,6 +67,16 @@ impl SaveState {
     }
 }
 
+fn prefetch_budget(batch_size: usize, resume: bool) -> usize {
+    // 写入队列已按 worker 分配。入口共享一个批次，续扫只留两个分发块，
+    // 让读取和交付重叠，同时限制检查点确认期间在应用层排队的后续条目。
+    if resume {
+        batch_size.min(2 * DISPATCH_BATCH)
+    } else {
+        batch_size
+    }
+}
+
 pub(super) async fn consume(
     source: ResumableScan, database: &mut ScanStore, state: &mut ScanResumeState, statistics: &TaskStatistics,
     batch_size: usize, cancel: ScanCancellation, resume: bool,
@@ -94,11 +104,7 @@ pub(super) async fn consume(
     // 结构化并发：任一分支失败都等待消费者退出，不遗留后台写入任务。
     let writer_state = state.clone();
     let template = writer_state.incremental.then(|| database.batch_writer()).flatten();
-    // 预读跟随实际写入并行度；全量和单机增量的串行写入只分配一个 worker 的预算。
-    let writer_workers = if template.is_some() { workers::WORKERS } else { 1 };
-    // 增量比较和目录块确认会暂停下游，用三个有界窗口覆盖在途批次及确认等待。
-    let windows = if state.incremental || resume { 3 } else { 1 };
-    let prefetch_capacity = Some(batch_size.saturating_mul(writer_workers).saturating_mul(windows));
+    let prefetch_capacity = Some(prefetch_budget(batch_size, resume));
     let mut producer_state = state.clone();
     let producer_statistics = statistics.clone();
     let recovery_progress = producer_statistics.watch_recovery(source.recovery_status()).await;
@@ -196,6 +202,14 @@ mod outcome_tests {
     use super::*;
     use clickhouse::error::Error as ClickHouseError;
     use db::DatabaseError;
+
+    #[test]
+    fn prefetch_budget_does_not_multiply_with_writer_count_or_checkpoint_windows() {
+        assert_eq!(prefetch_budget(100_000, false), 100_000);
+        assert_eq!(prefetch_budget(100_000, true), 2 * DISPATCH_BATCH);
+        assert_eq!(prefetch_budget(3, true), 3);
+        assert_eq!(prefetch_budget(1, false), 1);
+    }
 
     #[test]
     fn source_failure_is_not_masked_by_the_resulting_worker_cancellation() {
