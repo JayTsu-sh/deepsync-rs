@@ -59,7 +59,8 @@ verify_integrity_report() {
   (( status == 0 )) || return "$status"
   # 两套验收的目录下都只有一个 payload 文件。
   if ! grep -Eq 'Checked:[[:space:]]+1[[:space:]]*$' <<<"$report" ||
-    ! grep -Fq 'All Passed ✓' <<<"$report"; then
+    ! grep -Eq 'Passed:[[:space:]]+1[[:space:]]*$' <<<"$report" ||
+    grep -Eq '(Issues|Skipped):[[:space:]]+[0-9]+' <<<"$report"; then
     echo "integrity check must examine the single payload and report no issues" >&2
     return 1
   fi
