@@ -1,15 +1,17 @@
 //! 真实目录查询与 Local 命名空间：无过滤保留源迁移确认缺失后执行 rename。
 use crate::migration::target_absence::SourceAbsenceCheck;
 use crate::migration_fixtures::request;
-use std::sync::Arc;
 use std::time::Duration;
+use std::{fs, iter, sync::Arc};
 use task_model::migration::CopyGenerationPhase;
 
 use clickhouse::Client;
 use data_mover::model::{BackendKind, EntryKind};
 use db::catalogue::ComparisonMode;
 use db::{ClickHouseConfig, ClickHouseDatabase, DatabaseError, INCREMENTAL_SCAN_TABLE_BASE_NAME};
-use task_model::{ChangeKind, StorageEntryMessage, TransferMode};
+use task_model::{
+    ChangeKind, SourcePresence, StorageEntryMessage, TargetDeletionOutcome, TargetRetentionReason, TransferMode,
+};
 use tempfile::tempdir;
 use tokio_util::sync::CancellationToken;
 use utils::app_config::ClickHouseMode;
@@ -192,6 +194,153 @@ async fn apply_case(config: &ClickHouseConfig, case: &str) -> Result<()> {
     Ok(())
 }
 
+async fn directory_deletions(config: &ClickHouseConfig, query_failure: bool) -> Result<()> {
+    let job = format!("rename_deletions_{query_failure}");
+    let database = ClickHouseDatabase::connect(config, &job).await?;
+    database.initialize().await?;
+    database.begin_copy_generation(&request("same-plan", true)).await?;
+    let source_root = tempdir()?;
+    let target_root = tempdir()?;
+    let source_path = source_root.path();
+    let target_path = target_root.path();
+    let entry = |path: &str, kind, identity: &str| {
+        Arc::new(observation(
+            BackendKind::Nfs,
+            path.into(),
+            kind,
+            7,
+            [0; 3],
+            None,
+            Some(identity.as_bytes().to_vec()),
+            None,
+            None,
+        ))
+    };
+    let mut old = vec![entry("old", EntryKind::Directory, "root")];
+    let mut current = vec![entry("new", EntryKind::Directory, "root")];
+    fs::create_dir(source_path.join("new"))?;
+    fs::create_dir_all(target_path.join("old/sub"))?;
+    if query_failure {
+        // 用真实 Local 非目录祖先阻断新源路径核验。
+        fs::write(source_path.join("new/sub"), b"conflict")?;
+        fs::write(target_path.join("old/sub/gone"), b"keep")?;
+        old.push(entry("old/sub/gone", EntryKind::File, "gone"));
+    } else {
+        fs::create_dir(source_path.join("new/sub"))?;
+        fs::create_dir(target_path.join("old/sub/removed"))?;
+        old.push(entry("old/sub", EntryKind::Directory, "sub"));
+        current.push(entry("new/sub", EntryKind::Directory, "sub"));
+        old.push(entry("old/sub/removed", EntryKind::Directory, "removed"));
+        for path in ["old/gone", "old/sub/removed/gone", "old/sub/recreated"] {
+            fs::write(target_path.join(path), b"payload")?;
+            old.push(entry(path, EntryKind::File, path));
+        }
+        // 比对未命中的同名重建项和无基线的目标项都必须保留。
+        fs::write(source_path.join("new/sub/recreated"), b"new source")?;
+        fs::write(target_path.join("old/sub/untracked"), b"untracked")?;
+    }
+    database.batch_insert_base_record(&old).await?;
+    database.commit_scan_generation().await?;
+    database
+        .finish_copy_generation(CopyGenerationPhase::Completed, None)
+        .await?;
+    let database = database.new_execution_scope();
+    let run = request("same-plan", true);
+    database.begin_copy_generation(&run).await?;
+    assert!(
+        database
+            .compare_catalogue_batch(&current, ComparisonMode::AwaitCopyAcknowledgement)
+            .await?
+            .is_empty()
+    );
+    let source = create_storage(&source_path.to_string_lossy(), CreateStorageOptions::default()).await?;
+    let target = create_storage(&target_path.to_string_lossy(), CreateStorageOptions::default()).await?;
+    let mut events = BroadcastForwarder::new(16);
+    let mut received = events.subscribe();
+    let result = apply_deletions_and_renames(
+        &database,
+        &source,
+        &target,
+        true,
+        EntryCopy {
+            job_id: &job,
+            job_dir: "",
+            events: &events,
+            enable_acl: false,
+            is_source_reserved: true,
+            options: CopyOptions {
+                transfer_mode: TransferMode::Direct,
+                ..Default::default()
+            },
+        },
+        SourceAbsenceCheck::new(Duration::from_secs(1), Duration::from_secs(3)),
+    )
+    .await;
+    let messages: Vec<_> = iter::from_fn(|| received.try_recv().ok()).collect();
+    assert_eq!(
+        database
+            .current_copy_generation()
+            .await?
+            .target_reconciliation_completed,
+        Some(!query_failure)
+    );
+    if query_failure {
+        assert!(matches!(
+            result,
+            Err(AppError::StorageError(StorageError::NamespaceRead(_)))
+        ));
+        assert_eq!(fs::read(target_path.join("old/sub/gone"))?, b"keep");
+        assert!(matches!(messages.as_slice(), [
+            StorageEntryMessage::TargetPreserved { retention, .. },
+            StorageEntryMessage::TargetDeletion { entry, source: SourcePresence::Unknown, outcome: TargetDeletionOutcome::Failed, .. }
+        ] if retention.reason == TargetRetentionReason::SourceQueryFailed
+            && retention.source_path.as_deref() == Some("new/sub/gone")
+            && retention.target_path.as_deref() == Some("old/sub/gone")
+            && entry.path().as_str() == "old/sub/gone"));
+        return Ok(());
+    }
+    result?;
+    assert!(!target_path.join("old").exists());
+    assert!(!target_path.join("new/gone").exists());
+    assert!(!target_path.join("new/sub/removed").exists());
+    assert_eq!(fs::read(target_path.join("new/sub/untracked"))?, b"untracked");
+    assert_eq!(fs::read(target_path.join("new/sub/recreated"))?, b"payload");
+    assert_eq!(fs::read(source_path.join("new/sub/recreated"))?, b"new source");
+    assert!(messages.iter().any(|message| matches!(
+        message, StorageEntryMessage::TargetPreserved { retention, .. }
+            if retention.source_presence == SourcePresence::Present
+                && retention.source_path.as_deref() == Some("new/sub/recreated")
+                && retention.target_path.as_deref() == Some("old/sub/recreated")
+                && retention.reason == TargetRetentionReason::SourceDeletionUnconfirmed
+    )));
+    database.create_table(INCREMENTAL_SCAN_TABLE_BASE_NAME).await?;
+    database.batch_insert_incremental_record(&messages).await?;
+    let page = database
+        .incremental_copy_changes(&run.execution_id, 0, 10)
+        .await?
+        .ok_or(DatabaseError::CopyExecutionUnavailable)?;
+    let outcomes: Vec<_> = page
+        .changes
+        .iter()
+        .map(|change| {
+            (
+                change.path.as_str(),
+                change.source_presence.as_deref(),
+                change.target_outcome.as_deref(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        outcomes,
+        [
+            ("old/gone", Some("absent"), Some("deleted")),
+            ("old/sub/recreated", Some("present"), Some("preserved")),
+            ("old/sub/removed/gone", Some("absent"), Some("deleted")),
+        ]
+    );
+    Ok(())
+}
+
 #[tokio::test]
 #[ignore = "requires owned ClickHouse pair from run-notification-archive-local.py --rename-generations"]
 async fn real_retained_incremental_applies_confirmed_rename() -> Result<()> {
@@ -224,6 +373,8 @@ async fn real_retained_incremental_applies_confirmed_rename() -> Result<()> {
             .await
             .map_err(DatabaseError::from)?;
         let result: Result<()> = async {
+            directory_deletions(&config, false).await?;
+            directory_deletions(&config, true).await?;
             for case in ["file", "directory", "change_failed", "rename_failed", "cancelled"] {
                 apply_case(&config, case).await?;
             }
