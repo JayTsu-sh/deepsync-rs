@@ -86,6 +86,8 @@ jobs:
         if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         env:
           TS_SINGLE_DEFER_CIFS: "false"
+          LAB_HDFS_NAMESPACE_ANCHOR: ${{ secrets.LAB_HDFS_NAMESPACE_ANCHOR }}
+          LAB_HDFS_BLOCK_POOL_ID: ${{ secrets.LAB_HDFS_BLOCK_POOL_ID }}
           LAB_CIFS_NIGHTLY_USERNAME: ${{ secrets.LAB_CIFS_NIGHTLY_USERNAME }}
           LAB_CIFS_NIGHTLY_PASSWORD: ${{ secrets.LAB_CIFS_NIGHTLY_PASSWORD }}
           LAB_DXN_S3_ENDPOINT: ${{ vars.LAB_DXN_NIGHTLY_ENDPOINT }}
@@ -105,13 +107,15 @@ jobs:
           LIFECYCLE_OUTCOME: ${{ steps.single_matrix.outcome }}
           TS_SINGLE_WORKFLOW_CANCELLED: ${{ job.status == 'cancelled' }}
           FINALIZER_OUTCOME: ${{ steps.single_matrix.outputs.finalizer_outcome }}
+          LAB_HDFS_NAMESPACE_ANCHOR: ${{ secrets.LAB_HDFS_NAMESPACE_ANCHOR }}
+          LAB_HDFS_BLOCK_POOL_ID: ${{ secrets.LAB_HDFS_BLOCK_POOL_ID }}
           LAB_CIFS_NIGHTLY_USERNAME: ${{ secrets.LAB_CIFS_NIGHTLY_USERNAME }}
           LAB_CIFS_NIGHTLY_PASSWORD: ${{ secrets.LAB_CIFS_NIGHTLY_PASSWORD }}
           LAB_DXN_S3_ENDPOINT: ${{ vars.LAB_DXN_NIGHTLY_ENDPOINT }}
           LAB_DXN_S3_BUCKET: ${{ vars.LAB_DXN_NIGHTLY_BUCKET }}
           LAB_DXN_S3_ACCESS_KEY: ${{ secrets.LAB_DXN_NIGHTLY_ACCESS_KEY }}
           LAB_DXN_S3_SECRET_KEY: ${{ secrets.LAB_DXN_NIGHTLY_SECRET_KEY }}
-        run: exec flock --no-fork --wait 60 /tmp/terrasync-lab-tests.lock tests/lab/reconcile-single-process-matrix.sh "$RUN_ID" --direct "$MATRIX_OUTCOME" "$LIFECYCLE_OUTCOME" "$FINALIZER_OUTCOME"
+        run: exec flock --no-fork --wait 60 /tmp/terrasync-lab-tests.lock tests/lab/reconcile-single-process-matrix.sh "$RUN_ID" --hdfs-tunnel "$MATRIX_OUTCOME" "$LIFECYCLE_OUTCOME" "$FINALIZER_OUTCOME"
       - name: Finalize interrupted TS-SINGLE evidence
         if: >-
           ${{ always() && steps.single_matrix.outputs.state_created == 'true' &&

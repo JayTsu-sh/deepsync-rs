@@ -22,16 +22,24 @@ export LAB_DXN_S3_BUCKET LAB_DXN_S3_ENDPOINT LAB_DXN_S3_ACCESS_KEY LAB_DXN_S3_SE
 runtime_root="$lab_root/runtime"
 raw_log="$runtime_root/operation.log"
 hdfs_touched=false
+hdfs_delete=--delete-hdfs-run
 cell_status=0
 watch_matrix_cancellation
 
 cleanup_hdfs() (
-  # HDFS 只在生产进程退出时清理一次，沿用当前隧道和凭据。
+  # 第一次清理沿用生产进程的隧道和凭据。
   trap '' INT TERM HUP
   cancelled=false
   matrix_kill_grace=5
-  record_operation hdfs.delete true 45s hdfs:destination -- \
-    "$binary" --delete-hdfs-run "$hdfs_base" "$hdfs_scope"
+  if [[ "$hdfs_delete" == --delete-verified-hdfs-run ]]; then
+    local plan
+    plan="$(evidence hdfs-recovery "$run_id")" || return
+    if [[ "$plan" != "$LAB_HDFS_TUNNEL_GATEWAY" ]]; then
+      echo "HDFS cleanup blocked for inspection of $run_id" >&2
+      return 1
+    fi
+  fi
+  delete_matrix_hdfs "$hdfs_delete"
 )
 
 check_cancelled() {
@@ -132,9 +140,8 @@ fi
 cp --reflink=auto "$target_root/release/examples/single_process_matrix" "$binary"
 sync "$binary"
 check_cancelled
-hdfs_run_root="$(hdfs_run_root "$hdfs_scope")"
-hdfs_base="${hdfs_run_root%/$hdfs_scope/hdfs}"
-hdfs_root="$hdfs_run_root/single-process-matrix"
+hdfs_base="$(matrix_hdfs_base)"
+hdfs_root="$hdfs_base/$hdfs_scope/hdfs/single-process-matrix"
 evidence mark dxn_target "$LAB_DXN_S3_ENDPOINT/$LAB_DXN_S3_BUCKET"
 
 profile_root_url() {
@@ -196,7 +203,15 @@ PY
   source_root="$(storage_url source "$source" "$cell")"
   destination_root="$(storage_url destination "$destination" "$cell")"
   if [[ "$hdfs_touched" == false && ( "$source" == hdfs || "$destination" == hdfs ) ]]; then
-    evidence mark touched hdfs
+    if [[ -v LAB_HDFS_NAMESPACE_ANCHOR || -v LAB_HDFS_BLOCK_POOL_ID ]]; then
+      local driver_sha
+      driver_sha="$(matrix_driver_sha)"
+      evidence register-hdfs "$hdfs_scope" "$hdfs_base" "${LAB_HDFS_NAMESPACE_ANCHOR:-}" \
+        "${LAB_HDFS_BLOCK_POOL_ID:-}" "${LAB_HDFS_TUNNEL_GATEWAY:-}" "$driver_sha"
+      hdfs_delete=--delete-verified-hdfs-run
+    else
+      evidence mark touched hdfs
+    fi
     hdfs_touched=true
   fi
   if [[ "$source" == s3_dxn || "$destination" == s3_dxn ]]; then

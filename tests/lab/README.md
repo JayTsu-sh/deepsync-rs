@@ -568,7 +568,7 @@ reconciliation; unknown outcomes are omitted and unconfirmed exit codes remain n
 
 Dispatch Release validation from `main`. It defaults to the dispatch commit.
 A supplied branch, commit or tag must resolve to a commit reachable from
-`main` and include `TS-SINGLE lifecycle contract v5`. The job checks the
+`main` and include `TS-SINGLE lifecycle contract v6`. The job checks the
 selected checkout before starting lab checks or fixture setup.
 
 Enforcing the dispatch ref at runner admission requires GitHub runner-group
@@ -646,9 +646,23 @@ fails. CIFS cleanup allows 30 seconds per endpoint. When one endpoint
 confirms absence, the reconciler makes one fresh read-only check through the
 other endpoint after a transport failure, timeout or unknown mutation outcome.
 The operation supervisor holds the locks through cancellation, the kill grace
-period and worker reaping. The producer performs the existing one-time HDFS
-cleanup with its active credentials and tunnel. Recovery handles CIFS and DXN
-only. A failed or interrupted HDFS cleanup stays visible in the gate evidence.
+period and worker reaping. Set both `LAB_HDFS_NAMESPACE_ANCHOR` and
+`LAB_HDFS_BLOCK_POOL_ID` in the repository Actions secrets to enable
+HDFS recovery. Obtain the block-pool ID independently from the trusted NameNode
+metadata. The anchor is an administrator-owned, nonempty file outside the
+matrix's deletable paths. The first cleanup uses the producer's live tunnel.
+Before accessing HDFS, the producer records the scope, target, expected
+namespace identity, starting gateway and exact driver hash in private run state.
+Recovery opens a new tunnel, preferring the other gateway. It matches the
+persisted configuration and driver before asking the driver to authenticate
+and check the identity on its new HDFS connection. The report records at most
+three delete attempts, with a 45-second deadline per attempt. The original
+failure remains in the evidence.
+
+An unfinished HDFS cell operation can leave a remote directory creation in
+flight. Both cleanup paths leave that scope for operator inspection. Identity
+and authorization failures also block retries. Runs without a recorded
+identity use the producer's legacy one-time cleanup.
 
 Recorded cancellation remains in effect even if reconciliation succeeds.
 Cancelling a recovery changes the report status and preserves the original
@@ -660,10 +674,10 @@ arguments.
 
 ```sh
 flock --no-fork --wait 60 /tmp/terrasync-lab-tests.lock \
-  tests/lab/reconcile-single-process-matrix.sh "$RUN_ID" --direct
+  tests/lab/reconcile-single-process-matrix.sh "$RUN_ID" --hdfs-tunnel
 ```
 
-After `--direct`, the optional arguments are producer outcome, original
+After `--hdfs-tunnel`, the optional arguments are producer outcome, original
 lifecycle step outcome, and initial finalizer outcome, in that order. Each
 accepts `success`, `failure`, or `cancelled`. Pass `""` for each unknown
 outcome when supplying another one. This command records a known failure of

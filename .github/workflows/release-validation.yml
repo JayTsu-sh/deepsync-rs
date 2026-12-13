@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       ref:
-        description: Branch, commit, or tag with TS-SINGLE lifecycle contract v5 (defaults to the dispatch commit)
+        description: Branch, commit, or tag with TS-SINGLE lifecycle contract v6 (defaults to the dispatch commit)
         required: false
 
 permissions:
@@ -49,8 +49,8 @@ jobs:
              ! grep -Fxq '# TS-SINGLE matrix report v3' tests/lab/run-single-process-matrix.sh ||
              ! grep -Fxq '# TS-SINGLE matrix report v3' tests/lab/validate-single-process-matrix.py ||
              ! grep -Fxq '# TS-SINGLE matrix report v3' tests/lab/single-matrix-evidence.py ||
-             ! grep -Fxq '# TS-SINGLE lifecycle contract v5' "$lifecycle"; then
-            echo '::error::The selected release ref does not support TS-SINGLE lifecycle contract v5. Select a ref containing the current matrix producer and reconciler.'
+             ! grep -Fxq '# TS-SINGLE lifecycle contract v6' "$lifecycle"; then
+            echo '::error::The selected release ref does not support TS-SINGLE lifecycle contract v6. Select a ref containing the current matrix producer and reconciler.'
             exit 2
           fi
       - uses: dtolnay/rust-toolchain@stable
@@ -73,6 +73,8 @@ jobs:
         if: ${{ success() && !cancelled() }}
         env:
           TS_SINGLE_DEFER_CIFS: "false"
+          LAB_HDFS_NAMESPACE_ANCHOR: ${{ secrets.LAB_HDFS_NAMESPACE_ANCHOR }}
+          LAB_HDFS_BLOCK_POOL_ID: ${{ secrets.LAB_HDFS_BLOCK_POOL_ID }}
           LAB_CIFS_NIGHTLY_USERNAME: ${{ secrets.LAB_CIFS_NIGHTLY_USERNAME }}
           LAB_CIFS_NIGHTLY_PASSWORD: ${{ secrets.LAB_CIFS_NIGHTLY_PASSWORD }}
           LAB_DXN_S3_ENDPOINT: ${{ vars.LAB_DXN_NIGHTLY_ENDPOINT }}
@@ -92,13 +94,15 @@ jobs:
           LIFECYCLE_OUTCOME: ${{ steps.single_matrix.outcome }}
           TS_SINGLE_WORKFLOW_CANCELLED: ${{ job.status == 'cancelled' }}
           FINALIZER_OUTCOME: ${{ steps.single_matrix.outputs.finalizer_outcome }}
+          LAB_HDFS_NAMESPACE_ANCHOR: ${{ secrets.LAB_HDFS_NAMESPACE_ANCHOR }}
+          LAB_HDFS_BLOCK_POOL_ID: ${{ secrets.LAB_HDFS_BLOCK_POOL_ID }}
           LAB_CIFS_NIGHTLY_USERNAME: ${{ secrets.LAB_CIFS_NIGHTLY_USERNAME }}
           LAB_CIFS_NIGHTLY_PASSWORD: ${{ secrets.LAB_CIFS_NIGHTLY_PASSWORD }}
           LAB_DXN_S3_ENDPOINT: ${{ vars.LAB_DXN_NIGHTLY_ENDPOINT }}
           LAB_DXN_S3_BUCKET: ${{ vars.LAB_DXN_NIGHTLY_BUCKET }}
           LAB_DXN_S3_ACCESS_KEY: ${{ secrets.LAB_DXN_NIGHTLY_ACCESS_KEY }}
           LAB_DXN_S3_SECRET_KEY: ${{ secrets.LAB_DXN_NIGHTLY_SECRET_KEY }}
-        run: exec flock --no-fork --wait 60 /tmp/terrasync-lab-tests.lock tests/lab/reconcile-single-process-matrix.sh "$RUN_ID" --direct "$MATRIX_OUTCOME" "$LIFECYCLE_OUTCOME" "$FINALIZER_OUTCOME"
+        run: exec flock --no-fork --wait 60 /tmp/terrasync-lab-tests.lock tests/lab/reconcile-single-process-matrix.sh "$RUN_ID" --hdfs-tunnel "$MATRIX_OUTCOME" "$LIFECYCLE_OUTCOME" "$FINALIZER_OUTCOME"
       - name: Finalize interrupted TS-SINGLE evidence
         if: >-
           ${{ always() && steps.single_matrix.outputs.state_created == 'true' &&
