@@ -4,6 +4,11 @@ on:
   schedule:
     - cron: "40 18 * * *"
   workflow_dispatch:
+    inputs:
+      certify_hdfs_kdcs:
+        description: Verify both HDFS KDCs independently on a dual-KDC runner
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -52,6 +57,10 @@ jobs:
         with:
           cache-targets: false
       - run: tests/lab/health-check.sh
+      - name: Verify primary and replica HDFS KDC tickets
+        if: ${{ github.event_name == 'workflow_dispatch' && inputs.certify_hdfs_kdcs }}
+        timeout-minutes: 3
+        run: exec flock --no-fork --wait 60 /tmp/terrasync-lab-tests.lock tests/lab/with-hdfs-tunnel.sh --certify-kdcs true
       - name: Prepare lab fixtures
         id: prepare
         run: tests/lab/prepare-run.sh "$RUN_ID"

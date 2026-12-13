@@ -427,6 +427,13 @@ the gate. A managed gate has ten seconds to reap its receiver after losing
 the tunnel. Normal managed cancellation retains its 65-second deadline.
 The wrapper only tries another gateway before launching the workload.
 
+On a dual-KDC runner, the manual Nightly input `certify_hdfs_kdcs` checks
+both KDCs through the selected gateway before preparing fixtures. The
+wrapper's `--certify-kdcs` mode uses MIT `kinit`, separate single-endpoint
+configurations and a fresh in-memory ticket cache in each process. It
+reports each result and starts the command only after both checks pass.
+Hold the shared lab lock for manual calls to this mode.
+
 For the data-mover fault gate, `with-hdfs-tunnel.sh --client-faults <command>`
 attaches a fault proxy to the same firewall-guarded NameNode and DataNode
 listeners. It forwards through the selected gateway's private Unix socket and
