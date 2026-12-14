@@ -448,6 +448,10 @@ async fn produce_items(
                     info!(
                         version = state.version,
                         entries = state.observed_entries,
+                        scanned_directories = prefix.scanned.directories,
+                        retained_directories = prefix.retained.directories,
+                        scanned_files = prefix.scanned.regular_files,
+                        prefetched_batches = ?source.prefetched_batches(),
                         "Scan checkpoint acknowledged by all consumers"
                     );
                     #[cfg(feature = "lab-fault-injection")]

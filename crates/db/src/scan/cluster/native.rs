@@ -20,13 +20,44 @@ struct ClusterNativeScanKey<'a> {
 }
 
 impl ClusterScanStore {
+    async fn write_guard<'a>(
+        &self, gate: &'a Mutex<()>, operation: &'static str, entries: usize,
+    ) -> tokio::sync::MutexGuard<'a, ()> {
+        let queued = Instant::now();
+        let guard = gate.lock().await;
+        tracing::debug!(
+            batch_id = self.batch_id,
+            operation,
+            entries,
+            queue_ms = queued.elapsed().as_millis(),
+            "Cluster scan write admitted"
+        );
+        guard
+    }
+
+    async fn finish_write(
+        &self, operation: &'static str, started: Instant, end: impl Future<Output = clickhouse::error::Result<()>>,
+    ) -> Result<()> {
+        let finishing = Instant::now();
+        end.await?;
+        tracing::debug!(
+            batch_id = self.batch_id,
+            operation,
+            upload_ms = (finishing - started).as_millis(),
+            finish_ms = finishing.elapsed().as_millis(),
+            "Cluster scan insert acknowledged"
+        );
+        Ok(())
+    }
+
     pub(crate) async fn write_native_keys(&self, entries: &[Arc<ObservedEntry>]) -> Result<()> {
-        let _guard = self.writes.temporary.lock().await;
+        let _guard = self.write_guard(&self.writes.temporary, "keys", entries.len()).await;
         let client = idempotent_insert_client(&self.client).with_validation(false);
         retry_quorum(RequestSafety::IdempotentWrite, || async {
             if entries.is_empty() {
                 return Ok(());
             }
+            let started = Instant::now();
             let mut insert = client.insert::<ClusterNativeScanKey>("scan_resume_batch").await?;
             for entry in entries {
                 for view in ObservedView::all(entry) {
@@ -42,8 +73,7 @@ impl ClusterScanStore {
                         .await?;
                 }
             }
-            insert.end().await?;
-            Ok(())
+            self.finish_write("keys", started, insert.end()).await
         })
         .await
     }
@@ -76,8 +106,8 @@ impl ClusterScanStore {
         } else {
             &self.writes.base
         };
-        let _guard = gate.lock().await;
         let table = if temporary { "scan_resume_batch" } else { "base" };
+        let _guard = self.write_guard(gate, table, entries.len()).await;
         let epoch = self.epoch.load(Ordering::Relaxed);
         let generation = self.generation.load(Ordering::Relaxed);
         let mut views = native_views(entries).peekable();
@@ -85,6 +115,7 @@ impl ClusterScanStore {
             check_scan_cancellation()?;
             let client = idempotent_insert_client(&self.client).with_validation(false);
             views = retry_quorum(RequestSafety::IdempotentWrite, || async {
+                let started = Instant::now();
                 let mut attempt = views.clone();
                 let mut insert = client.insert::<ClusterNativeScanRecord>(table).await?;
                 for row in native_request(&mut attempt, generation) {
@@ -99,7 +130,7 @@ impl ClusterScanStore {
                         ))
                         .await?;
                 }
-                insert.end().await?;
+                self.finish_write(table, started, insert.end()).await?;
                 Ok(attempt)
             })
             .await?;
@@ -150,9 +181,10 @@ impl ClusterScanStore {
         if records.len() == 0 {
             return Ok(());
         }
-        let _guard = self.writes.events.lock().await;
+        let _guard = self.write_guard(&self.writes.events, "events", records.len()).await;
         let client = idempotent_insert_client(&self.client);
         retry_quorum(RequestSafety::IdempotentWrite, || async {
+            let started = Instant::now();
             let mut insert = client
                 .insert::<ClusterIncrementalStorageEntryRecord>("incremental")
                 .await?;
@@ -167,8 +199,7 @@ impl ClusterScanStore {
                     ))
                     .await?;
             }
-            insert.end().await?;
-            Ok(())
+            self.finish_write("events", started, insert.end()).await
         })
         .await
     }

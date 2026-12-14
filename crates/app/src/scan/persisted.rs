@@ -427,7 +427,14 @@ async fn flush_batch(
         "Scan batch acknowledged"
     );
     consumers.record_observed_events(&events).await;
+    let entries = batch.len();
+    drop(events);
     batch.clear();
+    tracing::debug!(
+        entries,
+        elapsed_ms = writing.elapsed().as_millis(),
+        "Scan batch references released"
+    );
     Ok(())
 }
 
