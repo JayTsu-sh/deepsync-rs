@@ -108,6 +108,27 @@ fn expect_accepted_and_initialized(mock: &Mock, committed: u8, old_execution: &s
 }
 
 #[tokio::test]
+async fn invalid_directory_rename_fails_planning_with_the_original_path_error() -> Result<()> {
+    let mock = Mock::new();
+    let database = database(&mock)?;
+    mock.add(handlers::provide([1_u8]));
+    mock.add(handlers::provide([1_u64]));
+    mock.add(handlers::provide([(
+        (2_u64, "old/".to_owned(), "identity".to_owned()),
+        "bad\0path/".to_owned(),
+        1_u64,
+        1_u64,
+        1_u16,
+        1_u16,
+    )]));
+    match database.detect_deleted_items().await {
+        Err(DatabaseError::ObservationModel(_)) => Ok(()),
+        Err(other) => Err(other),
+        Ok(_) => panic!("目录改名目标无效时不可交付任何删除候选"),
+    }
+}
+
+#[tokio::test]
 async fn accepted_policy_precedes_clear_and_copy_commit_keeps_its_execution_stamp() -> Result<()> {
     let mock = Mock::new();
     let database = database(&mock)?;

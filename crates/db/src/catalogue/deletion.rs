@@ -327,8 +327,7 @@ impl ClickHouseDatabase {
                     });
                 }
                 if old_kind == 1 {
-                    let dest = StoragePath::new(new.trim_end_matches('/'))
-                        .map_err(|e| DatabaseError::ConversionError(e.to_string()))?;
+                    let dest = StoragePath::new(new.trim_end_matches('/'))?;
                     plan.directories.insert(old.trim_end_matches('/').to_owned(), dest);
                 }
             }
