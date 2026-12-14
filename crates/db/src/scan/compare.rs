@@ -10,6 +10,7 @@ use crate::{
     schema::columns::FILE_SCAN_COLUMNS_LIST,
     schema::entry::EntrySummary as StorageEntryRecord,
 };
+use baseline::{Comparison, compare_rows};
 use clickhouse::{Client, query::Query, sql::Bind};
 use data_mover::model::ObservedEntry;
 pub use final_pages::ScanFinalEvents;
@@ -26,6 +27,7 @@ use {
     task_model::observation::{EntryStatistics, ObservedItem, ObservedScanEvent, ObservedView},
 };
 
+mod baseline;
 mod final_pages;
 
 const SPARSE_KEY_BYTES: usize = 16_384;
@@ -143,10 +145,6 @@ async fn cache_checkpoint() -> Result<()> {
     check_scan_cancellation()
 }
 impl Baseline {
-    fn key(&self) -> (&str, &str) {
-        (&self.relative_path, &self.version_id)
-    }
-
     fn change(&self, item: &ObservedItem) -> Option<ChangeKind> {
         let marker = directory_marker_state(&item.entry);
         if self.is_dir && self.marker_state.is_some() && marker.is_none() {
@@ -166,36 +164,6 @@ impl Baseline {
             (true, false) => Some(ChangeKind::DataOnly),
             (false, true) => Some(ChangeKind::MetadataOnly),
             _ => None,
-        }
-    }
-}
-enum BaselineIndex<'a> {
-    Ordered { rows: &'a [Baseline], next: usize },
-    Unordered(FxHashMap<(&'a str, &'a str), &'a Baseline>),
-}
-
-fn baseline_index(rows: &[Baseline]) -> BaselineIndex<'_> {
-    // 单次查询按主键排序去重。分块拼接或乱序交付仍沿用最后一行生效的语义。
-    if rows.is_sorted_by(|a, b| a.key() < b.key()) {
-        BaselineIndex::Ordered { rows, next: 0 }
-    } else {
-        BaselineIndex::Unordered(rows.iter().map(|row| (row.key(), row)).collect())
-    }
-}
-
-impl<'a> BaselineIndex<'a> {
-    fn get(&mut self, key: (&str, &str)) -> Option<&'a Baseline> {
-        match self {
-            Self::Unordered(index) => index.get(&key).copied(),
-            Self::Ordered { rows, next } => {
-                // 观察通常与基线同序；版本乱序、重复路径和缺失项均允许回查。
-                if rows.get(*next).is_none_or(|row| row.key() != key) {
-                    *next = rows.binary_search_by(|row| row.key().cmp(&key)).ok()?;
-                }
-                let row = &rows[*next];
-                *next += 1;
-                Some(row)
-            }
         }
     }
 }
@@ -229,85 +197,53 @@ impl NativeScanAccess<'_> {
                 displaced: Vec::new(),
             });
         };
-        let by_handle = self.typed_handles
-            && entries
-                .iter()
-                .any(|entry| ObservedItem::all(entry).any(|item| has_cross_scan_identity(&item.entry)));
-        let rows = self.baselines(&first, &last, by_handle).await?;
-        let mut by_path = baseline_index(&rows);
+        let mut items = Vec::with_capacity(entries.len());
+        items.extend(entries.iter().flat_map(ObservedItem::all));
+        let by_handle = self.typed_handles && items.iter().any(|item| has_cross_scan_identity(&item.entry));
+        let comparisons = self.baselines(&items, &first, &last, by_handle).await?;
         let mut events = Vec::new();
         let mut absent = Vec::new();
         let mut path_only = Vec::new();
         let mut has_displaced = false;
-        for entry in entries {
-            for item in ObservedItem::all(entry) {
-                let view = item.view();
-                if let Some(old) = by_path.get((view.path_key().as_ref(), view.version_id())) {
-                    let changed_identity = by_handle && old.identity_changed;
-                    if changed_identity {
-                        has_displaced |= old.previous_generation;
-                        if has_cross_scan_identity(view.entry) {
-                            absent.push(item);
-                        }
-                        continue;
-                    }
-                    if let Some(kind) = old.change(&item) {
-                        events.push(ObservedScanEvent::Changed { item, kind });
-                    }
-                } else if by_handle {
-                    if has_cross_scan_identity(view.entry) {
+        for (item, comparison) in items.into_iter().zip(comparisons) {
+            match comparison {
+                Comparison::Matched(Some(kind)) => events.push(ObservedScanEvent::Changed { item, kind }),
+                Comparison::Matched(None) => {}
+                Comparison::IdentityChanged { previous_generation } => {
+                    has_displaced |= previous_generation;
+                    if has_cross_scan_identity(&item.entry) {
                         absent.push(item);
-                    } else {
-                        path_only.push(item);
                     }
-                } else {
-                    path_only.push(item);
                 }
+                Comparison::Missing if by_handle && has_cross_scan_identity(&item.entry) => absent.push(item),
+                Comparison::Missing => path_only.push(item),
             }
         }
-        // 复核可能再次读取整批基线，先释放首轮结果。
-        drop(by_path);
-        drop(rows);
-        if !path_only.is_empty() {
-            let checked = self.confirm_paths(&path_only, &first, &last, false).await?;
-            let mut checked = baseline_index(&checked);
-            let mut recovered = 0;
-            for item in path_only {
-                let view = item.view();
-                if let Some(old) = checked.get((view.path_key().as_ref(), view.version_id())) {
-                    recovered += 1;
-                    if let Some(kind) = old.change(&item) {
-                        events.push(ObservedScanEvent::Changed { item, kind });
-                    }
-                } else {
-                    events.push(ObservedScanEvent::New(item));
-                }
+        // 身份归属需要整轮命名空间；批内只复核路径，避免每批扫描整张基线。
+        for (missing, typed) in [(path_only, false), (absent, true)] {
+            if missing.is_empty() {
+                continue;
             }
-            if recovered > 0 {
-                warn!(recovered, "Recovered baseline paths without stable identity handles");
-            }
-        }
-        if !absent.is_empty() {
-            // 身份归属需要整轮命名空间；批内只复核路径，避免每批扫描整张基线。
-            let rechecked = self.confirm_paths(&absent, &first, &last, true).await?;
-            let mut rechecked_by_path = baseline_index(&rechecked);
+            let checked = self.confirm_paths(&missing, &first, &last, typed).await?;
             let mut recovered = 0;
-            for item in absent {
-                let view = item.view();
-                if let Some(old) = rechecked_by_path.get((view.path_key().as_ref(), view.version_id())) {
-                    if !old.identity_changed {
+            for (item, comparison) in missing.into_iter().zip(checked) {
+                match comparison {
+                    Comparison::Matched(change) => {
                         recovered += 1;
-                        if let Some(kind) = old.change(&item) {
+                        if let Some(kind) = change {
                             events.push(ObservedScanEvent::Changed { item, kind });
                         }
-                        continue;
                     }
-                    has_displaced |= old.previous_generation;
+                    Comparison::IdentityChanged { previous_generation } => {
+                        has_displaced |= previous_generation;
+                        events.push(ObservedScanEvent::Candidate(item));
+                    }
+                    Comparison::Missing if typed => events.push(ObservedScanEvent::Candidate(item)),
+                    Comparison::Missing => events.push(ObservedScanEvent::New(item)),
                 }
-                events.push(ObservedScanEvent::Candidate(item));
             }
             if recovered > 0 {
-                warn!(recovered, "Recovered baseline paths during identity confirmation");
+                warn!(recovered, typed, "Recovered baseline paths during confirmation");
             }
         }
         let displaced = if has_displaced {
@@ -324,11 +260,11 @@ impl NativeScanAccess<'_> {
     }
     async fn confirm_paths(
         &self, missing: &[ObservedItem], first: &str, last: &str, by_handle: bool,
-    ) -> Result<Vec<Baseline>> {
+    ) -> Result<Vec<Comparison>> {
         // 稀疏身份变更只返回未匹配路径；大量变更复用 staging，避免大量分块查询。
         let direct_limit = if by_handle { 1024 } else { 256 };
         if missing.len() > direct_limit {
-            return self.baselines(first, last, by_handle).await;
+            return self.baselines(missing, first, last, by_handle).await;
         }
         let identity_changed = self.identity_changed(by_handle);
         let keys: Vec<_> = missing
@@ -344,17 +280,23 @@ impl NativeScanAccess<'_> {
         while start < keys.len() {
             let end = sparse_key_group_end(&keys, start)?;
             if end == start || groups.len() == MAX_SPARSE_QUERIES {
-                return self.baselines(first, last, by_handle).await;
+                return self.baselines(missing, first, last, by_handle).await;
             }
             groups.push(&keys[start..end]);
             start = end;
         }
-        let mut rows = Vec::new();
+        let mut results = vec![Comparison::Missing; missing.len()];
         for group in groups {
-            rows.extend(self.read_query(&format!("SELECT relative_path,version_id,size,mtime,mode,uid,gid,is_dir,metadata_digests,marker_state,({identity_changed}) AS identity_changed,NOT ({}) AS previous_generation FROM {} {} PREWHERE {} AND (relative_path,version_id) IN ? WHERE {} ORDER BY relative_path,version_id LIMIT 1 BY relative_path,version_id",self.active,self.base,self.final_clause,self.scope,self.live))
-                .bind(group).fetch_quorum_all::<Baseline>().await?);
+            let query = self.read_query(&format!("SELECT relative_path,version_id,size,mtime,mode,uid,gid,is_dir,metadata_digests,marker_state,({identity_changed}) AS identity_changed,NOT ({}) AS previous_generation FROM {} {} PREWHERE {} AND (relative_path,version_id) IN ? WHERE {} ORDER BY relative_path,version_id LIMIT 1 BY relative_path,version_id",self.active,self.base,self.final_clause,self.scope,self.live))
+                .bind(group);
+            // 同一键可能跨组，后续命中覆盖早先结论，未命中不能清掉已确认的结果。
+            for (result, found) in results.iter_mut().zip(compare_rows(query, missing, by_handle).await?) {
+                if !matches!(found, Comparison::Missing) {
+                    *result = found;
+                }
+            }
         }
-        Ok(rows)
+        Ok(results)
     }
     fn identity_changed(&self, by_handle: bool) -> String {
         if by_handle {
@@ -366,7 +308,9 @@ impl NativeScanAccess<'_> {
             "false".into()
         }
     }
-    async fn baselines(&self, first: &str, last: &str, by_handle: bool) -> Result<Vec<Baseline>> {
+    async fn baselines(
+        &self, items: &[ObservedItem], first: &str, last: &str, by_handle: bool,
+    ) -> Result<Vec<Comparison>> {
         let key = "(relative_path,version_id)";
         let identity_changed = self.identity_changed(by_handle);
         // 动态 staging 集合保持 WHERE，保留索引剪枝；稀疏字面量集合可使用 PREWHERE。
@@ -374,12 +318,8 @@ impl NativeScanAccess<'_> {
             "SELECT relative_path,version_id,size,mtime,mode,uid,gid,is_dir,metadata_digests,marker_state,({identity_changed}) AS identity_changed,NOT ({}) AS previous_generation FROM {} {} WHERE {} AND {} AND relative_path BETWEEN ? AND ? AND {key} IN (SELECT {key} FROM {} WHERE {}) ORDER BY relative_path,version_id LIMIT 1 BY relative_path,version_id",
             self.active, self.base, self.final_clause, self.scope, self.live, self.stage, self.stage_scope
         );
-        Ok(self
-            .read_query(&sql)
-            .bind(first)
-            .bind(last)
-            .fetch_quorum_all::<Baseline>()
-            .await?)
+        let query = self.read_query(&sql).bind(first).bind(last);
+        compare_rows(query, items, by_handle).await
     }
     pub async fn final_events(&self, time: i64) -> Result<ScanFinalEvents> {
         let scope = format!("{} AND toUnixTimestamp64Nano(create_at)>={time}", self.scope);
@@ -1034,14 +974,28 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn ordered_baselines_need_no_hash_table_and_support_out_of_order_observations() -> Result<()> {
+    async fn cancelled_baseline_read_cannot_publish_comparison_results() -> Result<()> {
+        let entries = [Arc::new(observation("unchanged", IdentityStrength::PathScoped)?)];
+        let mock = Mock::new();
+        mock.add(handlers::provide([baseline(&entries[0])?]));
+        let client = Client::default().with_url(mock.url()).with_validation(false);
+        let scan = access(&client);
+        let cancel = CancellationToken::new();
+        let comparing = with_scan_cancellation(cancel.clone(), None, scan.compare(&entries));
+        // 先让查询进入等待响应的状态，再取消本次扫描。
+        let (result, ()) = tokio::join!(biased; comparing, async { cancel.cancel() });
+        assert!(matches!(result, Err(DatabaseError::ScanCancelled)));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn ordered_baselines_support_out_of_order_observations() -> Result<()> {
         let entries = ["b", "c", "a"]
             .into_iter()
             .map(|path| observation(path, IdentityStrength::PathScoped).map(Arc::new))
             .collect::<Result<Vec<_>>>()?;
         assert_eq!(path_bounds(&entries), Some(("a".into(), "c".into())));
         let rows = [baseline(&entries[2])?, baseline(&entries[0])?, baseline(&entries[1])?];
-        assert!(matches!(baseline_index(&rows), BaselineIndex::Ordered { .. }));
         let mock = Mock::new();
         mock.add(handlers::provide(rows));
         let client = Client::default().with_url(mock.url()).with_validation(false);
@@ -1128,6 +1082,37 @@ mod tests {
         let client = Client::default().with_url(mock.url()).with_validation(false);
         let result = access(&client).compare(&[entry]).await?;
         assert!(matches!(result.events.as_slice(), [ObservedScanEvent::Candidate(_)]));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn sparse_confirmation_keeps_source_order_and_last_match_across_4k_path_groups() -> Result<()> {
+        let short = Arc::new(observation("short", IdentityStrength::PathScoped)?);
+        let long = (0..4)
+            .map(|index| observation(&format!("{index:04096}"), IdentityStrength::PathScoped).map(Arc::new))
+            .collect::<Result<Vec<_>>>()?;
+        // 短路径出现在两个查询组。第一组命中三个长路径，下一组不返回这些键。
+        let mut entries = vec![short.clone()];
+        entries.extend(long.iter().cloned());
+        entries.push(short.clone());
+        let mock = Mock::new();
+        mock.add(handlers::provide(Vec::<Baseline>::new()));
+        mock.add(handlers::provide([
+            baseline(&long[2])?,
+            baseline(&short)?,
+            baseline(&long[0])?,
+            baseline(&long[1])?,
+        ]));
+        let mut changed = baseline(&short)?;
+        changed.size += 1;
+        mock.add(handlers::provide([changed]));
+        let client = Client::default().with_url(mock.url()).with_validation(false);
+        let result = access(&client).compare(&entries).await?;
+        assert!(matches!(result.events.as_slice(), [
+            ObservedScanEvent::Changed { item: first, kind: ChangeKind::DataOnly },
+            ObservedScanEvent::New(new),
+            ObservedScanEvent::Changed { item: last, kind: ChangeKind::DataOnly },
+        ] if first.entry.path() == short.path() && new.entry.path() == long[3].path() && last.entry.path() == short.path()));
         Ok(())
     }
 
@@ -1359,7 +1344,7 @@ mod tests {
             .with_compression(Compression::None)
             .with_option("select_sequential_consistency", "1")
             .with_option("load_balancing", "in_order");
-        assert!(access(&client).baselines("a", "z", false).await?.is_empty());
+        assert!(access(&client).baselines(&[], "a", "z", false).await?.is_empty());
         assert_eq!(client.query("SELECT 0").fetch_one::<u64>().await?, 0);
         let requests = captured.await.unwrap();
         assert_eq!(requests.len(), 3);

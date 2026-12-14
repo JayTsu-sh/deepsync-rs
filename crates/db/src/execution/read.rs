@@ -7,11 +7,7 @@ use crate::{
     error::{DatabaseError, Result},
     execution::queries::{check_scan_cancellation, scan_retry_delay},
 };
-use clickhouse::{
-    RowOwned, RowRead,
-    error::{Error, Result as ClickHouseResult},
-    query::Query,
-};
+use clickhouse::{RowOwned, RowRead, error::Error, query::Query};
 use std::{
     future::Future,
     time::{Duration, Instant},
@@ -25,17 +21,18 @@ pub(crate) trait QuorumRead {
 
 impl QuorumRead for Query {
     async fn fetch_quorum_one<T: RowOwned + RowRead>(self) -> Result<T> {
-        read(self, Query::fetch_one::<T>).await
+        read_quorum(self, |query| async move { Ok(query.fetch_one::<T>().await?) }).await
     }
     async fn fetch_quorum_all<T: RowOwned + RowRead>(self) -> Result<Vec<T>> {
-        read(self, Query::fetch_all::<T>).await
+        read_quorum(self, |query| async move { Ok(query.fetch_all::<T>().await?) }).await
     }
 }
 
-async fn read<T, F, Fut>(query: Query, mut operation: F) -> Result<T>
+/// 每次尝试独立消费整个响应，读取中断后丢弃本次结果并从查询起点重试。
+pub(crate) async fn read_quorum<T, F, Fut>(query: Query, mut operation: F) -> Result<T>
 where
     F: FnMut(Query) -> Fut,
-    Fut: Future<Output = ClickHouseResult<T>>,
+    Fut: Future<Output = Result<T>>,
 {
     if execution_active() {
         let mut retried = false;
@@ -46,8 +43,7 @@ where
                 query.clone()
             };
             retried = true;
-            let future = operation(request);
-            async move { future.await.map_err(DatabaseError::from) }
+            operation(request)
         })
         .await;
     }
@@ -61,7 +57,7 @@ where
             query.clone()
         };
         match operation(request).await {
-            Err(Error::BadResponse(ref message))
+            Err(DatabaseError::ClickHouseError(Error::BadResponse(ref message)))
                 if message.contains("REPLICA_IS_NOT_IN_QUORUM") && started.elapsed() < Duration::from_secs(30) =>
             {
                 if !retrying {
@@ -72,7 +68,7 @@ where
                 retrying = true;
                 scan_retry_delay(Duration::from_millis(50)).await?;
             }
-            result => return Ok(result?),
+            result => return result,
         }
     }
 }
