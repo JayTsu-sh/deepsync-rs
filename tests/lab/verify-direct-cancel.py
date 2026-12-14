@@ -137,10 +137,10 @@ def json_line(worker, driver=None):
 
 def run_case(args, phase, retry, source, expected_hash, token, report):
     label = phase + ('-retry' if retry else '')
-    case = '/var/lib/deepsync-ci/' + args.run_id + '/direct-cancel/' + phase
+    case = '/var/lib/terrasync-ci/' + args.run_id + '/direct-cancel/' + phase
     remote = {'case': case, 'size': args.size, 'reset': not retry,
               'phase': 'control' if retry else phase, 'token': token,
-              'binary': '/var/lib/deepsync-ci/' + args.run_id + '/deepsync',
+              'binary': '/var/lib/terrasync-ci/' + args.run_id + '/deepsync',
               'data_address': args.receiver_address}
     with (args.work_dir / (label + '-ssh.log')).open('w') as log:
         worker = subprocess.Popen(ssh_args(args) + [shlex.join(['python3', '-c', WORKER, json.dumps(remote)])],
@@ -246,7 +246,7 @@ def main(args):
                            stdout=lifecycle, stderr=lifecycle, check=True, timeout=120)
             subprocess.run(['scp', '-i', str(args.ssh_key), '-o', 'IdentitiesOnly=yes',
                 str(args.binary), args.ssh_user + '@' + args.receiver_management +
-                ':/var/lib/deepsync-ci/' + args.run_id + '/deepsync'],
+                ':/var/lib/terrasync-ci/' + args.run_id + '/deepsync'],
                 stdout=lifecycle, stderr=lifecycle, check=True, timeout=120)
             expected = digest(source)
             for phase in ('receive', 'verify'):

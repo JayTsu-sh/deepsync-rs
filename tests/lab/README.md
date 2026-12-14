@@ -105,7 +105,8 @@ timeout 1200 python3 tests/lab/verify-direct-cancel.py \
 ```
 
 默认在目标 VM `10.131.9.13` 启动正式 Receiver，业务连接走 `10.10.1.13`；
-runner 调用 `prepare-run.sh`／`cleanup-run.sh`，只写本次 `/var/lib/deepsync-ci/<run>/`。
+runner 调用 `prepare-run.sh`／`cleanup-run.sh`，只写本次 `/var/lib/terrasync-ci/<run>/`。
+该目录和源端、目标端 sudoers 授权的 `/usr/local/sbin/terrasync-lab-nfs-status` 由 VM 预置，产品改名时保留。
 测试 Sender 使用生产 QUIC transport，在远端确认私有补丁已接收或原生文件校验开始后
 主动关闭连接。阶段确认使用 Linux `/proc/<pid>/fdinfo`：basis 读取为 positioned read，
 校验使用顺序读取；测试不依赖固定睡眠来猜测阶段，也不向生产代码加入暂停入口。
