@@ -50,13 +50,13 @@ impl ClusterScanStore {
         Ok(())
     }
 
-    pub(crate) async fn write_native_keys(&self, entries: &[Arc<ObservedEntry>]) -> Result<()> {
+    pub(super) async fn write_native_keys(&self, entries: &[Arc<ObservedEntry>]) -> Result<()> {
+        if entries.is_empty() {
+            return Ok(());
+        }
         let _guard = self.write_guard(&self.writes.temporary, "keys", entries.len()).await;
         let client = idempotent_insert_client(&self.client).with_validation(false);
         retry_quorum(RequestSafety::IdempotentWrite, || async {
-            if entries.is_empty() {
-                return Ok(());
-            }
             let started = Instant::now();
             let mut insert = client.insert::<ClusterNativeScanKey>("scan_resume_batch").await?;
             for entry in entries {

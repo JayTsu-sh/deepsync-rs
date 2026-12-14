@@ -394,9 +394,7 @@ async fn flush_batch(
         "Scan batch started"
     );
     if state.incremental {
-        database.begin_resume_batch().await?;
-        cancel.check()?;
-        database.write_observation_keys(batch).await?;
+        database.begin_resume_batch(batch).await?;
         cancel.check()?;
         let comparing = Instant::now();
         events = database.detect_resume_batch_events(batch).await?;

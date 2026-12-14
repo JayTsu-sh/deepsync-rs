@@ -6,6 +6,7 @@ use crate::execution::{
     recovery::RequestSafety,
 };
 use crate::schema::identifier;
+use data_mover::model::ObservedEntry;
 use std::future::Future;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
@@ -532,12 +533,23 @@ impl ClusterScanStore {
         Ok(())
     }
 
-    pub(crate) async fn begin_resume_batch(&mut self) -> Result<()> {
-        if self.batch_id != 0 {
-            self.drop_staging_partition("scan_resume_batch", self.batch_id).await?;
-        }
+    pub(crate) async fn begin_resume_batch(&mut self, keys: &[Arc<ObservedEntry>]) -> Result<()> {
+        check_scan_cancellation()?;
+        let previous = self.batch_id;
         self.batch_id = next_batch_id()?;
-        Ok(())
+        if previous == 0 {
+            return self.write_native_keys(keys).await;
+        }
+        // 旧分区已完成比较，新键写入独立分区。即使一项失败也等待另一项收尾。
+        let (cleanup, staged) = tokio::join!(
+            self.drop_staging_partition("scan_resume_batch", previous),
+            self.write_native_keys(keys)
+        );
+        match (cleanup, staged) {
+            // 清理被取消时，保留同时发生的实际写入错误。
+            (Err(error), Err(write)) if error.is_confirmed_scan_cancellation() => Err(write),
+            (cleanup, staged) => cleanup.and(staged),
+        }
     }
     async fn drop_staging_partition(&self, table: &str, batch: u64) -> Result<()> {
         let database = identifier(&self.database)?;

@@ -525,8 +525,7 @@ async fn exercise_final_pages(fixture: &Fixture) -> Result<()> {
     for index in 0..4097 {
         current.push(file(&format!("new/{index:04}"), "many-new")?);
     }
-    store.begin_resume_batch().await?;
-    store.write_observation_keys(&current).await?;
+    store.begin_resume_batch(&current).await?;
     let candidates = store.detect_resume_batch_events(&current).await?;
     store.write_resume_events(&candidates, time).await?;
     store.write_candidate_observations(&current, &candidates).await?;

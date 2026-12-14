@@ -202,10 +202,14 @@ impl ScanStore {
             Store::Cluster(store) => store.results_exist().await,
         }
     }
-    pub async fn begin_resume_batch(&mut self) -> Result<()> {
+    /// 初始化本批暂存并写入比较键。两项都确认后才允许比较；空切片仅准备暂存。
+    pub async fn begin_resume_batch(&mut self, keys: &[Arc<ObservedEntry>]) -> Result<()> {
         match &mut self.inner {
-            Store::Single(store) => store.begin_resume_batch().await,
-            Store::Cluster(store) => store.begin_resume_batch().await,
+            Store::Single(store) => {
+                store.begin_resume_batch().await?;
+                store.write_native_keys(keys).await
+            }
+            Store::Cluster(store) => store.begin_resume_batch(keys).await,
         }
     }
     pub async fn detect_resume_batch_events(
@@ -229,12 +233,6 @@ impl ScanStore {
         match &self.inner {
             Store::Single(store) => store.write_native_candidates(entries, false, candidates).await,
             Store::Cluster(store) => store.write_native_candidates(entries, false, candidates).await,
-        }
-    }
-    pub async fn write_observation_keys(&self, entries: &[Arc<ObservedEntry>]) -> Result<()> {
-        match &self.inner {
-            Store::Single(store) => store.write_native_keys(entries).await,
-            Store::Cluster(store) => store.write_native_keys(entries).await,
         }
     }
     pub async fn write_resume_events(&self, events: &[ObservedScanEvent], time: i64) -> Result<()> {

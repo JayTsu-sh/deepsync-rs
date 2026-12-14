@@ -486,7 +486,7 @@ mod clickhouse_integration_tests {
         store.load_resume_state().await.unwrap();
         store.initialize().await.unwrap();
         store.prepare_incremental().await.unwrap();
-        store.begin_resume_batch().await.unwrap();
+        store.begin_resume_batch(&[]).await.unwrap();
         let client = clickhouse_client(&config);
         let count = client
             .query("SELECT count() FROM system.columns WHERE database=currentDatabase() AND name='metadata_hash'")
@@ -577,8 +577,7 @@ mod clickhouse_integration_tests {
             observation("added", 2, b"new"),
             observation("keep", 1, b"keep"),
         ];
-        store.begin_resume_batch().await.unwrap();
-        store.write_observation_keys(&current).await.unwrap();
+        store.begin_resume_batch(&current).await.unwrap();
         let events = store.detect_resume_batch_events(&current).await.unwrap();
         store.write_resume_events(&events, state.event_time).await.unwrap();
         store.write_observations(&current, false).await.unwrap();
