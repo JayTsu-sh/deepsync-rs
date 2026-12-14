@@ -17,6 +17,8 @@ import uuid
 
 from copy_takeover import generations, request_body, rows, sql
 
+CANCEL_FAULTS = ("cancel-before", "cancel-commit", "cancel-cleanup", "cancel-stage")
+
 
 class Fault:
     def __init__(self, mode=None):
@@ -25,6 +27,7 @@ class Fault:
         self.published = 0
         self.probes = 0
         self.cleanups = 0
+        self.stage_drops = []
         self.disconnected_at = None
         self.first_probe_at = None
         self.scan_exit_at = None
@@ -115,6 +118,21 @@ class Relay(http.server.BaseHTTPRequestHandler):
             upstream.request("POST", self.path, body=body, headers=headers)
             response = upstream.getresponse()
             payload = response.read()
+            if (fault.mode in ("stage-flash", "stage-timeout", "cancel-stage") and not fault.published
+                    and response.status == 200 and "SCAN_RESUME_BATCH_LOCAL" in query and " DROP PARTITION " in query):
+                fault.stage_drops.append(body)
+                if fault.mode == "cancel-stage":
+                    self.hold_until_cancel(fault)
+                    return
+                if fault.disconnected_at is None:
+                    fault.disconnected_at = time.monotonic()
+                if fault.mode == "stage-timeout":
+                    time.sleep(1.5)
+                    self.disconnect()
+                    return
+                if len(fault.stage_drops) == 1:
+                    self.disconnect()
+                    return
             if fault.mode == "cancel-before" and response.status == 200 and not write and "INSERT INTO" in query and "SCAN_RESUME" in query:
                 if manifest(fault.database, self.server.mode)["phase"] == 1:
                     self.hold_until_cancel(fault)
@@ -195,7 +213,7 @@ def run_scan(binary, work, config, source, database, name, relay, *, resume=Fals
         with subprocess.Popen([*command, str(source)], cwd=work, env=environment,
                               stdout=log, stderr=subprocess.STDOUT) as process:
             try:
-                if fault in ("cancel-before", "cancel-commit", "cancel-cleanup"):
+                if fault in CANCEL_FAULTS:
                     assert relay.fault.cancel_ready.wait(15), (name, log.name)
                     when = time.monotonic()
                     process.send_signal(signal.SIGINT)
@@ -220,7 +238,7 @@ def run_scan(binary, work, config, source, database, name, relay, *, resume=Fals
         assert "Generation commit result:" not in output, name
     else:
         assert f"Generation commit result: {outcome}" in output, name
-    if fault in ("cancel-before", "cancel-commit", "cancel-cleanup"):
+    if fault in CANCEL_FAULTS:
         assert "ClickHouse request termination could not be confirmed" in output, (name, log.name)
     if callback_driver:
         received = [report for report in relay.callbacks if report["is_final"]]
@@ -238,12 +256,12 @@ def run_scan(binary, work, config, source, database, name, relay, *, resume=Fals
     recovery_window = None
     if fault in ("pending", "pending-timeout", "missing"):
         assert 2.6 <= lower <= upper < 5.5, (name, lower, upper)
-        if not callback_driver:
-            log_lines = scanner_log.read_text().splitlines()
-            started, = [line for line in log_lines if "ClickHouse connection recovery started" in line]
-            expired, = [line for line in log_lines if "ClickHouse connection recovery window exhausted" in line]
-            recovery_window = (datetime.fromisoformat(expired.split()[0]) - datetime.fromisoformat(started.split()[0])).total_seconds()
-            assert 2.9 <= recovery_window <= 3.25, (name, recovery_window)
+    if not callback_driver and fault in ("pending", "pending-timeout", "missing", "stage-timeout"):
+        log_lines = scanner_log.read_text().splitlines()
+        started, = [line for line in log_lines if "ClickHouse connection recovery started" in line]
+        expired, = [line for line in log_lines if "ClickHouse connection recovery window exhausted" in line]
+        recovery_window = (datetime.fromisoformat(expired.split()[0]) - datetime.fromisoformat(started.split()[0])).total_seconds()
+        assert 2.9 <= recovery_window <= 3.25, (name, recovery_window)
     print(f"{work.parent.name}/{work.name} {name} {outcome} failed={failed} writes={result.writes} "
           f"readbacks={result.probes} recovery_seconds=({lower},{upper}) internal_window={recovery_window} "
           f"cancel_seconds={result.stopped_at}", flush=True)
@@ -299,6 +317,40 @@ def check_handoff(binary, work, config, source, database, relay):
     assert manifest["phase"] == "completed" and manifest["plan"]["mode"] == "full", manifest
     assert {path.name: path.read_bytes() for path in target.iterdir()} == {"file": b"baseline", "added": b"new"}
     print(f"{work.name} scan-to-copy handoff completed", flush=True)
+
+
+def check_stage_recovery(scan, config, source, database, relay):
+    def lose_first_drop(name):
+        scan(name, fault="stage-flash")
+        drops = relay.fault.stage_drops
+        assert drops and drops[0] and drops[0] in drops[1:] and relay.fault.published == 1
+
+    # 上一次在提交后取消清理，启动时必须先排空遗留分区。
+    pending = f"SELECT batch_id FROM {database}.scan_resume_batch WHERE job_id='scan_result' LIMIT 1"
+    assert rows(pending)
+    lose_first_drop("abandoned-flash")
+    assert not rows(pending)
+    # 五个以上条目强制至少一个 worker 轮换分区。故障只注入发布前已执行的旧分区 DROP。
+    original = config.read_text()
+    config.write_text(original.replace("batch_size = 10", "batch_size = 1"))
+    extra = [source / f"stage-{index}" for index in range(6)]
+    for path in extra:
+        path.write_bytes(b"staged")
+    lose_first_drop("stage-flash")
+    for fault in ("stage-timeout", "cancel-stage"):
+        _, baseline, _ = evidence(database, "cluster")
+        scan(fault, resume=True, fault=fault, outcome="not_committed", failed=True)
+        active, prior, phase = evidence(database, "cluster")
+        assert active > prior == baseline and phase == 0 and relay.fault.writes == 0
+        assert relay.fault.stage_drops
+        scan(f"{fault}-retry", resume=True)
+        assert evidence(database, "cluster") == (active, active, 2)
+        live = rows(f"SELECT relative_path FROM {database}.base FINAL WHERE job_id='scan_result' AND is_deleted=0")
+        assert sorted(row["relative_path"] for row in live) == sorted(path.name for path in source.iterdir())
+        assert not rows(pending)
+    for path in extra:
+        path.unlink()
+    config.write_text(original)
 
 
 def run_mode(binary, work, mode, database, relay, callback_driver, *, full_only=False):
@@ -423,6 +475,8 @@ read_timeout = 1
         assert relay.fault.published == 1 and relay.fault.stopped_at < 2
         committed, baseline, phase = evidence(database, mode)
         assert committed == baseline and phase == 2 and committed > cancelled
+        if mode == "cluster":
+            check_stage_recovery(scan, config, source, database, relay)
         check_handoff(binary, work, config, source, database, relay)
 
 

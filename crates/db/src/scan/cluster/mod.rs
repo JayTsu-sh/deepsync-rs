@@ -344,7 +344,6 @@ impl ClusterScanStore {
 
     async fn cleanup_abandoned_batches(&self) -> Result<()> {
         let database = identifier(&self.database)?;
-        let cluster = identifier(&self.cluster)?;
         let tables = ["scan_resume_batch", "scan_resume_keys"];
         // 正常扫描已核对两张暂存表。清除未初始化或只建了一部分表的作业时才探测表名。
         let present = if self.schema_ready.get().is_some() {
@@ -382,14 +381,7 @@ impl ClusterScanStore {
             let table = tables
                 .get(usize::from(stage))
                 .ok_or_else(|| DatabaseError::ConversionError("Unknown scan staging table".into()))?;
-            self.client
-                .query(&format!(
-                    "ALTER TABLE {database}.{table}_local ON CLUSTER {cluster} DROP PARTITION (?,?)"
-                ))
-                .bind(&self.job_id)
-                .bind(batch)
-                .execute_scan()
-                .await?;
+            self.drop_staging_partition(table, batch).await?;
         }
         Ok(())
     }
@@ -541,24 +533,22 @@ impl ClusterScanStore {
     }
 
     pub(crate) async fn begin_resume_batch(&mut self) -> Result<()> {
-        self.drop_batch().await?;
+        if self.batch_id != 0 {
+            self.drop_staging_partition("scan_resume_batch", self.batch_id).await?;
+        }
         self.batch_id = next_batch_id()?;
         Ok(())
     }
-    async fn drop_batch(&self) -> Result<()> {
+    async fn drop_staging_partition(&self, table: &str, batch: u64) -> Result<()> {
         let database = identifier(&self.database)?;
-        if self.batch_id == 0 {
-            return Ok(());
-        }
         let cluster = identifier(&self.cluster)?;
-        // 本批只持有 batch 分区；删除 keys 使用独立编号并由删除操作清理。
-        // batch_id 在本执行中不复用，重发旧分区 DROP 不会删除下一批的数据。
+        // 启动时排空旧执行后再清理；轮换时已分配独立编号。重试始终限定到同一作业、表和分区。
         self.client
             .query(&format!(
-                "ALTER TABLE {database}.scan_resume_batch_local ON CLUSTER {cluster} DROP PARTITION (?,?)"
+                "ALTER TABLE {database}.{table}_local ON CLUSTER {cluster} DROP PARTITION (?,?)"
             ))
             .bind(&self.job_id)
-            .bind(self.batch_id)
+            .bind(batch)
             .execute_idempotent_scan()
             .await?;
         Ok(())
