@@ -332,16 +332,18 @@ impl NativeScanAccess<'_> {
     // 每种事实最多多取一行判断溢出。任一集合超限就释放整个试读结果，不能据此局部判定。
     async fn small_final_events(&self, event_scope: &str) -> Result<Option<Vec<ScanFinalEvent>>> {
         let columns = FILE_SCAN_COLUMNS_LIST;
-        // 无删除的常见轮次只读去重所需列，避免解压整轮旧条目的全部元数据。
-        let has_old = self
+        // 只读去重所需列；无删除或已超出一页时，都不必试读旧条目的完整元数据。
+        let old_count = self
             .read_query(&format!(
-                "SELECT count() FROM (SELECT 1 FROM {} {} WHERE {} AND {} AND NOT ({}) LIMIT 1)",
+                "SELECT count() FROM (SELECT 1 FROM {} {} WHERE {} AND {} AND NOT ({}) LIMIT {PROBE_LIMIT})",
                 self.base, self.final_clause, self.scope, self.live, self.active
             ))
             .fetch_quorum_one::<u64>()
-            .await?
-            != 0;
-        let mut old = if has_old {
+            .await?;
+        if old_count > PAGE_SIZE as u64 {
+            return Ok(None);
+        }
+        let mut old = if old_count != 0 {
             // FINAL 后选出旧主键，再用 WHERE 键集合剪枝宽行；代次与墓碑仍在 FINAL 后复核。
             let keys = format!(
                 "SELECT relative_path,version_id FROM {} {} WHERE {} AND {} AND NOT ({}) LIMIT {PROBE_LIMIT}",
@@ -962,6 +964,24 @@ mod tests {
             pages.next_page().await,
             Err(DatabaseError::ClickHouseError(_))
         ));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn oversized_deletion_probe_goes_straight_to_streaming() -> Result<()> {
+        let mock = Mock::new();
+        mock.add(handlers::provide([PROBE_LIMIT as u64]));
+        // 下一次查询必须是流式路径的重命名检查，不能再试读整页旧元数据。
+        mock.add(handlers::provide([0_u64]));
+        mock.add(handlers::provide([(
+            row("removed")?,
+            2_u8,
+            None::<String>,
+            String::new(),
+        )]));
+        let client = Client::default().with_url(mock.url()).with_validation(false);
+        let events = access(&client).final_events(1).await?.collect_all().await?;
+        assert!(matches!(events.as_slice(), [ScanFinalEvent::Deleted(entry)] if entry.relative_path == "removed"));
         Ok(())
     }
 
