@@ -26,14 +26,31 @@ class HdfsTunnelTest(unittest.TestCase):
             (credentials / name).touch()
         nss = credentials / "pkg/usr/lib/x86_64-linux-gnu/libnss_wrapper.so"
         nss.parent.mkdir(parents=True)
-        nss.symlink_to("/usr/lib/x86_64-linux-gnu/libc.so.6")
+        libc = next(
+            (
+                path
+                for path in (
+                    Path("/usr/lib/x86_64-linux-gnu/libc.so.6"),
+                    Path("/usr/lib64/libc.so.6"),
+                    Path("/lib64/libc.so.6"),
+                    Path("/lib/x86_64-linux-gnu/libc.so.6"),
+                )
+                if path.is_file()
+            ),
+            None,
+        )
+        if libc is None:
+            self.fail("system libc fixture is unavailable")
+        nss.symlink_to(libc)
         self.starts = self.root / "starts"
+        self.users = self.root / "users"
         self.tickets = self.root / "tickets"
         self.env = {
             "PATH": f"{self.bin}:/usr/bin:/bin",
             "LAB_HDFS_CI_DIR": str(credentials),
             "RUNNER_TEMP": str(self.root),
             "STARTS": str(self.starts),
+            "USERS": str(self.users),
             "TICKETS": str(self.tickets),
             "FAULT": "",
         }
@@ -78,6 +95,8 @@ gateway = sys.argv[-1].split("@")[1]
 Path(os.environ["STARTS"]).with_suffix(".pid").write_text(str(os.getpid()))
 with Path(os.environ["STARTS"]).open("a") as log:
     print(gateway, file=log)
+with Path(os.environ["USERS"]).open("a") as log:
+    print(sys.argv[-1].split("@")[0], file=log)
 fault = os.environ["FAULT"]
 unreachable = set(os.environ.get("UNREACHABLE", "").split())
 if gateway == "10.128.135.164" and fault == "startup":
@@ -155,6 +174,7 @@ with socket.socket(socket.AF_UNIX) as server:
         result = self.invoke("startup")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(self.starts.read_text().splitlines(), [PRIMARY, BACKUP])
+        self.assertEqual(self.users.read_text().splitlines(), ["terrasync-fwd", "terrasync-fwd"])
         self.assertIn(f"ssh-gateway-{BACKUP}", result.stdout)
         self.assertLess(
             result.stdout.index("127.0.0.161:10088"),

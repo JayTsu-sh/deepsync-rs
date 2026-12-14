@@ -221,11 +221,12 @@ start_tunnel() {
   (
     cd -- "$runtime" || exit 1
     # 私有 Unix socket 通过同一 SSH 会话确认远端 TCP 路由。
+    # 网关 SSH 账号由独立环境提供，不随仓库名称改动。
     exec ssh -F /dev/null -N -T -D "$socket" -i "$ci_dir/tunnel_key" \
       -o BatchMode=yes -o IdentitiesOnly=yes -o IdentityAgent=none -o ConnectTimeout=10 -o ExitOnForwardFailure=yes \
       -o ServerAliveInterval=10 -o ServerAliveCountMax=3 -o StrictHostKeyChecking=yes \
       -o "UserKnownHostsFile=$ci_dir/known_hosts" -o GlobalKnownHostsFile=/dev/null \
-      "${ssh_forwards[@]}" "deepsync-fwd@$gateway"
+      "${ssh_forwards[@]}" "terrasync-fwd@$gateway"
   ) </dev/null &
   tunnel_pid=$!
   (
