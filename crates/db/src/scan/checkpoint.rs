@@ -99,11 +99,10 @@ impl ScanCuts {
                 "Missing or invalid scan metadata snapshot".into(),
             ));
         }
-        Ok(format!(
-            "{}{token}_{}",
-            self.prefix,
-            if events { "events" } else { "base" }
-        ))
+        // 封存、存在性检查和恢复只操作物理表，集群无需为每个快照创建 Distributed 表。
+        let kind = if events { "events" } else { "base" };
+        let suffix = if self.cluster.is_some() { "_local" } else { "" };
+        Ok(format!("{}{token}_{kind}{suffix}", self.prefix))
     }
 
     fn qualified(&self, table: &str) -> Result<String> {
@@ -118,7 +117,7 @@ impl ScanCuts {
     fn source(&self, events: bool) -> String {
         let table = if events { "incremental" } else { "base" };
         match self.cluster {
-            Some(_) => table.into(),
+            Some(_) => format!("{table}_local"),
             None => format!("{table}_{}", self.job),
         }
     }
@@ -197,21 +196,14 @@ impl ScanCuts {
                 .await?;
             return Ok(());
         }
-        let local = format!("{cut}_local");
-        let source_local = format!("{source}_local");
-        self.synchronize(&source_local).await?;
-        let (target, original) = (self.qualified(&local)?, self.qualified(&source_local)?);
-        let path = format!("/clickhouse/terrasync/{}/{local}/{{shard}}", self.database);
+        self.synchronize(source).await?;
+        let (target, original) = (self.qualified(cut)?, self.qualified(source)?);
+        let path = format!("/clickhouse/terrasync/{}/{cut}/{{shard}}", self.database);
         let tombstone = if events { "" } else { ",is_deleted" };
-        self.client.query(&format!("CREATE TABLE {target}{} AS {original} ENGINE=ReplicatedReplacingMergeTree('{path}','{{replica}}',ver{tombstone})", self.on_cluster()?)).execute_scan().await?;
         self.client
             .query(&format!(
-                "CREATE TABLE {}{} AS {target} ENGINE=Distributed({},{},{},cityHash64(job_id))",
-                self.qualified(cut)?,
-                self.on_cluster()?,
-                identifier(self.cluster.as_deref().unwrap_or_default())?,
-                identifier(&self.database)?,
-                identifier(&local)?
+                "CREATE TABLE {target}{} AS {original} ENGINE=ReplicatedReplacingMergeTree('{path}','{{replica}}',ver{tombstone})",
+                self.on_cluster()?
             ))
             .execute_scan()
             .await?;
@@ -224,7 +216,7 @@ impl ScanCuts {
             .bind(&self.job)
             .execute_scan()
             .await?;
-        self.synchronize(&local).await
+        self.synchronize(cut).await
     }
 
     async fn table_exists(&self, table: &str) -> Result<bool> {
@@ -248,9 +240,7 @@ impl ScanCuts {
                     "Saved scan metadata snapshot is missing; refusing partial recovery".into(),
                 ));
             }
-            if self.cluster.is_some() {
-                self.synchronize(&format!("{table}_local")).await?;
-            }
+            self.synchronize(table).await?;
         }
         for (events, table) in [false, true].into_iter().zip(pair) {
             self.restore_table(&table, &self.source(events)).await?;
@@ -258,11 +248,9 @@ impl ScanCuts {
         Ok(())
     }
 
-    async fn restore_table(&self, cut: &str, source: &str) -> Result<()> {
-        let suffix = if self.cluster.is_some() { "_local" } else { "" };
-        let source_local = format!("{source}{suffix}");
-        let source = self.qualified(&source_local)?;
-        let cut = self.qualified(&format!("{cut}{suffix}"))?;
+    async fn restore_table(&self, cut: &str, source_local: &str) -> Result<()> {
+        let source = self.qualified(source_local)?;
+        let cut = self.qualified(cut)?;
         // 不依赖新版本的空分区 REPLACE 选项；恢复期间 working 仅供本执行访问。
         // 中途失败再次从同一不可变 cut 重建，空快照也可以准确清除未确认尾部。
         let partition = if self.cluster.is_some() { "?" } else { "tuple()" };
@@ -289,7 +277,7 @@ impl ScanCuts {
         };
         query.execute_scan().await?;
         self.await_prior_operations().await?;
-        self.synchronize(&source_local).await
+        self.synchronize(source_local).await
     }
 
     /// HTTP 查询退出后，DDL/mutation 仍可能在服务端执行。跨执行按稳定 job 标签排空，
@@ -359,7 +347,6 @@ impl ScanCuts {
         } else {
             "system.mutations".into()
         };
-        let suffix = if self.cluster.is_some() { "_local" } else { "" };
         let scope = if self.cluster.is_some() {
             " AND position(command,?)>0"
         } else {
@@ -371,8 +358,8 @@ impl ScanCuts {
                 "SELECT count() FROM {table} WHERE database=? AND table IN (?,?) AND NOT is_done{scope}"
             ))
             .bind(&self.database)
-            .bind(format!("{}{suffix}", self.source(false)))
-            .bind(format!("{}{suffix}", self.source(true)));
+            .bind(self.source(false))
+            .bind(self.source(true));
         let query = if self.cluster.is_some() {
             query.bind(format!("'{}'", self.job))
         } else {

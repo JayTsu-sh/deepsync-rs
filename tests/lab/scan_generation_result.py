@@ -288,9 +288,19 @@ def evidence(database, mode):
 
 def check_baseline_snapshot(database, mode):
     token = manifest(database, mode)["baseline_snapshot"]
-    table, = rows(f"SELECT name FROM system.tables WHERE database='{database}' AND endsWith(name,'{token}_base')")
-    predicate = "WHERE job_id='scan_result' AND is_deleted=0" if mode == "cluster" else ""
-    entries = rows(f"SELECT relative_path,size FROM {database}.{table['name']} FINAL {predicate} ORDER BY relative_path")
+    tables = rows(f"SELECT name,engine FROM system.tables WHERE database='{database}' "
+                  f"AND startsWith(name,'scan_cut_') AND position(name,'_{token}_') ORDER BY name")
+    suffix = "_local" if mode == "cluster" else ""
+    assert len(tables) == 2 and all(
+        table["name"].endswith(f"_{kind}{suffix}") and table["engine"] != "Distributed"
+        for table, kind in zip(tables, ("base", "events"))
+    ), tables
+    base = f"{database}.{tables[0]['name']}"
+    predicate = ""
+    if mode == "cluster":
+        base = f"cluster('notification_cluster', {base})"
+        predicate = "WHERE job_id='scan_result' AND is_deleted=0"
+    entries = rows(f"SELECT relative_path,size FROM {base} FINAL {predicate} ORDER BY relative_path")
     assert [(row["relative_path"], int(row["size"])) for row in entries] == [("file", 8)], entries
 
 
