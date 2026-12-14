@@ -432,6 +432,19 @@ def check_stage_recovery(scan, config, source, database, relay):
     config.write_text(original)
 
 
+def check_pending_ddl(scan, work, database):
+    # 旧请求已返回，但 Keeper 中的任务仍未完成。使用独立表，避免 base 的 mutation 检查掩盖漏检。
+    table = f"`{database}`.old_scan_work"
+    sql(f"CREATE TABLE {table} ON CLUSTER notification_cluster (job_id String) ENGINE=MergeTree ORDER BY tuple()")
+    sql(f"INSERT INTO {table} VALUES ('scan_result')")
+    sql(f"ALTER TABLE {table} ON CLUSTER notification_cluster DELETE WHERE job_id='scan_result' AND sleep(2)=0 "
+        "SETTINGS distributed_ddl_task_timeout=0, mutations_sync=2, allow_nondeterministic_mutations=1")
+    scan("pending-ddl")
+    log = (work / "pending-ddl/logs/scan_result/app.log").read_text()
+    assert re.search(r"Scan drain poll .* submitters=0 ddl=[1-9]\d* mutations=0 .*mutations_checked=false", log)
+    assert not rows(f"SELECT job_id FROM {table}")
+
+
 def check_deletion_boundary(scan, source, database, mode, relay):
     # 两轮各混入一条 4096 字符的 ASCII 路径。用目录描述符创建文件，避免绝对路径超过 PATH_MAX。
     files = [source / f"item-{index:05}" for index in range(8191)]
@@ -515,6 +528,10 @@ read_timeout = 1
     assert relay.fault.writes == 0 and evidence(database, mode) == (full, full, 2)
     if full_only:
         return
+    if mode == "cluster" and not callback_driver:
+        check_pending_ddl(scan, work, database)
+        full, baseline, phase = evidence(database, mode)
+        assert full == baseline and phase == 2
 
     (source / "added").write_bytes(b"new")
     pre = scan("before", resume=True, fault="before", outcome="not_committed", failed=True)["callback_identity"]

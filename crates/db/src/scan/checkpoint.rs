@@ -380,12 +380,22 @@ impl ScanCuts {
         let Some(cluster) = &self.cluster else {
             return Ok(0);
         };
-        // 旧执行按完整的限定库名和 job 字面量匹配，避免相似库名互相阻塞。
-        // 新执行用稳定的数据库/job 标签覆盖所有类型的 DDL。
-        let count = self.client.query("SELECT count() FROM system.distributed_ddl_queue WHERE cluster=? AND position(query,?)>0 AND (startsWith(settings['log_comment'],?) OR position(query,?)>0) AND (status IS NULL OR status NOT IN ('Finished','Removing'))")
-            .bind(cluster).bind(format!("{}.", identifier(&self.database)?)).bind(job_query_prefix(&self.database, &self.job))
-            .bind(format!("'{}'", self.job)).fetch_quorum_one().await?;
-        Ok(count)
+        // 标签已包含库和作业身份。没有标签的旧 DDL 还要匹配完整库名及作业字面量；
+        // 队列可能已去掉库名反引号，裸名左侧要保留边界，不能误匹配同后缀的库。
+        self.client
+            .query(
+                "SELECT count() FROM system.distributed_ddl_queue
+                 WHERE cluster=? AND (status IS NULL OR status NOT IN ('Finished','Removing'))
+                   AND (startsWith(settings['log_comment'],?)
+                        OR ((position(query,?)>0 OR position(query,?)>0) AND position(query,?)>0))",
+            )
+            .bind(cluster)
+            .bind(job_query_prefix(&self.database, &self.job))
+            .bind(format!("{}.", identifier(&self.database)?))
+            .bind(format!(" {}.", self.database))
+            .bind(format!("'{}'", self.job))
+            .fetch_quorum_one()
+            .await
     }
 
     async fn pending_mutations(&self) -> Result<u64> {
