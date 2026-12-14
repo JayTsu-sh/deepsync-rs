@@ -378,11 +378,27 @@ impl ClusterScanStore {
         for _ in &selects {
             query = query.bind(&self.job_id);
         }
-        for (stage, batch) in query.fetch_quorum_all::<(u8, u64)>().await? {
-            let table = tables
-                .get(usize::from(stage))
-                .ok_or_else(|| DatabaseError::ConversionError("Unknown scan staging table".into()))?;
-            self.drop_staging_partition(table, batch).await?;
+        let partitions = query.fetch_quorum_all::<(u8, u64)>().await?;
+        // 各分区独立且不再有写入者。只并发清理一组，失败后等齐在途请求再返回。
+        for group in partitions.chunks(4) {
+            let drop_at = async |index: usize| {
+                let Some(&(stage, batch)) = group.get(index) else {
+                    return Ok(());
+                };
+                let table = tables
+                    .get(usize::from(stage))
+                    .ok_or_else(|| DatabaseError::ConversionError("Unknown scan staging table".into()))?;
+                self.drop_staging_partition(table, batch).await
+            };
+            let (a, b, c, d) = tokio::join!(drop_at(0), drop_at(1), drop_at(2), drop_at(3));
+            // 同组的取消不能掩盖实际数据库错误。
+            if let Some(error) = [a, b, c, d]
+                .into_iter()
+                .filter_map(Result::err)
+                .min_by_key(DatabaseError::is_confirmed_scan_cancellation)
+            {
+                return Err(error);
+            }
         }
         Ok(())
     }

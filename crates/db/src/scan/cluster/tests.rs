@@ -45,11 +45,13 @@ async fn initialized_scan_discovers_both_staging_partitions_in_one_read() -> Res
     let keys = mock.add(handlers::record_ddl());
     mock.add(handlers::provide::<ScanResumeState>([]));
     assert!(store.load_resume_state().await?.is_none());
-    for (query, table, id) in [
-        (batch.query().await, "scan_resume_batch_local", "41"),
-        (keys.query().await, "scan_resume_keys_local", "42"),
-    ] {
-        assert!(query.contains(table) && query.contains("'job'") && query.contains(id));
+    let drops = [batch.query().await, keys.query().await];
+    for (table, id) in [("scan_resume_batch_local", 41), ("scan_resume_keys_local", 42)] {
+        assert!(
+            drops
+                .iter()
+                .any(|query| { query.contains(table) && query.contains(&format!("DROP PARTITION ('job',{id})")) })
+        );
     }
     Ok(())
 }
@@ -66,6 +68,90 @@ async fn cleanup_before_initialization_accepts_missing_staging_tables() -> Resul
     store.cleanup_abandoned_batches().await?;
     let query = keys.query().await;
     assert!(query.contains("scan_resume_keys_local") && query.contains("'job'") && query.contains("43"));
+    Ok(())
+}
+
+#[tokio::test]
+#[allow(clippy::unwrap_used)]
+async fn staging_cleanup_drains_four_drops_and_stops_before_next_group_on_error() -> Result<()> {
+    use crate::execution::transport::tests::receive;
+    use clickhouse::Compression;
+    use tokio::{
+        io::AsyncWriteExt,
+        net::TcpListener,
+        time::{sleep, timeout},
+    };
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut store = mock_schema_store(&Mock::new())?;
+    store.client = store
+        .client
+        .with_url(format!("http://{}", listener.local_addr().unwrap()))
+        .with_compression(Compression::None)
+        .with_validation(false);
+    store.schema_ready.set(()).unwrap();
+    let cleanup = store.cleanup_resume_batch();
+    tokio::pin!(cleanup);
+    let requests = async {
+        let (mut query, _) = listener.accept().await.unwrap();
+        assert!(String::from_utf8_lossy(&receive(&mut query).await).contains("UNION ALL"));
+        // RowBinary，每个分区由表编号 UInt8 和批次 UInt64 标识。
+        let mut rows = Vec::new();
+        for id in 41u64..=45 {
+            rows.push(0);
+            rows.extend_from_slice(&id.to_le_bytes());
+        }
+        query
+            .write_all(
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    rows.len()
+                )
+                .as_bytes(),
+            )
+            .await
+            .unwrap();
+        query.write_all(&rows).await.unwrap();
+        let mut drops = Vec::new();
+        let mut ids = vec![41, 42, 43, 44];
+        while !ids.is_empty() {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let sql = String::from_utf8(receive(&mut socket).await).unwrap();
+            assert!(sql.contains("scan_resume_batch_local"));
+            let matched = ids
+                .iter()
+                .position(|id| sql.contains(&format!("DROP PARTITION ('job',{id})")))
+                .unwrap();
+            ids.swap_remove(matched);
+            drops.push(socket);
+        }
+        drops
+    };
+    let mut drops = tokio::select! {
+        requests=timeout(Duration::from_secs(2), requests)=>requests.unwrap(),
+        result=&mut cleanup=>panic!("分区清理提前返回 {result:?}"),
+    };
+    drops
+        .pop()
+        .unwrap()
+        .write_all(b"HTTP/1.1 500 Test\r\nContent-Length: 6\r\nConnection: close\r\n\r\nfailed")
+        .await
+        .unwrap();
+    tokio::select! {
+        _=listener.accept()=>panic!("上一组未完成就开始清理第五个分区"),
+        result=&mut cleanup=>panic!("未等待其他分区清理完成 {result:?}"),
+        ()=sleep(Duration::from_millis(50))=>{},
+    }
+    for mut socket in drops {
+        socket
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+            .await
+            .unwrap();
+    }
+    assert!(matches!(
+        cleanup.await,
+        Err(DatabaseError::ClickHouseError(ClickHouseError::BadResponse(_)))
+    ));
     Ok(())
 }
 
