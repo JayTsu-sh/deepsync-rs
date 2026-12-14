@@ -639,11 +639,14 @@ mod tests {
             .with_history(Some(Box::new(ObjectHistory::whole(records, HistoryOrder::Server)?)))?;
         let entry = Arc::new(entry);
         let mut views = native_views(std::slice::from_ref(&entry)).peekable();
-        assert_eq!(views.peek().unwrap().version_id(), "null");
+        assert_eq!(views.peek().map(ObservedView::version_id), Some("null"));
         let mut interrupted = views.clone();
-        let first = native_request(&mut interrupted, 1).next().unwrap()?;
+        let first = native_request(&mut interrupted, 1).next().transpose()?;
         let rows = native_request(&mut views, 1).collect::<Result<Vec<_>>>()?;
-        assert_eq!(rows[0].entry_snapshot.as_bytes(), first.entry_snapshot.as_bytes());
+        assert_eq!(
+            first.as_ref().map(|row| row.entry_snapshot.as_bytes()),
+            Some(rows[0].entry_snapshot.as_bytes())
+        );
         assert_eq!(rows.len(), 2);
         assert_eq!(rows[0].version_id, "null");
         assert_eq!(rows[0].size, 17);
