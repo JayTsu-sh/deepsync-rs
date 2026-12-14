@@ -381,18 +381,19 @@ impl ClusterScanStore {
         let partitions = query.fetch_quorum_all::<(u8, u64)>().await?;
         // 各分区独立且不再有写入者。只并发清理一组，失败后等齐在途请求再返回。
         for group in partitions.chunks(4) {
-            let drop_at = async |index: usize| {
-                let Some(&(stage, batch)) = group.get(index) else {
-                    return Ok(());
-                };
-                let table = tables
-                    .get(usize::from(stage))
-                    .ok_or_else(|| DatabaseError::ConversionError("Unknown scan staging table".into()))?;
-                self.drop_staging_partition(table, batch).await
-            };
-            let (a, b, c, d) = tokio::join!(drop_at(0), drop_at(1), drop_at(2), drop_at(3));
+            let mut batches = [Vec::new(), Vec::new()];
+            for &(stage, batch) in group {
+                batches
+                    .get_mut(usize::from(stage))
+                    .ok_or_else(|| DatabaseError::ConversionError("Unknown scan staging table".into()))?
+                    .push(batch);
+            }
+            let (a, b) = tokio::join!(
+                self.drop_staging_partitions(tables[0], &batches[0]),
+                self.drop_staging_partitions(tables[1], &batches[1])
+            );
             // 同组的取消不能掩盖实际数据库错误。
-            if let Some(error) = [a, b, c, d]
+            if let Some(error) = [a, b]
                 .into_iter()
                 .filter_map(Result::err)
                 .min_by_key(DatabaseError::is_confirmed_scan_cancellation)
@@ -564,8 +565,9 @@ impl ClusterScanStore {
             return self.write_native_keys(keys).await;
         }
         // 旧分区已完成比较，新键写入独立分区。即使一项失败也等待另一项收尾。
+        let previous = [previous];
         let (cleanup, staged) = tokio::join!(
-            self.drop_staging_partition("scan_resume_batch", previous),
+            self.drop_staging_partitions("scan_resume_batch", &previous),
             self.write_native_keys(keys)
         );
         match (cleanup, staged) {
@@ -574,18 +576,21 @@ impl ClusterScanStore {
             (cleanup, staged) => cleanup.and(staged),
         }
     }
-    async fn drop_staging_partition(&self, table: &str, batch: u64) -> Result<()> {
+    async fn drop_staging_partitions(&self, table: &str, batches: &[u64]) -> Result<()> {
+        if batches.is_empty() {
+            return Ok(());
+        }
         let database = identifier(&self.database)?;
         let cluster = identifier(&self.cluster)?;
-        // 启动时排空旧执行后再清理；轮换时已分配独立编号。重试始终限定到同一作业、表和分区。
-        self.client
-            .query(&format!(
-                "ALTER TABLE {database}.{table}_local ON CLUSTER {cluster} DROP PARTITION (?,?)"
-            ))
-            .bind(&self.job_id)
-            .bind(batch)
-            .execute_idempotent_scan()
-            .await?;
+        // 启动时排空旧执行后再清理；轮换时已分配独立编号。重试始终限定到同一作业、表和分区集合。
+        let drops = vec!["DROP PARTITION (?,?)"; batches.len()].join(", ");
+        let mut query = self.client.query(&format!(
+            "ALTER TABLE {database}.{table}_local ON CLUSTER {cluster} {drops}"
+        ));
+        for &batch in batches {
+            query = query.bind(&self.job_id).bind(batch);
+        }
+        query.execute_idempotent_scan().await?;
         Ok(())
     }
     pub(crate) async fn cleanup_resume_batch(&self) -> Result<()> {

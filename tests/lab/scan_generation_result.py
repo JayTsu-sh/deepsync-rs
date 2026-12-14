@@ -394,7 +394,11 @@ def check_stage_recovery(scan, config, source, database, relay):
     # 上一次在提交后取消清理，启动时必须先排空遗留分区。
     pending = f"SELECT batch_id FROM {database}.scan_resume_batch WHERE job_id='scan_result' LIMIT 1"
     assert rows(pending)
+    # 补两份遗留分区，确认已执行的多分区清理丢失响应后，按同一集合重试。
+    sql(f"INSERT INTO {database}.scan_resume_batch (job_id, batch_id, relative_path) "
+        "SETTINGS insert_distributed_sync=1 VALUES ('scan_result',1,'a'),('scan_result',2,'b')")
     lose_first_drop("abandoned-flash")
+    assert relay.fault.stage_drops[0].count(b"DROP PARTITION") >= 2
     assert not rows(pending)
     # 五个以上条目强制至少一个 worker 轮换分区。故障只注入发布前已执行的旧分区 DROP。
     original = config.read_text()

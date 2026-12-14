@@ -147,7 +147,7 @@ async fn cleanup_before_initialization_accepts_missing_staging_tables() -> Resul
 
 #[tokio::test]
 #[allow(clippy::unwrap_used)]
-async fn staging_cleanup_drains_four_drops_and_stops_before_next_group_on_error() -> Result<()> {
+async fn staging_cleanup_groups_four_partitions_by_table_and_stops_before_next_group_on_error() -> Result<()> {
     use crate::execution::transport::tests::receive;
     use clickhouse::Compression;
     use tokio::{
@@ -172,7 +172,7 @@ async fn staging_cleanup_drains_four_drops_and_stops_before_next_group_on_error(
         // RowBinary，每个分区由表编号 UInt8 和批次 UInt64 标识。
         let mut rows = Vec::new();
         for id in 41u64..=45 {
-            rows.push(0);
+            rows.push(u8::from(id % 2 == 0));
             rows.extend_from_slice(&id.to_le_bytes());
         }
         query
@@ -187,16 +187,16 @@ async fn staging_cleanup_drains_four_drops_and_stops_before_next_group_on_error(
             .unwrap();
         query.write_all(&rows).await.unwrap();
         let mut drops = Vec::new();
-        let mut ids = vec![41, 42, 43, 44];
-        while !ids.is_empty() {
+        let mut expected = vec![("scan_resume_batch_local", 41, 43), ("scan_resume_keys_local", 42, 44)];
+        while !expected.is_empty() {
             let (mut socket, _) = listener.accept().await.unwrap();
             let sql = String::from_utf8(receive(&mut socket).await).unwrap();
-            assert!(sql.contains("scan_resume_batch_local"));
-            let matched = ids
-                .iter()
-                .position(|id| sql.contains(&format!("DROP PARTITION ('job',{id})")))
-                .unwrap();
-            ids.swap_remove(matched);
+            assert_eq!(sql.matches("DROP PARTITION").count(), 2);
+            let matched = expected.iter().position(|(table, _, _)| sql.contains(table)).unwrap();
+            let (_, first, second) = expected.swap_remove(matched);
+            assert!(sql.contains(&format!(
+                "DROP PARTITION ('job',{first}), DROP PARTITION ('job',{second})"
+            )));
             drops.push(socket);
         }
         drops
