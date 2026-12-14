@@ -91,7 +91,7 @@ impl DatabaseConsumer {
         let handle = tokio::spawn(
             async move {
                 let work = async {
-                    // 预分配容量以优化性能
+                    // 三类事实各自按条数和路径字节冲刷，避免按最大批量提前分配。
                     let mut current_message_batch = PathBatch::new(batch_size as usize);
                     let mut current_insert_entry_batch = PathBatch::new(batch_size as usize);
                     let mut current_delete_entry_batch = PathBatch::new(batch_size as usize);

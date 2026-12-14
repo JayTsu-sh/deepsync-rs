@@ -43,7 +43,11 @@ impl<T> PathBatch<T> {
         if tail.rows.len() <= self.limit.saturating_sub(self.rows.len())
             && tail.bytes <= MAX_PATH_BYTES.saturating_sub(self.bytes)
         {
-            self.rows.append(&mut tail.rows);
+            if self.rows.is_empty() {
+                std::mem::swap(&mut self.rows, &mut tail.rows);
+            } else {
+                self.rows.append(&mut tail.rows);
+            }
             self.bytes += std::mem::take(&mut tail.bytes);
         }
     }
