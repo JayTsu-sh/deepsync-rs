@@ -330,7 +330,7 @@ impl ScanCuts {
                         stage,
                         elapsed_ms = start.elapsed().as_millis(),
                         "Scan drain failed"
-                    )
+                    );
                 })?;
             if pending == 0 {
                 return Ok(());
