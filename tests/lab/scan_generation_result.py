@@ -200,6 +200,17 @@ def check_startup_log(log, mode, rejected):
         expected.append("manifest")
     assert [name for name, _, _ in stages] == expected, stages
     assert all(success == ("false" if rejected else "true") for _, _, success in stages), stages
+    startup = log.split('Scan startup stage finished stage="drain"', 1)[0]
+    polls = re.findall(r'Scan drain poll poll=(\d+) wait_ms=(\d+) submitters_ms=(\d+) ddl_ms=(\d+) '
+                       r'mutations_ms=(\d+) submitters=(\d+) ddl=(\d+) mutations=(\d+)', startup)
+    if rejected:
+        assert not polls
+    else:
+        assert polls and polls[-1][-3:] == ("0", "0", "0"), polls
+        assert [int(p[0]) for p in polls] == list(range(1, len(polls) + 1))
+        assert polls[0][1] == "0"
+        if mode == "single":
+            assert all(p[3] == p[6] == "0" for p in polls)
 
 
 def exhausted_window(log_lines):
@@ -216,6 +227,7 @@ def run_scan(binary, work, config, source, database, name, relay, *, resume=Fals
     if resume:
         command.append("--resume")
     environment = {key: value for key, value in os.environ.items() if not key.startswith("TERRASYNC_LAB_SCAN_")}
+    environment["RUST_LOG"] = "info,db::scan::checkpoint=debug"
     if fault in ("before", "rollback"):
         environment["TERRASYNC_LAB_SCAN_FAIL_AFTER_FINALIZING"] = "1"
     # 将每个子进程的内部诊断日志放到本轮证据目录，与同键的其他实验隔离。

@@ -284,22 +284,54 @@ impl ScanCuts {
     /// 旧 reset 及最终化 DELETE 也必须先结束，不能只等待分区恢复语句。
     pub(super) async fn await_prior_operations(&self) -> Result<()> {
         let start = Instant::now();
+        let mut wait = Duration::ZERO;
+        let mut poll = 0_u32;
         loop {
             check_scan_cancellation()?;
+            poll += 1;
             let remaining = Duration::from_secs(30).saturating_sub(start.elapsed());
+            // 顺序不能颠倒。旧提交者可能产生 DDL，DDL 又可能产生 mutation。
+            let mut stage = "submitters";
             let checks = async {
-                Ok::<_, DatabaseError>(
-                    self.pending_submitters()
-                        .await?
-                        .saturating_add(self.pending_ddl().await?)
-                        .saturating_add(self.pending_mutations().await?),
-                )
+                let started = Instant::now();
+                let submitters = self.pending_submitters().await?;
+                stage = "ddl";
+                let submitted = Instant::now();
+                let ddl = self.pending_ddl().await?;
+                stage = "mutations";
+                let queued = Instant::now();
+                let mutations = self.pending_mutations().await?;
+                tracing::debug!(
+                    poll,
+                    wait_ms = wait.as_millis(),
+                    submitters_ms = (submitted - started).as_millis(),
+                    ddl_ms = if self.cluster.is_some() {
+                        (queued - submitted).as_millis()
+                    } else {
+                        0
+                    },
+                    mutations_ms = queued.elapsed().as_millis(),
+                    submitters,
+                    ddl,
+                    mutations,
+                    "Scan drain poll"
+                );
+                Ok::<_, DatabaseError>(submitters.saturating_add(ddl).saturating_add(mutations))
             };
             let pending = timeout(remaining.min(Duration::from_secs(5)), checks)
                 .await
                 .map_err(|_| {
                     DatabaseError::TransactionError("Timed out checking previous scan database operations".into())
-                })??;
+                })
+                .flatten()
+                .inspect_err(|_| {
+                    tracing::debug!(
+                        poll,
+                        stage,
+                        elapsed_ms = start.elapsed().as_millis(),
+                        "Scan drain failed"
+                    )
+                })?;
             if pending == 0 {
                 return Ok(());
             }
@@ -308,7 +340,9 @@ impl ScanCuts {
                     "Previous scan database operations are still pending; refusing new writes".into(),
                 ));
             }
+            let waiting = Instant::now();
             scan_retry_delay(Duration::from_millis(50)).await?;
+            wait = waiting.elapsed();
         }
     }
 
