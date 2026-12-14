@@ -385,8 +385,10 @@ impl<'a> NativeScanRecord<'a> {
     }
 }
 
-pub(crate) fn event_records(events: &[ObservedScanEvent], time: i64) -> Result<Vec<IncrementalStorageEntryRecord>> {
-    events.iter().map(|event| event_record(event, time)).collect()
+pub(crate) fn event_records(
+    events: &[ObservedScanEvent], time: i64,
+) -> impl ExactSizeIterator<Item = Result<IncrementalStorageEntryRecord>> + Clone {
+    events.iter().map(move |event| event_record(event, time))
 }
 
 pub(crate) fn event_record(event: &ObservedScanEvent, event_time: i64) -> Result<IncrementalStorageEntryRecord> {
@@ -402,11 +404,12 @@ pub(crate) fn event_record(event: &ObservedScanEvent, event_time: i64) -> Result
     ))
 }
 
-pub(crate) fn final_event_records(events: &[ScanFinalEvent], time: i64) -> Vec<IncrementalStorageEntryRecord> {
+pub(crate) fn final_event_records(
+    events: &[ScanFinalEvent], time: i64,
+) -> impl ExactSizeIterator<Item = IncrementalStorageEntryRecord> + Clone {
     events
         .iter()
-        .map(|event| incremental_record(event.item().clone(), event.operation(), event.previous_path(), time))
-        .collect()
+        .map(move |event| incremental_record(event.item().clone(), event.operation(), event.previous_path(), time))
 }
 
 pub(crate) fn incremental_record(
@@ -637,7 +640,7 @@ mod tests {
         assert_eq!(rows[0].version_id, "null");
         assert_eq!(rows[0].size, 17);
         assert_eq!(rows[1].version_id, "deleted");
-        let final_rows = final_event_records(&[ScanFinalEvent::Added(rows[0].clone().legacy())], 1);
+        let final_rows: Vec<_> = final_event_records(&[ScanFinalEvent::Added(rows[0].clone().legacy())], 1).collect();
         assert_eq!(final_rows.len(), 1);
         assert_eq!(final_rows[0].version_id, "null");
         let marker = rows[1].observed(&backend)?;
@@ -647,7 +650,7 @@ mod tests {
             entry: entry.clone(),
             version_index: Some(1),
         });
-        let events = event_records(&[new], 9)?;
+        let events = event_records(&[new], 9).collect::<Result<Vec<_>>>()?;
         assert_eq!(events.len(), 1);
         assert_eq!(events[0].version_id, "deleted");
         assert_eq!(events[0].size, 0);

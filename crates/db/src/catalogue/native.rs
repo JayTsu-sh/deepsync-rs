@@ -144,11 +144,11 @@ impl ClickHouseDatabase {
         Ok(())
     }
     pub(crate) async fn events_native(&self, events: &[ObservedScanEvent], time: i64) -> Result<()> {
-        let records = event_records(events, time)?;
+        let records = event_records(events, time).collect::<Result<Vec<_>>>()?;
         self.write_native_events(records, time).await
     }
     pub(crate) async fn write_final_events_native(&self, events: &[ScanFinalEvent], time: i64) -> Result<()> {
-        let records = final_event_records(events, time);
+        let records = final_event_records(events, time).collect();
         self.write_native_events(records, time).await
     }
     async fn write_native_events(&self, mut records: Vec<IncrementalStorageEntryRecord>, time: i64) -> Result<()> {

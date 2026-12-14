@@ -112,9 +112,8 @@ impl ClusterScanStore {
             let time = self.epoch.load(Ordering::Relaxed) as i64;
             let records = compared
                 .displaced
-                .into_iter()
-                .map(|row| incremental_record(row, "displaced_old", None, time))
-                .collect();
+                .iter()
+                .map(|row| Ok(incremental_record(row.clone(), "displaced_old", None, time)));
             self.write_native_events(records, time).await?;
         }
         Ok(compared.events)
@@ -137,16 +136,18 @@ impl ClusterScanStore {
         }).await
     }
     pub(crate) async fn events_native(&self, events: &[ObservedScanEvent], time: i64) -> Result<()> {
-        let records = event_records(events, time)?;
-        self.write_native_events(records, time).await
+        self.write_native_events(event_records(events, time), time).await
     }
     pub(crate) async fn write_final_events_native(&self, events: &[ScanFinalEvent], time: i64) -> Result<()> {
-        let records = final_event_records(events, time);
-        self.write_native_events(records, time).await
+        self.write_native_events(final_event_records(events, time).map(Ok), time)
+            .await
     }
-    async fn write_native_events(&self, records: Vec<IncrementalStorageEntryRecord>, time: i64) -> Result<()> {
+    // 等待同表 quorum 时仅借用事件；重试从同一批的首行重新投影。
+    async fn write_native_events(
+        &self, records: impl ExactSizeIterator<Item = Result<IncrementalStorageEntryRecord>> + Clone, time: i64,
+    ) -> Result<()> {
         check_scan_cancellation()?;
-        if records.is_empty() {
+        if records.len() == 0 {
             return Ok(());
         }
         let _guard = self.writes.events.lock().await;
@@ -155,12 +156,14 @@ impl ClusterScanStore {
             let mut insert = client
                 .insert::<ClusterIncrementalStorageEntryRecord>("incremental")
                 .await?;
-            for record in &records {
+            for record in records.clone() {
+                check_scan_cancellation()?;
+                let record = record?;
                 insert
                     .write(&ClusterIncrementalStorageEntryRecord::new(
                         &self.job_id,
                         time as u64,
-                        record,
+                        &record,
                     ))
                     .await?;
             }
