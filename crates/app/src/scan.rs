@@ -97,7 +97,7 @@ mod tests {
     #[cfg(unix)]
     use crate::consumer::stats::delivery::tests::{Reply, server};
     #[cfg(unix)]
-    use std::{ffi::OsStr, os::unix::ffi::OsStrExt};
+    use std::{collections::HashMap, ffi::OsStr, os::unix::ffi::OsStrExt};
     use std::{fs, time::Duration};
     #[cfg(unix)]
     use task_model::report::{ProgressDetail, ProgressReport, ScanRuntimePhase};
@@ -174,12 +174,17 @@ mod tests {
                 ..
             }
         ));
-        let diagnostics: Vec<_> = reports
-            .iter()
-            .filter_map(|report| report.diagnostics.as_ref())
-            .flat_map(|batch| &batch.events)
-            .collect();
+        // 响应丢失时允许重投同一批，不能改变批次内容或给同一事件分配新身份。
+        let mut batches = HashMap::new();
+        for batch in reports.iter().filter_map(|report| report.diagnostics.as_ref()) {
+            assert_eq!(batch.omitted_count, 0);
+            if let Some(previous) = batches.insert(&batch.batch_id, batch) {
+                assert_eq!(previous, batch);
+            }
+        }
+        let diagnostics: Vec<_> = batches.values().flat_map(|batch| &batch.events).collect();
         assert_eq!(diagnostics.len(), 2);
+        assert_ne!(diagnostics[0].event_id, diagnostics[1].event_id);
         assert!(diagnostics.iter().any(|event| event.message.contains(r"invalid-\xfe")));
         assert!(diagnostics.iter().any(|event| event.message.contains(r"invalid-\xff")));
         Ok(())

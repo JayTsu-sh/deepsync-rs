@@ -3,7 +3,7 @@
 //! 生命周期拆分为三段，便于跨阶段复用同一实例（如增量拷贝 Phase A/B 共享统计累加）：
 //! - [`StatisticConsumer::begin`]：一次性启动进度条显示线程 + HTTP 回调轮询任务
 //! - [`StatisticConsumer::process`]：消费 `StorageEntryMessage` 通道直到关闭，可重复调用
-//! - [`StatisticConsumer::end_with_database`]：一次性 abort 回调 + 发送 final 回调 + 打印合并报告
+//! - [`StatisticConsumer::end_with_database`]：收束周期回调、发送终态回调并打印合并报告
 //!
 //! 调用方目前均走 `ConsumerManager::begin_lifecycle` / `start_consumers` / `end_lifecycle`
 //! 三段式编排；不再暴露一站式 `run`。
@@ -20,8 +20,8 @@ use task_model::migration::MigrationReport;
 use task_model::observation::{EntryProgress, EntryStatistics, ObservedScanEvent, ObservedView};
 use task_model::{ErrorEvent, GenerationCommitResult, RetentionScope, StorageEntryMessage};
 use tokio::sync::{Mutex, mpsc};
-use tokio::task::JoinHandle;
 use tokio::time::{Instant, timeout};
+use tokio_util::task::AbortOnDropHandle;
 use tracing::{error, info, trace, warn};
 
 // 内部模块
@@ -40,8 +40,8 @@ use task_model::report::{ScanRuntimePhase, ScanSnapshot};
 /// HTTP 进度回调间隔（秒）
 const CALLBACK_INTERVAL_SECS: u64 = 2;
 
-/// 回调守卫：周期性 HTTP 回调任务句柄 + 共享的 `reqwest::Client`（`end()` 时 abort + 复用）。
-pub type CallbackGuard = (JoinHandle<()>, reqwest::Client);
+/// 即使等待在途请求时收尾被取消，也不能留下后台轮询任务。
+pub type CallbackGuard = (AbortOnDropHandle<()>, reqwest::Client);
 
 #[derive(Debug)]
 pub struct StatisticConsumer {
@@ -337,7 +337,7 @@ impl StatisticConsumer {
     /// 启动周期性 HTTP 回调任务（每 2 秒 POST `ProgressReport`）
     ///
     /// 仅在配置了 `callback_url` 时启动。
-    /// 返回 ([`JoinHandle`], Client) 供调用方在消息循环结束后 abort 并复用 client；无 URL 返回 None。
+    /// 返回任务守卫与终态共用的客户端；无 URL 返回 None。
     pub async fn start_callback_loop(consumer: Arc<Mutex<Self>>) -> Option<CallbackGuard> {
         let (url, job_id) = {
             let c = consumer.lock().await;
@@ -366,18 +366,18 @@ impl StatisticConsumer {
                 }
             }
         });
-        Some((handle, client))
+        Some((AbortOnDropHandle::new(handle), client))
     }
 
     /// 发送最终回调（`is_final=true`），优先复用已有 client
     #[cfg(test)]
     pub async fn send_final_callback(consumer: &Arc<Mutex<Self>>, client: Option<&reqwest::Client>) {
-        Self::send_final_with_database(consumer, client, None, Duration::from_secs(2)).await;
+        Self::send_final_with_database(consumer, client, None, Duration::from_secs(2), Duration::from_secs(1)).await;
     }
 
     async fn send_final_with_database(
         consumer: &Arc<Mutex<Self>>, client: Option<&reqwest::Client>, database: Option<&ClickHouseDatabase>,
-        budget: Duration,
+        delivery_budget: Duration, archive_budget: Duration,
     ) {
         let url = consumer.lock().await.callback_url.clone();
         let owned = match (&url, client) {
@@ -395,8 +395,8 @@ impl StatisticConsumer {
             client.or(owned.as_ref()),
             url.as_ref(),
             database,
-            budget,
-            budget.min(Duration::from_secs(1)),
+            delivery_budget,
+            archive_budget,
         )
         .await;
     }
@@ -471,7 +471,7 @@ impl StatisticConsumer {
         Ok(())
     }
 
-    /// 结束生命周期：abort HTTP 回调循环 → 发送 final 回调 → finalize（打印报告 + join 显示线程）。
+    /// 结束生命周期：收束周期回调，发送终态回调，打印报告并回收显示线程。
     pub(crate) async fn end_with_database(
         consumer: Arc<Mutex<Self>>, callback: Option<CallbackGuard>, database: Option<&ClickHouseDatabase>,
         cancelled: bool,
@@ -484,15 +484,29 @@ impl StatisticConsumer {
         } else {
             Duration::from_secs(2)
         };
+        let mut delivery_budget = budget;
         let shared_client = if let Some((handle, client)) = callback {
+            // 周期投递持锁直到处理完响应。排在它后面并持锁停止轮询，阻止下一批抢先发送。
+            // 最多花四分之一的 HTTP 预算等确认，超时则由终态接手未确认批次。
+            let started = Instant::now();
+            let gate = consumer.lock().await.callback.journal.delivery.clone();
+            let _drained = timeout(budget / 4, gate.lock()).await;
             handle.abort();
             let _ = handle.await;
+            delivery_budget = budget.saturating_sub(started.elapsed());
             Some(client)
         } else {
             None
         };
 
-        Self::send_final_with_database(&consumer, shared_client.as_ref(), database, budget).await;
+        Self::send_final_with_database(
+            &consumer,
+            shared_client.as_ref(),
+            database,
+            delivery_budget,
+            budget.min(Duration::from_secs(1)),
+        )
+        .await;
 
         let mut c = consumer.lock().await;
         c.finalize();

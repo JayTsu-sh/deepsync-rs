@@ -333,7 +333,7 @@ impl ConsumerManager {
         }
     }
 
-    /// 结束一次性生命周期：abort HTTP 回调 → 发送 final 回调 → finalize（打印合并统计 + join 显示线程）。
+    /// 结束一次性生命周期：收束周期回调，发送终态回调并回收显示线程。
     ///
     /// 必须在所有 `start_consumers` 产生的任务全部 await 完成之后调用（此时不会再有并发
     /// `update_statistics` 触发锁竞争）。无 `stats_consumer` 时为 no-op。
@@ -345,12 +345,10 @@ impl ConsumerManager {
     }
 }
 
-/// 兜底回收 callback 回调任务：若 `end_lifecycle` 因 panic/early-return 未被调用，
-/// 这里必须 abort 掉周期性 HTTP 回调任务，避免 tokio task 泄漏（`JoinHandle` drop 不会 abort）。
+/// 未正常收尾时由回调守卫停止轮询，并记录异常退出。
 impl Drop for ConsumerManager {
     fn drop(&mut self) {
-        if let Some((handle, _client)) = self.callback_guard.take() {
-            handle.abort();
+        if self.callback_guard.take().is_some() {
             warn!("ConsumerManager dropped without end_lifecycle(); aborted callback loop task");
         }
     }
