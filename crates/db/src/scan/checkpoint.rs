@@ -290,30 +290,43 @@ impl ScanCuts {
             check_scan_cancellation()?;
             poll += 1;
             let remaining = Duration::from_secs(30).saturating_sub(start.elapsed());
-            // 顺序不能颠倒。旧提交者可能产生 DDL，DDL 又可能产生 mutation。
+            // 旧提交者可能产生 DDL，DDL 又可能产生 mutation。上游未排空时，
+            // 下游结果无法作为排空证明，留到下一轮从提交者开始重新检查。
             let mut stage = "submitters";
             let checks = async {
                 let started = Instant::now();
                 let submitters = self.pending_submitters().await?;
                 stage = "ddl";
                 let submitted = Instant::now();
-                let ddl = self.pending_ddl().await?;
+                let ddl_checked = submitters == 0 && self.cluster.is_some();
+                let ddl = if ddl_checked { self.pending_ddl().await? } else { 0 };
                 stage = "mutations";
                 let queued = Instant::now();
-                let mutations = self.pending_mutations().await?;
+                let mutations_checked = submitters == 0 && ddl == 0;
+                let mutations = if mutations_checked {
+                    self.pending_mutations().await?
+                } else {
+                    0
+                };
                 tracing::debug!(
                     poll,
                     wait_ms = wait.as_millis(),
                     submitters_ms = (submitted - started).as_millis(),
-                    ddl_ms = if self.cluster.is_some() {
+                    ddl_ms = if ddl_checked {
                         (queued - submitted).as_millis()
                     } else {
                         0
                     },
-                    mutations_ms = queued.elapsed().as_millis(),
+                    mutations_ms = if mutations_checked {
+                        queued.elapsed().as_millis()
+                    } else {
+                        0
+                    },
                     submitters,
                     ddl,
                     mutations,
+                    ddl_checked,
+                    mutations_checked,
                     "Scan drain poll"
                 );
                 Ok::<_, DatabaseError>(submitters.saturating_add(ddl).saturating_add(mutations))

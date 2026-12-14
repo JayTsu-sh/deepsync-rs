@@ -154,6 +154,42 @@ async fn capture_finishes_the_other_clone_before_returning_failure() {
 }
 
 #[tokio::test]
+async fn prior_operations_recheck_submitters_before_querying_ddl_and_mutations() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut cuts = single_cuts(listener.local_addr().unwrap());
+    cuts.cluster = Some("scan_cluster".into());
+    // 旧提交者仍在运行时不能证明 DDL 已排空，未完成的 DDL 也可能继续创建 mutation。
+    let expected = [
+        ("system.processes", 1_u64),
+        ("system.processes", 0),
+        ("system.distributed_ddl_queue", 1),
+        ("system.processes", 0),
+        ("system.distributed_ddl_queue", 0),
+        ("system.mutations", 1),
+        ("system.processes", 0),
+        ("system.distributed_ddl_queue", 0),
+        ("system.mutations", 0),
+    ];
+    let server = async {
+        for (table, pending) in expected {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let sql = request(&mut socket).await;
+            assert!(sql.contains(table), "expected {table} in {sql}");
+            socket
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 8\r\nConnection: close\r\n\r\n")
+                .await
+                .unwrap();
+            socket.write_all(&pending.to_le_bytes()).await.unwrap();
+        }
+    };
+    timeout(Duration::from_secs(3), async {
+        tokio::join!(cuts.await_prior_operations(), server).0.unwrap();
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
 async fn manifest_and_baseline_share_only_the_current_execution_drain() {
     let mock = Mock::new();
     let mut config = single_config("127.0.0.1:1".parse().unwrap());
