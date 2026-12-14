@@ -32,6 +32,7 @@ class Fault:
         self.snapshot_collections = []
         self.snapshot_creates = 0
         self.candidate_cleanups = 0
+        self.event_summaries = 0
         self.old_metadata_reads = 0
         self.stage_drops = []
         self.disconnected_at = None
@@ -121,9 +122,11 @@ class Relay(http.server.BaseHTTPRequestHandler):
             if (b"AND (relative_path,version_id) IN (SELECT relative_path,version_id FROM" in body[:8192]
                     and b"LIMIT 4097)" in body[:8192]):
                 fault.old_metadata_reads += 1
-        if fault.mode == "summary-refused" and "SELECT OPERATION_TYPE,IS_DIR,IS_SYMLINK,IS_REGULAR_FILE,COUNT()" in query:
-            self.send_error(403, "owned fixture rejects the event summary")
-            return
+        if "SELECT OPERATION_TYPE,IS_DIR,IS_SYMLINK,IS_REGULAR_FILE,COUNT()" in query:
+            fault.event_summaries += 1
+            if fault.mode == "summary-refused":
+                self.send_error(403, "owned fixture rejects the event summary")
+                return
         if fault.published and "DROP TABLE IF EXISTS " in query and "SCAN_CUT_" in query:
             if fault.mode == "cleanup":
                 fault.cleanups += 1
@@ -545,10 +548,13 @@ read_timeout = 1
         scan("summary-retry", resume=True)
         assert evidence(database, mode) == (interrupted, interrupted, 2)
         assert relay.fault.snapshot_creates == 2
+        assert relay.fault.candidate_cleanups == 1
         (source / "added").write_bytes(b"modified and longer")
         changed = scan("modified")
-        assert changed["detail"]["changed_count"] == 1
-        assert relay.fault.snapshot_creates == 6 and relay.fault.candidate_cleanups == 1
+        assert changed["detail"]["changed_count"] == 1 and changed["detail"]["changed_size"] == 19
+        assert relay.fault.snapshot_creates == 6
+        requests = (relay.fault.event_summaries, relay.fault.candidate_cleanups)
+        assert requests == (1, 0), requests
     scan("gateway", fault="gateway")
     gateway, baseline, phase = evidence(database, mode)
     assert gateway == baseline and phase == 2 and gateway > verified

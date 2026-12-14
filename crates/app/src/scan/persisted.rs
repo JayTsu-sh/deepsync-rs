@@ -18,7 +18,8 @@ use crate::storage_factory::{StorageContext, canonicalize_path};
 use data_mover::model::ObservedEntry;
 use data_mover::traversal::{Resumable, TraversalOrder};
 use db::scan::{
-    COMPLETED, FINALIZING, RUNNING, ScanFinalEvent, ScanRecovery, ScanResumeState, ScanResumeStatistics, ScanStore,
+    COMPLETED, FINALIZING, RUNNING, ScanEventStatistics, ScanEventSummary, ScanFinalEvent, ScanRecovery,
+    ScanResumeState, ScanResumeStatistics, ScanStore,
 };
 use task_model::GenerationCommitResult;
 use tokio::{join, select, task::spawn_blocking};
@@ -451,22 +452,27 @@ async fn final_statistics(
         cancel.operation(finalize_events(database, state, consumers, batch_size, cancel)),
         cancel.operation(database.resume_statistics(state.generation, None)),
     );
-    let snapshot = events?;
+    let confirmed = events?;
     let mut statistics = statistics?;
     cancel.check()?;
-    if snapshot == FinalSnapshot::Capture {
-        // 公共事件全部确认后再读本轮计数，包含中断前已落盘的最终化决定。
-        statistics.events = cancel
-            .operation(database.resume_event_statistics(state.event_time))
-            .await?;
-    }
-    Ok((statistics, snapshot))
+    statistics.events = match confirmed {
+        Some(events) if events.is_empty() => return Ok((statistics, FinalSnapshot::Reuse)),
+        Some(events) => events,
+        // 清理后重新汇总，包含中断前已落盘的最终化决定。
+        None => {
+            cancel
+                .operation(database.resume_event_statistics(state.event_time))
+                .await?
+        }
+    };
+    Ok((statistics, FinalSnapshot::Capture))
 }
 
+/// 返回只读最终化已确认的事件汇总。发生清理时由调用方在两路都完成后读取。
 async fn finalize_events(
     database: &ScanStore, state: &ScanResumeState, consumers: &TaskStatistics, batch_size: usize,
     cancel: &ScanCancellation,
-) -> Result<FinalSnapshot> {
+) -> Result<Option<ScanEventStatistics>> {
     let mut pages = database.resolve_final_events(state.event_time).await?;
     let mut events = PathBatch::new(batch_size);
     let mut had_events = false;
@@ -492,14 +498,15 @@ async fn finalize_events(
         flush_final_events(database, state, consumers, &mut events, cancel).await?;
     }
     cancel.check()?;
-    // 空页不证明候选已清空。源末屏障后没有写入，且本轮连候选和直接变更也没有，
-    // 才能复用源末快照及空事件计数。RECOVERING 仍独立封存。
-    if !had_events && state.phase == FINALIZING && database.resume_event_statistics(state.event_time).await?.is_empty()
-    {
-        return Ok(FinalSnapshot::Reuse);
+    // 空页不证明没有候选。仅在源末屏障后未写入、汇总为空或全是直接修改时跳过清理。
+    if !had_events && state.phase == FINALIZING {
+        let summary = database.resume_event_statistics(state.event_time).await?;
+        if summary.iter().all(ScanEventSummary::is_direct_change) {
+            return Ok(Some(summary));
+        }
     }
     database.cleanup_candidates(state.event_time).await?;
-    Ok(FinalSnapshot::Capture)
+    Ok(None)
 }
 
 async fn flush_final_events(

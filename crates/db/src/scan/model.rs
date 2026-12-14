@@ -136,6 +136,16 @@ pub struct ScanEventSummary {
     pub bytes: i64,
 }
 
+impl ScanEventSummary {
+    /// 扫描批次直接确认的修改。候选、最终化决定和未知类型均不能作为只读完成的依据。
+    pub fn is_direct_change(&self) -> bool {
+        matches!(
+            self.operation_type.as_str(),
+            "data_changed" | "metadata_changed" | "both_changed" | "directory_marker_removed"
+        )
+    }
+}
+
 pub type ScanEventStatistics = Vec<ScanEventSummary>;
 
 pub struct ScanResumeStatistics {
