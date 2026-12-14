@@ -1,4 +1,5 @@
 //! 确认检查点时，有界预读后续遍历项；交付仍保持原始检查点顺序。
+use crate::consumer::batch::MAX_PATH_BYTES;
 use crate::error::StorageError;
 use crate::error::{AppError, Result};
 use crate::scan::source::{ResumableScan, ResumableScanItem};
@@ -21,6 +22,12 @@ use tokio::{
 use tokio_util::{sync::CancellationToken, task::AbortOnDropHandle};
 
 const PREFETCH_CHUNK: usize = 256;
+
+// 每批按条数和实际路径字节占用中较大者预留。允许一个超大块独占队列，避免永久等待。
+fn prefetch_permits(items: usize, path_bytes: usize, capacity: usize) -> u32 {
+    let bytes_per_permit = (MAX_PATH_BYTES / capacity).max(1);
+    items.max(path_bytes.div_ceil(bytes_per_permit)).min(capacity) as u32
+}
 
 pub(super) struct ScanBatch {
     pub(super) items: Vec<ResumableScanItem>,
@@ -138,7 +145,7 @@ impl ScanInput {
             return Self::Direct(Some(source));
         };
         // 以实际条目数限流，部分就绪的小批次也能充分利用同一预读预算。
-        let capacity = capacity.clamp(1, Semaphore::MAX_PERMITS.min(u32::MAX as usize));
+        let capacity = capacity.clamp(1, Semaphore::MAX_PERMITS.min(MAX_PATH_BYTES));
         let room = Arc::new(Semaphore::new(capacity));
         let (sender, receiver) = mpsc::channel(capacity);
         let discard = CancellationToken::new();
@@ -161,10 +168,15 @@ impl ScanInput {
                 let sent = if batch.is_empty() {
                     Ok(())
                 } else {
+                    let path_bytes = batch.iter().fold(0usize, |bytes, item| match item {
+                        ResumableScanItem::Entry(entry) => bytes.saturating_add(entry.path().as_str().len()),
+                        _ => bytes,
+                    });
+                    let permits = prefetch_permits(batch.len(), path_bytes, capacity);
                     let permit = select! {
                         biased;
                         ()=stop.cancelled()=>None,
-                        permit=Arc::clone(&room).acquire_many_owned(batch.len() as u32)=>permit.ok(),
+                        permit=Arc::clone(&room).acquire_many_owned(permits)=>permit.ok(),
                     };
                     let Some(permit) = permit else {
                         source.stop().await;
@@ -313,6 +325,13 @@ mod tests {
         sync::{Notify, oneshot},
         time::{Duration, sleep, timeout},
     };
+
+    #[test]
+    fn sparse_long_paths_do_not_reduce_short_path_prefetch() {
+        assert_eq!(prefetch_permits(256, 255 * 64 + 4096, 100_000), 256);
+        assert!(prefetch_permits(256, 256 * 4096, 100_000) > 6000);
+        assert_eq!(prefetch_permits(1, MAX_PATH_BYTES + 1, 512), 512);
+    }
 
     #[tokio::test]
     async fn stopping_a_real_source_with_a_full_prefetch_budget_joins_the_reader() {

@@ -566,7 +566,7 @@ impl RemoteSessionState {
                     .map(|_| ())
             } else {
                 info!("[Receiver Remote] Deleting orphaned file: {:?}", path);
-                copy_namespace::delete_file(dest.storage(), orphan).await
+                copy_namespace::delete_file(dest.storage(), orphan.path()).await
             };
             match result {
                 Ok(()) => {

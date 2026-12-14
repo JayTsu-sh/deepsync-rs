@@ -1,8 +1,9 @@
 //! 任务层授权目标清理；数据库的未见记录不是源端已删除的证据。
+use std::iter::once;
 #[cfg(test)]
 use std::time::Duration;
 
-use data_mover::model::ObservedEntry;
+use data_mover::model::{ObservedEntry, StoragePath};
 use data_mover::storage::{NamespaceReadOutcome, NamespaceReadPolicy, read_namespace_entry};
 use task_model::{SourcePresence, StorageEntryMessage, TargetRetention, TargetRetentionReason};
 use tokio_util::sync::CancellationToken;
@@ -52,13 +53,15 @@ impl SourceAbsenceCheck {
 
     /// 这里只确认被查询的当前路径；历史行与虚拟目录不能升级为整 key／子树删除授权。
     pub async fn confirm(
-        &self, source: &StorageContext, entry: &ObservedEntry, events: &BroadcastForwarder<StorageEntryMessage>,
+        &self, source: &StorageContext, entry: &ObservedEntry, target: &StoragePath,
+        renamed_source: Option<&StoragePath>, events: &BroadcastForwarder<StorageEntryMessage>,
     ) -> Result<SourcePresence> {
         self.check_active()?;
         if entry.path().as_str().is_empty() || entry.history().is_some() || entry.directory_marker_object().is_some() {
             preserve(
                 events,
-                entry,
+                entry.path(),
+                target,
                 SourcePresence::Unknown,
                 TargetRetentionReason::SourceDeletionUnconfirmed,
                 "未获得根目录、完整版本历史或目录对象的缺失证明，保留目标",
@@ -66,43 +69,53 @@ impl SourceAbsenceCheck {
             .await?;
             return Ok(SourcePresence::Unknown);
         }
-        match read_namespace_entry(source.storage(), entry.path(), None, self.read_policy, &self.cancel).await {
-            Ok(NamespaceReadOutcome::Descriptor { descriptor: None, .. }) => Ok(SourcePresence::Absent),
-            Ok(_) => {
-                preserve(
-                    events,
-                    entry,
-                    SourcePresence::Present,
-                    TargetRetentionReason::SourceDeletionUnconfirmed,
-                    "源路径仍存在；本轮未命中不代表源端已删除，保留目标",
-                )
-                .await?;
-                Ok(SourcePresence::Present)
-            }
-            Err(error) => {
-                let error = StorageError::from(error);
-                if error.is_cancelled() {
+        // 目录改名时，原路径与待核验的关联路径都缺失，才能清理或继续移动目标。
+        for path in once(entry.path()).chain(renamed_source) {
+            self.check_active()?;
+            match read_namespace_entry(source.storage(), path, None, self.read_policy, &self.cancel).await {
+                Ok(NamespaceReadOutcome::Descriptor { descriptor: None, .. }) => {}
+                Ok(_) => {
+                    preserve(
+                        events,
+                        path,
+                        target,
+                        SourcePresence::Present,
+                        TargetRetentionReason::SourceDeletionUnconfirmed,
+                        "源路径仍存在；本轮未命中不代表源端已删除，保留目标",
+                    )
+                    .await?;
+                    return Ok(SourcePresence::Present);
+                }
+                Err(error) => {
+                    let error = StorageError::from(error);
+                    if error.is_cancelled() {
+                        return Err(error.into());
+                    }
+                    preserve(
+                        events,
+                        path,
+                        target,
+                        SourcePresence::Unknown,
+                        TargetRetentionReason::SourceQueryFailed,
+                        format!("源端存在性确认失败，保留目标并停止清理: {error}"),
+                    )
+                    .await?;
                     return Err(error.into());
                 }
-                preserve(
-                    events,
-                    entry,
-                    SourcePresence::Unknown,
-                    TargetRetentionReason::SourceQueryFailed,
-                    format!("源端存在性确认失败，保留目标并停止清理: {error}"),
-                )
-                .await?;
-                Err(error.into())
             }
         }
+        Ok(SourcePresence::Absent)
     }
 }
 
 pub(crate) async fn preserve(
-    events: &BroadcastForwarder<StorageEntryMessage>, entry: &ObservedEntry, presence: SourcePresence,
-    reason: TargetRetentionReason, detail: impl Into<String>,
+    events: &BroadcastForwarder<StorageEntryMessage>, source: &StoragePath, target: &StoragePath,
+    presence: SourcePresence, reason: TargetRetentionReason, detail: impl Into<String>,
 ) -> Result<()> {
-    let mut retention = TargetRetention::entry(entry.path(), reason);
+    let mut retention = TargetRetention::entry(target, reason);
+    if source != target {
+        retention.source_path = Some(source.as_str().to_owned());
+    }
     retention.source_presence = presence;
     events
         .broadcast(StorageEntryMessage::TargetPreserved {

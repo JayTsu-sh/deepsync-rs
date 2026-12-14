@@ -435,7 +435,19 @@ async fn real_final_delivery_archives_exact_payload_without_delivery_error_or_du
             } else {
                 assert!(pending.is_some() || !archived.is_empty());
             }
-            let report: ProgressReport = serde_json::from_str(&saved.payload_json).unwrap();
+            assert!(!report.diagnostics_complete, "包含诊断明细的批次不能提前声明交付完成");
+            if mode == "normal" {
+                let summary = database.final_report(&round, &identity.attempt_id, 2).await.unwrap();
+                if delivered {
+                    let summary = summary.expect("明细被接收后应归档无明细终态");
+                    assert!(summary.is_delivered());
+                    let envelope: FinalCallbackReport = serde_json::from_str(summary.payload_json()).unwrap();
+                    let summary: ProgressReport = serde_json::from_str(&envelope.payload_json).unwrap();
+                    assert!(summary.is_final && summary.diagnostics_complete && summary.diagnostics.is_none());
+                } else {
+                    assert!(summary.is_none(), "未配置回调或未确认明细时不应生成完成汇总");
+                }
+            }
             let events = report.diagnostics.unwrap().events;
             assert_eq!(
                 events

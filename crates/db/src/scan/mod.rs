@@ -1,4 +1,5 @@
 //! 扫描持久化接口：单机按作业分表；集群使用按 job_id 隔离的共享表。
+use crate::execution::queries::check_scan_cancellation;
 use crate::scan::cluster::ClusterScanStore;
 use crate::schema::entry::EntrySummary as StorageEntryRecord;
 use crate::{
@@ -6,7 +7,7 @@ use crate::{
     get_scan_base_table_name,
 };
 use data_mover::model::ObservedEntry;
-use std::sync::Arc;
+use std::{future::Future, sync::Arc, time::Instant};
 use task_model::observation::ObservedScanEvent;
 
 pub mod analysis;
@@ -17,9 +18,23 @@ pub use model::*;
 pub(crate) mod candidate_cache;
 pub(crate) mod cluster;
 pub(crate) mod compare;
+pub use compare::ScanFinalEvents;
 pub(crate) mod rows;
 pub use crate::execution::{ConnectivityWatch, ScanDatabaseExecution, ScanQueryCancellation, with_scan_cancellation};
 use checkpoint::ScanCuts;
+
+// 只记录阶段和结果。计时覆盖现有恢复等待，不改变请求的取消、重试和错误语义。
+async fn startup_stage<T>(stage: &'static str, operation: impl Future<Output = Result<T>>) -> Result<T> {
+    let started = Instant::now();
+    let result = operation.await;
+    tracing::info!(
+        stage,
+        elapsed_ms = started.elapsed().as_millis(),
+        success = result.is_ok(),
+        "Scan startup stage finished"
+    );
+    result
+}
 
 enum Store {
     Single(ClickHouseDatabase),
@@ -119,12 +134,34 @@ impl ScanStore {
     pub fn query_cancellation(&self) -> ScanQueryCancellation {
         self.queries.clone()
     }
+    pub async fn ping(&self) -> Result<()> {
+        match &self.inner {
+            Store::Single(store) => startup_stage("preflight", store.ping()).await,
+            Store::Cluster(store) => startup_stage("preflight", store.ping()).await,
+        }
+    }
     /// 先排空前次执行的 DDL/mutation，再读取恢复状态；旧 reset 也必须先完成。
     pub async fn load_resume_state(&self) -> Result<Option<ScanResumeState>> {
-        self.cuts.await_prior_operations().await?;
+        startup_stage("drain", self.cuts.ensure_prior_execution_quiescent()).await?;
         match &self.inner {
-            Store::Single(store) => store.load_resume_state().await,
+            Store::Single(store) => startup_stage("manifest", store.load_resume_state()).await,
             Store::Cluster(store) => store.load_resume_state().await,
+        }
+    }
+    /// 已加载启动状态、处理旧轮次并保存基线后调用。单机 begin 可能推进旧 manifest。
+    pub async fn begin_scan_generation(&self, now: i64) -> Result<ScanGenerationStart> {
+        match &self.inner {
+            Store::Cluster(store) => store.begin_scan_generation(now).await,
+            Store::Single(store) => {
+                let generation = store.begin_scan_generation().await?;
+                check_scan_cancellation()?;
+                let previous = store.load_resume_state().await?;
+                let mut start = ScanGenerationStart::from_manifest(generation, previous, now)?;
+                // 单机事件表可能包含 manifest 之外的时间戳。
+                check_scan_cancellation()?;
+                start.event_time = store.resume_event_epoch(start.event_time).await?;
+                Ok(start)
+            }
         }
     }
     /// 在 generation 的回标、旧状态失效等操作之前封存本轮原始基线。
@@ -133,9 +170,22 @@ impl ScanStore {
     }
     /// 调用方已经过 writer 屏障；不可变快照 ACK 之后才提交统计与源游标。
     pub async fn seal_resume_state(&self, state: &mut ScanResumeState) -> Result<()> {
+        let start = Instant::now();
         state.checkpoint_snapshot = self.cuts.capture().await?;
+        let saving = Instant::now();
         self.save_resume_state(state).await?;
-        self.cleanup_scan_snapshots(state).await?;
+        let saved = Instant::now();
+        // 源末和增量最终化都需独立恢复点。只合并回收，提交确认且 COMPLETED 持久化后统一清理。
+        if state.phase != FINALIZING {
+            self.cleanup_scan_snapshots(state).await?;
+        }
+        tracing::debug!(
+            phase = state.phase,
+            capture_ms = (saving - start).as_millis(),
+            manifest_ms = (saved - saving).as_millis(),
+            collection_ms = saved.elapsed().as_millis(),
+            "Scan snapshot sealed"
+        );
         Ok(())
     }
     /// 中间快照清理可延后。提交后的快照清理错误交由任务终态报告。
@@ -201,10 +251,14 @@ impl ScanStore {
             Store::Cluster(store) => store.results_exist().await,
         }
     }
-    pub async fn begin_resume_batch(&mut self) -> Result<()> {
+    /// 初始化本批暂存并写入比较键。两项都确认后才允许比较；空切片仅准备暂存。
+    pub async fn begin_resume_batch(&mut self, keys: &[Arc<ObservedEntry>]) -> Result<()> {
         match &mut self.inner {
-            Store::Single(store) => store.begin_resume_batch().await,
-            Store::Cluster(store) => store.begin_resume_batch().await,
+            Store::Single(store) => {
+                store.begin_resume_batch().await?;
+                store.write_native_keys(keys).await
+            }
+            Store::Cluster(store) => store.begin_resume_batch(keys).await,
         }
     }
     pub async fn detect_resume_batch_events(
@@ -230,19 +284,13 @@ impl ScanStore {
             Store::Cluster(store) => store.write_native_candidates(entries, false, candidates).await,
         }
     }
-    pub async fn write_observation_keys(&self, entries: &[Arc<ObservedEntry>]) -> Result<()> {
-        match &self.inner {
-            Store::Single(store) => store.write_native_keys(entries).await,
-            Store::Cluster(store) => store.write_native_keys(entries).await,
-        }
-    }
     pub async fn write_resume_events(&self, events: &[ObservedScanEvent], time: i64) -> Result<()> {
         match &self.inner {
             Store::Single(store) => store.events_native(events, time).await,
             Store::Cluster(store) => store.events_native(events, time).await,
         }
     }
-    pub async fn resolve_final_events(&self, time: i64) -> Result<Vec<ScanFinalEvent>> {
+    pub async fn resolve_final_events(&self, time: i64) -> Result<ScanFinalEvents> {
         match &self.inner {
             Store::Single(store) => store.resolve_final_events_native(time).await,
             Store::Cluster(store) => store.resolve_final_events_native(time).await,
@@ -273,11 +321,8 @@ impl ScanStore {
         }
     }
     delegate! {
-        ping()->Result<()>;
         resume_execution_is_incremental()->Result<bool>;
         save_resume_state(state:&ScanResumeState)->Result<()>;
-        begin_scan_generation()->Result<u8>;
-        resume_event_epoch(now:i64)->Result<i64>;
         cleanup_resume_batch()->Result<()>;
 
 

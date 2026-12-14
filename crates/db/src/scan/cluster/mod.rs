@@ -6,6 +6,7 @@ use crate::execution::{
     recovery::RequestSafety,
 };
 use crate::schema::identifier;
+use data_mover::model::ObservedEntry;
 use std::future::Future;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
@@ -24,8 +25,8 @@ use crate::error::{DatabaseError, Result};
 use crate::execution::base_client;
 #[cfg(test)]
 use crate::scan::FINALIZING;
-use crate::scan::ScanResumeState;
 use crate::scan::ScanResumeStatistics;
+use crate::scan::{ScanGenerationStart, ScanResumeState, startup_stage};
 use crate::schema::columns::FILE_SCAN_COLUMNS_LIST;
 use crate::schema::columns::{FILE_INCREMENTAL_SCAN_COLUMNS_DEFINITION, FILE_SCAN_COLUMNS_DEFINITION};
 #[cfg(test)]
@@ -83,10 +84,10 @@ struct EntryKey {
 }
 
 /// 顺序 quorum 写入遇到其他任务尚未完成的 quorum 时退避重试；所有目标行均可幂等重放。
-pub(crate) async fn retry_quorum<F, Fut>(safety: RequestSafety, mut operation: F) -> Result<()>
+pub(crate) async fn retry_quorum<T, F, Fut>(safety: RequestSafety, mut operation: F) -> Result<T>
 where
     F: FnMut() -> Fut,
-    Fut: Future<Output = Result<()>>,
+    Fut: Future<Output = Result<T>>,
 {
     if execution_active() {
         return execute_request(safety, operation).await;
@@ -156,7 +157,7 @@ impl ClusterScanStore {
     }
 
     pub(crate) async fn ping(&self) -> Result<()> {
-        self.client.query("SELECT 1").fetch_quorum_one::<u8>().await?;
+        // 集群配置查询本身已经验证连接，执行中的故障探测仍由独立监控负责。
         let count: u64 = self
             .client
             .query("SELECT count() FROM system.clusters WHERE cluster=?")
@@ -209,6 +210,10 @@ impl ClusterScanStore {
             ));
         }
 
+        if !columns.is_empty() && self.schema_present_on_all_replicas().await? {
+            return Ok(());
+        }
+
         let columns = format!(
             "job_id String, epoch UInt64, batch_id UInt64 DEFAULT 0, ver DateTime64(9) DEFAULT now64(9), is_deleted UInt8 DEFAULT 0, {FILE_SCAN_COLUMNS_DEFINITION}"
         );
@@ -257,6 +262,37 @@ impl ClusterScanStore {
         .await?;
         self.create_checkpoint_table().await?;
         Ok(())
+    }
+
+    async fn schema_present_on_all_replicas(&self) -> Result<bool> {
+        let tables = [
+            "base",
+            "base_local",
+            "scan_resume_batch",
+            "scan_resume_batch_local",
+            "scan_resume_keys",
+            "scan_resume_keys_local",
+            "incremental",
+            "incremental_local",
+            "state",
+            "state_local",
+            "scan_resume",
+            "scan_resume_local",
+        ];
+        // 每个副本的同一库内表名唯一。按配置的副本总数核对，避免只检查入口节点。
+        let (present, replicas): (u64, u64) = self
+            .client
+            .query(
+                "SELECT count(), ifNull((SELECT count() FROM system.clusters WHERE cluster=?),0) \
+             FROM clusterAllReplicas(?,system.tables) WHERE database=? AND name IN ?",
+            )
+            .bind(&self.cluster)
+            .bind(&self.cluster)
+            .bind(&self.database)
+            .bind(tables)
+            .fetch_quorum_one()
+            .await?;
+        Ok(replicas > 0 && present == replicas * tables.len() as u64)
     }
 
     async fn create_versioned_table(
@@ -309,45 +345,83 @@ impl ClusterScanStore {
 
     async fn cleanup_abandoned_batches(&self) -> Result<()> {
         let database = identifier(&self.database)?;
-        let cluster = identifier(&self.cluster)?;
-        for table in ["scan_resume_batch", "scan_resume_keys"] {
-            let exists: u64 = self
-                .client
-                .query("SELECT count() FROM system.tables WHERE database=? AND name=?")
-                .bind(&self.database)
-                .bind(table)
-                .fetch_quorum_one()
-                .await?;
-            if exists == 0 {
+        let tables = ["scan_resume_batch", "scan_resume_keys"];
+        // 正常扫描已核对两张暂存表。清除未初始化或只建了一部分表的作业时才探测表名。
+        let present = if self.schema_ready.get().is_some() {
+            None
+        } else {
+            Some(
+                self.client
+                    .query("SELECT name FROM system.tables WHERE database=? AND name IN ?")
+                    .bind(&self.database)
+                    .bind(tables)
+                    .fetch_quorum_all::<String>()
+                    .await?,
+            )
+        };
+        let mut selects = Vec::new();
+        for (index, table) in tables.iter().enumerate() {
+            if present
+                .as_ref()
+                .is_some_and(|names| !names.iter().any(|name| name == table))
+            {
                 continue;
             }
-            let batches = self
-                .client
-                .query(&format!(
-                    "SELECT DISTINCT batch_id FROM {database}.{table} WHERE job_id=?"
-                ))
-                .bind(&self.job_id)
-                .fetch_quorum_all::<u64>()
-                .await?;
-            for batch in batches {
-                self.client
-                    .query(&format!(
-                        "ALTER TABLE {database}.{table}_local ON CLUSTER {cluster} DROP PARTITION (?,?)"
-                    ))
-                    .bind(&self.job_id)
-                    .bind(batch)
-                    .execute_scan()
-                    .await?;
+            selects.push(format!(
+                "SELECT DISTINCT toUInt8({index}) AS stage, batch_id FROM {database}.{table} WHERE job_id=?"
+            ));
+        }
+        if selects.is_empty() {
+            return Ok(());
+        }
+        let mut query = self.client.query(&selects.join(" UNION ALL "));
+        for _ in &selects {
+            query = query.bind(&self.job_id);
+        }
+        let partitions = query.fetch_quorum_all::<(u8, u64)>().await?;
+        // 各分区独立且不再有写入者。只并发清理一组，失败后等齐在途请求再返回。
+        for group in partitions.chunks(4) {
+            let mut batches = [Vec::new(), Vec::new()];
+            for &(stage, batch) in group {
+                batches
+                    .get_mut(usize::from(stage))
+                    .ok_or_else(|| DatabaseError::ConversionError("Unknown scan staging table".into()))?
+                    .push(batch);
+            }
+            let (a, b) = tokio::join!(
+                self.drop_staging_partitions(tables[0], &batches[0]),
+                self.drop_staging_partitions(tables[1], &batches[1])
+            );
+            // 同组的取消不能掩盖实际数据库错误。
+            if let Some(error) = [a, b]
+                .into_iter()
+                .filter_map(Result::err)
+                .min_by_key(DatabaseError::is_confirmed_scan_cancellation)
+            {
+                return Err(error);
             }
         }
         Ok(())
     }
 
     pub(crate) async fn load_resume_state(&self) -> Result<Option<ScanResumeState>> {
+        startup_stage("schema", self.initialize()).await?;
+        startup_stage("staging", self.cleanup_abandoned_batches()).await?;
+        startup_stage("manifest", self.read_resume_state()).await
+    }
+
+    async fn read_resume_state(&self) -> Result<Option<ScanResumeState>> {
         let database = identifier(&self.database)?;
-        self.initialize().await?;
-        self.cleanup_abandoned_batches().await?;
-        let row=self.client.query(&format!("SELECT id,schema_version,version,request_key,generation,incremental,phase,event_time,observed_entries,checkpoint,statistics,baseline_snapshot,checkpoint_snapshot FROM {database}.scan_resume FINAL WHERE job_id=?")).bind(&self.job_id).fetch_quorum_one::<ScanResumeState>().await;
+        let row = self
+            .client
+            .query(&format!(
+                "SELECT id,schema_version,version,request_key,generation,incremental,phase,event_time,\
+             observed_entries,checkpoint,statistics,baseline_snapshot,checkpoint_snapshot \
+             FROM {database}.scan_resume FINAL WHERE job_id=?"
+            ))
+            .bind(&self.job_id)
+            .fetch_quorum_one::<ScanResumeState>()
+            .await;
         match row {
             Ok(state) => {
                 state.validate(&state.request_key)?;
@@ -435,8 +509,17 @@ impl ClusterScanStore {
             .await?;
         Ok(count > 0)
     }
-    pub(crate) async fn begin_scan_generation(&self) -> Result<u8> {
-        Ok(1 - self.committed().await?.map_or(0, |state| state.generation))
+    pub(super) async fn begin_scan_generation(&self, now: i64) -> Result<ScanGenerationStart> {
+        let committed = self.committed().await?.map_or(0, |state| state.generation);
+        let generation = 1u8.checked_sub(committed).ok_or_else(|| {
+            DatabaseError::ConversionError(format!(
+                "Invalid committed scan generation {committed}; expected 0 or 1"
+            ))
+        })?;
+        check_scan_cancellation()?;
+        // 启动时已清理遗留分区。按 job_id 分片且 FINAL 后只剩一行，时间和版本取自同一行。
+        let previous = self.read_resume_state().await?;
+        ScanGenerationStart::from_manifest(generation, previous, now)
     }
     pub(crate) async fn restore_resume_generation(&self, state: &ScanResumeState) -> Result<bool> {
         self.epoch.store(state.event_time as u64, Ordering::Relaxed);
@@ -470,46 +553,44 @@ impl ClusterScanStore {
             .bind(state.version)
     }
 
-    pub(crate) async fn resume_event_epoch(&self, now: i64) -> Result<i64> {
-        let database = identifier(&self.database)?;
-        let last: i64 = self
-            .client
-            .query(&format!(
-                "SELECT ifNull(max(event_time),0) FROM {database}.scan_resume FINAL WHERE job_id=?"
-            ))
-            .bind(&self.job_id)
-            .fetch_quorum_one()
-            .await?;
-        Ok(now.max(
-            last.checked_add(1)
-                .ok_or_else(|| DatabaseError::ConversionError("Scan epoch overflow".into()))?,
-        ))
-    }
     pub(crate) async fn prepare_incremental(&self) -> Result<()> {
         Ok(())
     }
 
-    pub(crate) async fn begin_resume_batch(&mut self) -> Result<()> {
-        self.drop_batch().await?;
+    pub(crate) async fn begin_resume_batch(&mut self, keys: &[Arc<ObservedEntry>]) -> Result<()> {
+        check_scan_cancellation()?;
+        let previous = self.batch_id;
         self.batch_id = next_batch_id()?;
-        Ok(())
+        if previous == 0 {
+            return self.write_native_keys(keys).await;
+        }
+        // 旧分区已完成比较，新键写入独立分区。即使一项失败也等待另一项收尾。
+        let previous = [previous];
+        let (cleanup, staged) = tokio::join!(
+            self.drop_staging_partitions("scan_resume_batch", &previous),
+            self.write_native_keys(keys)
+        );
+        match (cleanup, staged) {
+            // 清理被取消时，保留同时发生的实际写入错误。
+            (Err(error), Err(write)) if error.is_confirmed_scan_cancellation() => Err(write),
+            (cleanup, staged) => cleanup.and(staged),
+        }
     }
-    async fn drop_batch(&self) -> Result<()> {
-        let database = identifier(&self.database)?;
-        if self.batch_id == 0 {
+    async fn drop_staging_partitions(&self, table: &str, batches: &[u64]) -> Result<()> {
+        if batches.is_empty() {
             return Ok(());
         }
+        let database = identifier(&self.database)?;
         let cluster = identifier(&self.cluster)?;
-        // 本批只持有 batch 分区；删除 keys 使用独立编号并由删除操作清理。
-        // batch_id 在本执行中不复用，重发旧分区 DROP 不会删除下一批的数据。
-        self.client
-            .query(&format!(
-                "ALTER TABLE {database}.scan_resume_batch_local ON CLUSTER {cluster} DROP PARTITION (?,?)"
-            ))
-            .bind(&self.job_id)
-            .bind(self.batch_id)
-            .execute_idempotent_scan()
-            .await?;
+        // 启动时排空旧执行后再清理；轮换时已分配独立编号。重试始终限定到同一作业、表和分区集合。
+        let drops = vec!["DROP PARTITION (?,?)"; batches.len()].join(", ");
+        let mut query = self.client.query(&format!(
+            "ALTER TABLE {database}.{table}_local ON CLUSTER {cluster} {drops}"
+        ));
+        for &batch in batches {
+            query = query.bind(&self.job_id).bind(batch);
+        }
+        query.execute_idempotent_scan().await?;
         Ok(())
     }
     pub(crate) async fn cleanup_resume_batch(&self) -> Result<()> {

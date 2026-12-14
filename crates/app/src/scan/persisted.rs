@@ -1,10 +1,11 @@
 //! 检查点扫描：先确认结果与事件持久化，再将 opaque 游标写入 ClickHouse。
 use super::statistics::scan_capabilities;
+use crate::consumer::batch::{PathBatch, observation_path_bytes};
 use crate::job_execution::JobLease;
 use std::{
     mem::take,
     sync::Arc,
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use super::source::{ScanSourceMode, WalkOptions};
@@ -16,12 +17,13 @@ use super::{
 use crate::storage_factory::{StorageContext, canonicalize_path};
 use data_mover::model::ObservedEntry;
 use data_mover::traversal::{Resumable, TraversalOrder};
-use db::scan::{COMPLETED, FINALIZING, RUNNING, ScanRecovery, ScanResumeState};
-use db::scan::{ScanFinalEvent, ScanStore};
-use db::{DatabaseError, scan::ScanResumeStatistics};
+use db::scan::{
+    COMPLETED, FINALIZING, RUNNING, ScanEventStatistics, ScanEventSummary, ScanFinalEvent, ScanRecovery,
+    ScanResumeState, ScanResumeStatistics, ScanStore,
+};
 use task_model::GenerationCommitResult;
 use tokio::{join, select, task::spawn_blocking};
-use tracing::{info, warn};
+use tracing::{Level, info, warn};
 use utils::app_config::{AppConfig, DatabaseConfig};
 
 use crate::{
@@ -86,8 +88,10 @@ pub(super) async fn run_persisted(request: ScanRequest<'_>, config: AppConfig) -
             options.include_tags,
             resume,
         )?;
+        let initializing = Instant::now();
         cancellation.operation(database.ping()).await?;
         let mut old = cancellation.operation(database.load_resume_state()).await?;
+        let loaded = Instant::now();
         let resuming = resume && old.as_ref().is_some_and(ScanResumeState::active);
         let incremental = if let Some(state) = old.as_ref().filter(|_| resuming) {
             state.validate(&request_key)?;
@@ -133,6 +137,13 @@ pub(super) async fn run_persisted(request: ScanRequest<'_>, config: AppConfig) -
             initialize_report(consumers, &state, &storage, options.include_tags).await?;
             state
         };
+        info!(
+            load_ms = (loaded - initializing).as_millis(),
+            prepare_ms = loaded.elapsed().as_millis(),
+            incremental,
+            resuming,
+            "Scan generation ready"
+        );
         consumers.begin_lifecycle().await;
         if outcome == GenerationCommitResult::Committed {
             info!("Recovered the previous scan's completed generation commit");
@@ -170,9 +181,14 @@ pub(super) async fn run_persisted(request: ScanRequest<'_>, config: AppConfig) -
     if report_generation {
         consumers.set_generation_commit_result(outcome).await;
     }
+    let notifying = Instant::now();
     consumers
         .end_lifecycle(cancel.is_cancelled() && result.as_ref().is_err_and(AppError::is_confirmed_cancellation))
         .await;
+    info!(
+        notification_ms = notifying.elapsed().as_millis(),
+        "Scan lifecycle finished"
+    );
     result
 }
 
@@ -220,27 +236,17 @@ async fn begin_generation(
     cancel.operation(database.initialize()).await?;
     cancel.operation(database.prepare_incremental()).await?;
     let baseline_snapshot = cancel.operation(database.capture_scan_baseline()).await?;
-    let generation = cancel.operation(database.begin_scan_generation()).await?;
-    // begin 可能改写 manifest。新轮次的版本和身份必须严格前进，即使时钟回拨或没有变更事件。
-    let previous = cancel.operation(database.load_resume_state()).await?;
     let now = i64::try_from(SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos())?;
-    let now = now.max(
-        previous
-            .as_ref()
-            .map_or(0, |state| state.event_time)
-            .checked_add(1)
-            .ok_or(DatabaseError::ConversionError("Scan epoch overflow".into()))?,
-    );
-    let event_time = cancel.operation(database.resume_event_epoch(now)).await?;
+    let start = cancel.operation(database.begin_scan_generation(now)).await?;
     let mut fresh = ScanResumeState {
         id: 1,
         schema_version: 1,
-        version: previous.as_ref().map_or(0, |value| value.version),
+        version: start.previous_version,
         request_key,
-        generation,
+        generation: start.generation,
         incremental,
         phase: RUNNING,
-        event_time,
+        event_time: start.event_time,
         observed_entries: 0,
         checkpoint: Vec::new(),
         statistics: String::new(),
@@ -293,24 +299,35 @@ async fn run(
         pipeline::consume(source, database, state, consumers, batch_size, cancel.clone(), resume).await?;
     }
     cancel.check()?;
-    let statistics = final_statistics(database, state, consumers, batch_size, &cancel).await?;
+    let finalizing = Instant::now();
+    let (statistics, snapshot) = final_statistics(database, state, consumers, batch_size, &cancel).await?;
     cancel.check()?;
     consumers.reconcile_scan_statistics(statistics).await;
     cancel.check()?;
     state.statistics = consumers.statistics_checkpoint().await?;
     state.phase = FINALIZING;
     state.advance()?;
-    if state.incremental {
-        cancel.operation(database.seal_resume_state(state)).await?;
-    } else {
-        // 全量汇总只读；源末屏障已确认 FINALIZING 快照，只更新统计 manifest。
-        cancel.operation(database.save_resume_state(state)).await?;
+    let sealing = Instant::now();
+    match snapshot {
+        FinalSnapshot::Capture => cancel.operation(database.seal_resume_state(state)).await?,
+        FinalSnapshot::Reuse => cancel.operation(database.save_resume_state(state)).await?,
     }
     cancel.check()?;
+    let committing = Instant::now();
     cancel
         .operation(database.commit_scan_generation(state, outcome))
         .await?;
-    finish_generation(database, state, &cancel).await
+    let finishing = Instant::now();
+    let result = finish_generation(database, state, &cancel).await;
+    info!(
+        ?snapshot,
+        finalize_ms = (sealing - finalizing).as_millis(),
+        seal_ms = (committing - sealing).as_millis(),
+        commit_ms = (finishing - committing).as_millis(),
+        cleanup_ms = finishing.elapsed().as_millis(),
+        "Scan generation committed"
+    );
+    result
 }
 
 async fn complete_manifest(database: &ScanStore, state: &mut ScanResumeState, cancel: &ScanCancellation) -> Result<()> {
@@ -360,13 +377,31 @@ async fn flush_batch(
     }
     cancel.check()?;
     let mut events = Vec::new();
+    // 与分发屏障使用相同的路径计量。仅在诊断时统计，不复制路径或快照。
+    let path_bytes = tracing::enabled!(Level::DEBUG).then(|| {
+        batch.iter().fold(0usize, |bytes, entry| {
+            bytes.saturating_add(observation_path_bytes(entry))
+        })
+    });
+    let writing = Instant::now();
+    tracing::debug!(
+        entries = batch.len(),
+        incremental = state.incremental,
+        path_bytes,
+        "Scan batch started"
+    );
     if state.incremental {
-        database.begin_resume_batch().await?;
+        database.begin_resume_batch(batch).await?;
         cancel.check()?;
-        database.write_observation_keys(batch).await?;
-        cancel.check()?;
+        let comparing = Instant::now();
         events = database.detect_resume_batch_events(batch).await?;
         cancel.check()?;
+        tracing::debug!(
+            keys_ms = (comparing - writing).as_millis(),
+            compare_ms = comparing.elapsed().as_millis(),
+            events = events.len(),
+            "Scan batch compared"
+        );
         database.write_resume_events(&events, state.event_time).await?;
         cancel.check()?;
         #[cfg(feature = "lab-fault-injection")]
@@ -380,8 +415,22 @@ async fn flush_batch(
         cancel.check()?;
         database.write_observations(batch, false).await?;
     }
+    tracing::debug!(
+        batch_ms = writing.elapsed().as_millis(),
+        entries = batch.len(),
+        events = events.len(),
+        "Scan batch acknowledged"
+    );
     consumers.record_observed_events(&events).await;
+    let entries = batch.len();
+    drop(events);
     batch.clear();
+    tracing::debug!(
+        entries,
+        elapsed_ms = writing.elapsed().as_millis(),
+        path_bytes,
+        "Scan batch references released"
+    );
     Ok(())
 }
 
@@ -390,59 +439,94 @@ fn sort_batch(batch: &mut [Arc<ObservedEntry>]) {
     batch.sort_by(|a, b| a.path().as_str().cmp(b.path().as_str()));
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum FinalSnapshot {
+    Reuse,
+    Capture,
+}
+
 async fn final_statistics(
     database: &ScanStore, state: &ScanResumeState, consumers: &TaskStatistics, batch_size: usize,
     cancel: &ScanCancellation,
-) -> Result<ScanResumeStatistics> {
+) -> Result<(ScanResumeStatistics, FinalSnapshot)> {
     if !state.incremental {
-        return cancel
+        let statistics = cancel
             .operation(database.resume_statistics(state.generation, None))
-            .await;
+            .await?;
+        return Ok((statistics, FinalSnapshot::Reuse));
     }
     // 所有观察已确认；最终化只删除旧代次，当前快照可并发只读汇总。两个分支均等待退出。
     let (events, statistics) = join!(
         cancel.operation(finalize_events(database, state, consumers, batch_size, cancel)),
         cancel.operation(database.resume_statistics(state.generation, None)),
     );
-    events?;
+    let confirmed = events?;
     let mut statistics = statistics?;
     cancel.check()?;
-    // 公共事件全部确认后再读本轮计数，包含中断前已落盘的最终化决定。
-    statistics.events = cancel
-        .operation(database.resume_event_statistics(state.event_time))
-        .await?;
-    Ok(statistics)
+    statistics.events = match confirmed {
+        Some(events) if events.is_empty() => return Ok((statistics, FinalSnapshot::Reuse)),
+        Some(events) => events,
+        // 清理后重新汇总，包含中断前已落盘的最终化决定。
+        None => {
+            cancel
+                .operation(database.resume_event_statistics(state.event_time))
+                .await?
+        }
+    };
+    Ok((statistics, FinalSnapshot::Capture))
 }
 
+/// 返回只读最终化已确认的事件汇总。发生清理时由调用方在两路都完成后读取。
 async fn finalize_events(
     database: &ScanStore, state: &ScanResumeState, consumers: &TaskStatistics, batch_size: usize,
     cancel: &ScanCancellation,
-) -> Result<()> {
-    let deleted = database.resolve_final_events(state.event_time).await?;
-    let mut events = Vec::with_capacity(batch_size);
-    for entry in deleted {
+) -> Result<Option<ScanEventStatistics>> {
+    let mut pages = database.resolve_final_events(state.event_time).await?;
+    let mut events = PathBatch::new(batch_size);
+    let mut had_events = false;
+    loop {
         cancel.check()?;
-        events.push(entry);
-        if events.len() >= batch_size {
-            flush_final_events(database, state, consumers, &mut events, cancel).await?;
+        let page = pages.next_page().await?;
+        if page.is_empty() {
+            break;
+        }
+        had_events = true;
+        for entry in page {
+            cancel.check()?;
+            let bytes = entry.item().relative_path.len().saturating_add(match &entry {
+                ScanFinalEvent::Renamed { from_path, .. } => from_path.len(),
+                _ => 0,
+            });
+            if events.push(entry, bytes) {
+                flush_final_events(database, state, consumers, &mut events, cancel).await?;
+            }
         }
     }
-    flush_final_events(database, state, consumers, &mut events, cancel).await?;
+    if !events.rows().is_empty() {
+        flush_final_events(database, state, consumers, &mut events, cancel).await?;
+    }
     cancel.check()?;
+    // 空页不证明没有候选。仅在源末屏障后未写入、汇总为空或全是直接修改时跳过清理。
+    if !had_events && state.phase == FINALIZING {
+        let summary = database.resume_event_statistics(state.event_time).await?;
+        if summary.iter().all(ScanEventSummary::is_direct_change) {
+            return Ok(Some(summary));
+        }
+    }
     database.cleanup_candidates(state.event_time).await?;
-    Ok(())
+    Ok(None)
 }
 
 async fn flush_final_events(
-    database: &ScanStore, state: &ScanResumeState, consumers: &TaskStatistics, events: &mut Vec<ScanFinalEvent>,
+    database: &ScanStore, state: &ScanResumeState, consumers: &TaskStatistics, events: &mut PathBatch<ScanFinalEvent>,
     cancel: &ScanCancellation,
 ) -> Result<()> {
     cancel.check()?;
-    database.write_final_events(events, state.event_time).await?;
+    database.write_final_events(events.rows(), state.event_time).await?;
     cancel.check()?;
-    let keys: Vec<_> = events.iter().filter_map(ScanFinalEvent::deletion_key).collect();
+    let keys: Vec<_> = events.rows().iter().filter_map(ScanFinalEvent::deletion_key).collect();
     database.delete_resume_entries(&keys).await?;
-    consumers.record_final_events(events).await;
+    consumers.record_final_events(events.rows()).await;
     events.clear();
     Ok(())
 }

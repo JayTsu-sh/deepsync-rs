@@ -43,6 +43,10 @@ struct Fixture {
 
 impl Fixture {
     async fn new(cluster: bool) -> Result<Self> {
+        Self::with_read_timeout(cluster, 1).await
+    }
+
+    async fn with_read_timeout(cluster: bool, read_timeout: u32) -> Result<Self> {
         let dsn = std::env::var("LAB_COPY_GENERATION_DSN")
             .map_err(|_| DatabaseError::ConfigError("LAB_COPY_GENERATION_DSN must select an isolated server".into()))?;
         let control = std::env::var("LAB_COPY_GENERATION_CONTROL").map_err(|_| {
@@ -60,7 +64,7 @@ impl Fixture {
             username: "default".into(),
             password: None,
             dial_timeout: 1,
-            read_timeout: 1,
+            read_timeout,
         };
         let admin = base_client(&config)?;
         config.database = format!("ts_copy_generations_{}", Uuid::new_v4().simple());
@@ -1007,7 +1011,7 @@ async fn rename_after_changed_state(fixture: &Fixture, directory: bool, interrup
             .await?
             .is_empty()
     );
-    let changes: Vec<_> = database.detect_deleted_items().await?.collect();
+    let changes = database.detect_deleted_items().await?.collect().await?;
     assert!(
         changes.iter().any(|change| matches!(change,
         DeletionStatus::Renamed(from, to) if from.path().as_str()=="old" && to.path().as_str()==latest)),
@@ -1059,7 +1063,7 @@ async fn reused_paths_are_copied_before_replacing_confirmed_target_facts(fixture
     assert!(!confirmed, "待覆盖路径的旧原值保留，但就绪证明必须撤销");
     let completed: Vec<_> = changes.into_iter().map(|change| change.item).collect();
     database.batch_insert_completed_records(&completed).await?;
-    assert_eq!(database.detect_deleted_items().await?.count(), 0);
+    assert!(database.detect_deleted_items().await?.next().await?.is_none());
     database.commit_scan_generation().await?;
     database
         .finish_copy_generation(CopyGenerationPhase::Completed, None)
@@ -1081,7 +1085,7 @@ async fn reused_paths_are_copied_before_replacing_confirmed_target_facts(fixture
     assert_eq!(changes.len(), 1);
     let completed: Vec<_> = changes.into_iter().map(|change| change.item).collect();
     database.batch_insert_completed_records(&completed).await?;
-    let remaining: Vec<_> = database.detect_deleted_items().await?.collect();
+    let remaining = database.detect_deleted_items().await?.collect().await?;
     assert!(
         matches!(remaining.as_slice(), [DeletionStatus::Deleted(old)] if old.path().as_str()=="a"),
         "an already copied current target must not be overwritten by an older rename: {remaining:?}"
@@ -1155,3 +1159,6 @@ mod batch_recovery;
 
 #[path = "copy_retirement_real_tests.rs"]
 mod retirement;
+
+#[path = "deletion_real_tests.rs"]
+mod deletion;

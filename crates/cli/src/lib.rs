@@ -34,6 +34,20 @@ const APP_VERSION: &str = "3.0.0";
 pub use commands_enum::*;
 
 #[cfg(test)]
+mod path_cli_tests {
+    use super::*;
+
+    #[test]
+    fn deletion_preserves_the_exact_local_path() {
+        for input in ["report ", " report", "report\t"] {
+            let parsed = Cli::try_parse_from(["deepsync", "rm", input]);
+            assert!(matches!(parsed.map(|cli| cli.command), Ok(Commands::Rm {path}) if path == input));
+        }
+        assert!(Cli::try_parse_from(["deepsync", "rm", "  "]).is_err());
+    }
+}
+
+#[cfg(test)]
 mod scan_resume_cli_tests {
     use super::*;
 

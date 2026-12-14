@@ -38,7 +38,12 @@ impl ScanStore {
             ScanRecovery::Resume => &state.checkpoint_snapshot,
             ScanRecovery::Restart => &state.baseline_snapshot,
         };
-        self.cuts.restore(snapshot).await
+        self.cuts.restore(snapshot).await?;
+        // 未提交的最终化可以反复续跑。恢复成功后先回收上次延后的快照，保留基线和当前恢复点。
+        if state.phase == RECOVERING && matches!(recovery, ScanRecovery::Resume) {
+            self.cleanup_scan_snapshots(state).await?;
+        }
+        Ok(())
     }
 
     /// 即使调用方随后观察到取消，结果仍保留已经取得的提交证据。

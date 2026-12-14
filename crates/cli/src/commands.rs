@@ -92,11 +92,14 @@ pub fn validate_qos_format(s: &str) -> Result<String> {
     }
 }
 
-/// 校验并 trim 存储路径（本地 / nfs:// / smb:// / hdfs:// / s3:// / s3+https://）
-/// 位置分类由 app 的存储工厂负责；协议 URL 的解析由 data-mover backend 负责
+/// 其余命令保持原来的首尾空白处理。
 pub fn validate_storage_path(s: &str) -> Result<String> {
-    let s = s.trim();
-    if s.is_empty() {
+    nonempty_path(s.trim())
+}
+
+/// 删除命令必须把用户指定的路径原样交给存储工厂。
+pub(super) fn nonempty_path(s: &str) -> Result<String> {
+    if s.trim().is_empty() {
         return Err(CliError::InvalidParameter("路径不能为空".to_string()));
     }
     Ok(s.to_string())
@@ -386,7 +389,10 @@ pub async fn integrity_check_cmd(
 
     info!(
         "执行完整性检查命令，源路径: {}, 目标路径: {}, 快速模式: {}, 自动修复: {}",
-        src_path, dest_path, quick, auto_fix
+        redact_storage_url(src_path),
+        redact_storage_url(dest_path),
+        quick,
+        auto_fix
     );
 
     integrity_check(

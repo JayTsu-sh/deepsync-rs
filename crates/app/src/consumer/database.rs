@@ -5,14 +5,15 @@ use task_model::observation::ObservedItem;
 
 // 外部crate
 use data_mover::model::ObservedEntry;
-use db::ClickHouseDatabase;
 use db::error::DatabaseError;
+use db::{ClickHouseDatabase, Result as DatabaseResult};
 use task_model::{CopyCompletion, CopyReadiness, StorageEntryMessage};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 use tracing::{Instrument, debug, error, info, info_span, trace};
 
 // 内部模块
+use super::batch::PathBatch;
 use crate::config::{ConsumerConfig, JobType};
 use crate::error::Result;
 use crate::job_execution::CopyDatabaseExecution;
@@ -90,10 +91,10 @@ impl DatabaseConsumer {
         let handle = tokio::spawn(
             async move {
                 let work = async {
-                    // 预分配容量以优化性能
-                    let mut current_message_batch: Vec<StorageEntryMessage> = Vec::with_capacity(batch_size as usize);
-                    let mut current_insert_entry_batch: Vec<CopyCompletion> = Vec::with_capacity(batch_size as usize);
-                    let mut current_delete_entry_batch: Vec<String> = Vec::with_capacity(batch_size as usize);
+                    // 三类事实各自按条数和路径字节冲刷，避免按最大批量提前分配。
+                    let mut current_message_batch = PathBatch::new(batch_size as usize);
+                    let mut current_insert_entry_batch = PathBatch::new(batch_size as usize);
+                    let mut current_delete_entry_batch = PathBatch::new(batch_size as usize);
                     let mut processed_count = 0;
                     let mut processed_errors = DatabaseFailures::default();
 
@@ -109,7 +110,6 @@ impl DatabaseConsumer {
                                             &db,
                                             &item,
                                             &mut current_insert_entry_batch,
-                                            batch_size,
                                             &mut processed_errors,
                                         )
                                         .await;
@@ -122,7 +122,6 @@ impl DatabaseConsumer {
                                         &db,
                                         &change.message(completion.item.clone()),
                                         &mut current_message_batch,
-                                        batch_size,
                                         &mut processed_errors,
                                     )
                                     .await;
@@ -131,7 +130,6 @@ impl DatabaseConsumer {
                                     &db,
                                     completion,
                                     &mut current_insert_entry_batch,
-                                    batch_size,
                                     &mut processed_errors,
                                 )
                                 .await;
@@ -146,7 +144,6 @@ impl DatabaseConsumer {
                                         &db,
                                         &entry,
                                         &mut current_insert_entry_batch,
-                                        batch_size,
                                         &mut processed_errors,
                                     )
                                     .await;
@@ -158,7 +155,6 @@ impl DatabaseConsumer {
                                         &db,
                                         &StorageEntryMessage::New(entry),
                                         &mut current_message_batch,
-                                        batch_size,
                                         &mut processed_errors,
                                     )
                                     .await;
@@ -174,7 +170,6 @@ impl DatabaseConsumer {
                                         &db,
                                         &entry,
                                         &mut current_insert_entry_batch,
-                                        batch_size,
                                         &mut processed_errors,
                                     )
                                     .await;
@@ -184,7 +179,6 @@ impl DatabaseConsumer {
                                     &db,
                                     &StorageEntryMessage::Changed { entry, kind },
                                     &mut current_message_batch,
-                                    batch_size,
                                     &mut processed_errors,
                                 )
                                 .await;
@@ -197,7 +191,6 @@ impl DatabaseConsumer {
                                     &db,
                                     &Arc::clone(to_entry).into(),
                                     &mut current_insert_entry_batch,
-                                    batch_size,
                                     &mut processed_errors,
                                 )
                                 .await;
@@ -206,7 +199,6 @@ impl DatabaseConsumer {
                                     &db,
                                     from_entry,
                                     &mut current_delete_entry_batch,
-                                    batch_size,
                                     &mut processed_errors,
                                 )
                                 .await;
@@ -215,7 +207,6 @@ impl DatabaseConsumer {
                                     &db,
                                     detail,
                                     &mut current_message_batch,
-                                    batch_size,
                                     &mut processed_errors,
                                 )
                                 .await;
@@ -227,7 +218,6 @@ impl DatabaseConsumer {
                                     &db,
                                     &entry,
                                     &mut current_delete_entry_batch,
-                                    batch_size,
                                     &mut processed_errors,
                                 )
                                 .await;
@@ -236,7 +226,6 @@ impl DatabaseConsumer {
                                     &db,
                                     &StorageEntryMessage::Deleted(entry),
                                     &mut current_message_batch,
-                                    batch_size,
                                     &mut processed_errors,
                                 )
                                 .await;
@@ -247,7 +236,6 @@ impl DatabaseConsumer {
                                     &db,
                                     detail,
                                     &mut current_message_batch,
-                                    batch_size,
                                     &mut processed_errors,
                                 )
                                 .await;
@@ -258,7 +246,6 @@ impl DatabaseConsumer {
                                         &db,
                                         entry,
                                         &mut current_delete_entry_batch,
-                                        batch_size,
                                         &mut processed_errors,
                                     )
                                     .await;
@@ -267,7 +254,6 @@ impl DatabaseConsumer {
                                     &db,
                                     detail,
                                     &mut current_message_batch,
-                                    batch_size,
                                     &mut processed_errors,
                                 )
                                 .await;
@@ -317,12 +303,12 @@ impl DatabaseConsumer {
 
                     // 通道已关闭，刷新所有剩余批次
                     info!("[DatabaseConsumer] Channel closed, flushing remaining batches...");
-                    if !current_insert_entry_batch.is_empty() {
+                    if !current_insert_entry_batch.rows().is_empty() {
                         debug!(
                             "[DatabaseConsumer] Flushing {} remaining base insertion records",
-                            current_insert_entry_batch.len()
+                            current_insert_entry_batch.rows().len()
                         );
-                        DatabaseConsumer::finalize_insert_base_record(
+                        DatabaseConsumer::flush_completions(
                             &db,
                             &mut current_insert_entry_batch,
                             &mut processed_errors,
@@ -332,32 +318,23 @@ impl DatabaseConsumer {
                             return database_consumer_result(processed_errors);
                         }
                     }
-                    if !current_delete_entry_batch.is_empty() {
+                    if !current_delete_entry_batch.rows().is_empty() {
                         debug!(
                             "[DatabaseConsumer] Flushing {} remaining base deletion records",
-                            current_delete_entry_batch.len()
+                            current_delete_entry_batch.rows().len()
                         );
-                        DatabaseConsumer::finalize_delete_base_record(
-                            &db,
-                            &mut current_delete_entry_batch,
-                            &mut processed_errors,
-                        )
-                        .await;
+                        DatabaseConsumer::flush_deletions(&db, &mut current_delete_entry_batch, &mut processed_errors)
+                            .await;
                         if execution.stops_on_failure() && processed_errors.count() != 0 {
                             return database_consumer_result(processed_errors);
                         }
                     }
-                    if !current_message_batch.is_empty() {
+                    if !current_message_batch.rows().is_empty() {
                         debug!(
                             "[DatabaseConsumer] Flushing {} remaining incremental records",
-                            current_message_batch.len()
+                            current_message_batch.rows().len()
                         );
-                        DatabaseConsumer::finalize_insert_incremental_record(
-                            &db,
-                            &mut current_message_batch,
-                            &mut processed_errors,
-                        )
-                        .await;
+                        DatabaseConsumer::flush_events(&db, &mut current_message_batch, &mut processed_errors).await;
                     }
 
                     info!(
@@ -439,218 +416,86 @@ impl DatabaseConsumer {
         })
     }
 
-    /// 处理单个扫描结果
-    ///
-    /// 将存储条目转换为数据库记录，并在达到批量大小时插入数据库
-    ///
-    /// # 参数
-    /// * `entry` - 存储条目，包含文件路径、大小、时间戳等信息
-    /// * `database` - 数据库实例引用
-    /// * `current_batch` - 当前批次的记录，新记录会被添加到这里
-    /// * `batch_size` - 批量插入的大小阈值
     async fn batch_insert_base_record(
-        database: &ClickHouseDatabase, entry: &ObservedItem, current_batch: &mut Vec<CopyCompletion>, batch_size: u32,
-        processed_errors: &mut DatabaseFailures,
+        database: &ClickHouseDatabase, entry: &ObservedItem, batch: &mut PathBatch<CopyCompletion>,
+        failures: &mut DatabaseFailures,
     ) {
-        Self::batch_insert_copy_completion(
-            database,
-            entry.clone().into(),
-            current_batch,
-            batch_size,
-            processed_errors,
-        )
-        .await;
+        Self::batch_insert_copy_completion(database, entry.clone().into(), batch, failures).await;
     }
 
     async fn batch_insert_copy_completion(
-        database: &ClickHouseDatabase, completion: CopyCompletion, current_batch: &mut Vec<CopyCompletion>,
-        batch_size: u32, processed_errors: &mut DatabaseFailures,
+        database: &ClickHouseDatabase, completion: CopyCompletion, batch: &mut PathBatch<CopyCompletion>,
+        failures: &mut DatabaseFailures,
     ) {
-        current_batch.push(completion);
-
-        // 达到批量大小则异步插入数据库并切换缓冲
-        if current_batch.len() >= batch_size as usize {
-            info!(
-                "[DatabaseConsumer] Reached batch size threshold, inserting {} records",
-                current_batch.len()
-            );
-
-            let batch_len = current_batch.len();
-            if let Err(e) = database.batch_insert_copy_completions(current_batch).await {
-                error!(
-                    "[DatabaseConsumer] Failed to insert batch discarding {} records: {}",
-                    batch_len, e
-                );
-                processed_errors.record(batch_len, e);
-            } else {
-                info!("[DatabaseConsumer] Batch inserted successfully");
-            }
-
-            current_batch.clear();
-        }
-    }
-
-    /// 处理完成扫描后的剩余记录
-    ///
-    /// 当扫描完成时调用此方法，确保所有剩余的记录都被插入到数据库中
-    ///
-    /// # 参数
-    /// * `database` - 数据库实例引用
-    /// * `current_batch` - 当前批次的记录，处理后会被清空
-    async fn finalize_insert_base_record(
-        database: &ClickHouseDatabase, current_batch: &mut Vec<CopyCompletion>, processed_errors: &mut DatabaseFailures,
-    ) {
-        if current_batch.is_empty() {
-            info!("[DatabaseConsumer] No remaining records to flush");
-        } else {
-            info!(
-                "[DatabaseConsumer] Inserting final batch of {} records",
-                current_batch.len()
-            );
-
-            if let Err(e) = database.batch_insert_copy_completions(current_batch).await {
-                error!(
-                    "[DatabaseConsumer] Failed to insert final batch discarding {} records: {}",
-                    current_batch.len(),
-                    e
-                );
-                processed_errors.record(current_batch.len(), e);
-            } else {
-                info!("[DatabaseConsumer] Final batch inserted successfully");
-            }
-            current_batch.clear();
-        }
-    }
-
-    /// 处理完成扫描后的剩余记录
-    ///
-    /// 当扫描完成时调用此方法，确保所有剩余的记录都被插入到数据库中
-    ///
-    /// # 参数
-    /// * `database` - 数据库实例引用
-    /// * `current_batch` - 当前批次的记录，处理后会被清空
-    async fn finalize_delete_base_record(
-        database: &ClickHouseDatabase, current_batch: &mut Vec<String>, processed_errors: &mut DatabaseFailures,
-    ) {
-        if current_batch.is_empty() {
-            info!("[DatabaseConsumer] No remaining records to flush");
-        } else {
-            info!(
-                "[DatabaseConsumer] Deleting final batch of {} records.\n {:?}",
-                current_batch.len(),
-                current_batch
-            );
-
-            if let Err(e) = database.batch_delete_base_record(current_batch).await {
-                error!(
-                    "[DatabaseConsumer] Failed to delete final batch discarding {} records: {}",
-                    current_batch.len(),
-                    e
-                );
-                processed_errors.record(current_batch.len(), e);
-            } else {
-                info!("[DatabaseConsumer] Final batch deleted successfully");
-            }
-            current_batch.clear();
+        let bytes = completion.item.entry.path().as_str().len();
+        if batch.push(completion, bytes) {
+            Self::flush_completions(database, batch, failures).await;
         }
     }
 
     async fn batch_delete_base_record(
-        database: &ClickHouseDatabase, entry: &Arc<ObservedEntry>, current_batch: &mut Vec<String>, batch_size: u32,
-        processed_errors: &mut DatabaseFailures,
+        database: &ClickHouseDatabase, entry: &Arc<ObservedEntry>, batch: &mut PathBatch<String>,
+        failures: &mut DatabaseFailures,
     ) {
-        current_batch.push(entry.get_relative_path().to_string_lossy().to_string());
-
-        // 达到批量大小则异步删除数据库记录并切换缓冲
-        if current_batch.len() >= batch_size as usize {
-            let batch_len = current_batch.len();
-            info!(
-                "[DatabaseConsumer] Reached batch size threshold, delete {} base records",
-                batch_len
-            );
-
-            if let Err(e) = database.batch_delete_base_record(current_batch).await {
-                error!(
-                    "[DatabaseConsumer] Failed to delete base batch discarding {} records: {}",
-                    batch_len, e
-                );
-                processed_errors.record(batch_len, e);
-            } else {
-                info!("[DatabaseConsumer] Batch of base records deleted successfully");
-            }
-
-            current_batch.clear();
+        let path = entry.path().as_str();
+        if batch.push(path.to_owned(), path.len()) {
+            Self::flush_deletions(database, batch, failures).await;
         }
     }
 
-    /// 处理单个扫描结果
-    ///
-    /// 将存储条目转换为数据库记录，并在达到批量大小时插入数据库
-    ///
-    /// # 参数
-    /// * `entry` - 存储条目，包含文件路径、大小、时间戳等信息
-    /// * `database` - 数据库实例引用
-    /// * `current_batch` - 当前批次的记录，新记录会被添加到这里
-    /// * `batch_size` - 批量插入的大小阈值
     async fn batch_insert_incremental_record(
-        database: &ClickHouseDatabase, message: &StorageEntryMessage, current_batch: &mut Vec<StorageEntryMessage>,
-        batch_size: u32, processed_errors: &mut DatabaseFailures,
+        database: &ClickHouseDatabase, message: &StorageEntryMessage, batch: &mut PathBatch<StorageEntryMessage>,
+        failures: &mut DatabaseFailures,
     ) {
-        current_batch.push(message.clone());
-
-        // 达到批量大小则异步插入数据库并切换缓冲
-        if current_batch.len() >= batch_size as usize {
-            let batch_len = current_batch.len();
-            info!(
-                "[DatabaseConsumer] Reached batch size threshold, inserting {} incremental records",
-                batch_len
-            );
-
-            if let Err(e) = database.batch_insert_incremental_record(current_batch).await {
-                error!(
-                    "[DatabaseConsumer] Failed to insert incremental batch discarding {} records: {}",
-                    batch_len, e
-                );
-                processed_errors.record(batch_len, e);
-            } else {
-                info!("[DatabaseConsumer] Batch of incremental records inserted successfully");
+        let bytes = match message {
+            StorageEntryMessage::New(item)
+            | StorageEntryMessage::Changed { entry: item, .. }
+            | StorageEntryMessage::CopyChangeFailed { entry: item, .. } => item.entry.path().as_str().len(),
+            StorageEntryMessage::Deleted(entry) | StorageEntryMessage::TargetDeletion { entry, .. } => {
+                entry.path().as_str().len()
             }
-
-            current_batch.clear();
+            StorageEntryMessage::Renamed((from, to))
+            | StorageEntryMessage::CopyRenameRecovered((from, to))
+            | StorageEntryMessage::CopyRenameFailed { from, to, .. } => {
+                from.path().as_str().len().saturating_add(to.path().as_str().len())
+            }
+            _ => 0,
+        };
+        if batch.push(message.clone(), bytes) {
+            Self::flush_events(database, batch, failures).await;
         }
     }
 
-    /// 处理完成扫描后的剩余记录
-    ///
-    /// 当扫描完成时调用此方法，确保所有剩余的记录都被插入到数据库中
-    ///
-    /// # 参数
-    /// * `database` - 数据库实例引用
-    /// * `current_batch` - 当前批次的记录，处理后会被清空
-    async fn finalize_insert_incremental_record(
-        database: &ClickHouseDatabase, current_batch: &mut Vec<StorageEntryMessage>,
-        processed_errors: &mut DatabaseFailures,
+    async fn flush_completions(
+        database: &ClickHouseDatabase, batch: &mut PathBatch<CopyCompletion>, failures: &mut DatabaseFailures,
     ) {
-        if current_batch.is_empty() {
-            info!("[DatabaseConsumer] No remaining incremental records to flush");
-        } else {
-            info!(
-                "[DatabaseConsumer] Inserting final batch of {} incremental records",
-                current_batch.len()
-            );
+        let result = database.batch_insert_copy_completions(batch.rows()).await;
+        Self::finish_batch(batch, failures, result);
+    }
 
-            if let Err(e) = database.batch_insert_incremental_record(current_batch).await {
-                error!(
-                    "[DatabaseConsumer] Failed to insert final incremental batch discarding {} records: {}",
-                    current_batch.len(),
-                    e
-                );
-                processed_errors.record(current_batch.len(), e);
-            } else {
-                info!("[DatabaseConsumer] Final batch of incremental records inserted successfully");
-            }
-            current_batch.clear();
+    async fn flush_deletions(
+        database: &ClickHouseDatabase, batch: &mut PathBatch<String>, failures: &mut DatabaseFailures,
+    ) {
+        let result = database.batch_delete_base_record(batch.rows()).await;
+        Self::finish_batch(batch, failures, result);
+    }
+
+    async fn flush_events(
+        database: &ClickHouseDatabase, batch: &mut PathBatch<StorageEntryMessage>, failures: &mut DatabaseFailures,
+    ) {
+        let result = database.batch_insert_incremental_record(batch.rows()).await;
+        Self::finish_batch(batch, failures, result);
+    }
+
+    fn finish_batch<T>(batch: &mut PathBatch<T>, failures: &mut DatabaseFailures, result: DatabaseResult<()>) {
+        let records = batch.rows().len();
+        if let Err(error) = result {
+            error!(records, %error, "Database consumer batch failed");
+            failures.record(records, error);
+        } else {
+            debug!(records, "Database consumer batch acknowledged");
         }
+        batch.clear();
     }
 }
 

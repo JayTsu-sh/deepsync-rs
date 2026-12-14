@@ -1,16 +1,20 @@
 //! Catalogue deletion and rename classification.
 
 use std::collections::{HashMap, HashSet};
+use std::time::Instant;
+use std::vec::IntoIter;
 
-use data_mover::model::ObservedEntry;
-use tracing::{debug, trace};
+use data_mover::model::{ObservedEntry, StoragePath};
+use tracing::trace;
 
 use super::ClickHouseDatabase;
-use super::comparison::JoinStrategy;
+use super::comparison::{JoinStrategy, MISSING_TARGET, RENAME_OBSERVATION};
+use super::copy_generation::bounded_keys;
 use super::lifecycle::CopyFactRange;
+use crate::execution::queries::check_scan_cancellation;
 use crate::execution::read::QuorumRead;
 use crate::get_scan_base_table_name;
-use crate::schema::records::StorageEntryRecord;
+use crate::schema::records::{DeletionKey, DeletionRow, StorageEntryRecord};
 use crate::{DatabaseError, Result};
 
 /// Represents the status of a deleted item, either a permanent deletion or a rename
@@ -90,77 +94,331 @@ pub(crate) fn classify_deletion_status(
     Ok(deletion_statuses)
 }
 
-impl ClickHouseDatabase {
-    /// 检测已删除或重命名的文件（old-state 记录 + `file_handle` 分组判定）
-    pub async fn detect_deleted_items(&self) -> Result<Box<dyn Iterator<Item = DeletionStatus> + Send>> {
-        let base_table_name = get_scan_base_table_name(&self.job_id);
+const PAGE_ROWS: usize = 256;
 
-        // begin 之后必须使用共享生命周期中的 working generation；持久 state 只有 commit
-        // 成功后才推进，直接读取它会把本轮 working 记录误判为 old-state 并全部删除。
-        let current_state = self.get_cached_scan_state().await?;
-        debug!("During detect_deleted_items, current_state is {}", current_state);
+/// 整轮只保留改名目录映射。条目及其快照在消费时按页读取。
+pub struct DeletionCandidates<'a> {
+    pending: IntoIter<DeletionStatus>,
+    pages: DeletionPages<'a>,
+}
 
-        let facts = self.copy_fact_range().await?;
-        let query = JoinStrategy::build_detect_deleted_sql(&base_table_name, facts);
+#[derive(serde::Deserialize, clickhouse::Row)]
+struct PlanRow {
+    move_key: (u64, String, String),
+    new_path: String,
+    old_count: u64,
+    new_count: u64,
+    old_kind: u16,
+    new_kind: u16,
+}
 
-        let rows = self
-            .sync_client
-            .query(&query)
-            .bind(1 - current_state)
-            .fetch_quorum_all::<StorageEntryRecord>()
-            .await?;
+#[derive(Default)]
+struct RenamePlan {
+    directories: HashMap<String, StoragePath>,
+}
 
-        debug!("Found {} old-state entries", rows.len());
-        if rows.is_empty() {
-            return Ok(Box::new(std::iter::empty()));
-        }
-        if self.is_copy_recovery().await {
-            return Ok(Box::new(
-                self.copy_recovery_deletions(rows, current_state).await?.into_iter(),
-            ));
-        }
+#[derive(Debug, PartialEq, Eq)]
+enum Phase {
+    All,
+    Files,
+    Moves,
+    Directories,
+}
 
-        let deletion_statuses = self.classify_deleted_candidates(&base_table_name, rows, facts).await?;
+struct DeletionPages<'a> {
+    database: &'a ClickHouseDatabase,
+    base: String,
+    working: u8,
+    facts: Option<CopyFactRange>,
+    after: Option<DeletionKey>,
+    recovery: bool,
+    done: bool,
+    plan: RenamePlan,
+    phase: Phase,
+    last_move: Option<(u64, String, String)>,
+}
 
-        debug!("Found {} deleted or renamed entries", deletion_statuses.len());
-
-        Ok(Box::new(deletion_statuses.into_iter()))
+impl DeletionCandidates<'_> {
+    /// 目录计划仅用于源缺失复核。移动是否成功由执行方独立确认。
+    pub fn directory_moves(&self) -> impl Iterator<Item = (&str, &StoragePath)> {
+        self.pages.plan.directories.iter().map(|(k, v)| (k.as_str(), v))
     }
-    /// Classify candidate rows after the query and recovery decision, without copying observations.
+
+    #[cfg(test)]
+    pub(crate) async fn collect(mut self) -> Result<Vec<DeletionStatus>> {
+        let mut statuses = Vec::new();
+        while let Some(status) = self.next().await? {
+            statuses.push(status);
+        }
+        Ok(statuses)
+    }
+
+    pub async fn next(&mut self) -> Result<Option<DeletionStatus>> {
+        loop {
+            check_scan_cancellation()?;
+            if let Some(status) = self.pending.next() {
+                return Ok(Some(status));
+            }
+            let pages = &mut self.pages;
+            if pages.done {
+                pages.phase = match pages.phase {
+                    Phase::Files => Phase::Moves,
+                    Phase::Moves => Phase::Directories,
+                    Phase::Directories | Phase::All => return Ok(None),
+                };
+                pages.done = false;
+                pages.after = None;
+            }
+            let started = Instant::now();
+            self.pending = match pages.phase {
+                Phase::Moves => pages.read_moves().await?,
+                _ => pages.read().await?,
+            }
+            .into_iter();
+            tracing::debug!(
+                phase = ?pages.phase, page_ms = started.elapsed().as_millis(),
+                candidates = self.pending.len(), "Catalogue deletion page read"
+            );
+        }
+    }
+}
+
+impl DeletionPages<'_> {
+    async fn read_moves(&mut self) -> Result<Vec<DeletionStatus>> {
+        let page = self
+            .database
+            .move_page(&self.base, self.working, self.facts, self.last_move.as_ref(), false)
+            .await?;
+        let done = page.len() < PAGE_ROWS;
+        let last = page.last().map(|row| row.move_key.clone());
+        let keys: Vec<_> = page.iter().map(|row| row.move_key.2.as_str()).collect();
+        let mut events = Vec::with_capacity(keys.len());
+        for handles in bounded_keys(&keys, |key| key.len()) {
+            let sql = JoinStrategy::build_detect_deleted_sql(&self.base, handles.len(), self.facts);
+            let mut query = self.database.sync_client.query(&sql).bind(1 - self.working);
+            for key in handles {
+                query = query.bind(*key);
+            }
+            let rows = query.fetch_quorum_all::<StorageEntryRecord>().await?;
+            let matched = self
+                .database
+                .classify_deleted_candidates(&self.base, rows, self.facts, self.working)
+                .await?;
+            if matched.len() != handles.len() || matched.iter().any(|item| matches!(item, DeletionStatus::Deleted(_))) {
+                return Err(DatabaseError::ConversionError(
+                    "Rename observations changed after planning".into(),
+                ));
+            }
+            events.extend(matched);
+        }
+        self.last_move = last;
+        self.done = done;
+        Ok(events)
+    }
+
+    async fn read(&mut self) -> Result<Vec<DeletionStatus>> {
+        // 消费者会删除已交付的路径。游标取自原始行的严格全序，不能以剩余行的偏移量推进。
+        // 历史目录键多一个尾斜线，先按原生路径排序，再用持久键及版本区分同一路径的记录。
+        let after = if self.after.is_some() {
+            " AND deletion_key > ?"
+        } else {
+            ""
+        };
+        let facts = CopyFactRange::and_predicate(self.facts);
+        // 混合轮次先删未参与改名的文件，改名完成后再从深到浅删除空目录。
+        // 文件阶段尚未发布任何改名，无须在内存中保存整轮的文件身份。
+        let filter = match self.phase {
+            Phase::Files => format!(
+                " AND NOT is_dir AND (file_handle IS NULL OR file_handle GLOBAL NOT IN
+                (SELECT file_handle FROM {} FINAL WHERE file_handle IS NOT NULL AND {RENAME_OBSERVATION}{facts}))",
+                self.base
+            ),
+            Phase::Directories => " AND is_dir".to_owned(),
+            _ => String::new(),
+        };
+        let sql = format!(
+            "WITH if(is_dir AND endsWith(relative_path,'/'),substring(relative_path,1,length(relative_path)-1),relative_path) AS item_path,
+                  tuple(-toInt64(length(splitByChar('/',item_path))),item_path,relative_path,version_id) AS deletion_key
+             SELECT deletion_key,backend_kind,backend_id,entry_snapshot FROM {} FINAL
+             WHERE {MISSING_TARGET}{facts}{filter}{after}
+             ORDER BY deletion_key LIMIT {PAGE_ROWS}", self.base
+        );
+        let mut query = self.database.sync_client.query(&sql).bind(1 - self.working);
+        if self.phase == Phase::Files {
+            query = query.bind(self.working).bind(self.facts.is_none());
+        }
+        if let Some(key) = &self.after {
+            query = query.bind(key);
+        }
+        let rows = query.fetch_quorum_all::<DeletionRow>().await?;
+        // 整页都可能是已重放的版本。只按原始行判断结束，退役确认前不推进游标。
+        let done = rows.len() < PAGE_ROWS;
+        let last = rows.last().map(|row| row.deletion_key.clone());
+        let statuses = if self.recovery {
+            let previous = self.after.as_ref().map(|(_, _, path, _)| path.as_str());
+            self.database
+                .copy_recovery_deletions(rows, self.working, self.facts, previous)
+                .await?
+        } else {
+            rows.into_iter()
+                .filter(|row| {
+                    self.phase != Phase::Directories || !self.plan.directories.contains_key(&row.deletion_key.1)
+                })
+                .map(|row| row.into_observation().map(DeletionStatus::Deleted))
+                .collect::<Result<Vec<_>>>()?
+        };
+        self.after = last;
+        self.done = done;
+        Ok(statuses)
+    }
+}
+
+impl ClickHouseDatabase {
+    /// 固定本轮工作状态和复制事实范围，先在全局判断是否需要关联重命名，再交付任何删除。
+    pub async fn detect_deleted_items(&self) -> Result<DeletionCandidates<'_>> {
+        let base = self.catalogue_query_table(&get_scan_base_table_name(&self.job_id))?;
+        let working = self.get_cached_scan_state().await?;
+        let facts = self.copy_fact_range().await?;
+        let recovery = self.is_copy_recovery().await;
+        let (phase, plan) = if recovery || !self.has_rename_candidates(&base, working, facts).await? {
+            (Phase::All, RenamePlan::default())
+        } else {
+            (Phase::Files, self.rename_plan(&base, working, facts).await?)
+        };
+        Ok(DeletionCandidates {
+            pending: Vec::new().into_iter(),
+            pages: DeletionPages {
+                database: self,
+                base,
+                working,
+                facts,
+                after: None,
+                recovery,
+                done: false,
+                plan,
+                phase,
+                last_move: None,
+            },
+        })
+    }
+
+    /// 交付任何物理操作前检查整轮冲突。排序与分批取回宽行时使用同一个父目录优先顺序。
+    async fn rename_plan(&self, base: &str, working: u8, facts: Option<CopyFactRange>) -> Result<RenamePlan> {
+        let mut plan = RenamePlan::default();
+        let mut after = None;
+        loop {
+            let rows = self.move_page(base, working, facts, after.as_ref(), true).await?;
+            let done = rows.len() < PAGE_ROWS;
+            after = rows.last().map(|row| row.move_key.clone());
+            for PlanRow {
+                move_key: (_, old, _),
+                new_path: new,
+                old_count: confirmed,
+                new_count: observed,
+                old_kind,
+                new_kind,
+            } in rows
+            {
+                if confirmed != 1 || observed != 1 || old == new || old_kind != new_kind {
+                    return Err(DatabaseError::RenameAssociationInvalid {
+                        path: old,
+                        reason: "stable identity does not uniquely associate a confirmed old path with a different current path of the same kind",
+                        confirmed_paths: confirmed as usize,
+                        observed_paths: observed as usize,
+                    });
+                }
+                if old_kind == 1 {
+                    let dest = StoragePath::new(new.trim_end_matches('/'))?;
+                    plan.directories.insert(old.trim_end_matches('/').to_owned(), dest);
+                }
+            }
+            if done {
+                return Ok(plan);
+            }
+        }
+    }
+
+    async fn move_page(
+        &self, base: &str, working: u8, facts: Option<CopyFactRange>, after: Option<&(u64, String, String)>,
+        preflight: bool,
+    ) -> Result<Vec<PlanRow>> {
+        let range = CopyFactRange::and_predicate(facts);
+        let criteria = if preflight {
+            " AND (old_kind=1 OR old_kind!=new_kind OR old_count!=1 OR new_count!=1 OR old_path=new_path)"
+        } else {
+            ""
+        };
+        let cursor = if after.is_some() { " AND move_key > ?" } else { "" };
+        let sql = format!(
+            "SELECT tuple(length(splitByChar('/',old_path)),old_path,identity_key) AS move_key,
+                        new_path,old_count,new_count,old_kind,new_kind
+                 FROM (
+                   SELECT assumeNotNull(file_handle) AS identity_key,
+                     countIf(prior) AS old_count,countIf(NOT prior) AS new_count,
+                     minIf(relative_path,prior) AS old_path,minIf(relative_path,NOT prior) AS new_path,
+                     minIf(kind,prior) AS old_kind,minIf(kind,NOT prior) AS new_kind
+                   FROM (SELECT file_handle,relative_path,toUInt16(toUInt8(is_dir)+2*toUInt8(is_symlink)) AS kind,
+                                ({MISSING_TARGET}) AS prior
+                         FROM {base} FINAL WHERE file_handle IS NOT NULL AND (prior OR ({RENAME_OBSERVATION})){range})
+                   GROUP BY file_handle
+                 ) WHERE old_count>0 AND new_count>0{criteria}{cursor} ORDER BY move_key LIMIT {PAGE_ROWS}"
+        );
+        let mut q = self
+            .sync_client
+            .query(&sql)
+            .bind(1 - working)
+            .bind(working)
+            .bind(facts.is_none());
+        if let Some(key) = after {
+            q = q.bind(key);
+        }
+        q.fetch_quorum_all::<PlanRow>().await
+    }
+
+    async fn has_rename_candidates(&self, base: &str, working: u8, facts: Option<CopyFactRange>) -> Result<bool> {
+        // 只探测交集，不能在这里排除多对一、一对多或类型冲突；交由全局分类统一报错。
+        let range = CopyFactRange::and_predicate(facts);
+        let sql = format!(
+            "SELECT count() FROM (SELECT 1 FROM {base} FINAL
+             WHERE {MISSING_TARGET}{range} AND file_handle GLOBAL IN
+                (SELECT file_handle FROM {base} FINAL WHERE file_handle IS NOT NULL
+                 AND {RENAME_OBSERVATION}{range})
+             LIMIT 1)"
+        );
+        Ok(self
+            .sync_client
+            .query(&sql)
+            .bind(1 - working)
+            .bind(working)
+            .bind(facts.is_none())
+            .fetch_quorum_one::<u64>()
+            .await?
+            != 0)
+    }
+
+    /// 同一身份跨批次的旧路径和新观察必须一起判定。
     async fn classify_deleted_candidates(
-        &self, base_table_name: &str, rows: Vec<StorageEntryRecord>, facts: Option<CopyFactRange>,
+        &self, base_table_name: &str, rows: Vec<StorageEntryRecord>, facts: Option<CopyFactRange>, current_state: u8,
     ) -> Result<Vec<DeletionStatus>> {
         let (no_fh_records, fh_records): (Vec<_>, Vec<_>) =
             rows.into_iter().partition(|record| record.file_handle.is_none());
-        let unique_fh_set: HashSet<String> = fh_records
+        let handles: HashSet<_> = fh_records
             .iter()
-            .filter_map(|record| record.file_handle.clone())
+            .filter_map(|record| record.file_handle.as_deref())
             .collect();
-
-        // 第三步：有 file_handle → 分批批量查询
+        let handles: Vec<_> = handles.into_iter().collect();
         let mut fh_groups: HashMap<String, Vec<StorageEntryRecord>> = HashMap::new();
-
-        if !fh_records.is_empty() {
-            const BATCH_SIZE: usize = 10_000;
-            let unique_fh_list: Vec<&str> = unique_fh_set.iter().map(String::as_str).collect();
-            let current_state = self.get_cached_scan_state().await?;
-
-            // 每批 10K 个 fh，避免 SQL 过长
-            for chunk in unique_fh_list.chunks(BATCH_SIZE) {
-                let batch_query = JoinStrategy::build_batch_fh_query_sql(base_table_name, chunk.len(), facts);
-
-                let mut q = self.sync_client.query(&batch_query);
-                for fh in chunk {
-                    q = q.bind(*fh);
-                }
-                // 复制已经确认的新目标不能再被旧路径覆盖；纯扫描仍关联全部当前观察。
-                let q = q.bind(current_state).bind(facts.is_none());
-                let batch_rows = q.fetch_quorum_all::<StorageEntryRecord>().await?;
-
-                for row in batch_rows {
-                    if let Some(fh) = &row.file_handle {
-                        fh_groups.entry(fh.clone()).or_default().push(row);
-                    }
+        for chunk in bounded_keys(&handles, |fh| fh.len()) {
+            let sql = JoinStrategy::build_batch_fh_query_sql(base_table_name, chunk.len(), facts);
+            let mut query = self.sync_client.query(&sql);
+            for fh in chunk {
+                query = query.bind(*fh);
+            }
+            // 复制已经确认的新目标不能再被旧路径覆盖；纯扫描仍关联全部当前观察。
+            let query = query.bind(current_state).bind(facts.is_none());
+            for row in query.fetch_quorum_all::<StorageEntryRecord>().await? {
+                if let Some(fh) = &row.file_handle {
+                    fh_groups.entry(fh.clone()).or_default().push(row);
                 }
             }
         }

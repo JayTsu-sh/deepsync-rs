@@ -1,6 +1,6 @@
 //! 候选事件缓存的元数据摘要；扫描代次由当前基线单独提供。
 use blake3::Hasher;
-use rustc_hash::{FxHashMap, FxHashSet};
+use rustc_hash::FxHashSet;
 use std::borrow::Cow;
 use task_model::observation::ObservedScanEvent;
 use tokio::task::yield_now;
@@ -16,12 +16,12 @@ pub(crate) trait ScanMetadataHash {
 
 /// 仅候选日志可能复用的主键需要摘要；普通基线写入置空以安全失效。
 #[derive(Default)]
-pub(crate) struct CandidateMetadataCache {
-    versions: FxHashMap<String, FxHashSet<String>>,
+pub(crate) struct CandidateMetadataCache<'a> {
+    versions: FxHashSet<(Cow<'a, str>, &'a str)>,
 }
 
-impl CandidateMetadataCache {
-    pub(crate) async fn new(events: &[ObservedScanEvent]) -> Result<Self> {
+impl<'a> CandidateMetadataCache<'a> {
+    pub(crate) async fn new(events: &'a [ObservedScanEvent]) -> Result<Self> {
         check_scan_cancellation()?;
         let mut cache = Self::default();
         for chunk in events.chunks(1024) {
@@ -30,11 +30,7 @@ impl CandidateMetadataCache {
             for event in chunk {
                 if let ObservedScanEvent::Candidate(item) = event {
                     let view = item.view();
-                    cache
-                        .versions
-                        .entry(view.path_key().into_owned())
-                        .or_default()
-                        .insert(view.version_id().into());
+                    cache.versions.insert((view.path_key(), view.version_id()));
                 }
             }
         }
@@ -44,8 +40,7 @@ impl CandidateMetadataCache {
     pub(crate) fn apply(&self, row: &mut NativeScanRecord) {
         let candidate = self
             .versions
-            .get(row.relative_path.as_ref())
-            .is_some_and(|versions| versions.contains(row.version_id));
+            .contains(&(Cow::Borrowed(row.relative_path.as_ref()), row.version_id));
         row.metadata_hash = candidate.then(|| row.scan_metadata_hash());
     }
 }
@@ -186,7 +181,7 @@ mod tests {
             entry: observation()?,
             version_index: None,
         });
-        let cache = CandidateMetadataCache::new(&[candidate]).await?;
+        let cache = CandidateMetadataCache::new(std::slice::from_ref(&candidate)).await?;
         let entry = observation()?;
         let mut row = native(&entry)?;
         cache.apply(&mut row);

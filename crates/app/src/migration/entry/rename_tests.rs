@@ -35,7 +35,7 @@ async fn already_moved_but_unrecorded_target_is_recovered_from_current_source() 
         },
         events: &events,
     }
-    .rename_or_copy(&from, &to, &source, &target)
+    .rename_or_copy(from.path(), &to, &source, &target)
     .await?;
     assert_eq!(result, RenameOutcome::Copied);
     assert_eq!(
@@ -80,7 +80,7 @@ async fn a_confirmed_old_target_is_moved_without_copying_data() -> Result<()> {
         },
         events: &events,
     }
-    .rename_or_copy(&from, &to, &source, &target)
+    .rename_or_copy(from.path(), &to, &source, &target)
     .await?;
     assert_eq!(result, RenameOutcome::Moved);
     assert!(!target_root.path().join("old").exists());

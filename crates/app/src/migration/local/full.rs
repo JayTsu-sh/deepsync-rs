@@ -94,7 +94,7 @@ impl LocalMigration {
                         concurrency: scan_config.concurrency,
                         ..WalkOptions::default()
                     },
-                    NonZeroUsize::MAX,
+                    app_config.sync.traversal_budget_bytes,
                     NonZeroUsize::new(window).unwrap_or(NonZeroUsize::MIN),
                 )
             })
@@ -227,8 +227,8 @@ impl LocalMigration {
                     active: active_entry_counter.clone(),
                 },
                 DirectoryBudget {
-                    count: usize::MAX,
-                    bytes: usize::MAX,
+                    count: app_config.sync.pending_directory_limit.get(),
+                    bytes: app_config.sync.pending_directory_bytes.get(),
                 },
                 task_cancel.clone(),
             )

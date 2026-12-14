@@ -13,7 +13,7 @@ use super::lifecycle::CopyFactRange;
 use crate::error::{DatabaseError, Result};
 use crate::execution::read::QuorumRead;
 use crate::schema::columns::CATALOGUE_COLUMNS as FILE_SCAN_COLUMNS_LIST;
-use crate::schema::records::StorageEntryRecord;
+use crate::schema::records::{DeletionRow, StorageEntryRecord};
 use crate::{DeletionStatus, get_scan_base_table_name, get_scan_state_table_name};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -235,27 +235,30 @@ impl ClickHouseDatabase {
     }
 
     pub(super) async fn copy_recovery_deletions(
-        &self, rows: Vec<StorageEntryRecord>, working: u8,
+        &self, rows: Vec<DeletionRow>, working: u8, facts: Option<CopyFactRange>, previous: Option<&str>,
     ) -> Result<Vec<DeletionStatus>> {
-        let active = self.replayed_paths(&rows, working).await?;
+        let facts = CopyFactRange::and_predicate(facts);
+        let active = self.replayed_paths(&rows, working, &facts).await?;
         let mut retired = Vec::new();
         let mut deleted = Vec::new();
-        let mut emitted = HashSet::new();
+        // 同一路径的所有版本连续，跨页只需上一页末尾的持久路径。
+        let mut emitted = previous.map(str::to_owned);
         for row in rows {
-            if active.contains(&row.relative_path) {
-                retired.push((row.relative_path, row.version_id));
-            } else if emitted.insert(row.relative_path.clone()) {
-                deleted.push(DeletionStatus::Deleted(row.to_observation()?));
+            if active.contains(row.path()) {
+                let (_, _, path, version) = row.deletion_key;
+                retired.push((path, version));
+            } else if emitted.as_deref() != Some(row.path()) {
+                emitted = Some(row.path().to_owned());
+                deleted.push(DeletionStatus::Deleted(row.into_observation()?));
             }
         }
-        self.retire_copy_versions(&retired, working).await?;
+        self.retire_copy_versions(&retired, working, &facts).await?;
         Ok(deleted)
     }
 
-    async fn replayed_paths(&self, old: &[StorageEntryRecord], working: u8) -> Result<HashSet<String>> {
+    async fn replayed_paths(&self, old: &[DeletionRow], working: u8, facts: &str) -> Result<HashSet<String>> {
         let table = self.catalogue_query_table(&get_scan_base_table_name(&self.job_id))?;
-        let facts = CopyFactRange::and_predicate(self.copy_fact_range().await?);
-        let paths: HashSet<_> = old.iter().map(|row| row.relative_path.as_str()).collect();
+        let paths: HashSet<_> = old.iter().map(DeletionRow::path).collect();
         let paths: Vec<_> = paths.into_iter().collect();
         let mut active = HashSet::new();
         for paths in bounded_keys(&paths, |path| path.len()) {
@@ -269,9 +272,8 @@ impl ClickHouseDatabase {
         Ok(active)
     }
 
-    async fn retire_copy_versions(&self, keys: &[(String, String)], working: u8) -> Result<()> {
+    async fn retire_copy_versions(&self, keys: &[(String, String)], working: u8, facts: &str) -> Result<()> {
         let table = self.catalogue_storage_table(&get_scan_base_table_name(&self.job_id))?;
-        let facts = CopyFactRange::and_predicate(self.copy_fact_range().await?);
         for keys in bounded_keys(keys, |(path, version)| path.len().saturating_add(version.len())) {
             let placeholders = vec!["(?,?)"; keys.len()].join(",");
             let values: Vec<_> = keys
@@ -285,7 +287,7 @@ impl ClickHouseDatabase {
 }
 
 // SQL 参数经客户端转义后成为文本；同时约束键数和字节数，覆盖合法长路径。
-fn bounded_keys<T>(keys: &[T], size: impl Fn(&T) -> usize) -> Vec<&[T]> {
+pub(super) fn bounded_keys<T>(keys: &[T], size: impl Fn(&T) -> usize) -> Vec<&[T]> {
     let mut chunks = Vec::new();
     let mut start = 0;
     while start < keys.len() {

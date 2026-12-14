@@ -3,11 +3,15 @@
 
 use super::ScanCuts;
 use crate::ClickHouseConfig;
+use crate::scan::{COMPLETED, FINALIZING, RUNNING, ScanResumeState, ScanStore};
 use crate::{
     execution::transport::build_client,
     scan::{ScanDatabaseExecution, with_scan_cancellation},
 };
-use clickhouse::Compression;
+use clickhouse::{
+    Compression,
+    test::{Mock, handlers},
+};
 use std::{
     net::SocketAddr,
     str::from_utf8,
@@ -147,6 +151,122 @@ async fn capture_waits_for_both_tables_before_returning_a_token() {
 #[tokio::test]
 async fn capture_finishes_the_other_clone_before_returning_failure() {
     capture_case(true).await;
+}
+
+#[tokio::test]
+async fn prior_operations_recheck_submitters_before_querying_ddl_and_mutations() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut cuts = single_cuts(listener.local_addr().unwrap());
+    cuts.cluster = Some("scan_cluster".into());
+    // 旧提交者仍在运行时不能证明 DDL 已排空，未完成的 DDL 也可能继续创建 mutation。
+    let expected = [
+        ("system.processes", 1_u64),
+        ("system.processes", 0),
+        ("system.distributed_ddl_queue", 1),
+        ("system.processes", 0),
+        ("system.distributed_ddl_queue", 0),
+        ("system.mutations", 1),
+        ("system.processes", 0),
+        ("system.distributed_ddl_queue", 0),
+        ("system.mutations", 0),
+    ];
+    let server = async {
+        for (table, pending) in expected {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let sql = request(&mut socket).await;
+            assert!(sql.contains(table), "expected {table} in {sql}");
+            socket
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 8\r\nConnection: close\r\n\r\n")
+                .await
+                .unwrap();
+            socket.write_all(&pending.to_le_bytes()).await.unwrap();
+        }
+    };
+    timeout(Duration::from_secs(3), async {
+        tokio::join!(cuts.await_prior_operations(), server).0.unwrap();
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn manifest_and_baseline_share_only_the_current_execution_drain() {
+    let mock = Mock::new();
+    let mut config = single_config("127.0.0.1:1".parse().unwrap());
+    config.dsn = mock.url().into();
+    let store = ScanStore::new(&config, "job").unwrap();
+    for _ in 0..2 {
+        mock.add(handlers::provide([0u64]));
+        mock.add(handlers::provide([0u64]));
+        mock.add(handlers::record_ddl());
+        mock.add(handlers::provide::<ScanResumeState>([]));
+        let clones: Vec<_> = (0..4).map(|_| mock.add(handlers::record_ddl())).collect();
+        let execution = ScanDatabaseExecution::new(&config).unwrap();
+        with_scan_cancellation(CancellationToken::new(), Some(execution), async {
+            assert!(store.load_resume_state().await.unwrap().is_none());
+            store.capture_scan_baseline().await.unwrap();
+        })
+        .await;
+        for clone in clones {
+            let sql = clone.query().await;
+            assert!(sql.contains("CREATE TABLE") || sql.contains("ATTACH PARTITION"));
+        }
+    }
+}
+
+#[tokio::test]
+async fn finalizing_seals_publish_each_cut_and_defer_collection_until_completion() {
+    let mock = Mock::new();
+    let mut config = single_config("127.0.0.1:1".parse().unwrap());
+    config.dsn = mock.url().into();
+    let store = ScanStore::new(&config, "job").unwrap();
+    let mut state = ScanResumeState {
+        id: 1,
+        schema_version: 1,
+        version: 1,
+        request_key: "checkpoint".into(),
+        generation: 1,
+        incremental: true,
+        phase: RUNNING,
+        event_time: 41,
+        observed_entries: 10,
+        checkpoint: vec![1],
+        statistics: String::new(),
+        baseline_snapshot: "a".repeat(32),
+        checkpoint_snapshot: "a".repeat(32),
+    };
+    mock.add(handlers::provide([0u64]));
+    mock.add(handlers::provide([0u64]));
+    let execution = ScanDatabaseExecution::new(&config).unwrap();
+    with_scan_cancellation(CancellationToken::new(), Some(execution), async {
+        // 周期检查点仍回收旧快照。源末和提交前的两次封存只应写入新的恢复记录。
+        for phase in [RUNNING, FINALIZING, FINALIZING] {
+            state.phase = phase;
+            state.advance().unwrap();
+            let previous = state.checkpoint_snapshot.clone();
+            for _ in 0..4 {
+                mock.add(handlers::record_ddl());
+            }
+            let saved = mock.add(handlers::record::<ScanResumeState>());
+            let cleanup = (phase == RUNNING).then(|| mock.add(handlers::record_ddl()));
+            store.seal_resume_state(&mut state).await.unwrap();
+            let records = saved.collect::<Vec<_>>().await;
+            assert_eq!(records.len(), 1);
+            assert_eq!(records[0].phase, phase);
+            assert_eq!(records[0].version, state.version);
+            assert_eq!(records[0].checkpoint_snapshot, state.checkpoint_snapshot);
+            assert_ne!(state.checkpoint_snapshot, previous);
+            assert_eq!(records[0].baseline_snapshot, "a".repeat(32));
+            if let Some(query) = cleanup {
+                assert!(query.query().await.contains("startsWith(name,"));
+            }
+        }
+        state.phase = COMPLETED;
+        let cleanup = mock.add(handlers::record_ddl());
+        store.cleanup_scan_snapshots(&state).await.unwrap();
+        assert!(cleanup.query().await.contains("startsWith(name,"));
+    })
+    .await;
 }
 
 #[tokio::test]

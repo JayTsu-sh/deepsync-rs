@@ -10,6 +10,7 @@ use tracing::trace;
 use tracing::{debug, info};
 
 use super::ClickHouseDatabase;
+use super::copy_generation::bounded_keys;
 use super::versions::{CatalogueInputs, CatalogueViews};
 use crate::error::{DatabaseError, Result};
 use crate::execution::queries::{
@@ -65,10 +66,13 @@ impl ClickHouseDatabase {
         }
 
         let facts = self.copy_fact_range().await?;
-        let delete_query =
-            self.catalogue_delete_statement(table_name, &vec!["?"; deleted_paths.len()].join(", "), facts)?;
-        let paths = deleted_paths.iter().cloned().map(Value::from).collect::<Vec<_>>();
-        self.execute(&delete_query, &paths).await?;
+        // 参数在客户端转义后写入 SQL 文本。所有分组沿用同一代次上界。
+        for group in bounded_keys(deleted_paths, String::len) {
+            let delete_query =
+                self.catalogue_delete_statement(table_name, &vec!["?"; group.len()].join(", "), facts)?;
+            let paths = group.iter().cloned().map(Value::from).collect::<Vec<_>>();
+            self.execute(&delete_query, &paths).await?;
+        }
 
         info!("Successfully batch deleted {} base records", deleted_paths.len());
         Ok(())

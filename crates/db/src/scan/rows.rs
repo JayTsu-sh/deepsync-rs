@@ -1,6 +1,7 @@
 //! 原生扫描的数据库行投影；只在 SQL 序列化处展开事实，运行时保留 ObservedEntry。
 #[cfg(test)]
 use crate::error::DatabaseError;
+use crate::execution::queries::check_scan_cancellation;
 use crate::scan::ScanFinalEvent;
 use crate::schema::identity::encoded_file_handle;
 use crate::{
@@ -17,6 +18,7 @@ use data_mover::model::{BackendKind, EntryKind, EntrySnapshot, ObservedEntry, St
 use serde::ser::SerializeSeq;
 use serde::{Serialize, Serializer};
 use std::borrow::Cow;
+use std::iter;
 use std::path::Path;
 use std::sync::Arc;
 use task_model::metadata::metadata_digests;
@@ -228,48 +230,53 @@ pub(crate) struct NativeScanRecord<'a> {
     pub copy_data_confirmed: bool,
     pub copy_target_version: Option<&'a str>,
 }
-// 请求边界按载荷预算划分，不能把调用方的批次固定切成千行 HTTP 请求。
-// 预算只统计本请求拥有的编码／字符串，借用的观察由调用方持有。
-// 单个超大行沿用独立请求语义，因此软上限最多超出一行。
-const MAX_NATIVE_REQUEST_BYTES: usize = 8 * 1024 * 1024;
+// 按主要变长字段估算请求负载，软上限最多超出一行。逐行编码后无需保留整批 snapshot。
+const MAX_NATIVE_REQUEST_BYTES: usize = 16 * 1024 * 1024;
 const MAX_NATIVE_REQUEST_ROWS: usize = 65_536;
 
-/// 每次请求保留有界的 snapshot 编码；重试复用原编码和同一去重 token。
-pub(crate) struct NativeWriteBatches<'a> {
-    views: Box<dyn Iterator<Item = ObservedView<'a>> + Send + 'a>,
-    generation: u8,
+/// 重试只复制当前观察及版本位置。写入方在 insert.end 成功后才能推进已确认游标。
+pub(crate) fn native_views(entries: &[Arc<ObservedEntry>]) -> impl Iterator<Item = ObservedView<'_>> + Clone {
+    entries.iter().flat_map(|entry| ObservedView::all(entry))
 }
-impl<'a> NativeWriteBatches<'a> {
-    pub(crate) fn new(entries: &'a [Arc<ObservedEntry>], generation: u8) -> Self {
-        Self {
-            views: Box::new(entries.iter().flat_map(|entry| ObservedView::all(entry))),
-            generation,
+
+pub(crate) fn native_request<'a>(
+    views: &mut impl Iterator<Item = ObservedView<'a>>, generation: u8,
+) -> impl Iterator<Item = Result<NativeScanRecord<'a>>> {
+    let mut bytes = 0usize;
+    let mut rows = 0usize;
+    let mut views = views.take(MAX_NATIVE_REQUEST_ROWS);
+    iter::from_fn(move || {
+        let view = if bytes < MAX_NATIVE_REQUEST_BYTES {
+            views.next()
+        } else {
+            None
+        };
+        let Some(view) = view else {
+            // 编码预算是主要变长列的估计值，实际写入确认由 insert.end 单独记录。
+            tracing::debug!(rows, estimated_bytes = bytes, "Scan native request encoded");
+            return None;
+        };
+        if let Err(error) = check_scan_cancellation() {
+            return Some(Err(error));
         }
-    }
-}
-impl<'a> Iterator for NativeWriteBatches<'a> {
-    type Item = Result<Vec<NativeScanRecord<'a>>>;
-    fn next(&mut self) -> Option<Self::Item> {
-        let mut rows = Vec::new();
-        let mut retained_bytes = 0usize;
-        while rows.len() < MAX_NATIVE_REQUEST_ROWS && retained_bytes < MAX_NATIVE_REQUEST_BYTES {
-            let Some(view) = self.views.next() else {
-                break;
-            };
-            let row = match NativeScanRecord::capture(view, self.generation) {
-                Ok(row) => row,
-                Err(error) => return Some(Err(error)),
-            };
-            retained_bytes = retained_bytes
+        Some(NativeScanRecord::capture(view, generation).inspect(|row| {
+            rows += 1;
+            bytes = bytes
+                // RowBinary 也写入借用列；长路径同时存在于快照、relative_path 和文件名中。
+                .saturating_add(row.relative_path.len())
+                .saturating_add(row.name.len())
+                .saturating_add(row.ext.map_or(0, str::len))
+                .saturating_add(row.version_id.len())
+                .saturating_add(row.source_version_id.len())
+                .saturating_add(row.backend_id.len())
+                .saturating_add(row.marker_state.as_ref().map_or(0, String::len))
                 .saturating_add(row.entry_snapshot.as_bytes().len())
                 .saturating_add(row.tags.as_ref().map_or(0, String::len))
                 .saturating_add(row.metadata_digests.iter().map(String::len).sum::<usize>())
                 .saturating_add(row.identity_key.len())
                 .saturating_add(row.file_handle.as_ref().map_or(0, String::len));
-            rows.push(row);
-        }
-        (!rows.is_empty()).then_some(Ok(rows))
-    }
+        }))
+    })
 }
 
 pub(crate) fn serialize_snapshot<S: Serializer>(
@@ -396,8 +403,10 @@ impl<'a> NativeScanRecord<'a> {
     }
 }
 
-pub(crate) fn event_records(events: &[ObservedScanEvent], time: i64) -> Result<Vec<IncrementalStorageEntryRecord>> {
-    events.iter().map(|event| event_record(event, time)).collect()
+pub(crate) fn event_records(
+    events: &[ObservedScanEvent], time: i64,
+) -> impl ExactSizeIterator<Item = Result<IncrementalStorageEntryRecord>> + Clone {
+    events.iter().map(move |event| event_record(event, time))
 }
 
 pub(crate) fn event_record(event: &ObservedScanEvent, event_time: i64) -> Result<IncrementalStorageEntryRecord> {
@@ -413,11 +422,12 @@ pub(crate) fn event_record(event: &ObservedScanEvent, event_time: i64) -> Result
     ))
 }
 
-pub(crate) fn final_event_records(events: &[ScanFinalEvent], time: i64) -> Vec<IncrementalStorageEntryRecord> {
+pub(crate) fn final_event_records(
+    events: &[ScanFinalEvent], time: i64,
+) -> impl ExactSizeIterator<Item = IncrementalStorageEntryRecord> + Clone {
     events
         .iter()
-        .map(|event| incremental_record(event.item().clone(), event.operation(), event.previous_path(), time))
-        .collect()
+        .map(move |event| incremental_record(event.item().clone(), event.operation(), event.previous_path(), time))
 }
 
 pub(crate) fn incremental_record(
@@ -637,25 +647,31 @@ mod tests {
         ];
         let entry = ObservedEntry::new(StoragePath::new("key")?, EntryKind::File, None, None, identity)?
             .with_history(Some(Box::new(ObjectHistory::whole(records, HistoryOrder::Server)?)))?;
-        let rows = ObservedView::all(&entry)
-            .map(|view| NativeScanRecord::capture(view, 1))
-            .collect::<Result<Vec<_>>>()?;
+        let entry = Arc::new(entry);
+        let mut views = native_views(std::slice::from_ref(&entry)).peekable();
+        assert_eq!(views.peek().map(ObservedView::version_id), Some("null"));
+        let mut interrupted = views.clone();
+        let first = native_request(&mut interrupted, 1).next().transpose()?;
+        let rows = native_request(&mut views, 1).collect::<Result<Vec<_>>>()?;
+        assert_eq!(
+            first.as_ref().map(|row| row.entry_snapshot.as_bytes()),
+            Some(rows[0].entry_snapshot.as_bytes())
+        );
         assert_eq!(rows.len(), 2);
         assert_eq!(rows[0].version_id, "null");
         assert_eq!(rows[0].size, 17);
         assert_eq!(rows[1].version_id, "deleted");
-        let final_rows = final_event_records(&[ScanFinalEvent::Added(rows[0].clone().legacy())], 1);
+        let final_rows: Vec<_> = final_event_records(&[ScanFinalEvent::Added(rows[0].clone().legacy())], 1).collect();
         assert_eq!(final_rows.len(), 1);
         assert_eq!(final_rows[0].version_id, "null");
         let marker = rows[1].observed(&backend)?;
         assert!(marker.view().version().is_some_and(VersionRecord::is_delete_marker));
         assert_eq!(marker.view().version_id(), "deleted");
-        let entry = Arc::new(entry);
         let new = ObservedScanEvent::New(ObservedItem {
-            entry,
+            entry: entry.clone(),
             version_index: Some(1),
         });
-        let events = event_records(&[new], 9)?;
+        let events = event_records(&[new], 9).collect::<Result<Vec<_>>>()?;
         assert_eq!(events.len(), 1);
         assert_eq!(events[0].version_id, "deleted");
         assert_eq!(events[0].size, 0);

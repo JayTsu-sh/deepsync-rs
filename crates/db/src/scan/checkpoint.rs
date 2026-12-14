@@ -99,11 +99,10 @@ impl ScanCuts {
                 "Missing or invalid scan metadata snapshot".into(),
             ));
         }
-        Ok(format!(
-            "{}{token}_{}",
-            self.prefix,
-            if events { "events" } else { "base" }
-        ))
+        // 封存、存在性检查和恢复只操作物理表，集群无需为每个快照创建 Distributed 表。
+        let kind = if events { "events" } else { "base" };
+        let suffix = if self.cluster.is_some() { "_local" } else { "" };
+        Ok(format!("{}{token}_{kind}{suffix}", self.prefix))
     }
 
     fn qualified(&self, table: &str) -> Result<String> {
@@ -118,7 +117,7 @@ impl ScanCuts {
     fn source(&self, events: bool) -> String {
         let table = if events { "incremental" } else { "base" };
         match self.cluster {
-            Some(_) => table.into(),
+            Some(_) => format!("{table}_local"),
             None => format!("{table}_{}", self.job),
         }
     }
@@ -152,7 +151,7 @@ impl ScanCuts {
         execute_request(RequestSafety::IsolatedRestart, || self.capture_once()).await
     }
 
-    async fn ensure_prior_execution_quiescent(&self) -> Result<()> {
+    pub(super) async fn ensure_prior_execution_quiescent(&self) -> Result<()> {
         let Some(execution) = current_execution() else {
             return self.await_prior_operations().await;
         };
@@ -197,21 +196,14 @@ impl ScanCuts {
                 .await?;
             return Ok(());
         }
-        let local = format!("{cut}_local");
-        let source_local = format!("{source}_local");
-        self.synchronize(&source_local).await?;
-        let (target, original) = (self.qualified(&local)?, self.qualified(&source_local)?);
-        let path = format!("/clickhouse/deepsync/{}/{local}/{{shard}}", self.database);
+        self.synchronize(source).await?;
+        let (target, original) = (self.qualified(cut)?, self.qualified(source)?);
+        let path = format!("/clickhouse/deepsync/{}/{cut}/{{shard}}", self.database);
         let tombstone = if events { "" } else { ",is_deleted" };
-        self.client.query(&format!("CREATE TABLE {target}{} AS {original} ENGINE=ReplicatedReplacingMergeTree('{path}','{{replica}}',ver{tombstone})", self.on_cluster()?)).execute_scan().await?;
         self.client
             .query(&format!(
-                "CREATE TABLE {}{} AS {target} ENGINE=Distributed({},{},{},cityHash64(job_id))",
-                self.qualified(cut)?,
-                self.on_cluster()?,
-                identifier(self.cluster.as_deref().unwrap_or_default())?,
-                identifier(&self.database)?,
-                identifier(&local)?
+                "CREATE TABLE {target}{} AS {original} ENGINE=ReplicatedReplacingMergeTree('{path}','{{replica}}',ver{tombstone})",
+                self.on_cluster()?
             ))
             .execute_scan()
             .await?;
@@ -224,7 +216,7 @@ impl ScanCuts {
             .bind(&self.job)
             .execute_scan()
             .await?;
-        self.synchronize(&local).await
+        self.synchronize(cut).await
     }
 
     async fn table_exists(&self, table: &str) -> Result<bool> {
@@ -248,9 +240,7 @@ impl ScanCuts {
                     "Saved scan metadata snapshot is missing; refusing partial recovery".into(),
                 ));
             }
-            if self.cluster.is_some() {
-                self.synchronize(&format!("{table}_local")).await?;
-            }
+            self.synchronize(table).await?;
         }
         for (events, table) in [false, true].into_iter().zip(pair) {
             self.restore_table(&table, &self.source(events)).await?;
@@ -258,11 +248,9 @@ impl ScanCuts {
         Ok(())
     }
 
-    async fn restore_table(&self, cut: &str, source: &str) -> Result<()> {
-        let suffix = if self.cluster.is_some() { "_local" } else { "" };
-        let source_local = format!("{source}{suffix}");
-        let source = self.qualified(&source_local)?;
-        let cut = self.qualified(&format!("{cut}{suffix}"))?;
+    async fn restore_table(&self, cut: &str, source_local: &str) -> Result<()> {
+        let source = self.qualified(source_local)?;
+        let cut = self.qualified(cut)?;
         // 不依赖新版本的空分区 REPLACE 选项；恢复期间 working 仅供本执行访问。
         // 中途失败再次从同一不可变 cut 重建，空快照也可以准确清除未确认尾部。
         let partition = if self.cluster.is_some() { "?" } else { "tuple()" };
@@ -289,29 +277,74 @@ impl ScanCuts {
         };
         query.execute_scan().await?;
         self.await_prior_operations().await?;
-        self.synchronize(&source_local).await
+        self.synchronize(source_local).await
     }
 
     /// HTTP 查询退出后，DDL/mutation 仍可能在服务端执行。跨执行按稳定 job 标签排空，
     /// 旧 reset 及最终化 DELETE 也必须先结束，不能只等待分区恢复语句。
     pub(super) async fn await_prior_operations(&self) -> Result<()> {
         let start = Instant::now();
+        let mut wait = Duration::ZERO;
+        let mut poll = 0_u32;
         loop {
             check_scan_cancellation()?;
+            poll += 1;
             let remaining = Duration::from_secs(30).saturating_sub(start.elapsed());
+            // 旧提交者可能产生 DDL，DDL 又可能产生 mutation。上游未排空时，
+            // 下游结果无法作为排空证明，留到下一轮从提交者开始重新检查。
+            let mut stage = "submitters";
             let checks = async {
-                Ok::<_, DatabaseError>(
-                    self.pending_submitters()
-                        .await?
-                        .saturating_add(self.pending_ddl().await?)
-                        .saturating_add(self.pending_mutations().await?),
-                )
+                let started = Instant::now();
+                let submitters = self.pending_submitters().await?;
+                stage = "ddl";
+                let submitted = Instant::now();
+                let ddl_checked = submitters == 0 && self.cluster.is_some();
+                let ddl = if ddl_checked { self.pending_ddl().await? } else { 0 };
+                stage = "mutations";
+                let queued = Instant::now();
+                let mutations_checked = submitters == 0 && ddl == 0;
+                let mutations = if mutations_checked {
+                    self.pending_mutations().await?
+                } else {
+                    0
+                };
+                tracing::debug!(
+                    poll,
+                    wait_ms = wait.as_millis(),
+                    submitters_ms = (submitted - started).as_millis(),
+                    ddl_ms = if ddl_checked {
+                        (queued - submitted).as_millis()
+                    } else {
+                        0
+                    },
+                    mutations_ms = if mutations_checked {
+                        queued.elapsed().as_millis()
+                    } else {
+                        0
+                    },
+                    submitters,
+                    ddl,
+                    mutations,
+                    ddl_checked,
+                    mutations_checked,
+                    "Scan drain poll"
+                );
+                Ok::<_, DatabaseError>(submitters.saturating_add(ddl).saturating_add(mutations))
             };
             let pending = timeout(remaining.min(Duration::from_secs(5)), checks)
                 .await
                 .map_err(|_| {
                     DatabaseError::TransactionError("Timed out checking previous scan database operations".into())
-                })??;
+                })
+                .flatten()
+                .inspect_err(|_| {
+                    tracing::debug!(
+                        poll,
+                        stage,
+                        elapsed_ms = start.elapsed().as_millis(),
+                        "Scan drain failed"
+                    );
+                })?;
             if pending == 0 {
                 return Ok(());
             }
@@ -320,7 +353,9 @@ impl ScanCuts {
                     "Previous scan database operations are still pending; refusing new writes".into(),
                 ));
             }
+            let waiting = Instant::now();
             scan_retry_delay(Duration::from_millis(50)).await?;
+            wait = waiting.elapsed();
         }
     }
 
@@ -345,12 +380,22 @@ impl ScanCuts {
         let Some(cluster) = &self.cluster else {
             return Ok(0);
         };
-        // 旧执行按完整的限定库名和 job 字面量匹配，避免相似库名互相阻塞。
-        // 新执行用稳定的数据库/job 标签覆盖所有类型的 DDL。
-        let count = self.client.query("SELECT count() FROM system.distributed_ddl_queue WHERE cluster=? AND position(query,?)>0 AND (startsWith(settings['log_comment'],?) OR position(query,?)>0) AND (status IS NULL OR status NOT IN ('Finished','Removing'))")
-            .bind(cluster).bind(format!("{}.", identifier(&self.database)?)).bind(job_query_prefix(&self.database, &self.job))
-            .bind(format!("'{}'", self.job)).fetch_quorum_one().await?;
-        Ok(count)
+        // 标签已包含库和作业身份。没有标签的旧 DDL 还要匹配完整库名及作业字面量；
+        // 队列可能已去掉库名反引号，裸名左侧要保留边界，不能误匹配同后缀的库。
+        self.client
+            .query(
+                "SELECT count() FROM system.distributed_ddl_queue
+                 WHERE cluster=? AND (status IS NULL OR status NOT IN ('Finished','Removing'))
+                   AND (startsWith(settings['log_comment'],?)
+                        OR ((position(query,?)>0 OR position(query,?)>0) AND position(query,?)>0))",
+            )
+            .bind(cluster)
+            .bind(job_query_prefix(&self.database, &self.job))
+            .bind(format!("{}.", identifier(&self.database)?))
+            .bind(format!(" {}.", self.database))
+            .bind(format!("'{}'", self.job))
+            .fetch_quorum_one()
+            .await
     }
 
     async fn pending_mutations(&self) -> Result<u64> {
@@ -359,7 +404,6 @@ impl ScanCuts {
         } else {
             "system.mutations".into()
         };
-        let suffix = if self.cluster.is_some() { "_local" } else { "" };
         let scope = if self.cluster.is_some() {
             " AND position(command,?)>0"
         } else {
@@ -371,8 +415,8 @@ impl ScanCuts {
                 "SELECT count() FROM {table} WHERE database=? AND table IN (?,?) AND NOT is_done{scope}"
             ))
             .bind(&self.database)
-            .bind(format!("{}{suffix}", self.source(false)))
-            .bind(format!("{}{suffix}", self.source(true)));
+            .bind(self.source(false))
+            .bind(self.source(true));
         let query = if self.cluster.is_some() {
             query.bind(format!("'{}'", self.job))
         } else {

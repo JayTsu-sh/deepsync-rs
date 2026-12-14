@@ -1,7 +1,7 @@
 use std::iter;
 
 use data_mover::error::StorageError as NativeStorageError;
-use data_mover::integrity::IntegritySide as NativeIntegritySide;
+use data_mover::integrity::{IntegrityIgnored, IntegritySide as NativeIntegritySide};
 use data_mover::metadata::MetadataVerificationError;
 use data_mover::model::MetadataFamily;
 use data_mover::model::MetadataObservationFailure;
@@ -136,10 +136,29 @@ pub enum StorageError {
     DirectoryNotFound(String),
     #[error("transfer cancelled by caller")]
     Cancelled,
+    #[error("Integrity check missing entry: {path}, side={side:?}")]
+    IntegrityMissing {
+        path: StoragePath,
+        side: NativeIntegritySide,
+    },
+    #[error("Integrity check failed: {path}, side={side:?}: {source}; {}", safe_diagnostic_text(role_diagnostic(.source)))]
+    IntegrityComparison {
+        path: StoragePath,
+        side: NativeIntegritySide,
+        #[source]
+        source: StorageRoleFailure,
+    },
     #[error("Data mismatch: {0:?}")]
     MismatchData(Vec<MismatchDataField>),
     #[error("Metadata mismatch: {0:?}")]
     MismatchMeta(Vec<MismatchMetaField>),
+    #[error("Cannot verify repaired metadata: {path}, field={field:?}")]
+    IntegrityMetadataUnverified { path: StoragePath, field: IntegrityIgnored },
+    #[error("Data mismatch: {data:?}, metadata mismatch: {metadata:?}")]
+    MismatchDataAndMeta {
+        data: Vec<MismatchDataField>,
+        metadata: Vec<MismatchMetaField>,
+    },
     #[error(transparent)]
     IoError(#[from] std::io::Error),
     #[error(transparent)]
@@ -208,7 +227,16 @@ impl StorageError {
     }
     pub fn is_not_found(&self) -> bool {
         matches!(self, Self::FileNotFound(_) | Self::DirectoryNotFound(_))
-            || matches!(self, Self::Role(StorageRoleFailure::Entry(error)) if error.class() == FailureClass::NotFound)
+            || matches!(
+                self,
+                Self::IntegrityMissing {
+                    side: NativeIntegritySide::Destination,
+                    ..
+                }
+            )
+            || matches!(self, Self::Role(StorageRoleFailure::Entry(error))
+                | Self::IntegrityComparison { side: NativeIntegritySide::Destination, source: StorageRoleFailure::Entry(error), .. }
+                if error.class() == FailureClass::NotFound)
     }
     pub fn is_cancelled(&self) -> bool {
         matches!(
@@ -218,11 +246,13 @@ impl StorageError {
             || matches!(self, Self::NamespaceRead(NamespaceReadFailure::Cancelled { .. }))
             || matches!(self,
                 Self::Role(StorageRoleFailure::Entry(error))
+                | Self::IntegrityComparison { source: StorageRoleFailure::Entry(error), .. }
                 | Self::TargetPersistenceUnconfirmed { source: StorageRoleFailure::Entry(error), .. }
                 | Self::SourceCleanupContentUnverified { source: StorageRoleFailure::Entry(error), .. }
                 if error.class() == FailureClass::Cancelled)
             || matches!(self,
-                Self::SourceCleanupContentUnverified { source: StorageRoleFailure::Session(error), .. }
+                Self::IntegrityComparison { source: StorageRoleFailure::Session(error), .. }
+                | Self::SourceCleanupContentUnverified { source: StorageRoleFailure::Session(error), .. }
                 if error.class() == FailureClass::Cancelled)
             || matches!(self, Self::SourcePurgeRefused { source, .. } if
             iter::once(source.source.as_ref()).chain(source.additional.iter().map(|(_, cause)| cause))
