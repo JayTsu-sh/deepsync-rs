@@ -6,6 +6,7 @@ import http.client
 import http.server
 import json
 import os
+import re
 from pathlib import Path
 import signal
 import socket
@@ -180,6 +181,18 @@ def check_report(report, outcome, *, failed):
         assert (report["detail"]["error_count"] > 0 or report["task_error_count"] > 0) == failed, report
 
 
+def check_startup_log(log, mode, rejected):
+    stages = re.findall(r'Scan startup stage finished stage="([a-z_]+)" elapsed_ms=(\d+) success=(true|false)', log)
+    expected = ["preflight"]
+    if not rejected:
+        expected.append("drain")
+        if mode == "cluster":
+            expected.extend(["schema", "staging"])
+        expected.append("manifest")
+    assert [name for name, _, _ in stages] == expected, stages
+    assert all(success == ("false" if rejected else "true") for _, _, success in stages), stages
+
+
 def exhausted_window(log_lines):
     # 先前的副本滞后可能已经恢复。全部请求恢复后才会重置窗口，取唯一耗尽记录前的最后一次开始。
     end, = [i for i, line in enumerate(log_lines) if "ClickHouse connection recovery window exhausted" in line]
@@ -257,6 +270,8 @@ def run_scan(binary, work, config, source, database, name, relay, *, resume=Fals
         assert all("generation_commit_result" not in report for report in relay.callbacks if not report["is_final"])
     report = max(new, key=lambda value: value["callback_identity"]["sequence"])
     (work / f"{name}.json").write_text(json.dumps(report, ensure_ascii=False, indent=2) + "\n")
+    if not callback_driver:
+        check_startup_log(scanner_log.read_text(), relay.mode, fault == "preflight")
     result = relay.fault
     lower = None if result.first_probe_at is None else result.scan_exit_at - result.first_probe_at
     upper = None if result.disconnected_at is None else result.scan_exit_at - result.disconnected_at

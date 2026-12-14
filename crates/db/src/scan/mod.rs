@@ -7,7 +7,7 @@ use crate::{
     get_scan_base_table_name,
 };
 use data_mover::model::ObservedEntry;
-use std::sync::Arc;
+use std::{future::Future, sync::Arc, time::Instant};
 use task_model::observation::ObservedScanEvent;
 
 pub mod analysis;
@@ -22,6 +22,19 @@ pub use compare::ScanFinalEvents;
 pub(crate) mod rows;
 pub use crate::execution::{ConnectivityWatch, ScanDatabaseExecution, ScanQueryCancellation, with_scan_cancellation};
 use checkpoint::ScanCuts;
+
+// 只记录阶段和结果。计时覆盖现有恢复等待，不改变请求的取消、重试和错误语义。
+async fn startup_stage<T>(stage: &'static str, operation: impl Future<Output = Result<T>>) -> Result<T> {
+    let started = Instant::now();
+    let result = operation.await;
+    tracing::info!(
+        stage,
+        elapsed_ms = started.elapsed().as_millis(),
+        success = result.is_ok(),
+        "Scan startup stage finished"
+    );
+    result
+}
 
 enum Store {
     Single(ClickHouseDatabase),
@@ -121,11 +134,17 @@ impl ScanStore {
     pub fn query_cancellation(&self) -> ScanQueryCancellation {
         self.queries.clone()
     }
+    pub async fn ping(&self) -> Result<()> {
+        match &self.inner {
+            Store::Single(store) => startup_stage("preflight", store.ping()).await,
+            Store::Cluster(store) => startup_stage("preflight", store.ping()).await,
+        }
+    }
     /// 先排空前次执行的 DDL/mutation，再读取恢复状态；旧 reset 也必须先完成。
     pub async fn load_resume_state(&self) -> Result<Option<ScanResumeState>> {
-        self.cuts.ensure_prior_execution_quiescent().await?;
+        startup_stage("drain", self.cuts.ensure_prior_execution_quiescent()).await?;
         match &self.inner {
-            Store::Single(store) => store.load_resume_state().await,
+            Store::Single(store) => startup_stage("manifest", store.load_resume_state()).await,
             Store::Cluster(store) => store.load_resume_state().await,
         }
     }
@@ -289,7 +308,6 @@ impl ScanStore {
         }
     }
     delegate! {
-        ping()->Result<()>;
         resume_execution_is_incremental()->Result<bool>;
         save_resume_state(state:&ScanResumeState)->Result<()>;
         cleanup_resume_batch()->Result<()>;

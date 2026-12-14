@@ -26,7 +26,7 @@ use crate::execution::base_client;
 #[cfg(test)]
 use crate::scan::FINALIZING;
 use crate::scan::ScanResumeStatistics;
-use crate::scan::{ScanGenerationStart, ScanResumeState};
+use crate::scan::{ScanGenerationStart, ScanResumeState, startup_stage};
 use crate::schema::columns::FILE_SCAN_COLUMNS_LIST;
 use crate::schema::columns::{FILE_INCREMENTAL_SCAN_COLUMNS_DEFINITION, FILE_SCAN_COLUMNS_DEFINITION};
 #[cfg(test)]
@@ -404,9 +404,9 @@ impl ClusterScanStore {
     }
 
     pub(crate) async fn load_resume_state(&self) -> Result<Option<ScanResumeState>> {
-        self.initialize().await?;
-        self.cleanup_abandoned_batches().await?;
-        self.read_resume_state().await
+        startup_stage("schema", self.initialize()).await?;
+        startup_stage("staging", self.cleanup_abandoned_batches()).await?;
+        startup_stage("manifest", self.read_resume_state()).await
     }
 
     async fn read_resume_state(&self) -> Result<Option<ScanResumeState>> {
