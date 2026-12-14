@@ -288,7 +288,7 @@ async fn exercise(fixture: &Fixture) -> Result<()> {
             .with_option("mutations_sync", "2");
         client
             .query(&format!(
-                "ALTER TABLE `{}`.base_local ON CLUSTER clickhouse DELETE WHERE job_id='scan_a' AND sleep(2)=0",
+                "ALTER TABLE `{}`.base_local{cluster} DELETE WHERE job_id='scan_a' AND sleep(2)=0",
                 fixture.config.database
             ))
             .execute()
