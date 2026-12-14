@@ -394,9 +394,9 @@ if [[ "$client_faults" == true ]]; then
 fi
 export LD_PRELOAD="$nss${LD_PRELOAD:+:$LD_PRELOAD}" NSS_WRAPPER_HOSTS="$runtime/hosts"
 export NSS_WRAPPER_PASSWD=/etc/passwd NSS_WRAPPER_GROUP=/etc/group KRB5_CONFIG="$runtime/krb5.conf"
-export LAB_HDFS_LOCATION='hdfs://deepsync-lab-ci%40HDFS.INTERNAL@hdfscluster/'
-export LAB_HDFS_ADMIN_USER='deepsync-lab-ci@HDFS.INTERNAL' LAB_HDFS_CONFIG_DIR="$runtime"
-export LAB_HDFS_KEYTAB="$ci_dir/client.keytab" LAB_HDFS_BASE_PATH='/tmp/deepsync-nightly/deepsync-lab-ci'
+export LAB_HDFS_LOCATION='hdfs://terrasync-lab-ci%40HDFS.INTERNAL@hdfscluster/'
+export LAB_HDFS_ADMIN_USER='terrasync-lab-ci@HDFS.INTERNAL' LAB_HDFS_CONFIG_DIR="$runtime"
+export LAB_HDFS_KEYTAB="$ci_dir/client.keytab" LAB_HDFS_BASE_PATH='/tmp/terrasync-nightly/terrasync-lab-ci'
 export LAB_HDFS_FINGERPRINT="hdfscluster-kerberos/10.30.3.160+10.30.3.162/ssh-gateway-$selected_gateway"
 export LAB_HDFS_TUNNEL_GATEWAY="$selected_gateway"
 check_forwards

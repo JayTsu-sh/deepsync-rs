@@ -68,7 +68,7 @@ from pathlib import Path
 assert os.environ["KRB5CCNAME"].startswith("MEMORY:")
 assert sys.argv[1:3] == ["-k", "-t"]
 assert Path(sys.argv[3]).name == "client.keytab"
-assert sys.argv[4] == "deepsync-lab-ci@HDFS.INTERNAL"
+assert sys.argv[4] == "terrasync-lab-ci@HDFS.INTERNAL"
 config = Path(os.environ["KRB5_CONFIG"]).read_text()
 kdcs = [line.split("=", 1)[1].strip() for line in config.splitlines() if line.strip().startswith("kdc =")]
 assert len(kdcs) == 1
@@ -160,7 +160,8 @@ with socket.socket(socket.AF_UNIX) as server:
                 "-c",
                 (
                     "import os; from pathlib import Path; print(os.environ['LAB_HDFS_FINGERPRINT']);"
-                    "print(Path(os.environ['KRB5_CONFIG']).read_text())"
+                    "print(Path(os.environ['KRB5_CONFIG']).read_text());"
+                    "print(os.environ['LAB_HDFS_BASE_PATH'])"
                 ),
             ],
             check=False,
@@ -175,6 +176,7 @@ with socket.socket(socket.AF_UNIX) as server:
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(self.starts.read_text().splitlines(), [PRIMARY, BACKUP])
         self.assertEqual(self.users.read_text().splitlines(), ["terrasync-fwd", "terrasync-fwd"])
+        self.assertIn("/tmp/terrasync-nightly/terrasync-lab-ci", result.stdout)
         self.assertIn(f"ssh-gateway-{BACKUP}", result.stdout)
         self.assertLess(
             result.stdout.index("127.0.0.161:10088"),

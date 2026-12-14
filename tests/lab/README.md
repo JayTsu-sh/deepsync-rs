@@ -454,9 +454,10 @@ The runner-only directory `~/.local/share/deepsync-hdfs-ci` contains
 `libnss-wrapper` library under `pkg/usr/lib/x86_64-linux-gnu/`. Install pins for
 both gateways, restrict the forwarding key on each to the seven approved
 NameNode, DataNode and KDC destinations, and provision the replica for the
-same Kerberos realm and principals. The gateway SSH account remains `terrasync-fwd`,
-which is provisioned independently of the repository name. The test principal owns only its private
-directory under `/tmp/deepsync-nightly/deepsync-lab-ci`. Keep node service and
+same Kerberos realm and principals. The gateway SSH account remains
+`terrasync-fwd`, which is provisioned independently of the repository name. The
+HDFS principal remains `terrasync-lab-ci@HDFS.INTERNAL` and owns only its private
+base path under `/tmp/terrasync-nightly/terrasync-lab-ci`. Keep node service and
 administrator keytabs off the runner.
 
 Stage the updated `hdfs-runner/loopback.nft` to
