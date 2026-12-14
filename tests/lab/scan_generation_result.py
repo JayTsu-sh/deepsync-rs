@@ -30,6 +30,8 @@ class Fault:
         self.cleanups = 0
         self.archive_delayed = False
         self.snapshot_collections = []
+        self.snapshot_creates = 0
+        self.candidate_cleanups = 0
         self.stage_drops = []
         self.disconnected_at = None
         self.first_probe_at = None
@@ -61,7 +63,7 @@ class Relay(http.server.BaseHTTPRequestHandler):
             self.send_response(204)
             self.end_headers()
             return
-        query = urllib.parse.unquote_plus(self.path).upper() + body[:200].decode(errors="ignore").upper()
+        query = urllib.parse.unquote_plus(self.path).upper() + body[:512].decode(errors="ignore").upper()
         fault = self.server.fault
         write = "INSERT INTO STATE (JOB_ID,GENERATION,EPOCH,VER)" in query or (
             "INSERT INTO STATE_SCAN_RESULT " in query and "SCAN_EPOCH" in query
@@ -109,6 +111,13 @@ class Relay(http.server.BaseHTTPRequestHandler):
                     return
         if "SELECT NAME FROM SYSTEM.TABLES" in query and "STARTSWITH(NAME,'SCAN_CUT_" in query:
             fault.snapshot_collections.append(fault.published)
+        if "CREATE TABLE " in query and "SCAN_CUT_" in query:
+            fault.snapshot_creates += 1
+        if "ALTER TABLE " in query and "DELETE WHERE" in query and "CANDIDATE_NEW" in query:
+            fault.candidate_cleanups += 1
+        if fault.mode == "summary-refused" and "SELECT OPERATION_TYPE,IS_DIR,IS_SYMLINK,IS_REGULAR_FILE,COUNT()" in query:
+            self.send_error(403, "owned fixture rejects the event summary")
+            return
         if fault.published and "DROP TABLE IF EXISTS " in query and "SCAN_CUT_" in query:
             if fault.mode == "cleanup":
                 fault.cleanups += 1
@@ -372,7 +381,7 @@ def check_handoff(binary, work, config, source, database, relay):
                        cwd=work, stdout=log, stderr=subprocess.STDOUT, check=True, timeout=60)
     manifest = generations(database, "scan_result")[-1]
     assert manifest["phase"] == "completed" and manifest["plan"]["mode"] == "full", manifest
-    assert {path.name: path.read_bytes() for path in target.iterdir()} == {"file": b"baseline", "added": b"new"}
+    assert {path.name: path.read_bytes() for path in target.iterdir()} == {"file": b"baseline", "added": b"modified and longer"}
     print(f"{work.name} scan-to-copy handoff completed", flush=True)
 
 
@@ -473,10 +482,24 @@ read_timeout = 1
     scan("verified", fault="verified")
     verified, baseline, phase = evidence(database, mode)
     assert verified == baseline and phase == 2 and verified > committed
-    # 前一轮提交后的清理被拒。新轮次启动和提交完成后各回收一次，两个封存之间不回收。
+    # 前一轮提交后的清理被拒。新轮次启动和提交完成后各回收一次。
     assert relay.fault.snapshot_collections == [0, 1], relay.fault.snapshot_collections
+    # 没有本轮事件，复用已确认的源末快照；只创建基线与源末两对表。
+    assert relay.fault.snapshot_creates == 4 and relay.fault.candidate_cleanups == 0
     assert not snapshot_tables(database, mode)
     assert relay.fault.writes == relay.fault.published == 1 and relay.fault.probes > 0
+    if not callback_driver:
+        # 不能把汇总读取失败视为没有事件，也不能仅凭最终事件空页忽略直接写入的修改。
+        scan("summary-refused", resume=True, fault="summary-refused", outcome="not_committed", failed=True)
+        interrupted, prior, phase = evidence(database, mode)
+        assert interrupted > verified == prior and phase == 1 and relay.fault.writes == 0
+        scan("summary-retry", resume=True)
+        assert evidence(database, mode) == (interrupted, interrupted, 2)
+        assert relay.fault.snapshot_creates == 2
+        (source / "added").write_bytes(b"modified and longer")
+        changed = scan("modified")
+        assert changed["detail"]["changed_count"] == 1
+        assert relay.fault.snapshot_creates == 6 and relay.fault.candidate_cleanups == 1
     scan("gateway", fault="gateway")
     gateway, baseline, phase = evidence(database, mode)
     assert gateway == baseline and phase == 2 and gateway > verified
@@ -506,9 +529,9 @@ read_timeout = 1
     assert relay.fault.writes == 1 and relay.fault.published == 0 and relay.fault.probes > 0
     held = relay.fault.held
     if not callback_driver:
-        # 反复在提交前断开。基线、前一个恢复点和新恢复点各有两张物理表，不随重试累积。
+        # 首次无变更只保留基线和源末快照，恢复中的最终化仍独立封存。
         cuts = snapshot_tables(database, mode)
-        assert len(cuts) == 6, cuts
+        assert len(cuts) == 4, cuts
         repeated = scan("missing-again", resume=True, fault="missing", outcome="pending_confirmation",
                         failed=True)["callback_identity"]
         assert repeated["round_id"] == missing["round_id"] and repeated["attempt_id"] != missing["attempt_id"]

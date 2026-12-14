@@ -299,7 +299,7 @@ async fn run(
     }
     cancel.check()?;
     let finalizing = Instant::now();
-    let statistics = final_statistics(database, state, consumers, batch_size, &cancel).await?;
+    let (statistics, snapshot) = final_statistics(database, state, consumers, batch_size, &cancel).await?;
     cancel.check()?;
     consumers.reconcile_scan_statistics(statistics).await;
     cancel.check()?;
@@ -307,11 +307,9 @@ async fn run(
     state.phase = FINALIZING;
     state.advance()?;
     let sealing = Instant::now();
-    if state.incremental {
-        cancel.operation(database.seal_resume_state(state)).await?;
-    } else {
-        // 全量汇总只读；源末屏障已确认 FINALIZING 快照，只更新统计 manifest。
-        cancel.operation(database.save_resume_state(state)).await?;
+    match snapshot {
+        FinalSnapshot::Capture => cancel.operation(database.seal_resume_state(state)).await?,
+        FinalSnapshot::Reuse => cancel.operation(database.save_resume_state(state)).await?,
     }
     cancel.check()?;
     let committing = Instant::now();
@@ -321,6 +319,7 @@ async fn run(
     let finishing = Instant::now();
     let result = finish_generation(database, state, &cancel).await;
     info!(
+        ?snapshot,
         finalize_ms = (sealing - finalizing).as_millis(),
         seal_ms = (committing - sealing).as_millis(),
         commit_ms = (finishing - committing).as_millis(),
@@ -431,42 +430,53 @@ fn sort_batch(batch: &mut [Arc<ObservedEntry>]) {
     batch.sort_by(|a, b| a.path().as_str().cmp(b.path().as_str()));
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum FinalSnapshot {
+    Reuse,
+    Capture,
+}
+
 async fn final_statistics(
     database: &ScanStore, state: &ScanResumeState, consumers: &TaskStatistics, batch_size: usize,
     cancel: &ScanCancellation,
-) -> Result<ScanResumeStatistics> {
+) -> Result<(ScanResumeStatistics, FinalSnapshot)> {
     if !state.incremental {
-        return cancel
+        let statistics = cancel
             .operation(database.resume_statistics(state.generation, None))
-            .await;
+            .await?;
+        return Ok((statistics, FinalSnapshot::Reuse));
     }
     // 所有观察已确认；最终化只删除旧代次，当前快照可并发只读汇总。两个分支均等待退出。
     let (events, statistics) = join!(
         cancel.operation(finalize_events(database, state, consumers, batch_size, cancel)),
         cancel.operation(database.resume_statistics(state.generation, None)),
     );
-    events?;
+    let snapshot = events?;
     let mut statistics = statistics?;
     cancel.check()?;
-    // 公共事件全部确认后再读本轮计数，包含中断前已落盘的最终化决定。
-    statistics.events = cancel
-        .operation(database.resume_event_statistics(state.event_time))
-        .await?;
-    Ok(statistics)
+    if snapshot == FinalSnapshot::Capture {
+        // 公共事件全部确认后再读本轮计数，包含中断前已落盘的最终化决定。
+        statistics.events = cancel
+            .operation(database.resume_event_statistics(state.event_time))
+            .await?;
+    }
+    Ok((statistics, snapshot))
 }
 
 async fn finalize_events(
     database: &ScanStore, state: &ScanResumeState, consumers: &TaskStatistics, batch_size: usize,
     cancel: &ScanCancellation,
-) -> Result<()> {
+) -> Result<FinalSnapshot> {
     let mut pages = database.resolve_final_events(state.event_time).await?;
     let mut events = PathBatch::new(batch_size);
+    let mut had_events = false;
     loop {
         cancel.check()?;
         let page = pages.next_page().await?;
         if page.is_empty() {
             break;
         }
+        had_events = true;
         for entry in page {
             cancel.check()?;
             let bytes = entry.item().relative_path.len().saturating_add(match &entry {
@@ -478,10 +488,18 @@ async fn finalize_events(
             }
         }
     }
-    flush_final_events(database, state, consumers, &mut events, cancel).await?;
+    if !events.rows().is_empty() {
+        flush_final_events(database, state, consumers, &mut events, cancel).await?;
+    }
     cancel.check()?;
+    // 空页不证明候选已清空。源末屏障后没有写入，且本轮连候选和直接变更也没有，
+    // 才能复用源末快照及空事件计数。RECOVERING 仍独立封存。
+    if !had_events && state.phase == FINALIZING && database.resume_event_statistics(state.event_time).await?.is_empty()
+    {
+        return Ok(FinalSnapshot::Reuse);
+    }
     database.cleanup_candidates(state.event_time).await?;
-    Ok(())
+    Ok(FinalSnapshot::Capture)
 }
 
 async fn flush_final_events(
