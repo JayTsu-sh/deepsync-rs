@@ -1,6 +1,6 @@
 //! 增量迁移，先确认观察和更新，再判定目标删除与重命名。
 
-use std::{sync::Arc, time::Instant};
+use std::{mem, sync::Arc, time::Instant};
 
 use super::pipeline::{PipelineConfig, cleanup_check, read_policy};
 use db::{ClickHouseDatabase, INCREMENTAL_SCAN_TABLE_BASE_NAME};
@@ -258,7 +258,7 @@ impl LocalMigration {
 
         // ── 14. 等待 scan workers 完成 ──
         let mut scan_result = finish_copy_phase(scan_worker_handles).await;
-        let tail = std::mem::replace(&mut *pending_tail.lock().await, PathBatch::new(batch_size));
+        let tail = mem::replace(&mut *pending_tail.lock().await, PathBatch::new(batch_size));
         if scan_result.is_ok() && !tail.rows().is_empty() {
             scan_result = CopyDatabaseExecution::run_optional_child(
                 consumer_manager.copy_database_execution(),

@@ -5,8 +5,8 @@ use task_model::observation::ObservedItem;
 
 // 外部crate
 use data_mover::model::ObservedEntry;
-use db::ClickHouseDatabase;
 use db::error::DatabaseError;
+use db::{ClickHouseDatabase, Result as DatabaseResult};
 use task_model::{CopyCompletion, CopyReadiness, StorageEntryMessage};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
@@ -487,9 +487,7 @@ impl DatabaseConsumer {
         Self::finish_batch(batch, failures, result);
     }
 
-    fn finish_batch<T>(
-        batch: &mut PathBatch<T>, failures: &mut DatabaseFailures, result: std::result::Result<(), DatabaseError>,
-    ) {
+    fn finish_batch<T>(batch: &mut PathBatch<T>, failures: &mut DatabaseFailures, result: DatabaseResult<()>) {
         let records = batch.rows().len();
         if let Err(error) = result {
             error!(records, %error, "Database consumer batch failed");

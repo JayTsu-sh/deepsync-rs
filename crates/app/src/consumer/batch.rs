@@ -1,5 +1,6 @@
 //! 业务批次同时受配置行数和实际路径字节限制。单个观察（包括历史分段）不拆开。
 use data_mover::model::ObservedEntry;
+use std::mem;
 
 pub(crate) const MAX_PATH_BYTES: usize = 16 * 1024 * 1024;
 
@@ -44,11 +45,11 @@ impl<T> PathBatch<T> {
             && tail.bytes <= MAX_PATH_BYTES.saturating_sub(self.bytes)
         {
             if self.rows.is_empty() {
-                std::mem::swap(&mut self.rows, &mut tail.rows);
+                mem::swap(&mut self.rows, &mut tail.rows);
             } else {
                 self.rows.append(&mut tail.rows);
             }
-            self.bytes += std::mem::take(&mut tail.bytes);
+            self.bytes += mem::take(&mut tail.bytes);
         }
     }
 }

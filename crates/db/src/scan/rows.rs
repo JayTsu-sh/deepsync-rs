@@ -1,6 +1,7 @@
 //! 原生扫描的数据库行投影；只在 SQL 序列化处展开事实，运行时保留 ObservedEntry。
 #[cfg(test)]
 use crate::error::DatabaseError;
+use crate::execution::queries::check_scan_cancellation;
 use crate::scan::ScanFinalEvent;
 use crate::schema::identity::encoded_file_handle;
 use crate::{
@@ -17,6 +18,7 @@ use data_mover::model::{BackendKind, EntryKind, EntrySnapshot, ObservedEntry, St
 use serde::ser::SerializeSeq;
 use serde::{Serialize, Serializer};
 use std::borrow::Cow;
+use std::iter;
 use std::path::Path;
 use std::sync::Arc;
 use task_model::metadata::metadata_digests;
@@ -243,7 +245,7 @@ pub(crate) fn native_request<'a>(
     let mut bytes = 0usize;
     let mut rows = 0usize;
     let mut views = views.take(MAX_NATIVE_REQUEST_ROWS);
-    std::iter::from_fn(move || {
+    iter::from_fn(move || {
         let view = if bytes < MAX_NATIVE_REQUEST_BYTES {
             views.next()
         } else {
@@ -254,7 +256,7 @@ pub(crate) fn native_request<'a>(
             tracing::debug!(rows, estimated_bytes = bytes, "Scan native request encoded");
             return None;
         };
-        if let Err(error) = crate::execution::queries::check_scan_cancellation() {
+        if let Err(error) = check_scan_cancellation() {
             return Some(Err(error));
         }
         Some(NativeScanRecord::capture(view, generation).inspect(|row| {

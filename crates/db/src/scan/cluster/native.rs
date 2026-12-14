@@ -6,9 +6,11 @@ use crate::scan::rows::{NativeScanKey, OBSERVED_COLUMNS, event_records, native_r
 use crate::scan::rows::{final_event_records, incremental_record};
 use crate::scan::{ScanFinalEvent, ScanFinalEvents};
 use crate::schema::records::IncrementalStorageEntryRecord;
+use clickhouse::error::Result as ClickHouseResult;
 use data_mover::model::ObservedEntry;
 use std::borrow::Cow;
 use task_model::observation::{ObservedScanEvent, ObservedView};
+use tokio::sync::MutexGuard;
 
 #[derive(Serialize, clickhouse::Row)]
 struct ClusterNativeScanKey<'a> {
@@ -22,7 +24,7 @@ struct ClusterNativeScanKey<'a> {
 impl ClusterScanStore {
     async fn write_guard<'a>(
         &self, gate: &'a Mutex<()>, operation: &'static str, entries: usize,
-    ) -> tokio::sync::MutexGuard<'a, ()> {
+    ) -> MutexGuard<'a, ()> {
         let queued = Instant::now();
         let guard = gate.lock().await;
         tracing::debug!(
@@ -36,7 +38,7 @@ impl ClusterScanStore {
     }
 
     async fn finish_write(
-        &self, operation: &'static str, started: Instant, end: impl Future<Output = clickhouse::error::Result<()>>,
+        &self, operation: &'static str, started: Instant, end: impl Future<Output = ClickHouseResult<()>>,
     ) -> Result<()> {
         let finishing = Instant::now();
         end.await?;

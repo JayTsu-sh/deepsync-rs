@@ -40,7 +40,7 @@ use task_model::integrity::IntegrityOutcome;
 pub use task_model::integrity::{FixStatus, IntegritySummary};
 use tokio::io::{AsyncWrite, Stdout, stdout};
 
-use crate::error::StorageError;
+use crate::error::{StorageError, storage};
 use crate::storage_factory::StorageContext;
 use data_mover::model::ObservedEntry;
 use data_mover::redact_storage_url;
@@ -169,7 +169,7 @@ impl<W: AsyncWrite + Unpin> CheckContext<W> {
     /// 只写入可修复的差异，并按原校验精度回读元数据。内容差异始终保留。
     async fn apply_auto_fix(
         &self, entry: &ObservedEntry, data: &[MismatchDataField], metadata: &[MismatchMetaField],
-    ) -> crate::error::storage::Result<FixStatus> {
+    ) -> storage::Result<FixStatus> {
         if !self.auto_fix
             || data
                 .iter()

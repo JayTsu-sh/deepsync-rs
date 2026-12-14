@@ -8,6 +8,7 @@ use crate::schema::columns::FILE_SCAN_COLUMNS_LIST;
 use crate::schema::entry::EntrySummary;
 use crate::{DatabaseError, Result};
 use clickhouse::query::{Query, RowCursor};
+use std::mem;
 use tokio::task::yield_now;
 
 pub(super) const PAGE_SIZE: usize = 4096;
@@ -31,7 +32,7 @@ impl ScanFinalEvents {
     pub async fn next_page(&mut self) -> Result<Vec<ScanFinalEvent>> {
         check_scan_cancellation()?;
         let Some(stream) = self.stream.as_mut() else {
-            return Ok(std::mem::take(&mut self.small));
+            return Ok(mem::take(&mut self.small));
         };
         let mut cursor = stream.cursor.take();
         let page = execute_request(RequestSafety::ReadOnly, || {

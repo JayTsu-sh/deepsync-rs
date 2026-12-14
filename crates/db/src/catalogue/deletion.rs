@@ -1,6 +1,7 @@
 //! Catalogue deletion and rename classification.
 
 use std::collections::{HashMap, HashSet};
+use std::time::Instant;
 use std::vec::IntoIter;
 
 use data_mover::model::{ObservedEntry, StoragePath};
@@ -168,7 +169,7 @@ impl DeletionCandidates<'_> {
                 pages.done = false;
                 pages.after = None;
             }
-            let started = std::time::Instant::now();
+            let started = Instant::now();
             self.pending = match pages.phase {
                 Phase::Moves => pages.read_moves().await?,
                 _ => pages.read().await?,
