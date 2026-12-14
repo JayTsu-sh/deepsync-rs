@@ -54,3 +54,27 @@ fn large_facts_still_split_without_losing_rows_or_changing_snapshot_bytes() -> R
     assert_eq!(total, input.len());
     Ok(())
 }
+
+#[test]
+fn long_paths_count_both_row_columns_and_the_snapshot_in_request_bytes() -> Result<()> {
+    let backend = BackendIdentity::new(BackendKind::Nfs, "long-paths")?;
+    let path = "🦀".repeat(4096);
+    let observation = Arc::new(ObservedEntry::new(
+        StoragePath::new(&path)?,
+        EntryKind::File,
+        Some(1),
+        None,
+        SourceIdentity::new(backend, IdentityStrength::StableWithinBackend, b"stable")?,
+    )?);
+    let input = vec![observation; 512];
+    let mut views = native_views(&input);
+    let mut bytes = 0;
+    for row in native_request(&mut views, 1) {
+        assert!(bytes < MAX_NATIVE_REQUEST_BYTES, "超过预算后不可继续加入下一条路径");
+        let row = row?;
+        assert_eq!(row.relative_path, path);
+        bytes += row.relative_path.len() + row.name.len() + row.entry_snapshot.as_bytes().len();
+    }
+    assert!(views.next().is_some());
+    Ok(())
+}

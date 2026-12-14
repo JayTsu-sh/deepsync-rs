@@ -251,6 +251,14 @@ pub(crate) fn native_request<'a>(
         }
         Some(NativeScanRecord::capture(view, generation).inspect(|row| {
             bytes = bytes
+                // RowBinary 也写入借用列；长路径同时存在于快照、relative_path 和文件名中。
+                .saturating_add(row.relative_path.len())
+                .saturating_add(row.name.len())
+                .saturating_add(row.ext.map_or(0, str::len))
+                .saturating_add(row.version_id.len())
+                .saturating_add(row.source_version_id.len())
+                .saturating_add(row.backend_id.len())
+                .saturating_add(row.marker_state.as_ref().map_or(0, String::len))
                 .saturating_add(row.entry_snapshot.as_bytes().len())
                 .saturating_add(row.tags.as_ref().map_or(0, String::len))
                 .saturating_add(row.metadata_digests.iter().map(String::len).sum::<usize>())

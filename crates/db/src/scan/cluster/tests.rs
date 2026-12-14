@@ -676,7 +676,10 @@ async fn cluster_native_key_stage_replays_events_before_direct_base_write() -> R
         .await?;
     let incremental = state(epoch + 10, true, 0);
     store.save_resume_state(&incremental).await?;
+    // 四字节字符的 4K 路径加上 SQL 定界符已超出稀疏查询预算，必须能回退到暂存表。
+    let long_path = "🦀".repeat(4096);
     let entries = vec![
+        native_entry(&long_path, 2, None)?,
         native_entry("same", 10, None)?,
         native_entry("changed", 21, None)?,
         native_entry("added", 1, None)?,
@@ -691,7 +694,7 @@ async fn cluster_native_key_stage_replays_events_before_direct_base_write() -> R
         .await?;
     assert_eq!(snapshots, 0);
     let events = store.compare_native(&entries).await?;
-    assert_eq!(events.len(), 3);
+    assert_eq!(events.len(), 4);
     store.events_native(&events, incremental.event_time).await?;
     let old_size: u64 = store
         .client
@@ -728,7 +731,7 @@ async fn cluster_native_key_stage_replays_events_before_direct_base_write() -> R
         assert!(entries.iter().any(|entry| entry.as_ref() == &observation));
     }
     let changes: u64 = resumed.client.query("SELECT count() FROM incremental FINAL WHERE job_id='native_keys' AND operation_type IN ('new','data_changed','rename')").fetch_one().await?;
-    assert_eq!(changes, 3);
+    assert_eq!(changes, 4);
     Ok(())
 }
 
