@@ -43,6 +43,10 @@ struct Fixture {
 
 impl Fixture {
     async fn new(cluster: bool) -> Result<Self> {
+        Self::with_read_timeout(cluster, 1).await
+    }
+
+    async fn with_read_timeout(cluster: bool, read_timeout: u32) -> Result<Self> {
         let dsn = std::env::var("LAB_COPY_GENERATION_DSN")
             .map_err(|_| DatabaseError::ConfigError("LAB_COPY_GENERATION_DSN must select an isolated server".into()))?;
         let control = std::env::var("LAB_COPY_GENERATION_CONTROL").map_err(|_| {
@@ -60,7 +64,7 @@ impl Fixture {
             username: "default".into(),
             password: None,
             dial_timeout: 1,
-            read_timeout: 1,
+            read_timeout,
         };
         let admin = base_client(&config)?;
         config.database = format!("ts_copy_generations_{}", Uuid::new_v4().simple());

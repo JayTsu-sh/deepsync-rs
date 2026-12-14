@@ -308,3 +308,40 @@ async fn real_deletion_pages_retire_only_replayed_versions() -> Result<()> {
     }
     Ok(())
 }
+
+#[tokio::test]
+#[ignore = "需使用隔离的 ClickHouse 单机和集群"]
+async fn real_catalogue_roundtrips_and_deletes_4096_character_paths() -> Result<()> {
+    for cluster in [false, true] {
+        let fixture = Fixture::with_read_timeout(cluster, 15).await?;
+        let result = async {
+            let mut paths = Vec::new();
+            for ch in ['a', '界', '🦀'] {
+                for index in 0..4 {
+                    let suffix = format!("/a'\\?{index}");
+                    let path = format!("{}{suffix}", ch.to_string().repeat(4096 - suffix.chars().count()));
+                    assert_eq!(path.chars().count(), 4096);
+                    paths.push(path);
+                }
+            }
+            paths.sort();
+            let old: Vec<_> = paths.iter().map(|path| rename_entry(path, false)).collect();
+            let mut database = incremental(&fixture, "long_paths", &old).await?;
+            let mut candidates = database.detect_deleted_items().await?;
+            for entry in old {
+                assert!(matches!(candidates.next().await?, Some(DeletionStatus::Deleted(actual)) if actual == *entry));
+            }
+            assert!(candidates.next().await?.is_none());
+            database.sync_client = database.sync_client.with_option("max_query_size", "65536");
+            database.batch_delete_base_record(&paths[1..]).await?;
+            let mut remaining = database.detect_deleted_items().await?;
+            assert!(matches!(remaining.next().await?, Some(DeletionStatus::Deleted(actual)) if actual.path().as_str() == paths[0]));
+            assert!(remaining.next().await?.is_none());
+            Ok::<_, DatabaseError>(())
+        }.await;
+        let cleanup = fixture.cleanup().await;
+        result?;
+        cleanup?;
+    }
+    Ok(())
+}

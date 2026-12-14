@@ -384,6 +384,7 @@ def run_copy_generations():
             )
             return
         if "--scan-wire" in sys.argv:
+            run_cases("real_catalogue_roundtrips_and_deletes_4096_character_paths", cwd=ROOT, env=environment, package="db")
             environment["LAB_CLICKHOUSE_DSN"] = environment["LAB_COPY_GENERATION_DSN"]
             environment["LAB_CLICKHOUSE_CLUSTER"] = "notification_cluster"
             for test in ("cluster_fresh_schema_includes_candidate_hash_on_every_replica",
