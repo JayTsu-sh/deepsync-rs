@@ -245,7 +245,7 @@ def run_scan(binary, work, config, source, database, name, relay, *, resume=Fals
     if resume:
         command.append("--resume")
     environment = {key: value for key, value in os.environ.items() if not key.startswith("TERRASYNC_LAB_SCAN_")}
-    environment["RUST_LOG"] = "info,db::scan::checkpoint=debug"
+    environment["RUST_LOG"] = "info,db::scan::checkpoint=debug,app::scan::persisted=debug,db::scan::rows=debug"
     if fault in ("before", "rollback"):
         environment["TERRASYNC_LAB_SCAN_FAIL_AFTER_FINALIZING"] = "1"
     # 将每个子进程的内部诊断日志放到本轮证据目录，与同键的其他实验隔离。
@@ -462,6 +462,15 @@ def check_deletion_boundary(scan, source, database, mode, relay):
         for name in names:
             os.close(os.open(name, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600, dir_fd=fd))
         scan("full", kind="Full")
+        log = (source.parent / "full/logs/scan_result/app.log").read_text()
+        expected = sum(len(path.name) for path in files) + len("file") + 2 * 4096
+        expected += sum(len("/".join(parts[:i])) for i in range(1, len(parts) + 1))
+        for stage in ("started", "references released"):
+            sizes = re.findall(rf"Scan batch {stage} .*path_bytes=(\d+)", log)
+            assert sum(map(int, sizes)) == expected, (stage, sizes, expected)
+        requests = re.findall(r"Scan native request encoded rows=(\d+) estimated_bytes=(\d+)", log)
+        assert sum(int(n) for n, _ in requests) == len(files) + 3 + len(parts), requests
+        assert sum(int(size) for _, size in requests) > expected, requests
         table = "incremental" if mode == "cluster" else "incremental_scan_result"
         for name, count, reads in zip(names, (4096, 4097), (1, 0), strict=True):
             for _ in range(count - 1):

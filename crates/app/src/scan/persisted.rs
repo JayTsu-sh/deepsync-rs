@@ -1,6 +1,6 @@
 //! 检查点扫描：先确认结果与事件持久化，再将 opaque 游标写入 ClickHouse。
 use super::statistics::scan_capabilities;
-use crate::consumer::batch::PathBatch;
+use crate::consumer::batch::{PathBatch, observation_path_bytes};
 use crate::job_execution::JobLease;
 use std::{
     mem::take,
@@ -23,7 +23,7 @@ use db::scan::{
 };
 use task_model::GenerationCommitResult;
 use tokio::{join, select, task::spawn_blocking};
-use tracing::{info, warn};
+use tracing::{Level, info, warn};
 use utils::app_config::{AppConfig, DatabaseConfig};
 
 use crate::{
@@ -377,10 +377,17 @@ async fn flush_batch(
     }
     cancel.check()?;
     let mut events = Vec::new();
+    // 与分发屏障使用相同的路径计量。仅在诊断时统计，不复制路径或快照。
+    let path_bytes = tracing::enabled!(Level::DEBUG).then(|| {
+        batch.iter().fold(0usize, |bytes, entry| {
+            bytes.saturating_add(observation_path_bytes(entry))
+        })
+    });
     let writing = Instant::now();
     tracing::debug!(
         entries = batch.len(),
         incremental = state.incremental,
+        path_bytes,
         "Scan batch started"
     );
     if state.incremental {
@@ -421,6 +428,7 @@ async fn flush_batch(
     tracing::debug!(
         entries,
         elapsed_ms = writing.elapsed().as_millis(),
+        path_bytes,
         "Scan batch references released"
     );
     Ok(())

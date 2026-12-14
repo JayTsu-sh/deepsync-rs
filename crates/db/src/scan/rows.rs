@@ -241,15 +241,24 @@ pub(crate) fn native_request<'a>(
     views: &mut impl Iterator<Item = ObservedView<'a>>, generation: u8,
 ) -> impl Iterator<Item = Result<NativeScanRecord<'a>>> {
     let mut bytes = 0usize;
+    let mut rows = 0usize;
+    let mut views = views.take(MAX_NATIVE_REQUEST_ROWS);
     std::iter::from_fn(move || {
-        if bytes >= MAX_NATIVE_REQUEST_BYTES {
+        let view = if bytes < MAX_NATIVE_REQUEST_BYTES {
+            views.next()
+        } else {
+            None
+        };
+        let Some(view) = view else {
+            // 编码预算是主要变长列的估计值，实际写入确认由 insert.end 单独记录。
+            tracing::debug!(rows, estimated_bytes = bytes, "Scan native request encoded");
             return None;
-        }
-        let view = views.next()?;
+        };
         if let Err(error) = crate::execution::queries::check_scan_cancellation() {
             return Some(Err(error));
         }
         Some(NativeScanRecord::capture(view, generation).inspect(|row| {
+            rows += 1;
             bytes = bytes
                 // RowBinary 也写入借用列；长路径同时存在于快照、relative_path 和文件名中。
                 .saturating_add(row.relative_path.len())
@@ -266,7 +275,6 @@ pub(crate) fn native_request<'a>(
                 .saturating_add(row.file_handle.as_ref().map_or(0, String::len));
         }))
     })
-    .take(MAX_NATIVE_REQUEST_ROWS)
 }
 
 pub(crate) fn serialize_snapshot<S: Serializer>(
