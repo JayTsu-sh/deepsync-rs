@@ -29,6 +29,7 @@ use {
 mod final_pages;
 
 const SPARSE_KEY_BYTES: usize = 16_384;
+const MAX_SPARSE_QUERIES: usize = 4;
 
 struct BoundBytes(usize);
 impl fmt::Write for BoundBytes {
@@ -337,17 +338,21 @@ impl NativeScanAccess<'_> {
                 (view.path_key(), view.version_id())
             })
             .collect();
-        let mut rows = Vec::new();
+        // 先按实际转义字节规划整个查询。长路径密集时复用暂存表，不先发送部分稀疏查询。
+        let mut groups = Vec::new();
         let mut start = 0;
         while start < keys.len() {
-            // 用 client 同一个 SQL 编码器计量实际转义字节，保持原上限并减少无效分块。
             let end = sparse_key_group_end(&keys, start)?;
-            if end == start {
+            if end == start || groups.len() == MAX_SPARSE_QUERIES {
                 return self.baselines(first, last, by_handle).await;
             }
-            rows.extend(self.read_query(&format!("SELECT relative_path,version_id,size,mtime,mode,uid,gid,is_dir,metadata_digests,marker_state,({identity_changed}) AS identity_changed,NOT ({}) AS previous_generation FROM {} {} PREWHERE {} AND (relative_path,version_id) IN ? WHERE {} ORDER BY relative_path,version_id LIMIT 1 BY relative_path,version_id",self.active,self.base,self.final_clause,self.scope,self.live))
-                .bind(&keys[start..end]).fetch_quorum_all::<Baseline>().await?);
+            groups.push(&keys[start..end]);
             start = end;
+        }
+        let mut rows = Vec::new();
+        for group in groups {
+            rows.extend(self.read_query(&format!("SELECT relative_path,version_id,size,mtime,mode,uid,gid,is_dir,metadata_digests,marker_state,({identity_changed}) AS identity_changed,NOT ({}) AS previous_generation FROM {} {} PREWHERE {} AND (relative_path,version_id) IN ? WHERE {} ORDER BY relative_path,version_id LIMIT 1 BY relative_path,version_id",self.active,self.base,self.final_clause,self.scope,self.live))
+                .bind(group).fetch_quorum_all::<Baseline>().await?);
         }
         Ok(rows)
     }
@@ -1123,6 +1128,21 @@ mod tests {
         let client = Client::default().with_url(mock.url()).with_validation(false);
         let result = access(&client).compare(&[entry]).await?;
         assert!(matches!(result.events.as_slice(), [ObservedScanEvent::Candidate(_)]));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn dense_4k_ascii_misses_reuse_the_key_stage_without_repeated_literal_queries() -> Result<()> {
+        let entries = (0..32)
+            .map(|index| observation(&format!("{index:04096}"), IdentityStrength::StableWithinBackend).map(Arc::new))
+            .collect::<Result<Vec<_>>>()?;
+        let mock = Mock::new();
+        mock.add(handlers::provide(Vec::<Baseline>::new()));
+        let confirmation = mock.add(handlers::record_ddl());
+        let client = Client::default().with_url(mock.url()).with_validation(false);
+        let result = access(&client).compare(&entries).await?;
+        assert_eq!(result.events.len(), entries.len());
+        assert!(confirmation.query().await.contains("relative_path BETWEEN"));
         Ok(())
     }
 

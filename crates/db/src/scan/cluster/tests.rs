@@ -655,11 +655,13 @@ async fn cluster_native_key_stage_replays_events_before_direct_base_write() -> R
     let (config, _admin, _guard, cluster, epoch) = fixture().await?;
     let mut store = ClusterScanStore::new(&config, &cluster, "native_keys")?;
     store.load_resume_state().await?;
+    let ascii_path = "a".repeat(4096);
     let mut full = state(epoch, false, 1);
     store.save_resume_state(&full).await?;
     store
         .write_native(
             &[
+                native_entry(&ascii_path, 19, None)?,
                 native_entry("same", 10, None)?,
                 native_entry("changed", 20, None)?,
                 native_entry("old", 30, Some(b"rename"))?,
@@ -680,6 +682,7 @@ async fn cluster_native_key_stage_replays_events_before_direct_base_write() -> R
     let long_path = "🦀".repeat(4096);
     let entries = vec![
         native_entry(&long_path, 2, None)?,
+        native_entry(&ascii_path, 19, None)?,
         native_entry("same", 10, None)?,
         native_entry("changed", 21, None)?,
         native_entry("added", 1, None)?,
