@@ -28,6 +28,7 @@ class Fault:
         self.published = 0
         self.probes = 0
         self.cleanups = 0
+        self.archive_delayed = False
         self.snapshot_collections = []
         self.stage_drops = []
         self.disconnected_at = None
@@ -122,6 +123,11 @@ class Relay(http.server.BaseHTTPRequestHandler):
             upstream.request("POST", self.path, body=body, headers=headers)
             response = upstream.getresponse()
             payload = response.read()
+            if (fault.mode == "slow-archive" and not fault.archive_delayed and response.status == 200
+                    and "CREATE TABLE IF NOT EXISTS" in query and "NOTIFICATIONS_SCAN_RESULT" in query):
+                # 无 callback 时归档可使用完整的 1 秒预算。延迟首次建表响应，覆盖集群两步建表之间的超时。
+                fault.archive_delayed = True
+                time.sleep(0.55)
             if (fault.mode in ("stage-flash", "stage-timeout", "cancel-stage") and not fault.published
                     and response.status == 200 and "SCAN_RESUME_BATCH_LOCAL" in query and " DROP PARTITION " in query):
                 fault.stage_drops.append(body)
@@ -425,7 +431,8 @@ read_timeout = 1
         full_retry = scan("full-retry", resume=True, kind="Full")["callback_identity"]
         assert full_retry["round_id"] == full_attempt["round_id"]
     else:
-        scan("full", kind="Full")
+        scan("full", kind="Full", fault="slow-archive")
+        assert relay.fault.archive_delayed
     full, baseline, phase = evidence(database, mode)
     assert full == baseline and phase == 2
     assert not snapshot_tables(database, mode)

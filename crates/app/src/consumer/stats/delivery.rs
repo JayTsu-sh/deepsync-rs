@@ -232,16 +232,28 @@ impl PreparedCallback {
     }
 }
 
-/// 归档不携带 callback 发送原因。ACK 只改变投递标记，报告原文仍保留供外部查询。
-async fn archive(database: &ClickHouseDatabase, record: &NotificationRecord, ack: bool, remaining: &mut Duration) {
-    let budget = if ack { *remaining } else { *remaining / 2 };
+enum ArchiveAction {
+    SaveOnly,
+    SaveBeforeCallback,
+    Acknowledge,
+}
+
+/// 只有实际发送 callback 时才为后续 ACK 预留时间。所有归档操作共用同一份剩余预算。
+async fn archive(
+    database: &ClickHouseDatabase, record: &NotificationRecord, action: ArchiveAction, remaining: &mut Duration,
+) {
+    let budget = match action {
+        ArchiveAction::SaveBeforeCallback => *remaining / 2,
+        ArchiveAction::SaveOnly | ArchiveAction::Acknowledge => *remaining,
+    };
     let started = Instant::now();
     let records = from_ref(record);
     let work = async {
-        if ack {
-            database.acknowledge_notifications(records).await
-        } else {
-            database.archive_notifications(records).await
+        match action {
+            ArchiveAction::Acknowledge => database.acknowledge_notifications(records).await,
+            ArchiveAction::SaveOnly | ArchiveAction::SaveBeforeCallback => {
+                database.archive_notifications(records).await
+            }
         }
     };
     // 取消的任务仍能保存终态；收尾不继承已耗尽的扫描恢复窗口。
@@ -258,7 +270,8 @@ pub(crate) async fn send_final(
     consumer: &Arc<Mutex<StatisticConsumer>>, client: Option<&Client>, endpoint: Option<&CallbackEndpoint>,
     database: Option<&ClickHouseDatabase>, delivery_budget: Duration, mut archive_budget: Duration,
 ) {
-    if database.is_none() && (client.is_none() || endpoint.is_none()) {
+    let callback = client.zip(endpoint);
+    if database.is_none() && callback.is_none() {
         return;
     }
     if let Some(database) = database {
@@ -311,9 +324,14 @@ pub(crate) async fn send_final(
         };
         let record = database.and_then(|_| prepared.record());
         if let (Some(database), Some(record)) = (database, &record) {
-            archive(database, record, false, &mut archive_budget).await;
+            let action = if callback.is_some() {
+                ArchiveAction::SaveBeforeCallback
+            } else {
+                ArchiveAction::SaveOnly
+            };
+            archive(database, record, action, &mut archive_budget).await;
         }
-        let (Some(client), Some(endpoint)) = (client, endpoint) else {
+        let Some((client, endpoint)) = callback else {
             return;
         };
         let started = Instant::now();
@@ -324,7 +342,7 @@ pub(crate) async fn send_final(
         delivery_remaining = delivery_remaining.saturating_sub(started.elapsed());
         prepared.received(consumer).await;
         if let (Some(database), Some(record)) = (database, &record) {
-            archive(database, record, true, &mut archive_budget).await;
+            archive(database, record, ArchiveAction::Acknowledge, &mut archive_budget).await;
         }
         if prepared.complete || prepared.batch_id.is_none() {
             return;
