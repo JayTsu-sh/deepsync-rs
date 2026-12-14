@@ -173,6 +173,7 @@ pub struct ObservedView<'a> {
     pub entry: &'a ObservedEntry,
     pub version_index: Option<usize>,
 }
+#[derive(Clone)]
 pub struct ObservedViews<'a> {
     entry: &'a ObservedEntry,
     indices: std::ops::Range<usize>,

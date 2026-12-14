@@ -83,10 +83,10 @@ struct EntryKey {
 }
 
 /// 顺序 quorum 写入遇到其他任务尚未完成的 quorum 时退避重试；所有目标行均可幂等重放。
-pub(crate) async fn retry_quorum<F, Fut>(safety: RequestSafety, mut operation: F) -> Result<()>
+pub(crate) async fn retry_quorum<T, F, Fut>(safety: RequestSafety, mut operation: F) -> Result<T>
 where
     F: FnMut() -> Fut,
-    Fut: Future<Output = Result<()>>,
+    Fut: Future<Output = Result<T>>,
 {
     if execution_active() {
         return execute_request(safety, operation).await;

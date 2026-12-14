@@ -16,12 +16,13 @@ fn entry(facts: usize) -> Result<Arc<ObservedEntry>> {
 }
 
 #[test]
-fn a_small_caller_batch_does_not_create_an_insert_request_per_thousand_rows() -> Result<()> {
-    let observation = entry(32)?;
-    let input = vec![observation; 5_000];
-    let requests = NativeWriteBatches::new(&input, 1).collect::<Result<Vec<_>>>()?;
-    assert_eq!(requests.len(), 1, "小型调用批次不应被拆成多个独立 HTTP 提交");
-    assert_eq!(requests[0].len(), input.len());
+fn a_typical_worker_batch_fits_one_insert_request() -> Result<()> {
+    let observation = entry(256)?;
+    let input = vec![observation; 25_000];
+    let mut views = native_views(&input);
+    let rows = native_request(&mut views, 1).try_fold(0, |n, row| row.map(|_| n + 1))?;
+    assert_eq!(rows, input.len());
+    assert!(views.next().is_none());
     Ok(())
 }
 
@@ -30,15 +31,26 @@ fn large_facts_still_split_without_losing_rows_or_changing_snapshot_bytes() -> R
     let observation = entry(64 * 1024)?;
     let expected = observation.try_encode_snapshot()?;
     let input = vec![observation; 300];
-    let requests = NativeWriteBatches::new(&input, 1).collect::<Result<Vec<_>>>()?;
-    assert!(requests.len() > 1, "字节预算仍需约束大事实载荷");
-    assert_eq!(requests.iter().map(Vec::len).sum::<usize>(), input.len());
-    for request in requests {
-        assert!(!request.is_empty());
-        for row in request {
+    let mut views = native_views(&input).peekable();
+    let mut requests = 0;
+    let mut total = 0;
+    while views.peek().is_some() {
+        let mut attempt = views.clone();
+        let mut rows = 0;
+        for row in native_request(&mut attempt, 1) {
+            let row = row?;
             assert_eq!(row.entry_snapshot.as_bytes(), expected.as_bytes());
             assert_eq!(row.relative_path, "file");
+            rows += 1;
         }
+        assert!(rows > 0);
+        // 模拟丢失确认，从同一位置重放，之后才能开始下一次请求。
+        let replayed = native_request(&mut views, 1).try_fold(0, |n, row| row.map(|_| n + 1))?;
+        assert_eq!(replayed, rows);
+        requests += 1;
+        total += rows;
     }
+    assert!(requests > 1, "字节预算仍需约束大事实载荷");
+    assert_eq!(total, input.len());
     Ok(())
 }

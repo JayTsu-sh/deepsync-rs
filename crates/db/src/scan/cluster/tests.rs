@@ -126,7 +126,7 @@ async fn schema_initialization_failure_can_retry_before_becoming_ready() -> Resu
 async fn cancelled_quorum_write_does_not_start_another_attempt() {
     let cancel = CancellationToken::new();
     let attempts = AtomicUsize::new(0);
-    let result = with_scan_cancellation(
+    let result: Result<()> = with_scan_cancellation(
         cancel.clone(),
         None,
         retry_quorum(RequestSafety::UnconfirmedWrite, || {

@@ -11,7 +11,9 @@ use crate::execution::read::QuorumRead;
 use crate::execution::recovery::RequestSafety;
 use crate::scan::candidate_cache::CandidateMetadataCache;
 use crate::scan::compare::NativeScanAccess;
-use crate::scan::rows::{NativeScanKey, NativeScanRecord, NativeWriteBatches, OBSERVED_COLUMNS, event_records};
+use crate::scan::rows::{
+    NativeScanKey, NativeScanRecord, OBSERVED_COLUMNS, event_records, native_request, native_views,
+};
 use crate::scan::rows::{final_event_records, incremental_record};
 use crate::scan::{ScanFinalEvent, ScanFinalEvents};
 use crate::schema::identity::PERSISTED_IDENTITY_PREFIX;
@@ -73,20 +75,20 @@ impl ClickHouseDatabase {
         let table = if temporary { &access.stage } else { &access.base };
         let generation = self.get_cached_scan_state().await?;
         let cache = CandidateMetadataCache::new(candidates).await?;
-        for rows in NativeWriteBatches::new(entries, generation) {
+        let mut views = native_views(entries).peekable();
+        while views.peek().is_some() {
             check_scan_cancellation()?;
-            let mut rows = rows?;
-            for row in &mut rows {
-                cache.apply(row);
-            }
             let client = idempotent_insert_client(&self.sync_client).with_validation(false);
-            execute_request(RequestSafety::IdempotentWrite, || async {
+            views = execute_request(RequestSafety::IdempotentWrite, || async {
+                let mut attempt = views.clone();
                 let mut insert = client.insert::<NativeScanRecord>(table).await?;
-                for row in &rows {
-                    insert.write(row).await?;
+                for row in native_request(&mut attempt, generation) {
+                    let mut row = row?;
+                    cache.apply(&mut row);
+                    insert.write(&row).await?;
                 }
                 insert.end().await?;
-                Ok(())
+                Ok(attempt)
             })
             .await?;
         }

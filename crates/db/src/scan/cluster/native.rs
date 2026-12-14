@@ -2,7 +2,7 @@ use super::record::ClusterNativeScanRecord;
 use super::*;
 use crate::scan::candidate_cache::CandidateMetadataCache;
 use crate::scan::compare::NativeScanAccess;
-use crate::scan::rows::{NativeScanKey, NativeWriteBatches, OBSERVED_COLUMNS, event_records};
+use crate::scan::rows::{NativeScanKey, OBSERVED_COLUMNS, event_records, native_request, native_views};
 use crate::scan::rows::{final_event_records, incremental_record};
 use crate::scan::{ScanFinalEvent, ScanFinalEvents};
 use crate::schema::records::IncrementalStorageEntryRecord;
@@ -80,27 +80,27 @@ impl ClusterScanStore {
         let table = if temporary { "scan_resume_batch" } else { "base" };
         let epoch = self.epoch.load(Ordering::Relaxed);
         let generation = self.generation.load(Ordering::Relaxed);
-        for rows in NativeWriteBatches::new(entries, generation) {
+        let mut views = native_views(entries).peekable();
+        while views.peek().is_some() {
             check_scan_cancellation()?;
-            let mut rows = rows?;
-            for row in &mut rows {
-                cache.apply(row);
-            }
             let client = idempotent_insert_client(&self.client).with_validation(false);
-            retry_quorum(RequestSafety::IdempotentWrite, || async {
+            views = retry_quorum(RequestSafety::IdempotentWrite, || async {
+                let mut attempt = views.clone();
                 let mut insert = client.insert::<ClusterNativeScanRecord>(table).await?;
-                for row in &rows {
+                for row in native_request(&mut attempt, generation) {
+                    let mut row = row?;
+                    cache.apply(&mut row);
                     insert
                         .write(&ClusterNativeScanRecord::new(
                             &self.job_id,
                             epoch,
                             if temporary { self.batch_id } else { 0 },
-                            row,
+                            &row,
                         ))
                         .await?;
                 }
                 insert.end().await?;
-                Ok(())
+                Ok(attempt)
             })
             .await?;
         }
