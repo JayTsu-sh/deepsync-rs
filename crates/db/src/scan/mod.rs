@@ -170,9 +170,22 @@ impl ScanStore {
     }
     /// 调用方已经过 writer 屏障；不可变快照 ACK 之后才提交统计与源游标。
     pub async fn seal_resume_state(&self, state: &mut ScanResumeState) -> Result<()> {
+        let start = Instant::now();
         state.checkpoint_snapshot = self.cuts.capture().await?;
+        let saving = Instant::now();
         self.save_resume_state(state).await?;
-        self.cleanup_scan_snapshots(state).await?;
+        let saved = Instant::now();
+        // 源末和增量最终化都需独立恢复点。只合并回收，提交确认且 COMPLETED 持久化后统一清理。
+        if state.phase != FINALIZING {
+            self.cleanup_scan_snapshots(state).await?;
+        }
+        tracing::debug!(
+            phase = state.phase,
+            capture_ms = (saving - start).as_millis(),
+            manifest_ms = (saved - saving).as_millis(),
+            collection_ms = saved.elapsed().as_millis(),
+            "Scan snapshot sealed"
+        );
         Ok(())
     }
     /// 中间快照清理可延后。提交后的快照清理错误交由任务终态报告。

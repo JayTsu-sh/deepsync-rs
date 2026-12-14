@@ -28,6 +28,7 @@ class Fault:
         self.published = 0
         self.probes = 0
         self.cleanups = 0
+        self.snapshot_collections = []
         self.stage_drops = []
         self.disconnected_at = None
         self.first_probe_at = None
@@ -105,6 +106,8 @@ class Relay(http.server.BaseHTTPRequestHandler):
                     time.sleep(1.5)
                     self.disconnect()
                     return
+        if "SELECT NAME FROM SYSTEM.TABLES" in query and "STARTSWITH(NAME,'SCAN_CUT_" in query:
+            fault.snapshot_collections.append(fault.published)
         if fault.published and "DROP TABLE IF EXISTS " in query and "SCAN_CUT_" in query:
             if fault.mode == "cleanup":
                 fault.cleanups += 1
@@ -306,6 +309,12 @@ def evidence(database, mode):
     return int(current["event_time"]), int(committed["epoch"]), current["phase"]
 
 
+def snapshot_tables(database, mode):
+    table = "clusterAllReplicas('notification_cluster',system.tables)" if mode == "cluster" else "system.tables"
+    return {row["name"] for row in rows(f"SELECT name FROM {table} WHERE database='{database}' "
+                                        "AND startsWith(name,'scan_cut_')")}
+
+
 def check_baseline_snapshot(database, mode):
     token = manifest(database, mode)["baseline_snapshot"]
     tables = rows(f"SELECT name,engine FROM system.tables WHERE database='{database}' "
@@ -419,6 +428,9 @@ read_timeout = 1
         scan("full", kind="Full")
     full, baseline, phase = evidence(database, mode)
     assert full == baseline and phase == 2
+    assert not snapshot_tables(database, mode)
+    if not callback_driver and not full_only:
+        assert relay.fault.snapshot_collections == [0, 1], relay.fault.snapshot_collections
     scan("preflight", fault="preflight", outcome="not_committed", failed=True, kind="Full")
     assert relay.fault.writes == 0 and evidence(database, mode) == (full, full, 2)
     if full_only:
@@ -442,6 +454,9 @@ read_timeout = 1
     scan("verified", fault="verified")
     verified, baseline, phase = evidence(database, mode)
     assert verified == baseline and phase == 2 and verified > committed
+    # 前一轮提交后的清理被拒。新轮次启动和提交完成后各回收一次，两个封存之间不回收。
+    assert relay.fault.snapshot_collections == [0, 1], relay.fault.snapshot_collections
+    assert not snapshot_tables(database, mode)
     assert relay.fault.writes == relay.fault.published == 1 and relay.fault.probes > 0
     scan("gateway", fault="gateway")
     gateway, baseline, phase = evidence(database, mode)
@@ -471,10 +486,23 @@ read_timeout = 1
     assert active > pending_epoch and baseline == pending_epoch and phase == 1
     assert relay.fault.writes == 1 and relay.fault.published == 0 and relay.fault.probes > 0
     held = relay.fault.held
+    if not callback_driver:
+        # 反复在提交前断开。基线、前一个恢复点和新恢复点各有两张物理表，不随重试累积。
+        cuts = snapshot_tables(database, mode)
+        assert len(cuts) == 6, cuts
+        repeated = scan("missing-again", resume=True, fault="missing", outcome="pending_confirmation",
+                        failed=True)["callback_identity"]
+        assert repeated["round_id"] == missing["round_id"] and repeated["attempt_id"] != missing["attempt_id"]
+        assert evidence(database, mode) == (active, baseline, 1)
+        remaining = snapshot_tables(database, mode)
+        assert len(remaining) == 6 and len(remaining & cuts) == 4, remaining
+        check_delayed_replay(held)
+        held = relay.fault.held
     retry = scan("missing-retry", resume=True, fault="resume-commit", replay=held)["callback_identity"]
     assert missing["round_id"] == retry["round_id"] and missing["attempt_id"] != retry["attempt_id"]
     assert evidence(database, mode) == (active, active, 2)
     assert relay.fault.writes == relay.fault.published == 1 and relay.fault.replayed
+    assert not snapshot_tables(database, mode)
     check_delayed_replay(held)
     assert evidence(database, mode) == (active, active, 2)
 

@@ -3,7 +3,7 @@
 
 use super::ScanCuts;
 use crate::ClickHouseConfig;
-use crate::scan::{ScanResumeState, ScanStore};
+use crate::scan::{COMPLETED, FINALIZING, RUNNING, ScanResumeState, ScanStore};
 use crate::{
     execution::transport::build_client,
     scan::{ScanDatabaseExecution, with_scan_cancellation},
@@ -176,6 +176,61 @@ async fn manifest_and_baseline_share_only_the_current_execution_drain() {
             assert!(sql.contains("CREATE TABLE") || sql.contains("ATTACH PARTITION"));
         }
     }
+}
+
+#[tokio::test]
+async fn finalizing_seals_publish_each_cut_and_defer_collection_until_completion() {
+    let mock = Mock::new();
+    let mut config = single_config("127.0.0.1:1".parse().unwrap());
+    config.dsn = mock.url().into();
+    let store = ScanStore::new(&config, "job").unwrap();
+    let mut state = ScanResumeState {
+        id: 1,
+        schema_version: 1,
+        version: 1,
+        request_key: "checkpoint".into(),
+        generation: 1,
+        incremental: true,
+        phase: RUNNING,
+        event_time: 41,
+        observed_entries: 10,
+        checkpoint: vec![1],
+        statistics: String::new(),
+        baseline_snapshot: "a".repeat(32),
+        checkpoint_snapshot: "a".repeat(32),
+    };
+    mock.add(handlers::provide([0u64]));
+    mock.add(handlers::provide([0u64]));
+    let execution = ScanDatabaseExecution::new(&config).unwrap();
+    with_scan_cancellation(CancellationToken::new(), Some(execution), async {
+        // 周期检查点仍回收旧快照。源末和提交前的两次封存只应写入新的恢复记录。
+        for phase in [RUNNING, FINALIZING, FINALIZING] {
+            state.phase = phase;
+            state.advance().unwrap();
+            let previous = state.checkpoint_snapshot.clone();
+            for _ in 0..4 {
+                mock.add(handlers::record_ddl());
+            }
+            let saved = mock.add(handlers::record::<ScanResumeState>());
+            let cleanup = (phase == RUNNING).then(|| mock.add(handlers::record_ddl()));
+            store.seal_resume_state(&mut state).await.unwrap();
+            let records = saved.collect::<Vec<_>>().await;
+            assert_eq!(records.len(), 1);
+            assert_eq!(records[0].phase, phase);
+            assert_eq!(records[0].version, state.version);
+            assert_eq!(records[0].checkpoint_snapshot, state.checkpoint_snapshot);
+            assert_ne!(state.checkpoint_snapshot, previous);
+            assert_eq!(records[0].baseline_snapshot, "a".repeat(32));
+            if let Some(query) = cleanup {
+                assert!(query.query().await.contains("startsWith(name,"));
+            }
+        }
+        state.phase = COMPLETED;
+        let cleanup = mock.add(handlers::record_ddl());
+        store.cleanup_scan_snapshots(&state).await.unwrap();
+        assert!(cleanup.query().await.contains("startsWith(name,"));
+    })
+    .await;
 }
 
 #[tokio::test]
