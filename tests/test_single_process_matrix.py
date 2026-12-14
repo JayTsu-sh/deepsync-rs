@@ -656,8 +656,8 @@ class SingleProcessMatrixTest(unittest.TestCase):
         )
         self.assertEqual(
             result.stdout.strip(),
-            "hdfs://deepsync-lab-ci%40HDFS.INTERNAL@hdfscluster/"
-            "tmp/deepsync-nightly/deepsync-lab-ci/release-defaults/hdfs",
+            "hdfs://terrasync-lab-ci%40HDFS.INTERNAL@hdfscluster/"
+            "tmp/terrasync-nightly/terrasync-lab-ci/release-defaults/hdfs",
         )
 
 MOCK_CARGO = """
