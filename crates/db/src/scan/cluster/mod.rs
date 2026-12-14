@@ -345,35 +345,51 @@ impl ClusterScanStore {
     async fn cleanup_abandoned_batches(&self) -> Result<()> {
         let database = identifier(&self.database)?;
         let cluster = identifier(&self.cluster)?;
-        for table in ["scan_resume_batch", "scan_resume_keys"] {
-            let exists: u64 = self
-                .client
-                .query("SELECT count() FROM system.tables WHERE database=? AND name=?")
-                .bind(&self.database)
-                .bind(table)
-                .fetch_quorum_one()
-                .await?;
-            if exists == 0 {
+        let tables = ["scan_resume_batch", "scan_resume_keys"];
+        // 正常扫描已核对两张暂存表。清除未初始化或只建了一部分表的作业时才探测表名。
+        let present = if self.schema_ready.get().is_some() {
+            None
+        } else {
+            Some(
+                self.client
+                    .query("SELECT name FROM system.tables WHERE database=? AND name IN ?")
+                    .bind(&self.database)
+                    .bind(tables)
+                    .fetch_quorum_all::<String>()
+                    .await?,
+            )
+        };
+        let mut selects = Vec::new();
+        for (index, table) in tables.iter().enumerate() {
+            if present
+                .as_ref()
+                .is_some_and(|names| !names.iter().any(|name| name == table))
+            {
                 continue;
             }
-            let batches = self
-                .client
+            selects.push(format!(
+                "SELECT DISTINCT toUInt8({index}) AS stage, batch_id FROM {database}.{table} WHERE job_id=?"
+            ));
+        }
+        if selects.is_empty() {
+            return Ok(());
+        }
+        let mut query = self.client.query(&selects.join(" UNION ALL "));
+        for _ in &selects {
+            query = query.bind(&self.job_id);
+        }
+        for (stage, batch) in query.fetch_quorum_all::<(u8, u64)>().await? {
+            let table = tables
+                .get(usize::from(stage))
+                .ok_or_else(|| DatabaseError::ConversionError("Unknown scan staging table".into()))?;
+            self.client
                 .query(&format!(
-                    "SELECT DISTINCT batch_id FROM {database}.{table} WHERE job_id=?"
+                    "ALTER TABLE {database}.{table}_local ON CLUSTER {cluster} DROP PARTITION (?,?)"
                 ))
                 .bind(&self.job_id)
-                .fetch_quorum_all::<u64>()
+                .bind(batch)
+                .execute_scan()
                 .await?;
-            for batch in batches {
-                self.client
-                    .query(&format!(
-                        "ALTER TABLE {database}.{table}_local ON CLUSTER {cluster} DROP PARTITION (?,?)"
-                    ))
-                    .bind(&self.job_id)
-                    .bind(batch)
-                    .execute_scan()
-                    .await?;
-            }
         }
         Ok(())
     }

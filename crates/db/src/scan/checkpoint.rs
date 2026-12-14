@@ -152,7 +152,7 @@ impl ScanCuts {
         execute_request(RequestSafety::IsolatedRestart, || self.capture_once()).await
     }
 
-    async fn ensure_prior_execution_quiescent(&self) -> Result<()> {
+    pub(super) async fn ensure_prior_execution_quiescent(&self) -> Result<()> {
         let Some(execution) = current_execution() else {
             return self.await_prior_operations().await;
         };

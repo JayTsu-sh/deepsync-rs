@@ -122,7 +122,7 @@ impl ScanStore {
     }
     /// 先排空前次执行的 DDL/mutation，再读取恢复状态；旧 reset 也必须先完成。
     pub async fn load_resume_state(&self) -> Result<Option<ScanResumeState>> {
-        self.cuts.await_prior_operations().await?;
+        self.cuts.ensure_prior_execution_quiescent().await?;
         match &self.inner {
             Store::Single(store) => store.load_resume_state().await,
             Store::Cluster(store) => store.load_resume_state().await,

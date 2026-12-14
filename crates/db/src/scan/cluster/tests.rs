@@ -33,6 +33,43 @@ fn mock_schema_store(mock: &Mock) -> Result<ClusterScanStore> {
 }
 
 #[tokio::test]
+async fn initialized_scan_discovers_both_staging_partitions_in_one_read() -> Result<()> {
+    let mock = Mock::new();
+    let store = mock_schema_store(&mock)?;
+    mock.add(handlers::provide(
+        ["job_id", "epoch", "batch_id", "current_state", "is_deleted"].map(String::from),
+    ));
+    mock.add(handlers::provide([(72u64, 6u64)]));
+    mock.add(handlers::provide([(0u8, 41u64), (1u8, 42u64)]));
+    let batch = mock.add(handlers::record_ddl());
+    let keys = mock.add(handlers::record_ddl());
+    mock.add(handlers::provide::<ScanResumeState>([]));
+    assert!(store.load_resume_state().await?.is_none());
+    for (query, table, id) in [
+        (batch.query().await, "scan_resume_batch_local", "41"),
+        (keys.query().await, "scan_resume_keys_local", "42"),
+    ] {
+        assert!(query.contains(table) && query.contains("'job'") && query.contains(id));
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn cleanup_before_initialization_accepts_missing_staging_tables() -> Result<()> {
+    let mock = Mock::new();
+    let store = mock_schema_store(&mock)?;
+    mock.add(handlers::provide::<String>([]));
+    store.cleanup_abandoned_batches().await?;
+    mock.add(handlers::provide(["scan_resume_keys".to_string()]));
+    mock.add(handlers::provide([(1u8, 43u64)]));
+    let keys = mock.add(handlers::record_ddl());
+    store.cleanup_abandoned_batches().await?;
+    let query = keys.query().await;
+    assert!(query.contains("scan_resume_keys_local") && query.contains("'job'") && query.contains("43"));
+    Ok(())
+}
+
+#[tokio::test]
 async fn ordinary_batch_releases_only_its_staging_partition() -> Result<()> {
     let mock = Mock::new();
     let statement = mock.add(handlers::record_ddl());

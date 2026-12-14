@@ -3,11 +3,15 @@
 
 use super::ScanCuts;
 use crate::ClickHouseConfig;
+use crate::scan::{ScanResumeState, ScanStore};
 use crate::{
     execution::transport::build_client,
     scan::{ScanDatabaseExecution, with_scan_cancellation},
 };
-use clickhouse::Compression;
+use clickhouse::{
+    Compression,
+    test::{Mock, handlers},
+};
 use std::{
     net::SocketAddr,
     str::from_utf8,
@@ -147,6 +151,31 @@ async fn capture_waits_for_both_tables_before_returning_a_token() {
 #[tokio::test]
 async fn capture_finishes_the_other_clone_before_returning_failure() {
     capture_case(true).await;
+}
+
+#[tokio::test]
+async fn manifest_and_baseline_share_only_the_current_execution_drain() {
+    let mock = Mock::new();
+    let mut config = single_config("127.0.0.1:1".parse().unwrap());
+    config.dsn = mock.url().into();
+    let store = ScanStore::new(&config, "job").unwrap();
+    for _ in 0..2 {
+        mock.add(handlers::provide([0u64]));
+        mock.add(handlers::provide([0u64]));
+        mock.add(handlers::record_ddl());
+        mock.add(handlers::provide::<ScanResumeState>([]));
+        let clones: Vec<_> = (0..4).map(|_| mock.add(handlers::record_ddl())).collect();
+        let execution = ScanDatabaseExecution::new(&config).unwrap();
+        with_scan_cancellation(CancellationToken::new(), Some(execution), async {
+            assert!(store.load_resume_state().await.unwrap().is_none());
+            store.capture_scan_baseline().await.unwrap();
+        })
+        .await;
+        for clone in clones {
+            let sql = clone.query().await;
+            assert!(sql.contains("CREATE TABLE") || sql.contains("ATTACH PARTITION"));
+        }
+    }
 }
 
 #[tokio::test]
