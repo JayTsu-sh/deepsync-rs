@@ -34,6 +34,27 @@ mod clickhouse_integration_tests {
     // 使用原子计数器确保每个测试用例都有唯一的job_id
     static TEST_COUNTER: AtomicUsize = AtomicUsize::new(0);
 
+    async fn collect_final_events(store: &ScanStore, time: i64) -> db::Result<Vec<ScanFinalEvent>> {
+        let mut pages = store.resolve_final_events(time).await?;
+        let mut events = Vec::new();
+        loop {
+            let page = pages.next_page().await?;
+            if page.is_empty() {
+                return Ok(events);
+            }
+            events.extend(page);
+        }
+    }
+
+    async fn deleted_items(database: &ClickHouseDatabase) -> Vec<DeletionStatus> {
+        let mut candidates = database.detect_deleted_items().await.unwrap();
+        let mut items = Vec::new();
+        while let Some(status) = candidates.next().await.unwrap() {
+            items.push(status);
+        }
+        items
+    }
+
     fn generate_unique_job_id(prefix: &str) -> String {
         let counter = TEST_COUNTER.fetch_add(1, Ordering::SeqCst);
         let timestamp = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
@@ -376,7 +397,7 @@ mod clickhouse_integration_tests {
         store.initialize().await.unwrap();
         store.prepare_incremental().await.unwrap();
         store.load_resume_state().await.unwrap();
-        let generation = store.begin_scan_generation().await.unwrap();
+        let generation = store.begin_scan_generation(10).await.unwrap().generation;
         let state = ScanResumeState {
             id: 1,
             schema_version: 1,
@@ -422,7 +443,7 @@ mod clickhouse_integration_tests {
             .await
             .unwrap();
         assert!(hash.is_some_and(|digest| digest.len() == 64));
-        let events = store.resolve_final_events(10).await.unwrap();
+        let events = collect_final_events(&store, 10).await.unwrap();
         assert!(
             matches!(events.as_slice(),[ScanFinalEvent::Added(row)] if row.size==17 && row.current_state==generation)
         );
@@ -430,7 +451,7 @@ mod clickhouse_integration_tests {
             .write_candidate_observations(&[observation(99)], &candidates)
             .await
             .unwrap();
-        let events = store.resolve_final_events(10).await.unwrap();
+        let events = collect_final_events(&store, 10).await.unwrap();
         assert!(matches!(events.as_slice(),[ScanFinalEvent::Added(row)] if row.size==99));
         store.write_observations(&[observation(99)], false).await.unwrap();
         let hash = clickhouse_client(&config)
@@ -442,7 +463,7 @@ mod clickhouse_integration_tests {
             .await
             .unwrap();
         assert!(hash.is_none(), "非候选原生写入必须清空旧摘要");
-        let events = store.resolve_final_events(10).await.unwrap();
+        let events = collect_final_events(&store, 10).await.unwrap();
         assert!(matches!(events.as_slice(),[ScanFinalEvent::Added(row)] if row.size==99));
         clickhouse_client(&config)
             .with_option("mutations_sync", "2")
@@ -453,7 +474,7 @@ mod clickhouse_integration_tests {
             .execute()
             .await
             .unwrap();
-        assert!(store.resolve_final_events(10).await.unwrap().is_empty());
+        assert!(collect_final_events(&store, 10).await.unwrap().is_empty());
         cleanup.cleanup().await;
     }
 
@@ -465,7 +486,7 @@ mod clickhouse_integration_tests {
         store.load_resume_state().await.unwrap();
         store.initialize().await.unwrap();
         store.prepare_incremental().await.unwrap();
-        store.begin_resume_batch().await.unwrap();
+        store.begin_resume_batch(&[]).await.unwrap();
         let client = clickhouse_client(&config);
         let count = client
             .query("SELECT count() FROM system.columns WHERE database=currentDatabase() AND name='metadata_hash'")
@@ -516,7 +537,7 @@ mod clickhouse_integration_tests {
             schema_version: 1,
             version: 1,
             request_key: "native-single".into(),
-            generation: store.begin_scan_generation().await.unwrap(),
+            generation: store.begin_scan_generation(10).await.unwrap().generation,
             incremental: false,
             phase: 0,
             event_time: 10,
@@ -545,10 +566,15 @@ mod clickhouse_integration_tests {
             .commit_scan_generation(&state, &mut GenerationCommitResult::NotCommitted)
             .await
             .unwrap();
-        state.generation = store.begin_scan_generation().await.unwrap();
+        let next = store.begin_scan_generation(20).await.unwrap();
+        // 单机 begin 会把旧的 FINALIZING 标记为已放弃，必须从回读的新版本继续。
+        assert_eq!(next.previous_version, state.version + 1);
+        assert_eq!(next.event_time, 20);
+        state.version = next.previous_version;
+        state.generation = next.generation;
         state.incremental = true;
         state.phase = 0;
-        state.event_time = 20;
+        state.event_time = next.event_time;
         state.advance().unwrap();
         store.save_resume_state(&state).await.unwrap();
         let current = vec![
@@ -556,8 +582,7 @@ mod clickhouse_integration_tests {
             observation("added", 2, b"new"),
             observation("keep", 1, b"keep"),
         ];
-        store.begin_resume_batch().await.unwrap();
-        store.write_observation_keys(&current).await.unwrap();
+        store.begin_resume_batch(&current).await.unwrap();
         let events = store.detect_resume_batch_events(&current).await.unwrap();
         store.write_resume_events(&events, state.event_time).await.unwrap();
         store.write_observations(&current, false).await.unwrap();
@@ -565,7 +590,7 @@ mod clickhouse_integration_tests {
         state.advance().unwrap();
         store.save_resume_state(&state).await.unwrap();
         let before_finalize = store.resume_statistics(state.generation, None).await.unwrap();
-        let final_events = store.resolve_final_events(state.event_time).await.unwrap();
+        let final_events = collect_final_events(&store, state.event_time).await.unwrap();
         assert_eq!(final_events.len(), 3);
         assert!(final_events.iter().any(|event|matches!(event,ScanFinalEvent::Renamed{from_path,to,..} if from_path=="old" && to.relative_path=="renamed" && to.size==17)));
         assert!(
@@ -582,7 +607,7 @@ mod clickhouse_integration_tests {
         let keys: Vec<_> = final_events.iter().filter_map(ScanFinalEvent::deletion_key).collect();
         store.delete_resume_entries(&keys).await.unwrap();
         store.cleanup_candidates(state.event_time).await.unwrap();
-        assert!(store.resolve_final_events(state.event_time).await.unwrap().is_empty());
+        assert!(collect_final_events(&store, state.event_time).await.unwrap().is_empty());
         let rows = clickhouse_client(&config)
             .query(&format!(
                 "SELECT relative_path,size FROM base_{} FINAL ORDER BY relative_path",
@@ -832,7 +857,7 @@ mod clickhouse_integration_tests {
 
         database.begin_scan_generation().await.unwrap();
         database.create_scan_temporary_table().await.unwrap();
-        let deleted: Vec<_> = database.detect_deleted_items().await.unwrap().collect();
+        let deleted: Vec<_> = deleted_items(&database).await;
         assert!(matches!(&deleted[..], [DeletionStatus::Deleted(entry)] if entry == changed.as_ref()));
         database
             .batch_delete_base_record(&["nested/file".into()])
@@ -889,7 +914,7 @@ mod clickhouse_integration_tests {
         let adapter_b = ClickHouseDatabase::new(&config, &job_id).unwrap();
         assert_eq!(adapter_b.begin_scan_generation().await.unwrap(), 1);
         adapter_b.batch_insert_base_record(&[survivor]).await.unwrap();
-        let detected: Vec<_> = adapter_b.detect_deleted_items().await.unwrap().collect();
+        let detected: Vec<_> = deleted_items(&adapter_b).await;
 
         assert_eq!(detected.len(), 1);
         assert!(matches!(
@@ -1588,7 +1613,7 @@ mod clickhouse_integration_tests {
         db.drop_scan_temporary_table().await.unwrap();
 
         // detect_deleted
-        let deleted: Vec<_> = db.detect_deleted_items().await.unwrap().collect();
+        let deleted: Vec<_> = deleted_items(&db).await;
         assert_eq!(deleted.len(), 10);
         for status in &deleted {
             assert!(matches!(status, DeletionStatus::Deleted(_)));
@@ -1747,7 +1772,7 @@ mod clickhouse_integration_tests {
         db.drop_scan_temporary_table().await.unwrap();
 
         // detect_deleted: base 中 920 条 old-state 未被覆盖
-        let deleted: Vec<_> = db.detect_deleted_items().await.unwrap().collect();
+        let deleted: Vec<_> = deleted_items(&db).await;
         assert_eq!(deleted.len(), 920);
 
         cleanup_test_tables(&db, &job_id).await.unwrap();

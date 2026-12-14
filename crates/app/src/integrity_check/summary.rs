@@ -1,248 +1,173 @@
-//! 独立校验的缺失、差异和无法验证条目明细。
+//! 明细逐条交付，汇总只保留按条目类型分类的固定数量计数。
 use super::{FixStatus, IntegrityIssue, IntegritySummary, IssueKind};
 use crate::consumer::stats::fmt_pct;
+use crate::error::{Result, StorageError};
+use tokio::io::{AsyncWrite, AsyncWriteExt, Stdout};
+use tokio::sync::Mutex;
+use tokio_util::sync::CancellationToken;
 
-/// 打印 integrity check 校验结果（结果汇总 + Missing 表格 + Mismatch 表格）
+#[derive(Default, Clone, Copy)]
+struct EntryCounts {
+    files: usize,
+    dirs: usize,
+    symlinks: usize,
+}
+
+#[derive(Default, Clone, Copy)]
+pub(super) struct IssueCounts {
+    missing: EntryCounts,
+    mismatch: EntryCounts,
+    errors: EntryCounts,
+}
+
+impl IssueCounts {
+    fn record(&mut self, issue: &IntegrityIssue) {
+        let counts = match issue.kind {
+            IssueKind::Missing => &mut self.missing,
+            IssueKind::Mismatch => &mut self.mismatch,
+            IssueKind::Error => &mut self.errors,
+        };
+        match issue.entry_type {
+            "dir" => counts.dirs += 1,
+            "symlink" => counts.symlinks += 1,
+            _ => counts.files += 1,
+        }
+    }
+}
+
+pub(super) struct IssueOutput<W = Stdout> {
+    state: Mutex<(W, IssueCounts)>,
+}
+
+#[cfg(test)]
+impl IssueOutput<Vec<u8>> {
+    pub(super) async fn text(&self) -> String {
+        String::from_utf8_lossy(&self.state.lock().await.0).into_owned()
+    }
+}
+
+impl<W: AsyncWrite + Unpin> IssueOutput<W> {
+    pub(super) fn new(writer: W) -> Self {
+        Self {
+            state: Mutex::new((writer, IssueCounts::default())),
+        }
+    }
+
+    pub(super) async fn counts(&self) -> IssueCounts {
+        self.state.lock().await.1
+    }
+
+    /// 每个 worker 最多持有一条待输出明细。慢输出提供背压，取消可中断锁和写入等待。
+    pub(super) async fn record(&self, issue: &IntegrityIssue, cancel: &CancellationToken) -> Result<()> {
+        let write = async {
+            let mut state = self.state.lock().await;
+            let label = match issue.kind {
+                IssueKind::Missing => "MISSING IN DESTINATION",
+                IssueKind::Mismatch => "METADATA/CONTENT MISMATCH",
+                IssueKind::Error => "ERRORS — UNABLE TO VERIFY",
+            };
+            let fix = match issue.fix_status {
+                FixStatus::Fixed => " [FIXED]",
+                FixStatus::PartiallyFixed => " [PARTIALLY FIXED]",
+                FixStatus::FixFailed => " [UNFIXED]",
+                FixStatus::NotAttempted => "",
+            };
+            let fields = if issue.mismatches.is_empty() {
+                String::new()
+            } else {
+                format!(" ({})", issue.mismatches.join(", "))
+            };
+            let line = format!("{label} [{}] {}{fields}{fix}\n", issue.entry_type, issue.path);
+            state.0.write_all(line.as_bytes()).await?;
+            state.0.flush().await?;
+            state.1.record(issue);
+            Ok(())
+        };
+        tokio::select! {
+            biased;
+            () = cancel.cancelled() => Err(StorageError::Cancelled.into()),
+            result = write => result,
+        }
+    }
+}
+
 pub(super) fn print_integrity_check_result(
-    issues: &[IntegrityIssue], summary: IntegritySummary, quick: bool, auto_fix: bool,
+    counts: IssueCounts, summary: IntegritySummary, quick: bool, auto_fix: bool,
 ) {
-    let total_checked = summary.checked();
+    let checked = summary.checked();
+    let issues = summary.missing + summary.mismatched + summary.unverified;
     let mode = if quick { "Quick" } else { "Full" };
     let fix_label = if auto_fix { "On" } else { "Off" };
-
-    let missing: Vec<_> = issues.iter().filter(|i| matches!(i.kind, IssueKind::Missing)).collect();
-    let mismatch: Vec<_> = issues
-        .iter()
-        .filter(|i| matches!(i.kind, IssueKind::Mismatch))
-        .collect();
-    let errors: Vec<_> = issues.iter().filter(|i| matches!(i.kind, IssueKind::Error)).collect();
-
-    let total_issues = issues.len();
-    let total_passed = summary.passed;
-
-    // 结果汇总
     println!("  Integrity Check Results:               Mode: {mode}, Auto-Fix: {fix_label}");
     if summary.skipped > 0 {
         println!("   ├─ Skipped:       {:>12}", summary.skipped);
     }
-    if total_issues == 0 {
-        println!("   ├─ Checked:       {total_checked:>12}");
-        println!("   └─ Passed:        {total_passed:>12}");
+    println!("   ├─ Checked:       {checked:>12}");
+    if issues == 0 {
+        println!("   └─ Passed:        {:>12}", summary.passed);
     } else {
-        let pass_pct = if total_checked > 0 {
-            total_passed as f64 / total_checked as f64 * 100.0
-        } else {
-            0.0
-        };
-        let fail_pct = if total_checked > 0 {
-            total_issues as f64 / total_checked as f64 * 100.0
-        } else {
-            0.0
-        };
-
-        println!("   ├─ Checked:       {total_checked:>12}");
-        println!("   ├─ Passed:        {:>12}  ({})", total_passed, fmt_pct(pass_pct));
-        println!("   └─ Issues:        {:>12}  ({})", total_issues, fmt_pct(fail_pct));
-
-        // 分类明细：连接符根据后续是否还有非空分组动态选择
-        let has_mismatch = !mismatch.is_empty();
-        let has_errors = !errors.is_empty();
-        let has_auto_fix_line = auto_fix;
-
-        if !missing.is_empty() {
-            let m_files = missing.iter().filter(|i| i.entry_type == "file").count();
-            let m_dirs = missing.iter().filter(|i| i.entry_type == "dir").count();
-            let m_symlinks = missing.iter().filter(|i| i.entry_type == "symlink").count();
-            let connector = if has_mismatch || has_errors || has_auto_fix_line {
-                "├"
-            } else {
-                "└"
-            };
-            println!(
-                "      {}─ Missing:    {:>8}  (files: {}, dirs: {}, symlinks: {})",
-                connector,
-                missing.len(),
-                m_files,
-                m_dirs,
-                m_symlinks
-            );
-        }
-        if has_mismatch {
-            let mm_files = mismatch.iter().filter(|i| i.entry_type == "file").count();
-            let mm_dirs = mismatch.iter().filter(|i| i.entry_type == "dir").count();
-            let mm_symlinks = mismatch.iter().filter(|i| i.entry_type == "symlink").count();
-            let connector = if has_errors || has_auto_fix_line { "├" } else { "└" };
-            println!(
-                "      {}─ Mismatch:  {:>8}  (files: {}, dirs: {}, symlinks: {})",
-                connector,
-                mismatch.len(),
-                mm_files,
-                mm_dirs,
-                mm_symlinks
-            );
-        }
-        if has_errors {
-            let e_files = errors.iter().filter(|i| i.entry_type == "file").count();
-            let e_dirs = errors.iter().filter(|i| i.entry_type == "dir").count();
-            let e_symlinks = errors.iter().filter(|i| i.entry_type == "symlink").count();
-            let connector = if has_auto_fix_line { "├" } else { "└" };
-            println!(
-                "      {}─ Errors:    {:>8}  (files: {}, dirs: {}, symlinks: {}) — unable to verify",
-                connector,
-                errors.len(),
-                e_files,
-                e_dirs,
-                e_symlinks
-            );
-        }
-        if auto_fix {
-            let fixed = summary.fixed;
-            let unfixed = mismatch.len() - fixed;
-            println!("      └─ Auto-Fixed: {fixed:>8}  (unfixed: {unfixed})");
-        }
-
-        println!();
-
-        // Missing 详情表格
-        if !missing.is_empty() {
-            print_missing_table(&missing);
-        }
-
-        // Mismatch 详情表格
-        if !mismatch.is_empty() {
-            print_mismatch_table(&mismatch, auto_fix);
-        }
-
-        // Errors 详情表格
-        if !errors.is_empty() {
-            print_errors_table(&errors);
-        }
-    }
-
-    println!();
-}
-
-/// 打印 Errors 条目列表（瞬时 NFS 错误导致无法验证的条目）。
-///
-/// 与 [`print_missing_table`] 区分：Missing 是确认 ENOENT 的真缺失；
-/// Errors 是 LOOKUP 因服务端瞬时故障（`NFS4ERR_DELAY` 重试耗尽、连接断开等）失败，
-/// 文件可能存在，仅本次未能验证。建议人工复核或重跑 integrity-check。
-fn print_errors_table(errors: &[&IntegrityIssue]) {
-    println!("  ERRORS — UNABLE TO VERIFY ({}):", errors.len());
-    println!("   (The target could not be verified. Check the reported errors and run integrity-check again.)");
-
-    for (idx, &entry_type) in ["file", "dir", "symlink"].iter().enumerate() {
-        let group: Vec<_> = errors.iter().filter(|i| i.entry_type == entry_type).collect();
-        if group.is_empty() {
-            continue;
-        }
-
-        let remaining_types = ["file", "dir", "symlink"][idx + 1..]
-            .iter()
-            .any(|t| errors.iter().any(|i| i.entry_type == *t));
-        let group_connector = if remaining_types { "├" } else { "└" };
-        let child_prefix = if remaining_types { "│" } else { " " };
-
+        let percentage = |n: usize| fmt_pct(n as f64 / checked as f64 * 100.0);
         println!(
-            "   {}─ [{}] ({})",
-            group_connector,
-            entry_type.to_uppercase(),
-            group.len()
+            "   ├─ Passed:        {:>12}  ({})",
+            summary.passed,
+            percentage(summary.passed)
         );
-        for (i, issue) in group.iter().enumerate() {
-            let is_last = i == group.len() - 1;
-            let item_connector = if is_last { "└" } else { "├" };
-            println!("   {}  {}─ {}", child_prefix, item_connector, issue.path);
-        }
-    }
-    println!();
-}
-
-/// 打印 Missing 条目列表（tree 结构，按类型分组）
-fn print_missing_table(missing: &[&IntegrityIssue]) {
-    println!("  MISSING IN DESTINATION ({}):", missing.len());
-
-    for (idx, &entry_type) in ["file", "dir", "symlink"].iter().enumerate() {
-        let group: Vec<_> = missing.iter().filter(|i| i.entry_type == entry_type).collect();
-        if group.is_empty() {
-            continue;
-        }
-
-        // 判断当前类型是否是最后一个非空分组
-        let remaining_types = ["file", "dir", "symlink"][idx + 1..]
-            .iter()
-            .any(|t| missing.iter().any(|i| i.entry_type == *t));
-        let group_connector = if remaining_types { "├" } else { "└" };
-        let child_prefix = if remaining_types { "│" } else { " " };
-
-        println!(
-            "   {}─ [{}] ({})",
-            group_connector,
-            entry_type.to_uppercase(),
-            group.len()
-        );
-        for (i, issue) in group.iter().enumerate() {
-            let is_last = i == group.len() - 1;
-            let item_connector = if is_last { "└" } else { "├" };
-            println!("   {}  {}─ {}", child_prefix, item_connector, issue.path);
-        }
-    }
-    println!();
-}
-
-/// 打印 Mismatch 条目列表（tree 结构，按类型分组，显示 mismatch 详情和修复状态）
-fn print_mismatch_table(mismatch: &[&IntegrityIssue], auto_fix: bool) {
-    println!("  METADATA/CONTENT MISMATCH ({}):", mismatch.len());
-
-    for (idx, &entry_type) in ["file", "dir", "symlink"].iter().enumerate() {
-        let group: Vec<_> = mismatch.iter().filter(|i| i.entry_type == entry_type).collect();
-        if group.is_empty() {
-            continue;
-        }
-
-        let remaining_types = ["file", "dir", "symlink"][idx + 1..]
-            .iter()
-            .any(|t| mismatch.iter().any(|i| i.entry_type == *t));
-        let group_connector = if remaining_types { "├" } else { "└" };
-        let child_prefix = if remaining_types { "│" } else { " " };
-
-        if auto_fix {
-            let fixed = group
-                .iter()
-                .filter(|i| matches!(i.fix_status, FixStatus::Fixed))
-                .count();
-            let unfixed = group.len() - fixed;
-            println!(
-                "   {}─ [{}] ({}, fixed: {}, unfixed: {})",
-                group_connector,
-                entry_type.to_uppercase(),
-                group.len(),
-                fixed,
-                unfixed
-            );
-        } else {
-            println!(
-                "   {}─ [{}] ({})",
-                group_connector,
-                entry_type.to_uppercase(),
-                group.len()
-            );
-        }
-        for (i, issue) in group.iter().enumerate() {
-            let is_last = i == group.len() - 1;
-            let item_connector = if is_last { "└" } else { "├" };
-
-            let mut detail = issue.mismatches.join(", ");
-            if auto_fix {
-                match &issue.fix_status {
-                    FixStatus::Fixed => detail.push_str("  [FIXED]"),
-                    FixStatus::PartiallyFixed | FixStatus::FixFailed => detail.push_str("  [UNFIXED]"),
-                    FixStatus::NotAttempted => {}
-                }
+        println!("   └─ Issues:        {issues:>12}  ({})", percentage(issues));
+        for (label, total, by_type) in [
+            ("Missing", summary.missing, counts.missing),
+            ("Mismatch", summary.mismatched, counts.mismatch),
+            ("Errors", summary.unverified, counts.errors),
+        ] {
+            if total > 0 {
+                println!(
+                    "      {label}: {total:>8}  (files: {}, dirs: {}, symlinks: {})",
+                    by_type.files, by_type.dirs, by_type.symlinks
+                );
             }
-
-            println!("   {}  {}─ {}  ({})", child_prefix, item_connector, issue.path, detail);
+        }
+        if auto_fix {
+            println!(
+                "      Auto-Fixed: {:>8}  (unfixed: {})",
+                summary.fixed,
+                summary.mismatched - summary.fixed
+            );
         }
     }
     println!();
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt, duplex};
+    use tokio_util::sync::CancellationToken;
+
+    #[tokio::test]
+    async fn details_are_delivered_before_the_summary_and_backpressure_is_cancellable() {
+        let (out, mut reader) = duplex(128);
+        let output = IssueOutput::new(out);
+        let cancel = CancellationToken::new();
+        let mut issue = IntegrityIssue {
+            path: "one".into(),
+            entry_type: "file",
+            kind: IssueKind::Mismatch,
+            mismatches: vec!["mode".into()],
+            fix_status: FixStatus::Fixed,
+        };
+        output.record(&issue, &cancel).await.unwrap();
+        let mut line = [0; 128];
+        let count = reader.read(&mut line).await.unwrap();
+        let text = std::str::from_utf8(&line[..count]).unwrap();
+        assert!(text.contains("one") && text.contains("mode") && text.contains("[FIXED]"));
+        assert_eq!(output.counts().await.mismatch.files, 1);
+
+        issue.path = "x".repeat(256);
+        let pending = output.record(&issue, &cancel);
+        tokio::pin!(pending);
+        assert!(futures::poll!(&mut pending).is_pending());
+        cancel.cancel();
+        assert!(pending.await.unwrap_err().is_confirmed_cancellation());
+        assert_eq!(output.counts().await.mismatch.files, 1);
+    }
 }

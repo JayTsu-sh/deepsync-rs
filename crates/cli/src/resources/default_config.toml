@@ -20,6 +20,12 @@ include_tags = false     # Include tags of S3 object in scan results (default: f
 is_source_reserved = true  # Reserve the source files when syncing (default: false)
 concurrency = 8            # Concurrency level for migration operations (default: 8)
 
+# 无库、保留源的受控目录复制。均须大于零，超限将结束任务并报告错误。
+# 下面的逻辑字节预算相互独立，不代表进程总内存。
+traversal_budget_bytes = 67108864  # 原生遍历状态，64 MiB
+pending_directory_limit = 65536    # 等待子项完成的目标目录数量
+pending_directory_bytes = 33554432 # 上述目录的身份及路径记账，32 MiB
+
 [integrity_check]
 # Integrity check configuration
 concurrency = 8            # Concurrency level for integrity check operations (default: 8)

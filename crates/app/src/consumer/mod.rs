@@ -1,4 +1,5 @@
 //! 任务事件消费。管理器协调事实写入、累计统计和通知的生命周期。
+pub(crate) mod batch;
 pub(crate) mod database;
 mod manager;
 mod migration_reporting;

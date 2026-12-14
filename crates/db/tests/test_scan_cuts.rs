@@ -7,9 +7,10 @@ use data_mover::model::{
 use db::{
     ClickHouseConfig, ClickHouseDatabase, Result,
     scan::ScanStore,
-    scan::{RUNNING, ScanRecovery, ScanResumeState},
+    scan::{COMPLETED, FINALIZING, RUNNING, ScanFinalEvent, ScanRecovery, ScanResumeState},
 };
 use std::{
+    collections::BTreeMap,
     sync::Arc,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
@@ -287,7 +288,7 @@ async fn exercise(fixture: &Fixture) -> Result<()> {
             .with_option("mutations_sync", "2");
         client
             .query(&format!(
-                "ALTER TABLE `{}`.base_local ON CLUSTER clickhouse DELETE WHERE job_id='scan_a' AND sleep(2)=0",
+                "ALTER TABLE `{}`.base_local{cluster} DELETE WHERE job_id='scan_a' AND sleep(2)=0",
                 fixture.config.database
             ))
             .execute()
@@ -377,7 +378,9 @@ async fn exercise_special_statistics(fixture: &Fixture) -> Result<()> {
         checkpoint_snapshot: String::new(),
     };
     store.save_resume_state(&state).await?;
-    store.begin_scan_generation().await?;
+    let next = store.begin_scan_generation(epoch).await?;
+    assert!(next.previous_version >= state.version);
+    assert!(next.event_time > epoch);
     let backend = BackendIdentity::new(BackendKind::Nfs, "special-statistics")?;
     let mut entries = Vec::new();
     for (index, kind) in [
@@ -442,5 +445,180 @@ async fn exercise_special_statistics(fixture: &Fixture) -> Result<()> {
             .await?;
         assert_eq!(actual, (7, 1), "all typed entries must remain in persisted facts");
     }
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires an isolated writable ClickHouse database"]
+async fn final_pages_preserve_identity_history_and_reused_paths_on_replay() -> Result<()> {
+    let fixture = Fixture::new().await?;
+    let result = exercise_final_pages(&fixture).await;
+    let cleanup = fixture.cleanup().await;
+    result?;
+    cleanup
+}
+
+async fn exercise_final_pages(fixture: &Fixture) -> Result<()> {
+    let mut store = fixture.store("pages").await?;
+    let epoch = i64::try_from(SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos())?;
+    let backend = BackendIdentity::new(BackendKind::Nfs, "final-pages")?;
+    let file = |path: &str, id: &str| -> Result<Arc<ObservedEntry>> {
+        let identity = SourceIdentity::new(backend.clone(), IdentityStrength::StableWithinBackend, id.as_bytes())?;
+        Ok(Arc::new(ObservedEntry::new(
+            StoragePath::new(path)?,
+            EntryKind::File,
+            Some(17),
+            None,
+            identity,
+        )?))
+    };
+    let first = store.begin_scan_generation(epoch).await?;
+    assert_eq!(first.previous_version, 0);
+    assert_eq!(first.event_time, epoch);
+    let mut state = ScanResumeState {
+        id: 1,
+        schema_version: 1,
+        version: 1,
+        request_key: "pages".into(),
+        generation: first.generation,
+        incremental: false,
+        phase: RUNNING,
+        event_time: epoch,
+        observed_entries: 0,
+        checkpoint: vec![],
+        statistics: String::new(),
+        baseline_snapshot: String::new(),
+        checkpoint_snapshot: String::new(),
+    };
+    store.save_resume_state(&state).await?;
+    let mut old = vec![
+        file("reuse", "move")?,
+        file("stay", "survivor")?,
+        file("remove", "survivor")?,
+        file("before", "many-new")?,
+        file("left", "ambiguous")?,
+        file("right", "ambiguous")?,
+    ];
+    for index in 0..4097 {
+        old.push(file(&format!("old/{index:04}"), "many-old")?);
+    }
+    store.write_observations(&old, false).await?;
+    state.phase = FINALIZING;
+    state.advance()?;
+    store.save_resume_state(&state).await?;
+    store
+        .commit_scan_generation(&state, &mut GenerationCommitResult::NotCommitted)
+        .await?;
+    state.phase = COMPLETED;
+    state.advance()?;
+    store.save_resume_state(&state).await?;
+    let next = store.begin_scan_generation(epoch + 10).await?;
+    assert_eq!(next.previous_version, state.version);
+    state.generation = next.generation;
+    state.incremental = true;
+    state.phase = RUNNING;
+    state.event_time = next.event_time;
+    state.advance()?;
+    store.save_resume_state(&state).await?;
+    let time = state.event_time;
+    let mut current = vec![
+        file("reuse", "replacement")?,
+        file("moved", "move")?,
+        file("stay", "survivor")?,
+        file("added", "survivor")?,
+        file("single", "many-old")?,
+        file("remaining", "ambiguous")?,
+    ];
+    for index in 0..4097 {
+        current.push(file(&format!("new/{index:04}"), "many-new")?);
+    }
+    store.begin_resume_batch(&current).await?;
+    let candidates = store.detect_resume_batch_events(&current).await?;
+    store.write_resume_events(&candidates, time).await?;
+    store.write_candidate_observations(&current, &candidates).await?;
+
+    // 只确认一个旧别名的删除和一次改名，模拟其余候选尚未发布就中断。
+    let mut pages = store.resolve_final_events(time).await?;
+    let mut selected = Vec::new();
+    let mut total = 0;
+    loop {
+        let page = pages.next_page().await?;
+        if page.is_empty() {
+            break;
+        }
+        assert!(page.len() <= 4096);
+        total += page.len();
+        selected.extend(
+            page.into_iter()
+                .filter(|event| matches!(event.item().relative_path.as_str(), "left" | "moved")),
+        );
+    }
+    assert_eq!(total, 8203);
+    assert_eq!(selected.len(), 2);
+    assert!(
+        selected
+            .iter()
+            .any(|event| event.previous_path().as_deref() == Some("reuse"))
+    );
+    store.write_final_events(&selected, time).await?;
+    let keys = selected
+        .iter()
+        .filter_map(ScanFinalEvent::deletion_key)
+        .collect::<Vec<_>>();
+    store.delete_resume_entries(&keys).await?;
+
+    let mut replay = store.resolve_final_events(time).await?;
+    let mut seen = BTreeMap::new();
+    loop {
+        let page = replay.next_page().await?;
+        if page.is_empty() {
+            break;
+        }
+        for event in &page {
+            assert!(
+                seen.insert(event.item().relative_path.clone(), event.operation())
+                    .is_none()
+            );
+        }
+        store.write_final_events(&page, time).await?;
+        let keys = page.iter().filter_map(ScanFinalEvent::deletion_key).collect::<Vec<_>>();
+        store.delete_resume_entries(&keys).await?;
+    }
+    assert_eq!(seen.len(), total - 1);
+    assert_eq!(seen["remaining"], "new");
+    assert_eq!(seen["right"], "deleted");
+    assert_eq!(seen["moved"], "rename");
+    assert_eq!(seen["reuse"], "new");
+    assert_eq!(seen["single"], "new");
+    assert_eq!(seen["added"], "new");
+    assert_eq!(seen["remove"], "deleted");
+    assert_eq!(seen["before"], "deleted");
+    for index in 0..4097 {
+        assert_eq!(seen[&format!("new/{index:04}")], "new");
+        assert_eq!(seen[&format!("old/{index:04}")], "deleted");
+    }
+    // 旧基线已清除，只有候选集合超出上限。事件已确认、候选清理前重放仍须一致。
+    let mut published = store.resolve_final_events(time).await?;
+    let mut count = 0;
+    loop {
+        let page = published.next_page().await?;
+        if page.is_empty() {
+            break;
+        }
+        for event in page {
+            count += 1;
+            assert_eq!(event.operation(), seen[&event.item().relative_path]);
+            assert_ne!(event.operation(), "deleted");
+        }
+    }
+    assert_eq!(count, 4102);
+    store.cleanup_candidates(time).await?;
+    assert!(store.resolve_final_events(time).await?.next_page().await?.is_empty());
+    let persisted = store.resume_statistics(state.generation, Some(time)).await?;
+    assert_eq!(persisted.summary.files, 4103);
+    assert_eq!(
+        persisted.events.iter().map(|summary| summary.entries).sum::<u64>(),
+        8203
+    );
     Ok(())
 }

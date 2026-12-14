@@ -6,6 +6,7 @@ import http.client
 import http.server
 import json
 import os
+import re
 from pathlib import Path
 import signal
 import socket
@@ -17,6 +18,8 @@ import uuid
 
 from copy_takeover import generations, request_body, rows, sql
 
+CANCEL_FAULTS = ("cancel-before", "cancel-commit", "cancel-cleanup", "cancel-stage")
+
 
 class Fault:
     def __init__(self, mode=None):
@@ -25,6 +28,13 @@ class Fault:
         self.published = 0
         self.probes = 0
         self.cleanups = 0
+        self.archive_delayed = False
+        self.snapshot_collections = []
+        self.snapshot_creates = 0
+        self.candidate_cleanups = 0
+        self.event_summaries = 0
+        self.old_metadata_reads = 0
+        self.stage_drops = []
         self.disconnected_at = None
         self.first_probe_at = None
         self.scan_exit_at = None
@@ -55,15 +65,15 @@ class Relay(http.server.BaseHTTPRequestHandler):
             self.send_response(204)
             self.end_headers()
             return
-        query = urllib.parse.unquote_plus(self.path).upper() + body[:200].decode(errors="ignore").upper()
+        query = urllib.parse.unquote_plus(self.path).upper() + body[:512].decode(errors="ignore").upper()
         fault = self.server.fault
         write = "INSERT INTO STATE (JOB_ID,GENERATION,EPOCH,VER)" in query or (
             "INSERT INTO STATE_SCAN_RESULT " in query and "SCAN_EPOCH" in query
         )
-        if "LOG_COMMENT=TERRASYNC-SCAN-" in query and "SELECT 1" in query:
-            if fault.mode == "preflight":
-                self.send_error(403, "owned fixture rejects the initial scanner ping")
-                return
+        ping = "SELECT COUNT() FROM SYSTEM.CLUSTERS WHERE CLUSTER=" if self.server.mode == "cluster" else "SELECT 1"
+        if fault.mode == "preflight" and "LOG_COMMENT=TERRASYNC-SCAN-" in query and ping in query:
+            self.send_error(403, "owned fixture rejects the initial scanner ping")
+            return
         headers = {key: value for key, value in self.headers.items()
                    if key.lower() not in ("host", "content-length", "connection", "transfer-encoding")}
         headers["Content-Length"] = str(len(body))
@@ -101,6 +111,22 @@ class Relay(http.server.BaseHTTPRequestHandler):
                     time.sleep(1.5)
                     self.disconnect()
                     return
+        if "SELECT NAME FROM SYSTEM.TABLES" in query and "STARTSWITH(NAME,'SCAN_CUT_" in query:
+            fault.snapshot_collections.append(fault.published)
+        if "CREATE TABLE " in query and "SCAN_CUT_" in query:
+            fault.snapshot_creates += 1
+        if "ALTER TABLE " in query and "DELETE WHERE" in query and "CANDIDATE_NEW" in query:
+            fault.candidate_cleanups += 1
+        if fault.mode == "deletion-boundary" and body.startswith(b"SELECT"):
+            # 流式查询也使用键集合，只有试读旧元数据的子查询带一页加一行的上限。
+            if (b"AND (relative_path,version_id) IN (SELECT relative_path,version_id FROM" in body[:8192]
+                    and b"LIMIT 4097)" in body[:8192]):
+                fault.old_metadata_reads += 1
+        if "SELECT OPERATION_TYPE,IS_DIR,IS_SYMLINK,IS_REGULAR_FILE,COUNT()" in query:
+            fault.event_summaries += 1
+            if fault.mode == "summary-refused":
+                self.send_error(403, "owned fixture rejects the event summary")
+                return
         if fault.published and "DROP TABLE IF EXISTS " in query and "SCAN_CUT_" in query:
             if fault.mode == "cleanup":
                 fault.cleanups += 1
@@ -115,6 +141,26 @@ class Relay(http.server.BaseHTTPRequestHandler):
             upstream.request("POST", self.path, body=body, headers=headers)
             response = upstream.getresponse()
             payload = response.read()
+            if (fault.mode == "slow-archive" and not fault.archive_delayed and response.status == 200
+                    and "CREATE TABLE IF NOT EXISTS" in query and "NOTIFICATIONS_SCAN_RESULT" in query):
+                # 无 callback 时归档可使用完整的 1 秒预算。延迟首次建表响应，覆盖集群两步建表之间的超时。
+                fault.archive_delayed = True
+                time.sleep(0.55)
+            if (fault.mode in ("stage-flash", "stage-timeout", "cancel-stage") and not fault.published
+                    and response.status == 200 and "SCAN_RESUME_BATCH_LOCAL" in query and " DROP PARTITION " in query):
+                fault.stage_drops.append(body)
+                if fault.mode == "cancel-stage":
+                    self.hold_until_cancel(fault)
+                    return
+                if fault.disconnected_at is None:
+                    fault.disconnected_at = time.monotonic()
+                if fault.mode == "stage-timeout":
+                    time.sleep(1.5)
+                    self.disconnect()
+                    return
+                if len(fault.stage_drops) == 1:
+                    self.disconnect()
+                    return
             if fault.mode == "cancel-before" and response.status == 200 and not write and "INSERT INTO" in query and "SCAN_RESUME" in query:
                 if manifest(fault.database, self.server.mode)["phase"] == 1:
                     self.hold_until_cancel(fault)
@@ -162,6 +208,36 @@ def check_report(report, outcome, *, failed):
         assert (report["detail"]["error_count"] > 0 or report["task_error_count"] > 0) == failed, report
 
 
+def check_startup_log(log, mode, rejected):
+    stages = re.findall(r'Scan startup stage finished stage="([a-z_]+)" elapsed_ms=(\d+) success=(true|false)', log)
+    expected = ["preflight"]
+    if not rejected:
+        expected.append("drain")
+        if mode == "cluster":
+            expected.extend(["schema", "staging"])
+        expected.append("manifest")
+    assert [name for name, _, _ in stages] == expected, stages
+    assert all(success == ("false" if rejected else "true") for _, _, success in stages), stages
+    startup = log.split('Scan startup stage finished stage="drain"', 1)[0]
+    polls = re.findall(r'Scan drain poll poll=(\d+) wait_ms=(\d+) submitters_ms=(\d+) ddl_ms=(\d+) '
+                       r'mutations_ms=(\d+) submitters=(\d+) ddl=(\d+) mutations=(\d+)', startup)
+    if rejected:
+        assert not polls
+    else:
+        assert polls and polls[-1][-3:] == ("0", "0", "0"), polls
+        assert [int(p[0]) for p in polls] == list(range(1, len(polls) + 1))
+        assert polls[0][1] == "0"
+        if mode == "single":
+            assert all(p[3] == p[6] == "0" for p in polls)
+
+
+def exhausted_window(log_lines):
+    # 先前的副本滞后可能已经恢复。全部请求恢复后才会重置窗口，取唯一耗尽记录前的最后一次开始。
+    end, = [i for i, line in enumerate(log_lines) if "ClickHouse connection recovery window exhausted" in line]
+    start = next(line for line in reversed(log_lines[:end]) if "ClickHouse connection recovery started" in line)
+    return (datetime.fromisoformat(log_lines[end].split()[0]) - datetime.fromisoformat(start.split()[0])).total_seconds()
+
+
 def run_scan(binary, work, config, source, database, name, relay, *, resume=False,
              fault=None, outcome="committed", failed=False, kind="Incremental", callback_driver=None, replay=None):
     job = "scan_result"
@@ -169,6 +245,7 @@ def run_scan(binary, work, config, source, database, name, relay, *, resume=Fals
     if resume:
         command.append("--resume")
     environment = {key: value for key, value in os.environ.items() if not key.startswith("TERRASYNC_LAB_SCAN_")}
+    environment["RUST_LOG"] = "info,db::scan::checkpoint=debug,app::scan::persisted=debug,db::scan::rows=debug"
     if fault in ("before", "rollback"):
         environment["TERRASYNC_LAB_SCAN_FAIL_AFTER_FINALIZING"] = "1"
     # 将每个子进程的内部诊断日志放到本轮证据目录，与同键的其他实验隔离。
@@ -195,7 +272,7 @@ def run_scan(binary, work, config, source, database, name, relay, *, resume=Fals
         with subprocess.Popen([*command, str(source)], cwd=work, env=environment,
                               stdout=log, stderr=subprocess.STDOUT) as process:
             try:
-                if fault in ("cancel-before", "cancel-commit", "cancel-cleanup"):
+                if fault in CANCEL_FAULTS:
                     assert relay.fault.cancel_ready.wait(15), (name, log.name)
                     when = time.monotonic()
                     process.send_signal(signal.SIGINT)
@@ -220,7 +297,7 @@ def run_scan(binary, work, config, source, database, name, relay, *, resume=Fals
         assert "Generation commit result:" not in output, name
     else:
         assert f"Generation commit result: {outcome}" in output, name
-    if fault in ("cancel-before", "cancel-commit", "cancel-cleanup"):
+    if fault in CANCEL_FAULTS:
         assert "ClickHouse request termination could not be confirmed" in output, (name, log.name)
     if callback_driver:
         received = [report for report in relay.callbacks if report["is_final"]]
@@ -232,18 +309,18 @@ def run_scan(binary, work, config, source, database, name, relay, *, resume=Fals
         assert all("generation_commit_result" not in report for report in relay.callbacks if not report["is_final"])
     report = max(new, key=lambda value: value["callback_identity"]["sequence"])
     (work / f"{name}.json").write_text(json.dumps(report, ensure_ascii=False, indent=2) + "\n")
+    if not callback_driver:
+        check_startup_log(scanner_log.read_text(), relay.mode, fault == "preflight")
     result = relay.fault
     lower = None if result.first_probe_at is None else result.scan_exit_at - result.first_probe_at
     upper = None if result.disconnected_at is None else result.scan_exit_at - result.disconnected_at
     recovery_window = None
     if fault in ("pending", "pending-timeout", "missing"):
         assert 2.6 <= lower <= upper < 5.5, (name, lower, upper)
-        if not callback_driver:
-            log_lines = scanner_log.read_text().splitlines()
-            started, = [line for line in log_lines if "ClickHouse connection recovery started" in line]
-            expired, = [line for line in log_lines if "ClickHouse connection recovery window exhausted" in line]
-            recovery_window = (datetime.fromisoformat(expired.split()[0]) - datetime.fromisoformat(started.split()[0])).total_seconds()
-            assert 2.9 <= recovery_window <= 3.25, (name, recovery_window)
+    if not callback_driver and fault in ("pending", "pending-timeout", "missing", "stage-timeout"):
+        log_lines = scanner_log.read_text().splitlines()
+        recovery_window = exhausted_window(log_lines)
+        assert 2.9 <= recovery_window <= 3.25, (name, recovery_window)
     print(f"{work.parent.name}/{work.name} {name} {outcome} failed={failed} writes={result.writes} "
           f"readbacks={result.probes} recovery_seconds=({lower},{upper}) internal_window={recovery_window} "
           f"cancel_seconds={result.stopped_at}", flush=True)
@@ -268,11 +345,27 @@ def evidence(database, mode):
     return int(current["event_time"]), int(committed["epoch"]), current["phase"]
 
 
+def snapshot_tables(database, mode):
+    table = "clusterAllReplicas('notification_cluster',system.tables)" if mode == "cluster" else "system.tables"
+    return {row["name"] for row in rows(f"SELECT name FROM {table} WHERE database='{database}' "
+                                        "AND startsWith(name,'scan_cut_')")}
+
+
 def check_baseline_snapshot(database, mode):
     token = manifest(database, mode)["baseline_snapshot"]
-    table, = rows(f"SELECT name FROM system.tables WHERE database='{database}' AND endsWith(name,'{token}_base')")
-    predicate = "WHERE job_id='scan_result' AND is_deleted=0" if mode == "cluster" else ""
-    entries = rows(f"SELECT relative_path,size FROM {database}.{table['name']} FINAL {predicate} ORDER BY relative_path")
+    tables = rows(f"SELECT name,engine FROM system.tables WHERE database='{database}' "
+                  f"AND startsWith(name,'scan_cut_') AND position(name,'_{token}_') ORDER BY name")
+    suffix = "_local" if mode == "cluster" else ""
+    assert len(tables) == 2 and all(
+        table["name"].endswith(f"_{kind}{suffix}") and table["engine"] != "Distributed"
+        for table, kind in zip(tables, ("base", "events"))
+    ), tables
+    base = f"{database}.{tables[0]['name']}"
+    predicate = ""
+    if mode == "cluster":
+        base = f"cluster('notification_cluster', {base})"
+        predicate = "WHERE job_id='scan_result' AND is_deleted=0"
+    entries = rows(f"SELECT relative_path,size FROM {base} FINAL {predicate} ORDER BY relative_path")
     assert [(row["relative_path"], int(row["size"])) for row in entries] == [("file", 8)], entries
 
 
@@ -297,11 +390,106 @@ def check_handoff(binary, work, config, source, database, relay):
                        cwd=work, stdout=log, stderr=subprocess.STDOUT, check=True, timeout=60)
     manifest = generations(database, "scan_result")[-1]
     assert manifest["phase"] == "completed" and manifest["plan"]["mode"] == "full", manifest
-    assert {path.name: path.read_bytes() for path in target.iterdir()} == {"file": b"baseline", "added": b"new"}
+    assert {path.name: path.read_bytes() for path in target.iterdir()} == {"file": b"baseline", "added": b"modified and longer"}
     print(f"{work.name} scan-to-copy handoff completed", flush=True)
 
 
-def run_mode(binary, work, mode, database, relay, callback_driver, *, full_only=False):
+def check_stage_recovery(scan, config, source, database, relay):
+    def lose_first_drop(name):
+        scan(name, fault="stage-flash")
+        drops = relay.fault.stage_drops
+        assert drops and drops[0] and drops[0] in drops[1:] and relay.fault.published == 1
+
+    # 上一次在提交后取消清理，启动时必须先排空遗留分区。
+    pending = f"SELECT batch_id FROM {database}.scan_resume_batch WHERE job_id='scan_result' LIMIT 1"
+    assert rows(pending)
+    # 补两份遗留分区，确认已执行的多分区清理丢失响应后，按同一集合重试。
+    sql(f"INSERT INTO {database}.scan_resume_batch (job_id, batch_id, relative_path) "
+        "SETTINGS insert_distributed_sync=1 VALUES ('scan_result',1,'a'),('scan_result',2,'b')")
+    lose_first_drop("abandoned-flash")
+    assert relay.fault.stage_drops[0].count(b"DROP PARTITION") >= 2
+    assert not rows(pending)
+    # 五个以上条目强制至少一个 worker 轮换分区。故障只注入发布前已执行的旧分区 DROP。
+    original = config.read_text()
+    config.write_text(original.replace("batch_size = 10", "batch_size = 1"))
+    extra = [source / f"stage-{index}" for index in range(6)]
+    for path in extra:
+        path.write_bytes(b"staged")
+    lose_first_drop("stage-flash")
+    for fault in ("stage-timeout", "cancel-stage"):
+        _, baseline, _ = evidence(database, "cluster")
+        scan(fault, resume=True, fault=fault, outcome="not_committed", failed=True)
+        active, prior, phase = evidence(database, "cluster")
+        assert active > prior == baseline and phase == 0 and relay.fault.writes == 0
+        assert relay.fault.stage_drops
+        scan(f"{fault}-retry", resume=True)
+        assert evidence(database, "cluster") == (active, active, 2)
+        live = rows(f"SELECT relative_path FROM {database}.base FINAL WHERE job_id='scan_result' AND is_deleted=0")
+        assert sorted(row["relative_path"] for row in live) == sorted(path.name for path in source.iterdir())
+        assert not rows(pending)
+    for path in extra:
+        path.unlink()
+    config.write_text(original)
+
+
+def check_pending_ddl(scan, work, database):
+    # 旧请求已返回，但 Keeper 中的任务仍未完成。使用独立表，避免 base 的 mutation 检查掩盖漏检。
+    table = f"`{database}`.old_scan_work"
+    sql(f"CREATE TABLE {table} ON CLUSTER notification_cluster (job_id String) ENGINE=MergeTree ORDER BY tuple()")
+    sql(f"INSERT INTO {table} VALUES ('scan_result')")
+    sql(f"ALTER TABLE {table} ON CLUSTER notification_cluster DELETE WHERE job_id='scan_result' AND sleep(2)=0 "
+        "SETTINGS distributed_ddl_task_timeout=0, mutations_sync=2, allow_nondeterministic_mutations=1")
+    scan("pending-ddl")
+    log = (work / "pending-ddl/logs/scan_result/app.log").read_text()
+    assert re.search(r"Scan drain poll .* submitters=0 ddl=[1-9]\d* mutations=0 .*mutations_checked=false", log)
+    assert not rows(f"SELECT job_id FROM {table}")
+
+
+def check_deletion_boundary(scan, source, database, mode, relay):
+    # 两轮各混入一条 4096 字符的 ASCII 路径。用目录描述符创建文件，避免绝对路径超过 PATH_MAX。
+    files = [source / f"item-{index:05}" for index in range(8191)]
+    for path in files:
+        path.touch()
+    parts = [f"{index:03}" + "d" * 237 for index in range(16)]
+    names = ["a" * 240, "b" * 240]
+    fd = os.open(source, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        for part in parts:
+            os.mkdir(part, dir_fd=fd)
+            child = os.open(part, os.O_RDONLY | os.O_DIRECTORY, dir_fd=fd)
+            os.close(fd)
+            fd = child
+        for name in names:
+            os.close(os.open(name, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600, dir_fd=fd))
+        scan("full", kind="Full")
+        log = (source.parent / "full/logs/scan_result/app.log").read_text()
+        expected = sum(len(path.name) for path in files) + len("file") + 2 * 4096
+        expected += sum(len("/".join(parts[:i])) for i in range(1, len(parts) + 1))
+        for stage in ("started", "references released"):
+            sizes = re.findall(rf"Scan batch {stage} .*path_bytes=(\d+)", log)
+            assert sum(map(int, sizes)) == expected, (stage, sizes, expected)
+        requests = re.findall(r"Scan native request encoded rows=(\d+) estimated_bytes=(\d+)", log)
+        assert sum(int(n) for n, _ in requests) == len(files) + 3 + len(parts), requests
+        assert sum(int(size) for _, size in requests) > expected, requests
+        table = "incremental" if mode == "cluster" else "incremental_scan_result"
+        for name, count, reads in zip(names, (4096, 4097), (1, 0), strict=True):
+            for _ in range(count - 1):
+                files.pop().unlink()
+            os.unlink(name, dir_fd=fd)
+            detail = scan(f"delete-{count}", fault="deletion-boundary")["detail"]
+            assert detail["deleted_count"] == count, detail
+            assert relay.fault.old_metadata_reads == reads, relay.fault.old_metadata_reads
+            path = "/".join([*parts, name])
+            assert len(path.encode("ascii")) == 4096
+            match, = rows(f"SELECT count() AS n FROM {database}.{table} FINAL "
+                          f"WHERE relative_path='{path}' AND operation_type='deleted'")
+            assert int(match["n"]) == 1, match
+        assert scan("stable")["detail"]["deleted_count"] == 0
+    finally:
+        os.close(fd)
+
+
+def run_mode(binary, work, mode, database, relay, callback_driver, *, group):
     relay.mode = mode
     source = work / "source"
     source.mkdir(parents=True)
@@ -314,7 +502,7 @@ level = "info"
 concurrency = 2
 [database]
 enabled = true
-batch_size = 10
+batch_size = {10000 if group == "deletions" else 10}
 [database.clickhouse]
 mode = "{mode}"
 {('cluster = "notification_cluster"' if mode == "cluster" else '')}
@@ -328,19 +516,31 @@ read_timeout = 1
     def scan(name, **kwargs):
         return run_scan(binary, work, config, source, database, name, relay, callback_driver=callback_driver, **kwargs)
 
+    if group == "deletions":
+        check_deletion_boundary(scan, source, database, mode, relay)
+        return
+    full_only = group == "cli-resume"
     if callback_driver or full_only:
         full_attempt = scan("full-before", resume=True, fault="before", outcome="not_committed",
                             failed=True, kind="Full")["callback_identity"]
         full_retry = scan("full-retry", resume=True, kind="Full")["callback_identity"]
         assert full_retry["round_id"] == full_attempt["round_id"]
     else:
-        scan("full", kind="Full")
+        scan("full", kind="Full", fault="slow-archive")
+        assert relay.fault.archive_delayed
     full, baseline, phase = evidence(database, mode)
     assert full == baseline and phase == 2
+    assert not snapshot_tables(database, mode)
+    if not callback_driver and not full_only:
+        assert relay.fault.snapshot_collections == [0, 1], relay.fault.snapshot_collections
     scan("preflight", fault="preflight", outcome="not_committed", failed=True, kind="Full")
     assert relay.fault.writes == 0 and evidence(database, mode) == (full, full, 2)
     if full_only:
         return
+    if mode == "cluster" and not callback_driver:
+        check_pending_ddl(scan, work, database)
+        full, baseline, phase = evidence(database, mode)
+        assert full == baseline and phase == 2
 
     (source / "added").write_bytes(b"new")
     pre = scan("before", resume=True, fault="before", outcome="not_committed", failed=True)["callback_identity"]
@@ -360,7 +560,27 @@ read_timeout = 1
     scan("verified", fault="verified")
     verified, baseline, phase = evidence(database, mode)
     assert verified == baseline and phase == 2 and verified > committed
+    # 前一轮提交后的清理被拒。新轮次启动和提交完成后各回收一次。
+    assert relay.fault.snapshot_collections == [0, 1], relay.fault.snapshot_collections
+    # 没有本轮事件，复用已确认的源末快照；只创建基线与源末两对表。
+    assert relay.fault.snapshot_creates == 4 and relay.fault.candidate_cleanups == 0
+    assert not snapshot_tables(database, mode)
     assert relay.fault.writes == relay.fault.published == 1 and relay.fault.probes > 0
+    if not callback_driver:
+        # 不能把汇总读取失败视为没有事件，也不能仅凭最终事件空页忽略直接写入的修改。
+        scan("summary-refused", resume=True, fault="summary-refused", outcome="not_committed", failed=True)
+        interrupted, prior, phase = evidence(database, mode)
+        assert interrupted > verified == prior and phase == 1 and relay.fault.writes == 0
+        scan("summary-retry", resume=True)
+        assert evidence(database, mode) == (interrupted, interrupted, 2)
+        assert relay.fault.snapshot_creates == 2
+        assert relay.fault.candidate_cleanups == 1
+        (source / "added").write_bytes(b"modified and longer")
+        changed = scan("modified")
+        assert changed["detail"]["changed_count"] == 1 and changed["detail"]["changed_size"] == 19
+        assert relay.fault.snapshot_creates == 6
+        requests = (relay.fault.event_summaries, relay.fault.candidate_cleanups)
+        assert requests == (1, 0), requests
     scan("gateway", fault="gateway")
     gateway, baseline, phase = evidence(database, mode)
     assert gateway == baseline and phase == 2 and gateway > verified
@@ -389,10 +609,23 @@ read_timeout = 1
     assert active > pending_epoch and baseline == pending_epoch and phase == 1
     assert relay.fault.writes == 1 and relay.fault.published == 0 and relay.fault.probes > 0
     held = relay.fault.held
+    if not callback_driver:
+        # 首次无变更只保留基线和源末快照，恢复中的最终化仍独立封存。
+        cuts = snapshot_tables(database, mode)
+        assert len(cuts) == 4, cuts
+        repeated = scan("missing-again", resume=True, fault="missing", outcome="pending_confirmation",
+                        failed=True)["callback_identity"]
+        assert repeated["round_id"] == missing["round_id"] and repeated["attempt_id"] != missing["attempt_id"]
+        assert evidence(database, mode) == (active, baseline, 1)
+        remaining = snapshot_tables(database, mode)
+        assert len(remaining) == 6 and len(remaining & cuts) == 4, remaining
+        check_delayed_replay(held)
+        held = relay.fault.held
     retry = scan("missing-retry", resume=True, fault="resume-commit", replay=held)["callback_identity"]
     assert missing["round_id"] == retry["round_id"] and missing["attempt_id"] != retry["attempt_id"]
     assert evidence(database, mode) == (active, active, 2)
     assert relay.fault.writes == relay.fault.published == 1 and relay.fault.replayed
+    assert not snapshot_tables(database, mode)
     check_delayed_replay(held)
     assert evidence(database, mode) == (active, active, 2)
 
@@ -423,6 +656,8 @@ read_timeout = 1
         assert relay.fault.published == 1 and relay.fault.stopped_at < 2
         committed, baseline, phase = evidence(database, mode)
         assert committed == baseline and phase == 2 and committed > cancelled
+        if mode == "cluster":
+            check_stage_recovery(scan, config, source, database, relay)
         check_handoff(binary, work, config, source, database, relay)
 
 
@@ -469,12 +704,12 @@ def run():
         try:
             for mode in ("single", "cluster"):
                 cluster = " ON CLUSTER notification_cluster" if mode == "cluster" else ""
-                for group, driver in (("cli", None), ("cli-resume", None), ("callback", callback_driver)):
+                for group, driver in (("cli", None), ("cli-resume", None), ("callback", callback_driver),
+                                      ("deletions", None)):
                     database = f"ts_scan_result_{uuid.uuid4().hex}"
                     sql(f"CREATE DATABASE {database}{cluster}")
                     try:
-                        run_mode(binary, logs / group / mode, mode, database, relay, driver,
-                                 full_only=group == "cli-resume")
+                        run_mode(binary, logs / group / mode, mode, database, relay, driver, group=group)
                     finally:
                         sql(f"DROP DATABASE {database}{cluster} SYNC")
             check_stream(binary, callback_driver, logs, relay)

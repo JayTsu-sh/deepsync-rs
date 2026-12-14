@@ -15,6 +15,29 @@ pub enum ScanRecovery {
     Restart,
 }
 
+/// 从同一次 manifest 回读确定新轮次的版本起点与事件时间。
+#[derive(Debug)]
+pub struct ScanGenerationStart {
+    pub generation: u8,
+    pub previous_version: u64,
+    pub event_time: i64,
+}
+
+impl ScanGenerationStart {
+    pub(super) fn from_manifest(generation: u8, previous: Option<ScanResumeState>, now: i64) -> Result<Self> {
+        // 即使时钟回拨或没有变更事件，新轮次也必须严格晚于上一轮。
+        let (previous_version, last) = previous.map_or((0, 0), |state| (state.version, state.event_time));
+        let next = last
+            .checked_add(1)
+            .ok_or_else(|| DatabaseError::ConversionError("Scan epoch overflow".into()))?;
+        Ok(Self {
+            generation,
+            previous_version,
+            event_time: now.max(next),
+        })
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, clickhouse::Row)]
 pub struct ScanResumeState {
     pub id: u8,
@@ -111,6 +134,16 @@ pub struct ScanEventSummary {
     pub is_regular_file: bool,
     pub entries: u64,
     pub bytes: i64,
+}
+
+impl ScanEventSummary {
+    /// 扫描批次直接确认的修改。候选、最终化决定和未知类型均不能作为只读完成的依据。
+    pub fn is_direct_change(&self) -> bool {
+        matches!(
+            self.operation_type.as_str(),
+            "data_changed" | "metadata_changed" | "both_changed" | "directory_marker_removed"
+        )
+    }
 }
 
 pub type ScanEventStatistics = Vec<ScanEventSummary>;

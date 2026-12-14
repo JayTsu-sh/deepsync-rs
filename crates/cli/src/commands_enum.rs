@@ -10,7 +10,8 @@ use clap::Subcommand;
 
 // 内部模块
 use crate::commands::{
-    validate_block_size, validate_iops, validate_peak_qos_rate, validate_qos_format, validate_storage_path,
+    nonempty_path, validate_block_size, validate_iops, validate_peak_qos_rate, validate_qos_format,
+    validate_storage_path,
 };
 
 #[cfg(feature = "remote")]
@@ -268,7 +269,7 @@ pub enum Commands {
     /// 删除指定路径下的所有文件和目录
     Rm {
         /// 要删除的目录或文件路径
-        #[arg(value_parser = validate_storage_path)]
+        #[arg(value_parser = nonempty_path)]
         path: String,
     },
 
@@ -279,11 +280,11 @@ pub enum Commands {
         #[arg(short, long)]
         id: Option<String>,
 
-        /// 快速校验模式：仅比较文件大小，不做数据哈希校验
+        /// 快速校验模式比较可用的元数据，跳过内容读取
         #[arg(long, default_value_t = false)]
         quick: bool,
 
-        /// 自动修复模式：对 uid/gid/mode（文件）、mtime/uid/gid/mode（目录）、mtime/uid/gid（软链接）的不一致进行自动修复
+        /// 尝试修复文件及目录的 uid/gid/mode，以及目录和软链接的 mtime，回读确认结果
         #[arg(long, default_value_t = false)]
         auto_fix: bool,
 

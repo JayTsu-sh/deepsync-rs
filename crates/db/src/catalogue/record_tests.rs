@@ -389,7 +389,7 @@ fn test_detect_changed_sql_fh_mode_both() {
 
 #[test]
 fn test_detect_deleted_sql() {
-    let sql = JoinStrategy::build_detect_deleted_sql("base_y", None);
+    let sql = JoinStrategy::build_detect_deleted_sql("base_y", 2, None);
     assert!(sql.contains("FINAL"));
     assert!(sql.contains("current_state = ?"));
     assert!(!sql.contains("LIMIT 1 BY"));

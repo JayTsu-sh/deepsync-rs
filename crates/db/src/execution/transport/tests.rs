@@ -65,7 +65,7 @@ fn complete_request(bytes: &[u8]) -> bool {
     body.len() >= size
 }
 
-async fn receive(socket: &mut TcpStream) -> Vec<u8> {
+pub(crate) async fn receive(socket: &mut TcpStream) -> Vec<u8> {
     let mut bytes = Vec::new();
     while !complete_request(&bytes) {
         let mut chunk = [0; 4096];

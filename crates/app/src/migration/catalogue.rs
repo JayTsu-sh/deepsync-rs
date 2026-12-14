@@ -1,6 +1,6 @@
 //! 复制／同步的目录元数据比对，不承载扫描轮次或扫描取消策略。
 
-use std::sync::Arc;
+use std::{sync::Arc, time::Instant};
 
 use data_mover::model::ObservedEntry;
 use db::catalogue::ComparisonMode;
@@ -23,11 +23,16 @@ pub(crate) async fn batch_processing_to_generate_message(
     } else {
         ComparisonMode::AwaitCopyAcknowledgement
     };
-    let mut changes = database
-        .compare_catalogue_batch(batch, mode)
-        .await?
-        .into_iter()
-        .peekable();
+    let started = Instant::now();
+    let changes = database.compare_catalogue_batch(batch, mode).await?;
+    tracing::debug!(
+        compare_ms = started.elapsed().as_millis(),
+        entries = batch.len(),
+        changes = changes.len(),
+        is_final_batch,
+        "Catalogue batch compared"
+    );
+    let mut changes = changes.into_iter().peekable();
     for entry in batch {
         while changes
             .peek()

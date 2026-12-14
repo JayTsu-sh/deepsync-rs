@@ -435,7 +435,7 @@ terrasync integrity-check [OPTIONS] <SRC_PATH> <DEST_PATH>
 
 -i, --id <ID>                   校验作业的唯一标识符（可选）
     --quick                     快速校验模式：比较文件元数据（size, mtime, uid, gid, mode），不做数据哈希校验 [默认: false]
-    --auto-fix                  自动修复模式：对文件的 uid/gid/mode、目录的 mtime/uid/gid/mode、软链接的 mtime/uid/gid 不一致进行自动修复 [默认: false]
+    --auto-fix                  尝试修复文件及目录的 uid/gid/mode，以及目录和软链接的 mtime [默认: false]
 ```
 
 #### rm - 删除远程存储路径
@@ -446,6 +446,8 @@ terrasync integrity-check [OPTIONS] <SRC_PATH> <DEST_PATH>
 ```bash
 terrasync rm <PATH>
 ```
+
+在 Unix 本地文件系统上，`rm` 会保留路径首尾空白。`"report "` 和 `"report"` 指向不同目录。纯空白路径、含首尾空白、原始控制字符或片段标记 `#` 的存储 URL、含首尾空白的 Windows 路径都会在打开存储前被拒绝。
 
 **示例：**
 ```bash
@@ -806,7 +808,11 @@ include_tags = true      # Include tags of S3 object in scan results
 
 [sync]
 is_source_reserved = true    # Force overwrite existing files (default: false)
-concurrency = 7              # Concurrency level for migration 
+concurrency = 7              # Concurrency level for migration
+# 无库、保留源的受控全量迁移。以下三项均为正整数，超限时任务返回错误。
+traversal_budget_bytes = 67108864  # 遍历状态预算，默认 64 MiB
+pending_directory_limit = 65536    # 已准备、待收尾的目标目录数
+pending_directory_bytes = 33554432 # 待收尾目录的身份和路径预算，默认 32 MiB
 
 [integrity_check]
 
@@ -929,12 +935,14 @@ terrasync sync --id dual_qos_sync --qos 200MiB/s --iops 5000 C:\large_files D:\b
 terrasync integrity-check --id my_check /source /destination
 ```
 
-快速校验模式，仅比较文件大小（适用于大规模数据的快速比对）：
+快速校验模式比较可用的元数据，跳过内容读取。
 ```bash
 terrasync integrity-check --id my_check --quick /source /destination
 ```
 
-自动修复模式，检测到不一致时自动修正目标端元数据：
+差异明细在校验过程中逐条输出，结束时按类型汇总。校验时源项已消失或被替换会记为无法核验。只有确认目标缺失才计入缺失数。
+
+自动修复只尝试目标支持的元数据变更，并回读确认。命名所有者或组的差异会列入明细，不会自动转换成数值身份。内容差异仍会保留。
 ```bash
 terrasync integrity-check --id my_check --auto-fix /source /destination
 ```

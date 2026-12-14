@@ -15,21 +15,267 @@ use tokio::{join, sync::Barrier, task::JoinSet};
 use tokio_util::sync::CancellationToken;
 use utils::app_config::ClickHouseMode;
 
+fn mock_config(mock: &Mock) -> ClickHouseConfig {
+    ClickHouseConfig {
+        mode: ClickHouseMode::Cluster,
+        cluster: Some("clickhouse".into()),
+        dsn: mock.url().into(),
+        database: "schema_once".into(),
+        username: "default".into(),
+        password: None,
+        dial_timeout: 1,
+        read_timeout: 1,
+    }
+}
+
 fn mock_schema_store(mock: &Mock) -> Result<ClusterScanStore> {
-    ClusterScanStore::new(
-        &ClickHouseConfig {
-            mode: ClickHouseMode::Cluster,
-            cluster: Some("clickhouse".into()),
-            dsn: mock.url().into(),
-            database: "schema_once".into(),
-            username: "default".into(),
-            password: None,
-            dial_timeout: 1,
-            read_timeout: 1,
-        },
-        "clickhouse",
-        "job",
-    )
+    ClusterScanStore::new(&mock_config(mock), "clickhouse", "job")
+}
+
+#[tokio::test]
+async fn cluster_ping_checks_connectivity_and_membership_in_one_request() -> Result<()> {
+    let mock = Mock::new();
+    let store = mock_schema_store(&mock)?;
+    mock.add(handlers::provide([6u64]));
+    store.ping().await?;
+    mock.add(handlers::provide([0u64]));
+    assert!(matches!(store.ping().await, Err(DatabaseError::ConfigError(_))));
+    Ok(())
+}
+
+#[tokio::test]
+async fn generation_start_rejects_invalid_committed_generation() -> Result<()> {
+    let mock = Mock::new();
+    let store = mock_schema_store(&mock)?;
+    mock.add(handlers::provide([CommittedScan {
+        job_id: "job".into(),
+        generation: 2,
+        epoch: 31,
+        ver: 31,
+    }]));
+    assert!(matches!(
+        store.begin_scan_generation(32).await,
+        Err(DatabaseError::ConversionError(_))
+    ));
+    Ok(())
+}
+
+#[tokio::test]
+async fn generation_start_rejects_epoch_overflow() -> Result<()> {
+    let mock = Mock::new();
+    let store = crate::scan::ScanStore::new(&mock_config(&mock), "job")?;
+    mock.add(handlers::provide::<CommittedScan>([]));
+    mock.add(handlers::provide([state(i64::MAX, false, 1)]));
+    assert!(matches!(
+        store.begin_scan_generation(12).await,
+        Err(DatabaseError::ConversionError(message)) if message.contains("epoch overflow")
+    ));
+    Ok(())
+}
+
+#[tokio::test]
+async fn generation_start_reads_latest_manifest_once_after_startup_cleanup() -> Result<()> {
+    let mock = Mock::new();
+    let store = crate::scan::ScanStore::new(&mock_config(&mock), "job")?;
+    for _ in 0..3 {
+        mock.add(handlers::provide([0u64]));
+    }
+    mock.add(handlers::provide(
+        ["job_id", "epoch", "batch_id", "current_state", "is_deleted"].map(String::from),
+    ));
+    mock.add(handlers::provide([(72u64, 6u64)]));
+    mock.add(handlers::provide::<(u8, u64)>([]));
+    mock.add(handlers::provide([state(31, false, 1)]));
+    assert_eq!(store.load_resume_state().await?.map(|s| s.version), Some(31));
+
+    // 恢复旧轮次可能推进 manifest。新轮次只需读已提交代次和最新 manifest。
+    mock.add(handlers::provide([CommittedScan {
+        job_id: "job".into(),
+        generation: 1,
+        epoch: 31,
+        ver: 31,
+    }]));
+    let mut latest = state(41, true, 0);
+    latest.version = 53;
+    latest.phase = crate::scan::ABANDONED;
+    mock.add(handlers::provide([latest]));
+    let start = store.begin_scan_generation(20).await?;
+    assert_eq!(start.generation, 0);
+    assert_eq!(start.previous_version, 53);
+    assert_eq!(start.event_time, 42);
+    Ok(())
+}
+
+#[tokio::test]
+async fn initialized_scan_discovers_both_staging_partitions_in_one_read() -> Result<()> {
+    let mock = Mock::new();
+    let store = mock_schema_store(&mock)?;
+    mock.add(handlers::provide(
+        ["job_id", "epoch", "batch_id", "current_state", "is_deleted"].map(String::from),
+    ));
+    mock.add(handlers::provide([(72u64, 6u64)]));
+    mock.add(handlers::provide([(0u8, 41u64), (1u8, 42u64)]));
+    let batch = mock.add(handlers::record_ddl());
+    let keys = mock.add(handlers::record_ddl());
+    mock.add(handlers::provide::<ScanResumeState>([]));
+    assert!(store.load_resume_state().await?.is_none());
+    let drops = [batch.query().await, keys.query().await];
+    for (table, id) in [("scan_resume_batch_local", 41), ("scan_resume_keys_local", 42)] {
+        assert!(
+            drops
+                .iter()
+                .any(|query| { query.contains(table) && query.contains(&format!("DROP PARTITION ('job',{id})")) })
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn cleanup_before_initialization_accepts_missing_staging_tables() -> Result<()> {
+    let mock = Mock::new();
+    let store = mock_schema_store(&mock)?;
+    mock.add(handlers::provide::<String>([]));
+    store.cleanup_abandoned_batches().await?;
+    mock.add(handlers::provide(["scan_resume_keys".to_string()]));
+    mock.add(handlers::provide([(1u8, 43u64)]));
+    let keys = mock.add(handlers::record_ddl());
+    store.cleanup_abandoned_batches().await?;
+    let query = keys.query().await;
+    assert!(query.contains("scan_resume_keys_local") && query.contains("'job'") && query.contains("43"));
+    Ok(())
+}
+
+#[tokio::test]
+#[allow(clippy::unwrap_used)]
+async fn staging_cleanup_groups_four_partitions_by_table_and_stops_before_next_group_on_error() -> Result<()> {
+    use crate::execution::transport::tests::receive;
+    use clickhouse::Compression;
+    use tokio::{
+        io::AsyncWriteExt,
+        net::TcpListener,
+        time::{sleep, timeout},
+    };
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut store = mock_schema_store(&Mock::new())?;
+    store.client = store
+        .client
+        .with_url(format!("http://{}", listener.local_addr().unwrap()))
+        .with_compression(Compression::None)
+        .with_validation(false);
+    store.schema_ready.set(()).unwrap();
+    let cleanup = store.cleanup_resume_batch();
+    tokio::pin!(cleanup);
+    let requests = async {
+        let (mut query, _) = listener.accept().await.unwrap();
+        assert!(String::from_utf8_lossy(&receive(&mut query).await).contains("UNION ALL"));
+        // RowBinary，每个分区由表编号 UInt8 和批次 UInt64 标识。
+        let mut rows = Vec::new();
+        for id in 41u64..=45 {
+            rows.push(u8::from(id % 2 == 0));
+            rows.extend_from_slice(&id.to_le_bytes());
+        }
+        query
+            .write_all(
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    rows.len()
+                )
+                .as_bytes(),
+            )
+            .await
+            .unwrap();
+        query.write_all(&rows).await.unwrap();
+        let mut drops = Vec::new();
+        let mut expected = vec![("scan_resume_batch_local", 41, 43), ("scan_resume_keys_local", 42, 44)];
+        while !expected.is_empty() {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let sql = String::from_utf8(receive(&mut socket).await).unwrap();
+            assert_eq!(sql.matches("DROP PARTITION").count(), 2);
+            let matched = expected.iter().position(|(table, _, _)| sql.contains(table)).unwrap();
+            let (_, first, second) = expected.swap_remove(matched);
+            assert!(sql.contains(&format!(
+                "DROP PARTITION ('job',{first}), DROP PARTITION ('job',{second})"
+            )));
+            drops.push(socket);
+        }
+        drops
+    };
+    let mut drops = tokio::select! {
+        requests=timeout(Duration::from_secs(2), requests)=>requests.unwrap(),
+        result=&mut cleanup=>panic!("分区清理提前返回 {result:?}"),
+    };
+    drops
+        .pop()
+        .unwrap()
+        .write_all(b"HTTP/1.1 500 Test\r\nContent-Length: 6\r\nConnection: close\r\n\r\nfailed")
+        .await
+        .unwrap();
+    tokio::select! {
+        _=listener.accept()=>panic!("上一组未完成就开始清理第五个分区"),
+        result=&mut cleanup=>panic!("未等待其他分区清理完成 {result:?}"),
+        ()=sleep(Duration::from_millis(50))=>{},
+    }
+    for mut socket in drops {
+        socket
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+            .await
+            .unwrap();
+    }
+    assert!(matches!(
+        cleanup.await,
+        Err(DatabaseError::ClickHouseError(ClickHouseError::BadResponse(_)))
+    ));
+    Ok(())
+}
+
+#[tokio::test]
+#[allow(clippy::unwrap_used)]
+async fn next_keys_overlap_the_old_drop_and_wait_for_both_responses() -> Result<()> {
+    use crate::execution::transport::tests::receive;
+    use tokio::{io::AsyncWriteExt, net::TcpListener, time::timeout};
+
+    for fail_drop in [true, false] {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut store = mock_schema_store(&Mock::new())?;
+        store.client = store
+            .client
+            .with_url(format!("http://{}", listener.local_addr().unwrap()));
+        store.batch_id = 41;
+        let entries = [native_entry(&"a".repeat(4096), 1, None)?];
+        let stage = store.begin_resume_batch(&entries);
+        tokio::pin!(stage);
+        let requests = async {
+            let (mut first, _) = listener.accept().await.unwrap();
+            let (mut second, _) = listener.accept().await.unwrap();
+            let (one, two) = join!(receive(&mut first), receive(&mut second));
+            let is_drop = |bytes: &[u8]| String::from_utf8_lossy(bytes).contains("DROP PARTITION ('job',41)");
+            assert_ne!(is_drop(&one), is_drop(&two));
+            if is_drop(&one) == fail_drop {
+                (first, second)
+            } else {
+                (second, first)
+            }
+        };
+        let (mut failure, mut pending) = tokio::select! {
+            requests=timeout(Duration::from_secs(1), requests)=>requests.unwrap(),
+            result=&mut stage=>panic!("批次未等待两个请求 {result:?}"),
+        };
+        failure
+            .write_all(b"HTTP/1.1 500 Test\r\nContent-Length: 6\r\nConnection: close\r\n\r\nfailed")
+            .await
+            .unwrap();
+        assert!(timeout(Duration::from_millis(30), &mut stage).await.is_err());
+        pending
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+            .await
+            .unwrap();
+        assert!(matches!(
+            stage.await,
+            Err(DatabaseError::ClickHouseError(ClickHouseError::BadResponse(_)))
+        ));
+    }
+    Ok(())
 }
 
 #[tokio::test]
@@ -38,7 +284,7 @@ async fn ordinary_batch_releases_only_its_staging_partition() -> Result<()> {
     let statement = mock.add(handlers::record_ddl());
     let mut store = mock_schema_store(&mock)?;
     store.batch_id = 41;
-    store.begin_resume_batch().await?;
+    store.begin_resume_batch(&[]).await?;
     let query = statement.query().await;
     assert!(query.contains("scan_resume_batch_local"));
     assert!(query.contains("41"));
@@ -66,6 +312,25 @@ async fn cancelled_empty_events_still_report_cancellation() -> Result<()> {
     cancel.cancel();
     let result = with_scan_cancellation(cancel, None, store.events_native(&[], 17)).await;
     assert!(matches!(result, Err(DatabaseError::ScanCancelled)));
+    Ok(())
+}
+
+#[tokio::test]
+async fn existing_cluster_schema_skips_ddl_only_when_every_replica_is_ready() -> Result<()> {
+    for ready in [true, false] {
+        let mock = Mock::new();
+        mock.add(handlers::provide(
+            ["job_id", "epoch", "batch_id", "current_state", "is_deleted"].map(String::from),
+        ));
+        mock.add(handlers::provide([(if ready { 72u64 } else { 71 }, 6u64)]));
+        let ddl: Vec<_> = (0..if ready { 0 } else { 12 })
+            .map(|_| mock.add(handlers::record_ddl()))
+            .collect();
+        mock_schema_store(&mock)?.initialize().await?;
+        for statement in ddl {
+            assert!(statement.query().await.contains("ON CLUSTER"));
+        }
+    }
     Ok(())
 }
 
@@ -107,7 +372,7 @@ async fn schema_initialization_failure_can_retry_before_becoming_ready() -> Resu
 async fn cancelled_quorum_write_does_not_start_another_attempt() {
     let cancel = CancellationToken::new();
     let attempts = AtomicUsize::new(0);
-    let result = with_scan_cancellation(
+    let result: Result<()> = with_scan_cancellation(
         cancel.clone(),
         None,
         retry_quorum(RequestSafety::UnconfirmedWrite, || {
@@ -268,7 +533,7 @@ async fn cluster_shared_tables_isolate_jobs_and_resume_rounds() -> Result<()> {
     assert!(a.has_baseline().await?);
     let mut incremental = state(epoch + 10, true, 0);
     a.save_resume_state(&incremental).await?;
-    a.begin_resume_batch().await?;
+    a.begin_resume_batch(&[]).await?;
     let entries = vec![entry("same", 101, None), entry("added", 1, None)];
     a.write_resume_temp_records(&entries).await?;
     let events = a.detect_resume_batch_events(&entries).await?;
@@ -305,7 +570,7 @@ async fn cluster_shared_tables_isolate_jobs_and_resume_rounds() -> Result<()> {
     assert!(saved.incremental);
     assert_eq!(saved.event_time, incremental.event_time);
     assert!(!resumed.restore_resume_generation(&saved).await?);
-    resumed.begin_resume_batch().await?;
+    resumed.begin_resume_batch(&[]).await?;
     resumed.write_resume_temp_records(&entries).await?;
     assert!(
         resumed.detect_resume_batch_events(&entries).await?.is_empty(),
@@ -370,7 +635,7 @@ async fn cluster_shared_batch_prunes_base_and_supports_concurrent_jobs() -> Resu
     store.load_resume_state().await?;
     store.client.query(&format!("INSERT INTO {name}.base (job_id,epoch,ver,name,relative_path,size,mtime,mode,uid,gid,is_regular_file,current_state) SELECT if(number<500000,'a','b'),{epoch},fromUnixTimestamp64Nano({epoch}),toString(n),leftPad(toString(n),9,'0'),if(number<500000,100,999),toDateTime64(1,9),420,1000,1000,1,1 FROM (SELECT number,number%500000 AS n FROM numbers(1000000))")).execute().await?;
     store.save_resume_state(&state(epoch + 10, true, 0)).await?;
-    store.begin_resume_batch().await?;
+    store.begin_resume_batch(&[]).await?;
     let batch = store.batch_id;
     store.client.query(&format!("INSERT INTO {name}.scan_resume_batch (job_id,epoch,ver,batch_id,name,relative_path,size,mtime,mode,uid,gid,is_regular_file,current_state) SELECT 'a',{},fromUnixTimestamp64Nano({}),{batch},toString(n),leftPad(toString(n),9,'0'),101,toDateTime64(1,9),420,1000,1000,1,0 FROM (SELECT number+100000 AS n FROM numbers(200))",epoch+10,epoch+10)).execute().await?;
     let records = store
@@ -423,7 +688,7 @@ async fn cluster_shared_batch_prunes_base_and_supports_concurrent_jobs() -> Resu
         .write_resume_base_records(&[entry("outside", 1, Some("5453493402"))])
         .await?;
     nfs.save_resume_state(&state(epoch + 22, true, 0)).await?;
-    nfs.begin_resume_batch().await?;
+    nfs.begin_resume_batch(&[]).await?;
     let entries = vec![
         entry("z/renamed", 1, Some("5453493401")),
         entry("z/added", 1, Some("5453493402")),
@@ -455,14 +720,14 @@ async fn cluster_shared_batch_prunes_base_and_supports_concurrent_jobs() -> Resu
     let keys: Vec<_> = final_events.iter().filter_map(ScanFinalEvent::deletion_key).collect();
     nfs.delete_resume_entries(&keys).await?;
     nfs.cleanup_candidates(epoch + 22).await?;
-    nfs.begin_resume_batch().await?;
+    nfs.begin_resume_batch(&[]).await?;
     let entries = vec![entry("z/hardlink", 1, Some("5453493401"))];
     nfs.write_resume_temp_records(&entries).await?;
     let events = nfs.detect_resume_batch_events(&entries).await?;
     assert!(matches!(events.as_slice(), [ObservedScanEvent::Candidate(_)]));
     nfs.write_resume_events(&events, epoch + 22).await?;
     nfs.write_native(&entries, false).await?;
-    let final_events = nfs.resolve_final_events_native(epoch + 22).await?;
+    let final_events = nfs.collect_final_events(epoch + 22).await?;
     assert!(
         final_events
             .iter()
@@ -553,14 +818,14 @@ async fn cluster_native_candidate_cache_rechecks_content_state_and_tombstones() 
         .fetch_one::<Option<String>>()
         .await?;
     assert!(hash.is_some_and(|digest| digest.len() == 64));
-    let events = store.resolve_final_events_native(epoch).await?;
+    let events = store.collect_final_events(epoch).await?;
     assert!(matches!(events.as_slice(), [ScanFinalEvent::Added(row)] if row.size==17 && row.current_state==1));
 
     // 同一轮再次观察到不同内容，缓存必须让位于当前基线。
     store
         .write_native_candidates(&[native_entry("added", 99, Some(b"cache-id"))?], false, &candidates)
         .await?;
-    let events = store.resolve_final_events_native(epoch).await?;
+    let events = store.collect_final_events(epoch).await?;
     assert!(matches!(events.as_slice(), [ScanFinalEvent::Added(row)] if row.size==99));
     store
         .write_native(&[native_entry("added", 99, Some(b"cache-id"))?], false)
@@ -571,7 +836,7 @@ async fn cluster_native_candidate_cache_rechecks_content_state_and_tombstones() 
         .fetch_one::<Option<String>>()
         .await?;
     assert!(hash.is_none(), "非候选原生写入必须清空旧摘要");
-    let events = store.resolve_final_events_native(epoch).await?;
+    let events = store.collect_final_events(epoch).await?;
     assert!(matches!(events.as_slice(), [ScanFinalEvent::Added(row)] if row.size==99));
     store.write_resume_base_records(&[entry("added", 123, None)]).await?;
     let hash = store
@@ -580,7 +845,7 @@ async fn cluster_native_candidate_cache_rechecks_content_state_and_tombstones() 
         .fetch_one::<Option<String>>()
         .await?;
     assert!(hash.is_none(), "普通写入必须清空缓存摘要");
-    let events = store.resolve_final_events_native(epoch).await?;
+    let events = store.collect_final_events(epoch).await?;
     assert!(matches!(events.as_slice(), [ScanFinalEvent::Added(row)] if row.size==123));
 
     store.cleanup_candidates(epoch).await?;
@@ -598,7 +863,7 @@ async fn cluster_native_candidate_cache_rechecks_content_state_and_tombstones() 
         .await?;
     assert_eq!(live, 0, "测试墓碑必须覆盖基线行");
     assert!(
-        store.resolve_final_events_native(epoch).await?.is_empty(),
+        store.collect_final_events(epoch).await?.is_empty(),
         "缓存不能复活最新墓碑隐藏的旧行"
     );
     Ok(())
@@ -620,6 +885,13 @@ async fn cluster_fresh_schema_includes_candidate_hash_on_every_replica() -> Resu
         .fetch_one()
         .await?;
     assert_eq!(columns, nodes * 4);
+    assert!(store.schema_present_on_all_replicas().await?);
+    store.client.query("DROP TABLE scan_resume_keys SYNC").execute().await?;
+    assert!(!store.schema_present_on_all_replicas().await?);
+    ClusterScanStore::new(&config, &cluster, "cache_schema")?
+        .initialize()
+        .await?;
+    assert!(store.schema_present_on_all_replicas().await?);
     Ok(())
 }
 
@@ -629,11 +901,13 @@ async fn cluster_native_key_stage_replays_events_before_direct_base_write() -> R
     let (config, _admin, _guard, cluster, epoch) = fixture().await?;
     let mut store = ClusterScanStore::new(&config, &cluster, "native_keys")?;
     store.load_resume_state().await?;
+    let ascii_path = "a".repeat(4096);
     let mut full = state(epoch, false, 1);
     store.save_resume_state(&full).await?;
     store
         .write_native(
             &[
+                native_entry(&ascii_path, 19, None)?,
                 native_entry("same", 10, None)?,
                 native_entry("changed", 20, None)?,
                 native_entry("old", 30, Some(b"rename"))?,
@@ -650,14 +924,26 @@ async fn cluster_native_key_stage_replays_events_before_direct_base_write() -> R
         .await?;
     let incremental = state(epoch + 10, true, 0);
     store.save_resume_state(&incremental).await?;
+    // 四字节字符的 4K 路径加上 SQL 定界符已超出稀疏查询预算，必须能回退到暂存表。
+    let long_path = "🦀".repeat(4096);
     let entries = vec![
+        native_entry(&long_path, 2, None)?,
+        native_entry(&ascii_path, 19, None)?,
         native_entry("same", 10, None)?,
         native_entry("changed", 21, None)?,
         native_entry("added", 1, None)?,
         native_entry("renamed", 30, Some(b"rename"))?,
     ];
-    store.begin_resume_batch().await?;
-    store.write_native_keys(&entries).await?;
+    store.begin_resume_batch(&entries[..1]).await?;
+    let previous = store.batch_id;
+    store.begin_resume_batch(&entries).await?;
+    assert_ne!(previous, store.batch_id);
+    let staged = store
+        .client
+        .query("SELECT batch_id,count() FROM scan_resume_batch WHERE job_id='native_keys' GROUP BY batch_id")
+        .fetch_all::<(u64, u64)>()
+        .await?;
+    assert_eq!(staged, [(store.batch_id, entries.len() as u64)]);
     let snapshots: u64 = store
         .client
         .query("SELECT sum(length(entry_snapshot)) FROM scan_resume_batch WHERE job_id='native_keys'")
@@ -665,7 +951,7 @@ async fn cluster_native_key_stage_replays_events_before_direct_base_write() -> R
         .await?;
     assert_eq!(snapshots, 0);
     let events = store.compare_native(&entries).await?;
-    assert_eq!(events.len(), 3);
+    assert_eq!(events.len(), 4);
     store.events_native(&events, incremental.event_time).await?;
     let old_size: u64 = store
         .client
@@ -678,14 +964,13 @@ async fn cluster_native_key_stage_replays_events_before_direct_base_write() -> R
     let mut resumed = ClusterScanStore::new(&config, &cluster, "native_keys")?;
     let loaded = resumed.load_resume_state().await?;
     assert!(loaded.is_some_and(|saved| saved.incremental && saved.event_time == incremental.event_time));
-    resumed.begin_resume_batch().await?;
-    resumed.write_native_keys(&entries).await?;
+    resumed.begin_resume_batch(&entries).await?;
     let replayed = resumed.compare_native(&entries).await?;
     assert_eq!(replayed.len(), events.len());
     resumed.events_native(&replayed, incremental.event_time).await?;
     resumed.write_native(&entries, false).await?;
     assert!(resumed.compare_native(&entries).await?.is_empty());
-    let final_events = resumed.resolve_final_events_native(incremental.event_time).await?;
+    let final_events = resumed.collect_final_events(incremental.event_time).await?;
     assert_eq!(final_events.len(), 1);
     assert!(
         matches!(&final_events[0], ScanFinalEvent::Renamed { from_path, to, .. } if from_path=="old" && to.relative_path=="renamed")
@@ -702,13 +987,12 @@ async fn cluster_native_key_stage_replays_events_before_direct_base_write() -> R
         assert!(entries.iter().any(|entry| entry.as_ref() == &observation));
     }
     let changes: u64 = resumed.client.query("SELECT count() FROM incremental FINAL WHERE job_id='native_keys' AND operation_type IN ('new','data_changed','rename')").fetch_one().await?;
-    assert_eq!(changes, 3);
+    assert_eq!(changes, 4);
     Ok(())
 }
 
 async fn apply_native_key_batch(store: &mut ClusterScanStore, entries: &[Arc<ObservedEntry>], time: i64) -> Result<()> {
-    store.begin_resume_batch().await?;
-    store.write_native_keys(entries).await?;
+    store.begin_resume_batch(entries).await?;
     let events = store.compare_native(entries).await?;
     store.events_native(&events, time).await?;
     store.write_native(entries, false).await
@@ -749,8 +1033,7 @@ async fn cluster_native_parallel_unchanged_batches_never_create_candidates() -> 
                 writer
                     .epoch
                     .store(epoch as u64 + 20 + round * 4 + worker as u64, Ordering::Relaxed);
-                writer.begin_resume_batch().await?;
-                writer.write_native_keys(&entries).await?;
+                writer.begin_resume_batch(&entries).await?;
                 barrier.wait().await;
                 let events = writer.compare_native(&entries).await?;
                 assert!(
@@ -818,7 +1101,7 @@ async fn cluster_native_parallel_batches_preserve_reused_paths_and_hardlinks() -
     second_result?;
     assert_ne!(a.batch_id, b.batch_id);
     let before_finalize = store.resume_statistics(incremental.generation, None).await?;
-    let events = store.resolve_final_events_native(incremental.event_time).await?;
+    let events = store.collect_final_events(incremental.event_time).await?;
     assert_eq!(events.len(), 6);
     for path in ["reuse", "added"] {
         assert!(
@@ -886,12 +1169,11 @@ async fn cluster_native_replayed_path_restoring_original_identity_is_not_deleted
         native_entry("p", 10, Some(b"temporary"))?,
         native_entry("p", 10, Some(b"original"))?,
     ];
-    store.begin_resume_batch().await?;
-    store.write_native_keys(&entries).await?;
+    store.begin_resume_batch(&entries).await?;
     let events = store.compare_native(&entries).await?;
     store.events_native(&events, incremental.event_time).await?;
     store.write_native(&entries, false).await?;
-    let final_events = store.resolve_final_events_native(incremental.event_time).await?;
+    let final_events = store.collect_final_events(incremental.event_time).await?;
     assert!(
         final_events.is_empty(),
         "restored original identity must not generate a deletion"
@@ -932,7 +1214,7 @@ async fn cluster_shared_native_observations_roundtrip_merge_replay_and_deletions
         .await?;
     let incremental = state(epoch + 10, true, 0);
     store.save_resume_state(&incremental).await?;
-    store.begin_resume_batch().await?;
+    store.begin_resume_batch(&[]).await?;
     let entries = vec![
         native_entry("same", 100, None)?,
         native_entry("changed", 101, None)?,
@@ -964,7 +1246,7 @@ async fn cluster_shared_native_observations_roundtrip_merge_replay_and_deletions
     store.events_native(&events, incremental.event_time).await?;
     store.merge_native().await?;
     assert!(store.compare_native(&entries).await?.is_empty());
-    let deleted = store.resolve_final_events_native(incremental.event_time).await?;
+    let deleted = store.collect_final_events(incremental.event_time).await?;
     assert_eq!(deleted.len(), 3);
     assert!(deleted.iter().any(|event|matches!(event,ScanFinalEvent::Renamed{from_path,to,..} if from_path=="a/old" && to.relative_path=="z/new")));
     store
@@ -1026,7 +1308,7 @@ async fn cluster_shared_native_hardlinks_survive_finalization_replay() -> Result
         .await?;
     let round = epoch + 10;
     store.save_resume_state(&state(round, true, 0)).await?;
-    store.begin_resume_batch().await?;
+    store.begin_resume_batch(&[]).await?;
     let entries = vec![
         native_entry("a", 1, Some(b"shared"))?,
         native_entry("new", 1, Some(b"shared"))?,
@@ -1036,7 +1318,7 @@ async fn cluster_shared_native_hardlinks_survive_finalization_replay() -> Result
     assert!(matches!(events.as_slice(), [ObservedScanEvent::Candidate(_)]));
     store.events_native(&events, round).await?;
     store.merge_native().await?;
-    let final_events = store.resolve_final_events_native(round).await?;
+    let final_events = store.collect_final_events(round).await?;
     assert_eq!(final_events.len(), 3);
     assert!(!final_events.iter().any(|event| event.operation() == "rename"));
     let first: Vec<_> = final_events
@@ -1048,14 +1330,14 @@ async fn cluster_shared_native_hardlinks_survive_finalization_replay() -> Result
     let keys: Vec<_> = first.iter().filter_map(ScanFinalEvent::deletion_key).collect();
     store.delete_resume_entries(&keys).await?;
     // 模拟只删掉一条旧别名后中断；重启仍是新增链接和删除，不能漂移成 rename。
-    let replay = store.resolve_final_events_native(round).await?;
+    let replay = store.collect_final_events(round).await?;
     assert_eq!(replay.len(), 2);
     assert!(!replay.iter().any(|event| event.operation() == "rename"));
     store.write_final_events_native(&replay, round).await?;
     let keys: Vec<_> = replay.iter().filter_map(ScanFinalEvent::deletion_key).collect();
     store.delete_resume_entries(&keys).await?;
     store.cleanup_candidates(round).await?;
-    assert!(store.resolve_final_events_native(round).await?.is_empty());
+    assert!(store.collect_final_events(round).await?.is_empty());
     let summary = store.resume_statistics(0, Some(round)).await?;
     assert_eq!(summary.summary.files, 2);
     let count: u64 = store
@@ -1066,7 +1348,7 @@ async fn cluster_shared_native_hardlinks_survive_finalization_replay() -> Result
     assert_eq!(count, 3);
     // 两个剩余别名同时消失：都必须删除，不能互相当成 rename 的目标。
     store.save_resume_state(&state(round + 10, true, 1)).await?;
-    let removed = store.resolve_final_events_native(round + 10).await?;
+    let removed = store.collect_final_events(round + 10).await?;
     assert_eq!(removed.len(), 2);
     assert!(removed.iter().all(|event| event.operation() == "deleted"));
     store.cleanup_resume_batch().await?;
@@ -1088,7 +1370,7 @@ async fn cluster_shared_native_large_identity_lookup_keeps_sql_bounded() -> Resu
     );
     store.write_native(&initial, false).await?;
     store.save_resume_state(&state(epoch + 10, true, 0)).await?;
-    store.begin_resume_batch().await?;
+    store.begin_resume_batch(&[]).await?;
     let entries = (0..1_000)
         .map(|n| native_entry(&format!("new/{n:04}"), 1, Some(format!("new-identity-{n}").as_bytes())))
         .collect::<Result<Vec<_>>>()?;
@@ -1101,7 +1383,7 @@ async fn cluster_shared_native_large_identity_lookup_keeps_sql_bounded() -> Resu
             .iter()
             .all(|event| matches!(event, ObservedScanEvent::Candidate(_)))
     );
-    store.begin_resume_batch().await?;
+    store.begin_resume_batch(&[]).await?;
     let renamed = (0..1_000)
         .map(|n| native_entry(&format!("renamed/{n:04}"), 1, Some(format!("identity-{n}").as_bytes())))
         .collect::<Result<Vec<_>>>()?;
@@ -1115,7 +1397,7 @@ async fn cluster_shared_native_large_identity_lookup_keeps_sql_bounded() -> Resu
     );
     store.events_native(&candidates, epoch + 10).await?;
     store.merge_native().await?;
-    let final_events = store.resolve_final_events_native(epoch + 10).await?;
+    let final_events = store.collect_final_events(epoch + 10).await?;
     assert_eq!(
         final_events
             .iter()
@@ -1146,7 +1428,7 @@ async fn cluster_shared_native_rename_keeps_recreated_source_path() -> Result<()
         .await?;
     let round = epoch + 10;
     store.save_resume_state(&state(round, true, 0)).await?;
-    store.begin_resume_batch().await?;
+    store.begin_resume_batch(&[]).await?;
     let entries = vec![
         native_entry("a", 29, Some(b"replacement"))?,
         native_entry("b", 17, Some(b"original"))?,
@@ -1154,7 +1436,7 @@ async fn cluster_shared_native_rename_keeps_recreated_source_path() -> Result<()
     let mut events = Vec::new();
     // 先覆盖 a，再在后一批观察 b；判定不能依赖两个路径恰好落在同批。
     for entry in entries {
-        store.begin_resume_batch().await?;
+        store.begin_resume_batch(&[]).await?;
         let batch = vec![entry];
         store.write_native(&batch, true).await?;
         let batch_events = store.compare_native(&batch).await?;
@@ -1177,7 +1459,7 @@ async fn cluster_shared_native_rename_keeps_recreated_source_path() -> Result<()
         2
     );
     // 原路径已被新身份覆盖；旧事实必须仍可从已确认日志恢复。
-    let final_events = store.resolve_final_events_native(round).await?;
+    let final_events = store.collect_final_events(round).await?;
     assert!(final_events.iter().any(
         |event| matches!(event,ScanFinalEvent::Renamed{from_path,to,..} if from_path=="a" && to.relative_path=="b")
     ));
@@ -1197,11 +1479,11 @@ async fn cluster_shared_native_rename_keeps_recreated_source_path() -> Result<()
         "old source cleanup must not remove its replacement"
     );
     // 最终化中断后重放同一决定，公开事件不重复。
-    let replay = store.resolve_final_events_native(round).await?;
+    let replay = store.collect_final_events(round).await?;
     store.write_final_events_native(&replay, round).await?;
     store.delete_resume_entries(&keys).await?;
     store.cleanup_candidates(round).await?;
-    assert!(store.resolve_final_events_native(round).await?.is_empty());
+    assert!(store.collect_final_events(round).await?.is_empty());
     let count: u64 = store
         .client
         .query("SELECT count() FROM incremental FINAL WHERE job_id='native_reused'")
@@ -1363,8 +1645,7 @@ async fn cluster_native_path_scoped_unchanged_batches_never_create_events() -> R
                 writer
                     .epoch
                     .store(epoch as u64 + 20 + round * 4 + worker as u64, Ordering::Relaxed);
-                writer.begin_resume_batch().await?;
-                writer.write_native_keys(&entries).await?;
+                writer.begin_resume_batch(&entries).await?;
                 let events = writer.compare_native(&entries).await?;
                 assert!(
                     events.is_empty(),
@@ -1395,7 +1676,7 @@ async fn cluster_native_key_prefilter_never_revives_a_tombstoned_identity() -> R
         .await?;
     let removed_round = epoch + 10;
     store.save_resume_state(&state(removed_round, true, 0)).await?;
-    let deleted = store.resolve_final_events_native(removed_round).await?;
+    let deleted = store.collect_final_events(removed_round).await?;
     assert!(matches!(deleted.as_slice(),[ScanFinalEvent::Deleted(item)] if item.relative_path=="reused"));
     store.write_final_events_native(&deleted, removed_round).await?;
     let keys: Vec<_> = deleted.iter().filter_map(ScanFinalEvent::deletion_key).collect();
@@ -1403,14 +1684,13 @@ async fn cluster_native_key_prefilter_never_revives_a_tombstoned_identity() -> R
 
     let round = epoch + 20;
     store.save_resume_state(&state(round, true, 1)).await?;
-    store.begin_resume_batch().await?;
     let current = vec![native_entry("reused", 29, Some(b"new-object"))?];
-    store.write_native_keys(&current).await?;
+    store.begin_resume_batch(&current).await?;
     let events = store.compare_native(&current).await?;
     assert!(matches!(events.as_slice(), [ObservedScanEvent::Candidate(_)]));
     store.events_native(&events, round).await?;
     store.write_native(&current, false).await?;
-    let final_events = store.resolve_final_events_native(round).await?;
+    let final_events = store.collect_final_events(round).await?;
     assert!(
         matches!(final_events.as_slice(),[ScanFinalEvent::Added(item)] if item.relative_path=="reused" && item.size==29),
         "the superseded live row behind a tombstone must not create another deletion"
@@ -1437,23 +1717,22 @@ async fn cluster_native_partial_candidate_cleanup_does_not_invent_a_deleted_rena
         .await?;
     let round = epoch + 10;
     store.save_resume_state(&state(round, true, 0)).await?;
-    store.begin_resume_batch().await?;
     let current = vec![
         native_entry("a", 2, Some(b"replacement"))?,
         native_entry("b", 1, Some(b"original"))?,
     ];
-    store.write_native_keys(&current).await?;
+    store.begin_resume_batch(&current).await?;
     let events = store.compare_native(&current).await?;
     store.events_native(&events, round).await?;
     store.write_native(&current, false).await?;
-    let final_events = store.resolve_final_events_native(round).await?;
+    let final_events = store.collect_final_events(round).await?;
     assert_eq!(final_events.len(), 2);
     store.write_final_events_native(&final_events, round).await?;
     let keys: Vec<_> = final_events.iter().filter_map(ScanFinalEvent::deletion_key).collect();
     store.delete_resume_entries(&keys).await?;
     // 模拟清理候选的部分 mutation 已完成，旧身份事实所在 part 尚未清理就中断。
     store.client.clone().with_option("mutations_sync","2").query(&format!("ALTER TABLE {}.incremental_local ON CLUSTER {} DELETE WHERE job_id='partial_cleanup' AND epoch=? AND operation_type='candidate_new'",identifier(&store.database)?,identifier(&store.cluster)?)).bind(round as u64).execute().await?;
-    let replay = store.resolve_final_events_native(round).await?;
+    let replay = store.collect_final_events(round).await?;
     assert!(
         replay.is_empty(),
         "a recorded rename cannot become a new deletion when only displaced facts survive cleanup"
@@ -1466,6 +1745,9 @@ async fn cluster_native_partial_candidate_cleanup_does_not_invent_a_deleted_rena
 
 // 造数及旧用例迁移只调用真实原生入口，不保留独立比较／删除算法。
 impl ClusterScanStore {
+    async fn collect_final_events(&self, time: i64) -> Result<Vec<ScanFinalEvent>> {
+        self.resolve_final_events_native(time).await?.collect_all().await
+    }
     async fn write_resume_base_records(&self, entries: &[Arc<ObservedEntry>]) -> Result<()> {
         self.write_native(entries, false).await
     }
@@ -1484,7 +1766,7 @@ impl ClusterScanStore {
     }
     async fn detect_deleted_items(&self) -> Result<Box<dyn Iterator<Item = ScanFinalEvent> + Send>> {
         Ok(Box::new(
-            self.resolve_final_events_native(self.epoch.load(Ordering::Relaxed) as i64)
+            self.collect_final_events(self.epoch.load(Ordering::Relaxed) as i64)
                 .await?
                 .into_iter(),
         ))

@@ -111,8 +111,8 @@ pub(crate) async fn remove_directory_marker(storage: &Storage, entry: &ObservedE
     Ok(())
 }
 
-pub(crate) async fn delete_file(storage: &Storage, entry: &ObservedEntry) -> Result<()> {
-    Ok(storage.namespace()?.delete(entry.path()).await?)
+pub(crate) async fn delete_file(storage: &Storage, path: &StoragePath) -> Result<()> {
+    Ok(storage.namespace()?.delete(path).await?)
 }
 
 pub(crate) async fn read_symlink(storage: &Storage, entry: &ObservedEntry) -> Result<PathBuf> {

@@ -18,11 +18,19 @@ use utils::prelude::AppConfig;
 use crate::storage_factory::{StorageRole, create_storage_for_role};
 
 // 内部模块
-use crate::error::Result;
+use crate::error::{AppError, Result};
 
 /// 删除指定路径下的所有文件和目录，并实时显示进度
 pub async fn delete_tree(path: &str) -> Result<DeleteTreeCompletion> {
-    let path = path.trim();
+    // 本地文件名允许空白。URL 和 Windows 路径可能在解析时丢失首尾空白，拒绝歧义输入。
+    let trimmed = path.trim();
+    let ambiguous_url =
+        path.contains("://") && (trimmed != path || path.contains('#') || path.bytes().any(|b| b.is_ascii_control()));
+    if trimmed.is_empty() || ambiguous_url || (cfg!(windows) && trimmed != path) {
+        return Err(AppError::ConfigError(
+            "删除路径为空或包含无法可靠保留的空白、控制字符或 URL 片段".into(),
+        ));
+    }
 
     info!("开始删除路径: {}", redact_storage_url(path));
 
@@ -56,5 +64,51 @@ pub async fn delete_tree(path: &str) -> Result<DeleteTreeCompletion> {
             pb.abandon_with_message(format!("删除失败，已确认 {}", pb.message()));
             Err(error.into())
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[cfg(unix)]
+    use std::fs;
+    #[cfg(unix)]
+    use tempfile::tempdir;
+
+    #[tokio::test]
+    async fn deletion_refuses_empty_or_ambiguous_locations() {
+        for input in [
+            "",
+            "  ",
+            " s3://example/test",
+            "nfs://example/test ",
+            "nfs://example/report#old",
+            "hdfs://example/re\tport",
+            "hdfs://example/re\nport",
+            "hdfs://example/re\rport",
+        ] {
+            assert!(matches!(delete_tree(input).await, Err(AppError::ConfigError(_))));
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn deletion_preserves_the_exact_local_path() -> Result<()> {
+        if AppConfig::fetch().is_err() {
+            AppConfig::init(Some(include_str!("../../cli/src/resources/default_config.toml")), None)?;
+        }
+        let root = tempdir()?;
+        let neighbour = root.path().join("report");
+        let requested = root.path().join("report ");
+        for dir in [&neighbour, &requested] {
+            fs::create_dir(dir)?;
+            fs::write(dir.join("item"), b"payload")?;
+        }
+        let receipt = delete_tree(&requested.to_string_lossy()).await?;
+        assert_eq!(receipt.deleted_entries, 1);
+        assert_eq!(fs::read(neighbour.join("item"))?, b"payload");
+        assert!(!requested.join("item").exists());
+        Ok(())
     }
 }

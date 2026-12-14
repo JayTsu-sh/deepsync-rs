@@ -9,11 +9,13 @@ use super::ClickHouseDatabase;
 use crate::execution::queries::{ScanExecute, check_scan_cancellation, execute_request, idempotent_insert_client};
 use crate::execution::read::QuorumRead;
 use crate::execution::recovery::RequestSafety;
-use crate::scan::ScanFinalEvent;
 use crate::scan::candidate_cache::CandidateMetadataCache;
 use crate::scan::compare::NativeScanAccess;
-use crate::scan::rows::{NativeScanKey, NativeScanRecord, NativeWriteBatches, OBSERVED_COLUMNS, event_records};
+use crate::scan::rows::{
+    NativeScanKey, NativeScanRecord, OBSERVED_COLUMNS, event_records, native_request, native_views,
+};
 use crate::scan::rows::{final_event_records, incremental_record};
+use crate::scan::{ScanFinalEvent, ScanFinalEvents};
 use crate::schema::identity::PERSISTED_IDENTITY_PREFIX;
 use crate::schema::records::IncrementalStorageEntryRecord;
 use crate::{DatabaseError, Result, get_incremental_scan_base_table_name, get_scan_base_table_name};
@@ -73,20 +75,20 @@ impl ClickHouseDatabase {
         let table = if temporary { &access.stage } else { &access.base };
         let generation = self.get_cached_scan_state().await?;
         let cache = CandidateMetadataCache::new(candidates).await?;
-        for rows in NativeWriteBatches::new(entries, generation) {
+        let mut views = native_views(entries).peekable();
+        while views.peek().is_some() {
             check_scan_cancellation()?;
-            let mut rows = rows?;
-            for row in &mut rows {
-                cache.apply(row);
-            }
             let client = idempotent_insert_client(&self.sync_client).with_validation(false);
-            execute_request(RequestSafety::IdempotentWrite, || async {
+            views = execute_request(RequestSafety::IdempotentWrite, || async {
+                let mut attempt = views.clone();
                 let mut insert = client.insert::<NativeScanRecord>(table).await?;
-                for row in &rows {
-                    insert.write(row).await?;
+                for row in native_request(&mut attempt, generation) {
+                    let mut row = row?;
+                    cache.apply(&mut row);
+                    insert.write(&row).await?;
                 }
                 insert.end().await?;
-                Ok(())
+                Ok(attempt)
             })
             .await?;
         }
@@ -113,7 +115,7 @@ impl ClickHouseDatabase {
         }
         Ok(compared.events)
     }
-    pub(crate) async fn resolve_final_events_native(&self, time: i64) -> Result<Vec<ScanFinalEvent>> {
+    pub(crate) async fn resolve_final_events_native(&self, time: i64) -> Result<ScanFinalEvents> {
         self.native_access().await?.final_events(time).await
     }
     pub(crate) async fn cleanup_candidates(&self, time: i64) -> Result<()> {
@@ -142,11 +144,11 @@ impl ClickHouseDatabase {
         Ok(())
     }
     pub(crate) async fn events_native(&self, events: &[ObservedScanEvent], time: i64) -> Result<()> {
-        let records = event_records(events, time)?;
+        let records = event_records(events, time).collect::<Result<Vec<_>>>()?;
         self.write_native_events(records, time).await
     }
     pub(crate) async fn write_final_events_native(&self, events: &[ScanFinalEvent], time: i64) -> Result<()> {
-        let records = final_event_records(events, time);
+        let records = final_event_records(events, time).collect();
         self.write_native_events(records, time).await
     }
     async fn write_native_events(&self, mut records: Vec<IncrementalStorageEntryRecord>, time: i64) -> Result<()> {
