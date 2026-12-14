@@ -135,7 +135,8 @@ pub(super) async fn consume(
         count(&count_statistics, stat_rx).await;
     }));
     let writer_statistics = statistics.clone();
-    let writer = async {
+    // 写入任务包含批次、封存和恢复分支。每轮只分配一次，避免 join 和上层调用逐层携带大 Future。
+    let writer = Box::pin(async {
         let result = if let Some(template) = template {
             workers::consume(
                 database,
@@ -165,7 +166,7 @@ pub(super) async fn consume(
             cancel.cancel();
         }
         result
-    };
+    });
     // producer 独占可变 state；writer 只需要运行初始值，禁止跨检查点共享可变游标。
     let (traversal_result, persisted, statistics_result) = tokio::join!(traversal_task, writer, statistics_task);
     if let Some(progress) = recovery_progress {
