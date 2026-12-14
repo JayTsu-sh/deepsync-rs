@@ -5,7 +5,7 @@ import http.server
 import json
 import os
 from pathlib import Path
-import subprocess
+from rust_cases import run_cases
 import tempfile
 import threading
 import time
@@ -180,10 +180,10 @@ def run(repository, environment):
         environment.update(LAB_READY_ROOT=str(root), LAB_READY_CONTROL=address,
                            LAB_READY_CALLBACK=f"http://{address}/callback", LAB_COPY_GENERATION_DSN=f"http://{address}")
         try:
-            subprocess.run(["cargo", "test", "--offline", "--locked", "-p", "app", "--lib",
-                            "copy_execution::ready_cleanup_tests::real_full_move_ready_window_does_not_wait_for_fact_receipts",
-                            "--", "--ignored", "--exact", "--nocapture", "--test-threads=1"],
-                           cwd=repository, env=environment, check=True, timeout=240)
+            run_cases(
+                'real_full_move_ready_window_does_not_wait_for_fact_receipts',
+                cwd=repository, env=environment, timeout=240,
+            )
             assert len(cases) == 22 and all(state["error"] is None for state in cases.values()), cases
             for (deployment, name), state in cases.items():
                 case = root / f"{deployment}-{name}"

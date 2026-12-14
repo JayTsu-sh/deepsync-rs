@@ -8,11 +8,12 @@ use reqwest::Client;
 use serde::Deserialize;
 use tracing::warn;
 
-use crate::domain::analysis::{AnalysisMetric, AnalysisNode, AnalysisRepository};
+use crate::domain::analysis::{AnalysisNode, AnalysisRepository};
 use crate::domain::repository::ConfigRepository;
 use crate::error::{Result, WebError};
 use crate::infrastructure::clickhouse_config::{ChConfig, load_ch_config};
-use crate::infrastructure::db::sanitize_job_id;
+use db::scan::analysis::{AnalysisQuery, ScanAnalysis};
+use task_model::report::AnalysisMetric;
 
 pub struct ClickHouseAnalysisRepo {
     config_repo: Arc<dyn ConfigRepository>,
@@ -36,15 +37,8 @@ impl AnalysisRepository for ClickHouseAnalysisRepo {
             .timeout(Duration::from_secs(30))
             .build()
             .map_err(analysis_request_failed)?;
-        let cluster_mode = config.connection.cluster_name()?.is_some();
-        let table = if cluster_mode {
-            "base".to_string()
-        } else {
-            format!("base_{}", sanitize_job_id(task_id))
-        };
-        // 先读表结构，兼容仅有 legacy 列的旧扫描表。表名由任务 ID 派生，路径单独绑定。
-        let columns_sql = "SELECT name FROM system.columns WHERE database = currentDatabase() AND table = {scan_table:String} FORMAT JSONEachRow";
-        let columns_body = query(&client, &config, columns_sql, &[("param_scan_table", table.as_str())]).await?;
+        let analysis = ScanAnalysis::for_job(&config.connection, task_id)?;
+        let columns_body = query(&client, &config, analysis.columns()).await?;
         let columns: HashSet<String> = columns_body
             .lines()
             .filter(|line| !line.is_empty())
@@ -55,33 +49,7 @@ impl AnalysisRepository for ClickHouseAnalysisRepo {
                 "当前扫描明细尚未生成或已被清理，请重新执行扫描".to_string(),
             ));
         }
-        let observed = ["entry_kind", "size_observed", "modified_unix_nanos", "backend_kind"]
-            .iter()
-            .all(|name| columns.contains(*name));
-        let sql = if cluster_mode {
-            children_query_scoped(
-                &table,
-                observed,
-                metric,
-                limit,
-                "WHERE job_id={job_id:String} AND is_deleted=0",
-            )
-        } else {
-            children_query(&table, observed, metric, limit)
-        };
-        let prefix = if path.is_empty() {
-            String::new()
-        } else {
-            format!("{path}/")
-        };
-        let job_id = sanitize_job_id(task_id);
-        let body = query(
-            &client,
-            &config,
-            &sql,
-            &[("param_prefix", prefix.as_str()), ("param_job_id", job_id.as_str())],
-        )
-        .await?;
+        let body = query(&client, &config, analysis.children(&columns, path, metric, limit)).await?;
         decode_nodes(&body)
     }
 }
@@ -91,18 +59,18 @@ struct ColumnRow {
     name: String,
 }
 
-async fn query(client: &Client, config: &ChConfig, sql: &str, parameters: &[(&str, &str)]) -> Result<String> {
+async fn query(client: &Client, config: &ChConfig, query: AnalysisQuery) -> Result<String> {
     let mut request = client
         .post(config.connection.dsn.trim_end_matches('/'))
         .basic_auth(&config.connection.username, config.connection.password.as_deref())
         .header("X-ClickHouse-Database", &config.connection.database)
-        .body(sql.to_string())
+        .body(query.sql)
         .build()
         .map_err(analysis_request_failed)?;
     request
         .url_mut()
         .query_pairs_mut()
-        .extend_pairs(parameters.iter().copied())
+        .extend_pairs(query.parameters)
         .extend_pairs([
             ("output_format_json_quote_64bit_integers", "0"),
             ("max_execution_time", "25"),
@@ -127,75 +95,6 @@ fn analysis_request_failed(source: reqwest::Error) -> WebError {
         message: "无法读取扫描明细，请检查数据库连接或重新执行扫描",
         source,
     }
-}
-
-/// 仅从数据库取 limit + 1 个汇总桶；长尾在数据库内合并，保持容量/数量守恒。
-fn children_query(table: &str, observed: bool, metric: AnalysisMetric, limit: u16) -> String {
-    children_query_scoped(table, observed, metric, limit, "")
-}
-
-fn children_query_scoped(table: &str, observed: bool, metric: AnalysisMetric, limit: u16, scope: &str) -> String {
-    let path = if observed {
-        r"if(lower(storage_type) = 's3' OR backend_kind = 's3', relative_path, replaceAll(relative_path, '\\', '/'))"
-    } else {
-        r"if(lower(storage_type) = 's3', relative_path, replaceAll(relative_path, '\\', '/'))"
-    };
-    let kind = if observed {
-        "if(entry_kind != '', entry_kind, if(is_dir, 'directory', if(is_symlink, 'symlink', 'file')))"
-    } else {
-        "if(is_dir, 'directory', if(is_symlink, 'symlink', 'file'))"
-    };
-    let bytes = if observed {
-        "if(entry_kind = '' OR size_observed, size, toUInt64(0))"
-    } else {
-        "size"
-    };
-    let modified = if observed {
-        "if(entry_kind != '', toInt64(intDiv(modified_unix_nanos, 1000000000)), if(mtime = toDateTime64(0, 9), NULL, toInt64(toUnixTimestamp(mtime))))"
-    } else {
-        "if(mtime = toDateTime64(0, 9), NULL, toInt64(toUnixTimestamp(mtime)))"
-    };
-    let order = match metric {
-        AnalysisMetric::Size => "bytes DESC, file_count DESC",
-        AnalysisMetric::Count => "file_count DESC, bytes DESC",
-    };
-    format!(
-        r"
-WITH normalized AS (
-    SELECT {path} AS entry_path, {kind} AS entry_type,
-           {bytes} AS logical_bytes, {modified} AS modified_secs
-    FROM {table} FINAL {scope}
-), scoped AS (
-    SELECT *, substring(entry_path, length({{prefix:String}}) + 1) AS suffix
-    FROM normalized
-    WHERE startsWith(entry_path, {{prefix:String}})
-      AND entry_path != {{prefix:String}} AND entry_path != ''
-      AND entry_type IN ('file', 'directory')
-), grouped AS (
-    SELECT concat({{prefix:String}}, splitByChar('/', suffix)[1]) AS child_path,
-           splitByChar('/', suffix)[1] AS child_name,
-           if(position(suffix, '/') > 0 OR entry_type = 'directory', 'directory', 'file') AS child_kind,
-           sumIf(logical_bytes, entry_type = 'file') AS bytes,
-           countIf(entry_type = 'file') AS file_count,
-           countIf(entry_type = 'directory') AS directory_count,
-           max(modified_secs) AS modified_secs
-    FROM scoped
-    GROUP BY child_path, child_name, child_kind
-), ranked AS (
-    SELECT *, row_number() OVER (ORDER BY {order}, child_path, child_kind) AS rank
-    FROM grouped
-)
-SELECT if(rank <= {limit}, child_path, '') AS path,
-       if(rank <= {limit}, child_name, '其他') AS name,
-       if(rank <= {limit}, child_kind, 'other') AS kind,
-       sum(bytes) AS bytes, sum(file_count) AS file_count,
-       sum(directory_count) AS directory_count, max(modified_secs) AS modified_secs
-FROM ranked
-GROUP BY path, name, kind
-ORDER BY kind = 'other', {order}, path
-FORMAT JSONEachRow
-"
-    )
 }
 
 #[derive(Deserialize)]
@@ -236,14 +135,13 @@ mod tests {
     use std::process::Command;
     use utils::app_config::ClickhouseConfig;
 
-    use super::{children_query, decode_nodes, query};
-    use crate::domain::analysis::AnalysisMetric;
+    use super::{AnalysisMetric, ScanAnalysis, decode_nodes, query};
     use crate::error::WebError;
     use crate::infrastructure::clickhouse_config::ChConfig;
+    use std::collections::HashSet;
 
-    #[tokio::test]
-    async fn invalid_query_url_preserves_typed_http_failure() {
-        let config = ChConfig {
+    fn config() -> ChConfig {
+        ChConfig {
             connection: ClickhouseConfig {
                 mode: Default::default(),
                 cluster: None,
@@ -255,19 +153,40 @@ mod tests {
                 database: "default".into(),
             },
             batch_size: 1_000,
-        };
-        let result = query(&Client::new(), &config, "SELECT 1", &[]).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn invalid_query_url_preserves_typed_http_failure() {
+        let config = config();
+        let analysis = ScanAnalysis::for_job(&config.connection, "fixture").unwrap_or_else(|e| panic!("{e}"));
+        let result = query(&Client::new(), &config, analysis.columns()).await;
         assert!(matches!(result, Err(WebError::ClickHouseRequestFailed { .. })));
+    }
+
+    fn children_query(job_id: &str, observed: bool, metric: AnalysisMetric, limit: u16) -> String {
+        let columns = if observed {
+            ["entry_kind", "size_observed", "modified_unix_nanos", "backend_kind"]
+                .map(String::from)
+                .into_iter()
+                .collect()
+        } else {
+            HashSet::from(["relative_path".into()])
+        };
+        ScanAnalysis::for_job(&config().connection, job_id)
+            .unwrap_or_else(|e| panic!("{e}"))
+            .children(&columns, "", metric, limit)
+            .sql
     }
 
     #[test]
     fn keeps_bound_path_parameters_and_limits_both_schema_variants() {
-        let legacy = children_query("base_safe", false, AnalysisMetric::Size, 120);
+        let legacy = children_query("safe", false, AnalysisMetric::Size, 120);
         assert!(!legacy.contains("entry_kind"));
         assert!(legacy.contains("startsWith(entry_path, {prefix:String})"));
         assert!(legacy.contains("sumIf(logical_bytes, entry_type = 'file')"));
         assert!(legacy.contains("rank <= 120"));
-        let observed = children_query("base_safe", true, AnalysisMetric::Count, 8);
+        let observed = children_query("safe", true, AnalysisMetric::Count, 8);
         assert!(observed.contains("size_observed"));
         assert!(observed.contains("ORDER BY file_count DESC, bytes DESC"));
         assert!(observed.contains("GROUP BY path, name, kind"));
@@ -316,7 +235,7 @@ INSERT INTO base_fixture (relative_path,size,is_symlink) VALUES ('link',50,1);
                 ("win/", AnalysisMetric::Size, 9, 1),
                 ("obj/", AnalysisMetric::Size, 11, 1),
             ] {
-                let sql = children_query("base_fixture", observed, metric, 2);
+                let sql = children_query("fixture", observed, metric, 2);
                 let output = Command::new(&executable)
                     .args([
                         "--multiquery",
@@ -364,7 +283,7 @@ INSERT INTO base_fixture (relative_path,size,entry_kind,size_observed,modified_u
     ('neutral/nested/child.bin',3,'file',1,1700000000000000000,'s3'),
     ('neutral/link',900,'symlink',1,NULL,'s3');
 ";
-        let sql = children_query("base_fixture", true, AnalysisMetric::Size, 120);
+        let sql = children_query("fixture", true, AnalysisMetric::Size, 120);
         let output = Command::new(&executable)
             .args([
                 "--multiquery",

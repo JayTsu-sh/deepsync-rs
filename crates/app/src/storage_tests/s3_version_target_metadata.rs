@@ -2,8 +2,8 @@
 use std::sync::Arc;
 
 use data_mover::model::{ObservationMode, ObservationPlan, ObservedEntry};
-use task_model::StorageEntryMessage;
-use task_model::observation::ObservedItem;
+use std::collections::HashSet;
+use task_model::{CopyReadiness, StorageEntryMessage};
 use tokio::sync::Mutex;
 
 use super::{TestResult, segmented_sender};
@@ -12,7 +12,8 @@ use crate::callback::CallbackEndpoint;
 use crate::config::JobType;
 use crate::consumer::stats::callback_state::CallbackState;
 use crate::consumer::stats::{FullStats, ProgressBar, ProgressDetail, StatisticConsumer, StatsKind};
-use crate::file_copy::{CopyOptions, VersionCopyScope, copy_versions};
+use crate::migration::copy_history;
+use crate::migration::file_copy::CopyOptions;
 use crate::scan::source::WalkOptions;
 use crate::storage_factory::{CreateStorageOptions, StorageContext, create_storage};
 
@@ -24,8 +25,7 @@ fn consumer(integrity: bool) -> TestResult<StatisticConsumer> {
             String::new(),
             String::new(),
         )),
-        progress_bar: ProgressBar::new(JobType::Copy),
-        job_dir: String::new(),
+        progress_bar: ProgressBar::new(),
         callback_url: Some(CallbackEndpoint::parse(&std::env::var(
             "LAB_TARGET_METADATA_CALLBACK",
         )?)?),
@@ -78,8 +78,8 @@ async fn whole_entry(source: &StorageContext, entry: &Arc<ObservedEntry>, integr
     let bytes = consumer.get_bytes_tracker();
     let mut broadcaster = BroadcastForwarder::new(64);
     let mut receiver = broadcaster.subscribe();
-    let result = copy_versions(
-        ObservedItem::all(entry),
+    let result = copy_history(
+        entry,
         source,
         &target,
         CopyOptions {
@@ -89,7 +89,6 @@ async fn whole_entry(source: &StorageContext, entry: &Arc<ObservedEntry>, integr
         },
         "target-metadata",
         &broadcaster,
-        VersionCopyScope::WholeEntry,
     )
     .await;
     assert!(
@@ -100,7 +99,14 @@ async fn whole_entry(source: &StorageContext, entry: &Arc<ObservedEntry>, integr
     drop(broadcaster);
     let mut failures = 0;
     let mut failed_entries = 0;
+    let mut published = HashSet::new();
     while let Some(message) = receiver.recv().await {
+        if let StorageEntryMessage::CopyItemCompleted { completion, .. } = &message {
+            assert_eq!(completion.readiness, CopyReadiness::DataOnly);
+            assert!(published.insert(completion.target_version.clone().ok_or("missing target version")?));
+            consumer.update_statistics(&message);
+            continue;
+        }
         let StorageEntryMessage::CopyVersionFailed {
             phase,
             reason,
@@ -119,10 +125,12 @@ async fn whole_entry(source: &StorageContext, entry: &Arc<ObservedEntry>, integr
         failed_entries += usize::from(*first_in_entry);
         consumer.update_statistics(&message);
     }
+    assert_eq!(published.len(), 20);
     assert_eq!((failures, failed_entries, bytes.published()), (20, 1, 140));
     assert!(matches!(
         consumer.to_report(true).detail,
         ProgressDetail::Full {
+            scanned_files: 0,
             error_count: 1,
             transferred_bytes: 140,
             ..
@@ -172,13 +180,26 @@ async fn target_metadata_failure_keeps_every_data_version_and_reports_one_failed
             String::new(),
         );
         let mut failures = 0;
+        let mut published = HashSet::new();
         for message in messages {
+            if let StorageEntryMessage::CopyItemCompleted { completion, .. } = &message {
+                assert_eq!(completion.readiness, CopyReadiness::DataOnly);
+                assert!(
+                    published.insert(
+                        completion
+                            .target_version
+                            .clone()
+                            .ok_or("missing segmented target version")?
+                    )
+                );
+            }
             if let StorageEntryMessage::CopyVersionFailed { phase, .. } = &message {
                 assert_eq!(phase, "target_metadata_apply");
                 failures += 1;
             }
             stats.update_from_message(&message);
         }
+        assert_eq!(published.len(), 20);
         assert_eq!((failures, stats.error_stats.copy, stats.total_count()), (20, 1, 0));
     }
     Ok(())

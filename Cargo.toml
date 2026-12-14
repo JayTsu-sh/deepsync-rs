@@ -25,7 +25,6 @@ members = [
     "crates/licensing",
     "crates/web",
     "crates/transport",
-    "crates/sync-delta",
     "crates/task-model",
 ]
 
@@ -66,16 +65,15 @@ reqwest      = { version = "0.13", default-features = false, features = ["rustls
 url          = "2.5"
 
 # 外部 fork（固定精确提交，保证可复现）
-data-mover = { git = "https://github.com/JayTsu-sh/data-mover-rs.git", rev = "6b1c4246a50e9c1ba55b7e5a10e0f4f47fe52f8a" }
+data-mover = { git = "https://github.com/JayTsu-sh/data-mover-rs.git", rev = "c52c2100a8d248b157cfaea7d91984dd0b5bc045" }
 
-data-mover-model = { git = "https://github.com/JayTsu-sh/data-mover-rs.git", rev = "6b1c4246a50e9c1ba55b7e5a10e0f4f47fe52f8a" }
+data-mover-model = { git = "https://github.com/JayTsu-sh/data-mover-rs.git", rev = "c52c2100a8d248b157cfaea7d91984dd0b5bc045" }
 
 # 内部 path crate
 app          = { path = "crates/app" }
 cli          = { path = "crates/cli", default-features = false }
 db           = { path = "crates/db" }
 licensing    = { path = "crates/licensing" }
-sync-delta   = { path = "crates/sync-delta" }
 task-model = { path = "crates/task-model" }
 transport    = { path = "crates/transport" }
 utils        = { path = "crates/utils" }

@@ -1,5 +1,5 @@
 //! 真实 S3 请求计数由隔离代理独立核对，不能用本地观察替代协议读取证据。
-use crate::migration_plan::MigrationPlan;
+use crate::migration::plan::MigrationPlan;
 use crate::scan::source::WalkOptions;
 use crate::storage_factory::{CreateStorageOptions, create_storage};
 use data_mover::model::{ObservationMode, ObservationPlan};

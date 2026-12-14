@@ -4,12 +4,12 @@ use super::super::callback_state::errors;
 use super::super::{FullStats, ProgressBar, StatsKind};
 use super::*;
 use crate::config::JobType;
-use crate::report::ProgressReport;
 use clickhouse::Client as DatabaseClient;
 use db::ClickHouseConfig;
 use std::time::SystemTime;
 use std::{env, thread};
 use task_model::diagnostics::{CallbackAck, DiagnosticBatch};
+use task_model::report::ProgressReport;
 use task_model::{ErrorEvent, StorageEntryMessage};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
@@ -187,8 +187,7 @@ pub(crate) fn consumer(endpoint: &CallbackEndpoint) -> Arc<Mutex<StatisticConsum
             String::new(),
             String::new(),
         )),
-        progress_bar: ProgressBar::new(JobType::Copy),
-        job_dir: String::new(),
+        progress_bar: ProgressBar::new(),
         callback_url: Some(endpoint.clone()),
         generation_commit_result: None,
         migration: None,

@@ -1,0 +1,193 @@
+use super::*;
+
+async fn remove_entry(source: &StorageContext, destination: &StorageContext, entry: &ObservedEntry) -> Result<()> {
+    super::remove_entry(
+        source,
+        destination,
+        entry,
+        &SourceCleanupCheck::new(Duration::from_secs(1), Duration::from_secs(3), CancellationToken::new()),
+        None,
+    )
+    .await
+}
+use crate::migration::file_copy::{CopyOptions, copy_file, metadata::set_entry_metadata};
+use crate::observed_fixtures::observation;
+use crate::scan::observe_path;
+use crate::storage_factory::{CreateStorageOptions, create_storage};
+use data_mover::model::{BackendKind, EntryKind};
+use std::path::Path;
+
+#[tokio::test]
+async fn skipped_slash_object_never_reaches_source_purge() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    std::fs::write(root.path().join("a"), b"retained")?;
+    let storage = create_storage(root.path().to_str().unwrap(), CreateStorageOptions::default()).await?;
+    let entry = observation(
+        BackendKind::S3,
+        "a/".into(),
+        EntryKind::File,
+        8,
+        [0; 3],
+        None,
+        None,
+        None,
+        None,
+    );
+    remove_entry(&storage, &storage, &entry).await?;
+    assert_eq!(std::fs::read(root.path().join("a"))?, b"retained");
+    Ok(())
+}
+
+#[tokio::test]
+async fn changed_source_is_retained_and_cleanup_never_recurses() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    std::fs::create_dir(root.path().join("tree"))?;
+    std::fs::write(root.path().join("tree/file"), b"before")?;
+    let storage = create_storage(root.path().to_str().unwrap(), CreateStorageOptions::default()).await?;
+    let file = observe_path(storage.storage(), Path::new("tree/file")).await?;
+    let directory = observe_path(storage.storage(), Path::new("tree")).await?;
+    std::fs::write(root.path().join("tree/file"), b"changed and longer")?;
+    assert!(remove_entry(&storage, &storage, &file).await.is_err());
+    assert!(remove_entry(&storage, &storage, &directory).await.is_err());
+    assert_eq!(std::fs::read(root.path().join("tree/file"))?, b"changed and longer");
+    Ok(())
+}
+
+#[tokio::test]
+async fn confirmed_entry_cleanup_is_idempotent() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let destination_root = tempfile::tempdir()?;
+    std::fs::write(root.path().join("file"), b"payload")?;
+    let storage = create_storage(root.path().to_str().unwrap(), CreateStorageOptions::default()).await?;
+    let entry = observe_path(storage.storage(), Path::new("file")).await?;
+    let target = create_storage(
+        destination_root.path().to_str().unwrap(),
+        CreateStorageOptions::default(),
+    )
+    .await?;
+    copy_file(
+        &storage,
+        &target,
+        &Arc::new(entry.clone()),
+        CopyOptions::default(),
+        None,
+    )
+    .await?;
+    remove_entry(&storage, &target, &entry).await?;
+    remove_entry(&storage, &target, &entry).await?;
+    assert!(!root.path().join("file").exists());
+    assert_eq!(std::fs::read(destination_root.path().join("file"))?, b"payload");
+    Ok(())
+}
+
+#[tokio::test]
+async fn child_removal_does_not_replace_the_original_directory_mtime() -> Result<()> {
+    let source_root = tempfile::tempdir()?;
+    let target_root = tempfile::tempdir()?;
+    std::fs::create_dir(source_root.path().join("tree"))?;
+    std::fs::write(source_root.path().join("tree/file"), b"payload")?;
+    let source = create_storage(source_root.path().to_str().unwrap(), CreateStorageOptions::default()).await?;
+    let target = create_storage(target_root.path().to_str().unwrap(), CreateStorageOptions::default()).await?;
+    let directory = observe_path(source.storage(), Path::new("tree")).await?;
+    let file = Arc::new(observe_path(source.storage(), Path::new("tree/file")).await?);
+    copy_file(&source, &target, &file, CopyOptions::default(), None).await?;
+    set_entry_metadata(target.storage(), &directory, None).await?;
+    let expected = std::fs::metadata(target_root.path().join("tree"))?.modified()?;
+    remove_entry(&source, &target, &file).await?;
+    remove_entry(&source, &target, &directory).await?;
+    assert!(!source_root.path().join("tree").exists());
+    assert_eq!(
+        std::fs::metadata(target_root.path().join("tree"))?.modified()?,
+        expected
+    );
+    assert_eq!(std::fs::read(target_root.path().join("tree/file"))?, b"payload");
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn ownership_changes_after_copy_preserve_the_source_file_and_directory() -> Result<()> {
+    use data_mover::model::MetadataFamily;
+    use std::os::unix::fs::PermissionsExt;
+
+    let source_root = tempfile::tempdir()?;
+    let target_root = tempfile::tempdir()?;
+    let source = create_storage(source_root.path().to_str().unwrap(), CreateStorageOptions::default()).await?;
+    let target = create_storage(target_root.path().to_str().unwrap(), CreateStorageOptions::default()).await?;
+    for directory in [false, true] {
+        let name = if directory { "directory" } else { "file" };
+        let path = source_root.path().join(name);
+        if directory {
+            std::fs::create_dir(&path)?;
+        } else {
+            std::fs::write(&path, b"payload")?;
+        }
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700))?;
+        let entry = observe_path(source.storage(), Path::new(name)).await?;
+        if directory {
+            std::fs::create_dir(target_root.path().join(name))?;
+            set_entry_metadata(target.storage(), &entry, None).await?;
+        } else {
+            copy_file(&source, &target, &Arc::new(entry.clone()), CopyOptions::default(), None).await?;
+        }
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o750))?;
+        assert!(matches!(remove_entry(&source, &target, &entry).await,
+            Err(AppError::StorageError(StorageError::SourceMetadataChanged { families, .. }))
+            if families == [MetadataFamily::OwnershipMode]));
+        assert!(path.exists());
+        assert!(target_root.path().join(name).exists());
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn xattr_changes_after_copy_keep_both_original_target_and_changed_source() -> Result<()> {
+    use crate::scan::observe_path_with_plan;
+    use data_mover::model::{ExtendedAttribute, MetadataFamily, ObservationMode, ObservationPlan, StoragePath};
+    use data_mover::storage::MetadataMutation;
+
+    let source_root = tempfile::tempdir()?;
+    let target_root = tempfile::tempdir()?;
+    std::fs::write(source_root.path().join("file"), b"payload")?;
+    let source = create_storage(source_root.path().to_str().unwrap(), CreateStorageOptions::default()).await?;
+    let target = create_storage(target_root.path().to_str().unwrap(), CreateStorageOptions::default()).await?;
+    let path = StoragePath::new("file").map_err(StorageError::from)?;
+    let attributes =
+        |value: &[u8]| vec![ExtendedAttribute::new(b"user.cleanup-proof".to_vec(), value.to_vec()).unwrap()];
+    source
+        .storage()
+        .metadata()?
+        .apply(
+            &path,
+            MetadataMutation::Xattrs(attributes(b"before")),
+            CancellationToken::new(),
+        )
+        .await?;
+    let plan = ObservationPlan::default()
+        .with_xattrs(ObservationMode::Required)
+        .with_timestamps(ObservationMode::InlineOnly)
+        .with_ownership_mode(ObservationMode::InlineOnly);
+    let entry = observe_path_with_plan(source.storage(), Path::new("file"), plan).await?;
+    assert_eq!(entry.metadata().xattrs().value(), Some(&attributes(b"before")));
+    copy_file(&source, &target, &Arc::new(entry.clone()), CopyOptions::default(), None).await?;
+    source
+        .storage()
+        .metadata()?
+        .apply(
+            &path,
+            MetadataMutation::Xattrs(attributes(b"after")),
+            CancellationToken::new(),
+        )
+        .await?;
+    assert!(matches!(remove_entry(&source, &target, &entry).await,
+        Err(AppError::StorageError(StorageError::SourceMetadataChanged { families, .. }))
+        if families == [MetadataFamily::Xattrs]));
+    let actual_source = observe_path_with_plan(source.storage(), Path::new("file"), plan).await?;
+    let actual_target = observe_path_with_plan(target.storage(), Path::new("file"), plan).await?;
+    assert_eq!(actual_source.metadata().xattrs().value(), Some(&attributes(b"after")));
+    assert_eq!(actual_target.metadata().xattrs().value(), Some(&attributes(b"before")));
+    assert_eq!(std::fs::read(source_root.path().join("file"))?, b"payload");
+    assert_eq!(std::fs::read(target_root.path().join("file"))?, b"payload");
+    Ok(())
+}

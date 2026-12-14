@@ -1,7 +1,7 @@
 #![allow(clippy::expect_used)]
 #![cfg(unix)]
 use crate::error::StorageError;
-use crate::file_commit::stream as commit_stream;
+use crate::migration::remote::stream as commit_stream;
 use crate::scan::observe_path;
 use crate::storage_factory::{CreateStorageOptions, StorageContext, create_storage};
 use bytes::Bytes;
@@ -16,7 +16,7 @@ use tokio_util::sync::CancellationToken;
 
 async fn planned(
     target: &StorageContext, payload: &[u8],
-) -> Result<(ObservedEntry, crate::file_commit::stream::StreamHandle), Box<dyn Error>> {
+) -> Result<(ObservedEntry, commit_stream::StreamHandle), Box<dyn Error>> {
     let source_root = tempfile::tempdir()?;
     std::fs::write(source_root.path().join("file"), payload)?;
     let source = create_storage(

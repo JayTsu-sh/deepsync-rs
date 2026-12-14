@@ -29,6 +29,7 @@ hdfs_authority=""
 hdfs_base_path=""
 routing_fingerprint=""
 receiver_pid=""
+receiver_started=""
 cancelled=false
 hdfs_cleanup=not_attempted
 hdfs_cleanup_reason_record=""
@@ -100,24 +101,23 @@ write_cleanup_evidence() {
 }
 
 cleanup() {
-  local status=$? cleanup_exit cleanup_log="$attempt_root/hdfs-cleanup.log"
+  local status=$? cleanup_exit cleanup_log="$attempt_root/hdfs-cleanup.log" receiver_exit=0
   trap - EXIT
   trap 'cancelled=true' INT TERM HUP
   if [[ -n "$receiver_pid" ]]; then
-    if kill -TERM "$receiver_pid" 2>/dev/null; then
-      hdfs_cleanup_reason_record=receiver_terminated
-    fi
-    if ! await_receiver 5; then
-      hdfs_cleanup_reason_record=receiver_terminated
-      kill -KILL "$receiver_pid" 2>/dev/null || true
-      if ! await_receiver 2; then
-        cancelled=true
-      fi
-    fi
-    if [[ "$cancelled" == false && -z "$hdfs_cleanup_reason_record" ]] &&
-      ! wait "$receiver_pid" 2>/dev/null; then
-      hdfs_cleanup_reason_record=receiver_exit_unconfirmed
-    fi
+    await_receiver stop || receiver_exit=$?
+    case "$receiver_exit" in
+      0)
+        if ! wait "$receiver_pid" 2>/dev/null; then
+          hdfs_cleanup_reason_record=receiver_exit_unconfirmed
+        fi ;;
+      2)
+        hdfs_cleanup_reason_record=receiver_terminated
+        wait "$receiver_pid" 2>/dev/null || true ;;
+      *)
+        hdfs_cleanup_reason_record=receiver_exit_unconfirmed
+        (( status != 0 )) || status=1 ;;
+    esac
   fi
 
   case "$status" in
@@ -189,7 +189,7 @@ source "$(dirname "$0")/common.sh"
 run_id="${1:?run id required}"
 validate_run_id "$run_id"
 export LAB_HDFS_LOCATION LAB_HDFS_ADMIN_USER LAB_HDFS_CONFIG_DIR LAB_HDFS_KEYTAB
-export LAB_HDFS_BASE_PATH="${LAB_HDFS_BASE_PATH:-/tmp/deepsync-nightly}"
+export LAB_HDFS_BASE_PATH
 require_hdfs_credentials
 
 hdfs_scope="${run_id%%-*}-$(printf %s "$run_id" | sha256sum | cut -d' ' -f1)-e2e"
@@ -221,12 +221,64 @@ source_cache="FILE:$runtime_root/source.ccache"
 destination_cache="FILE:$runtime_root/destination.ccache"
 invalid_keytab="$runtime_root/does-not-exist.keytab"
 
+receiver_start_time() {
+  local process
+  local -a fields
+  { IFS= read -r process < "/proc/$receiver_pid/stat"; } 2>/dev/null || return 1
+  read -r -a fields <<< "${process##*) }"
+  [[ "${fields[1]:-}" == "$$" && "${fields[0]:-}" != Z && "${fields[0]:-}" != X &&
+    "${fields[19]:-}" =~ ^[0-9]+$ ]] || return 1
+  printf '%s\n' "${fields[19]}"
+}
+
 await_receiver() {
-  local deadline=$(( SECONDS + $1 ))
-  while kill -0 "$receiver_pid" 2>/dev/null; do
-    (( SECONDS < deadline )) || return 1
-    sleep 0.1
-  done
+  # 返回 2 表示已确认被本次收尾终止，返回 1 表示退出未确认。
+  [[ -n "$receiver_started" ]] || return 1
+  python3 - "$receiver_pid" "$$" "$receiver_started" "$1" <<'PY'
+import os
+from pathlib import Path
+import select
+import signal
+import sys
+
+pid, parent, started = map(int, sys.argv[1:4])
+mode = sys.argv[4]
+try:
+    fd = os.pidfd_open(pid)
+except ProcessLookupError:
+    sys.exit(0)
+except (AttributeError, OSError):
+    sys.exit("HDFS receiver pidfd unavailable")
+
+try:
+    waiter = select.poll()
+    waiter.register(fd, select.POLLIN)
+    if waiter.poll(0):
+        sys.exit(0)
+    try:
+        fields = Path(f"/proc/{pid}/stat").read_bytes().rsplit(b") ", 1)[1].split()
+    except FileNotFoundError:
+        sys.exit(0 if waiter.poll(0) else 1)
+    if int(fields[1]) != parent or int(fields[19]) != started:
+        sys.exit("HDFS receiver process identity changed")
+    if mode != "stop":
+        sys.exit(0 if waiter.poll(int(mode) * 1000) else 1)
+
+    sent = False
+    for sig, grace in ((signal.SIGTERM, 5000), (signal.SIGKILL, 2000)):
+        try:
+            signal.pidfd_send_signal(fd, sig)
+        except ProcessLookupError:
+            sys.exit(2 if sent else 0)
+        sent = True
+        if waiter.poll(grace):
+            sys.exit(2)
+except (AttributeError, OSError):
+    sys.exit("HDFS receiver exit could not be confirmed")
+finally:
+    os.close(fd)
+sys.exit("HDFS receiver did not exit after SIGKILL")
+PY
 }
 
 run_with_config() (
@@ -371,11 +423,18 @@ trap 'cancelled=true' INT TERM HUP
     --token "$run_id" "$hdfs_remote_destination"
 ) >"$receiver_log" 2>&1 &
 receiver_pid=$!
+if ! receiver_started="$(receiver_start_time)"; then
+  echo 'HDFS receiver process identity could not be captured' >&2
+  exit 1
+fi
 trap 'cancelled=true; exit 143' INT TERM HUP
 [[ "$cancelled" == false ]] || exit 143
 for _ in $(seq 1 100); do
   [[ -s "$receiver_cert" ]] && break
-  kill -0 "$receiver_pid" 2>/dev/null || { echo 'HDFS receiver exited before becoming ready' >&2; exit 1; }
+  [[ "$(receiver_start_time)" == "$receiver_started" ]] || {
+    echo 'HDFS receiver exited before becoming ready' >&2
+    exit 1
+  }
   sleep 0.1
 done
 [[ -s "$receiver_cert" ]]

@@ -181,3 +181,32 @@ fn mirror_conflicts_fail_before_acceptance() {
         ));
     }
 }
+
+#[test]
+fn preservation_explains_the_effective_generation_policy() {
+    let baseline = previous(request(), CopyGenerationPhase::Completed, true);
+    let mut current = request();
+    let reason = |job: &CopyRequestDescriptor, previous| {
+        CopyGenerationPlan::decide(job, previous, true)
+            .unwrap()
+            .target_preservation()
+            .map(|retention| retention.reason)
+    };
+    assert_eq!(reason(&current, None), Some(TargetRetentionReason::BaselineUnavailable));
+    assert_eq!(reason(&current, Some(&baseline)), None);
+    current.selection.definition_key = "other-scope".into();
+    assert_eq!(
+        reason(&current, Some(&baseline)),
+        Some(TargetRetentionReason::FilteredSelection)
+    );
+    current.source_cleanup = SourceCleanupPolicy::DeleteSelectedReady;
+    assert_eq!(
+        reason(&current, Some(&baseline)),
+        Some(TargetRetentionReason::SourceCleanupPolicy)
+    );
+    let moved = previous(current, CopyGenerationPhase::Failed, true);
+    assert_eq!(
+        reason(&request(), Some(&moved)),
+        Some(TargetRetentionReason::SourceCleanupPolicy)
+    );
+}

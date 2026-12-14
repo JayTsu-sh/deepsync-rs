@@ -12,17 +12,14 @@ LAB_DEST_DATA="${LAB_DEST_DATA:-10.10.1.13}"
 LAB_WORKER_DATA="${LAB_WORKER_DATA:-10.10.1.14}"
 LAB_NFS3_EXPORT="${LAB_NFS3_EXPORT:-/srv/nfs/v3}"
 LAB_NFS40_DATA="${LAB_NFS40_DATA:-10.131.7.201}"
-LAB_NFS40_EXPORT="${LAB_NFS40_EXPORT:-/jay_nfs}"
+LAB_NFS40_EXPORT="${LAB_NFS40_EXPORT:-/deepsync_nightly}"
 LAB_NFS41_EXPORT="${LAB_NFS41_EXPORT:-/srv/nfs/v4}"
 LAB_S3_BUCKET="${LAB_S3_BUCKET:-deepsync-ci}"
-LAB_CIFS_SOURCE_DATA="${LAB_CIFS_SOURCE_DATA:-10.128.61.200}"
-LAB_CIFS_DEST_DATA="${LAB_CIFS_DEST_DATA:-10.128.61.201}"
-LAB_CIFS_SHARE="${LAB_CIFS_SHARE:-ontap_lisaauto_cifs}"
-LAB_CIFS_WRITABLE_ROOT="${LAB_CIFS_WRITABLE_ROOT:-ci/deepsync-data-mover}"
 LAB_DXN_S3_ENDPOINT="${LAB_DXN_S3_ENDPOINT:-http://10.131.7.201:8184}"
-LAB_DXN_S3_BUCKET="${LAB_DXN_S3_BUCKET:-test-agent-s3-bucket-202608301331}"
-LAB_HDFS_LOCATION="${LAB_HDFS_LOCATION:-hdfs://hdfs%2Fdeepsync-runner%40HDFS.LOCAL@hdfs-ha/}"
-LAB_HDFS_ADMIN_USER="${LAB_HDFS_ADMIN_USER:-hdfs/deepsync-runner@HDFS.LOCAL}"
+LAB_DXN_S3_BUCKET="${LAB_DXN_S3_BUCKET:-deepsync-rs-nightly-dxn}"
+LAB_HDFS_LOCATION="${LAB_HDFS_LOCATION:-hdfs://deepsync-lab-ci%40HDFS.INTERNAL@hdfscluster/}"
+LAB_HDFS_ADMIN_USER="${LAB_HDFS_ADMIN_USER:-deepsync-lab-ci@HDFS.INTERNAL}"
+LAB_HDFS_BASE_PATH="${LAB_HDFS_BASE_PATH:-/tmp/deepsync-nightly/deepsync-lab-ci}"
 LAB_HDFS_CONFIG_DIR="${LAB_HDFS_CONFIG_DIR:-}"
 LAB_HDFS_KEYTAB="${LAB_HDFS_KEYTAB:-}"
 LAB_CLICKHOUSE_DSN="${LAB_CLICKHOUSE_DSN:-http://10.131.9.11:8123}"
@@ -36,7 +33,7 @@ LAB_FIXTURE_GID="${LAB_FIXTURE_GID:-1000}"
 # including the bucket-style hostnames constructed by run-e2e.sh.
 LAB_DXN_S3_AUTHORITY="${LAB_DXN_S3_ENDPOINT#*://}"
 LAB_DXN_S3_HOST="${LAB_DXN_S3_AUTHORITY%%:*}"
-LAB_NO_PROXY_HOSTS="${LAB_SOURCE_MGMT},${LAB_DEST_MGMT},${LAB_WORKER_MGMT},${LAB_SOURCE_DATA},${LAB_DEST_DATA},${LAB_WORKER_DATA},${LAB_NFS40_DATA},${LAB_CIFS_SOURCE_DATA},${LAB_CIFS_DEST_DATA},${LAB_S3_BUCKET}.${LAB_SOURCE_DATA},${LAB_S3_BUCKET}.${LAB_DEST_DATA},${LAB_S3_BUCKET}.${LAB_WORKER_DATA},${LAB_DXN_S3_HOST},${LAB_DXN_S3_BUCKET}.${LAB_DXN_S3_HOST}"
+LAB_NO_PROXY_HOSTS="${LAB_SOURCE_MGMT},${LAB_DEST_MGMT},${LAB_WORKER_MGMT},${LAB_SOURCE_DATA},${LAB_DEST_DATA},${LAB_WORKER_DATA},${LAB_NFS40_DATA},10.128.61.102,10.128.61.103,${LAB_S3_BUCKET}.${LAB_SOURCE_DATA},${LAB_S3_BUCKET}.${LAB_DEST_DATA},${LAB_S3_BUCKET}.${LAB_WORKER_DATA},${LAB_DXN_S3_HOST},${LAB_DXN_S3_BUCKET}.${LAB_DXN_S3_HOST}"
 export NO_PROXY="${NO_PROXY:+${NO_PROXY},}${LAB_NO_PROXY_HOSTS}"
 export no_proxy="$NO_PROXY"
 
@@ -58,7 +55,8 @@ verify_integrity_report() {
   (( status == 0 )) || return "$status"
   # 两套验收的目录下都只有一个 payload 文件。
   if ! grep -Eq 'Checked:[[:space:]]+1[[:space:]]*$' <<<"$report" ||
-    ! grep -Fq 'All Passed ✓' <<<"$report"; then
+    ! grep -Eq 'Passed:[[:space:]]+1[[:space:]]*$' <<<"$report" ||
+    grep -Eq '(Issues|Skipped):[[:space:]]+[0-9]+' <<<"$report"; then
     echo "integrity check must examine the single payload and report no issues" >&2
     return 1
   fi
@@ -124,12 +122,12 @@ require_hdfs_credentials() {
 
 require_single_matrix_credentials() {
   local cifs_enabled="${1:-true}"
+  if [[ "$cifs_enabled" == true ]]; then
+    : "${LAB_CIFS_NIGHTLY_USERNAME:?LAB_CIFS_NIGHTLY_USERNAME is required}"
+    : "${LAB_CIFS_NIGHTLY_PASSWORD:?LAB_CIFS_NIGHTLY_PASSWORD is required}"
+  fi
   require_s3_credentials
   require_hdfs_credentials
-  if [[ "$cifs_enabled" == true ]]; then
-    : "${LAB_CIFS_USERNAME:?LAB_CIFS_USERNAME is required}"
-    : "${LAB_CIFS_PASSWORD:?LAB_CIFS_PASSWORD is required}"
-  fi
   : "${LAB_DXN_S3_ACCESS_KEY:?LAB_DXN_S3_ACCESS_KEY is required}"
   : "${LAB_DXN_S3_SECRET_KEY:?LAB_DXN_S3_SECRET_KEY is required}"
 }
@@ -137,7 +135,7 @@ require_single_matrix_credentials() {
 hdfs_run_root() {
   local run_id="$1"
   validate_run_id "$run_id"
-  python3 - "$LAB_HDFS_LOCATION" "$LAB_HDFS_ADMIN_USER" "$run_id" "${LAB_HDFS_BASE_PATH:-/tmp/deepsync-nightly}" <<'PY'
+  python3 - "$LAB_HDFS_LOCATION" "$LAB_HDFS_ADMIN_USER" "$run_id" "$LAB_HDFS_BASE_PATH" <<'PY'
 import re
 import sys
 import urllib.parse

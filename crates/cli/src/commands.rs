@@ -21,10 +21,10 @@ use tokio_util::sync::CancellationToken;
 
 // 外部crate
 use app::config::SyncJobConfig;
-use app::prelude::{integrity_check, parse_bandwidth_string, rm, scan, sync};
+use app::migration::incremental_copy_changes;
 #[cfg(feature = "remote")]
-use app::remote_sync::{send, serve};
-use app::sync::incremental_copy_changes;
+use app::migration::remote::{send, serve};
+use app::prelude::{delete_tree, integrity_check, parse_bandwidth_string, scan, sync};
 use data_mover::redact_storage_url;
 use tracing::info;
 use utils::app_config::AppConfig;
@@ -149,21 +149,11 @@ pub fn validate_iops(s: &str) -> Result<u32> {
 
 // ==================== 辅助函数 ====================
 
-/// 准备job目录（`job_id` 已由 `cli_match` 中的 `resolve_job_id` 确定）
-///
-/// 返回 `(job_dir, pre_existing)`，其中 `pre_existing` 为 `true` 表示目录在
-/// 本次 `create_dir_all` 之前已经存在，用作 app 层判定 ScanType 的
-/// 文件系统 fallback 信号（数据库不可达时使用）。
-#[allow(clippy::similar_names)]
-fn prepare_job(job_type: &str, job_id: &str) -> Result<(String, bool)> {
-    let jobs_dir = "jobs";
-    fs::create_dir_all(jobs_dir)?;
-
-    let job_dir = format!("{jobs_dir}/{job_type}_{job_id}");
-    let pre_existing = fs::metadata(&job_dir).is_ok();
+/// 准备作业目录，执行模式由应用层根据本轮计划决定。
+fn prepare_job(job_type: &str, job_id: &str) -> Result<String> {
+    let job_dir = format!("jobs/{job_type}_{job_id}");
     fs::create_dir_all(&job_dir)?;
-
-    Ok((job_dir, pre_existing))
+    Ok(job_dir)
 }
 
 // ==================== 命令处理函数 ====================
@@ -187,7 +177,7 @@ pub async fn scan_cmd(
     if resume && !config.database.enabled {
         return Err(CliError::InvalidParameter("扫描 --resume 需要启用 ClickHouse".into()));
     }
-    let (job_dir, _) = prepare_job("scan", job_id)?;
+    let job_dir = prepare_job("scan", job_id)?;
     let cancel = CancellationToken::new();
     let signal_cancel = cancel.clone();
     let signal = tokio::spawn(async move {
@@ -195,19 +185,22 @@ pub async fn scan_cmd(
             signal_cancel.cancel();
         }
     });
-    let result = scan(ScanRequest {
-        resume,
-        job_id,
-        job_dir: &job_dir,
-        path,
-        depth: effective_depth,
-        include: &effective_match,
-        exclude: &effective_exclude,
-        command: raw_command_line,
-        cancel,
-        callback_url: None,
-        concurrency: None,
-    })
+    let result = scan(
+        ScanRequest {
+            resume,
+            job_id,
+            job_dir: &job_dir,
+            path,
+            depth: effective_depth,
+            include: &effective_match,
+            exclude: &effective_exclude,
+            command: raw_command_line,
+            cancel,
+            callback_url: None,
+            concurrency: None,
+        },
+        config,
+    )
     .await;
     signal.abort();
     result.map_err(Into::into)
@@ -253,7 +246,7 @@ pub async fn sync_cmd(
         info!("Remote mode enabled, connecting to Receiver at {}", addr);
     }
 
-    let (job_dir, job_dir_pre_existing) = prepare_job("replicate", job_id)?;
+    let job_dir = prepare_job("replicate", job_id)?;
 
     let src_path_str = src_path
         .as_ref()
@@ -264,10 +257,9 @@ pub async fn sync_cmd(
         .ok_or_else(|| CliError::InvalidParameter("dest_path is required".to_string()))?
         .as_str();
 
-    let config = SyncJobConfig {
+    let job = SyncJobConfig {
         job_id: job_id.to_string(),
         job_dir,
-        job_dir_pre_existing,
         src_path: src_path_str.to_string(),
         dest_path: dest_path_str.to_string(),
         source_cleanup: SourceCleanupPolicy::from_reserved(config.sync.is_source_reserved),
@@ -315,13 +307,12 @@ pub async fn sync_cmd(
             None => None,
         };
 
-        return send(&config, remote_addr, tls_cert_bytes.as_deref(), token.as_deref())
+        return send(&job, remote_addr, tls_cert_bytes.as_deref(), token.as_deref())
             .await
             .map_err(CliError::AppError);
     }
 
-    // ScanType 由 app 层自动判定（查数据库 base 表，fallback 文件系统）
-    sync(config).await?;
+    sync(job, CancellationToken::new(), &config, None).await?;
 
     Ok(())
 }
@@ -340,7 +331,7 @@ pub async fn ace_list_cmd(
     job_id: &str, path: &str, owner: &Option<String>, depth: u32, r#match: &Option<String>, exclude: &Option<String>,
     include_inherited: bool, raw_command_line: String,
 ) -> Result<()> {
-    let (_job_dir, _pre_existing) = prepare_job("scan_ace", job_id)?;
+    let _job_dir = prepare_job("scan_ace", job_id)?;
     let log_path = logger::get_current_app_log_path();
 
     println!("Command: {}", raw_command_line);
@@ -362,7 +353,7 @@ pub async fn ace_copy_cmd(
     job_id: &str, source_path: &str, target_path: &str, depth: u32, r#match: &Option<String>, exclude: &Option<String>,
     raw_command_line: String,
 ) -> Result<()> {
-    let (_job_dir, _pre_existing) = prepare_job("copy_ace", job_id)?;
+    let _job_dir = prepare_job("copy_ace", job_id)?;
     let log_path = logger::get_current_app_log_path();
 
     println!("Command: {}", raw_command_line);
@@ -382,7 +373,7 @@ pub async fn ace_copy_cmd(
 pub async fn rm_cmd(path: &str) -> Result<()> {
     info!("执行删除命令，路径: {}", redact_storage_url(path));
 
-    rm(path).await?;
+    delete_tree(path).await?;
 
     Ok(())
 }
@@ -391,7 +382,7 @@ pub async fn rm_cmd(path: &str) -> Result<()> {
 pub async fn integrity_check_cmd(
     job_id: &str, src_path: &str, dest_path: &str, quick: bool, auto_fix: bool, raw_command_line: String,
 ) -> Result<()> {
-    let (job_dir, _pre_existing) = prepare_job("integrity_check", job_id)?;
+    let job_dir = prepare_job("integrity_check", job_id)?;
 
     info!(
         "执行完整性检查命令，源路径: {}, 目标路径: {}, 快速模式: {}, 自动修复: {}",
@@ -407,6 +398,9 @@ pub async fn integrity_check_cmd(
         auto_fix,
         raw_command_line,
         None,
+        None,
+        CancellationToken::new(),
+        AppConfig::fetch()?,
     )
     .await?;
 

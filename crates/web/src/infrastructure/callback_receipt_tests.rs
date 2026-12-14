@@ -3,7 +3,7 @@
 use std::net::SocketAddr;
 use std::time::Duration;
 
-use app::consumer::stats::diagnostics::DiagnosticOutbox;
+use app::callback::DiagnosticOutbox;
 use axum::Router;
 use axum::http::StatusCode;
 use axum::routing::post;

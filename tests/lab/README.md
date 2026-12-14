@@ -1,5 +1,11 @@
 # Deepsync integration lab
 
+Python fixtures use [rust_cases.py](rust_cases.py) to resolve each scenario by
+its function name against the selected binary's ignored tests. An absent or
+ambiguous name stops the run. Cargo fixtures use the same package and build
+options for discovery and execution. Run the selector tests with
+`python3 -m unittest discover -s tests/lab -p test_rust_cases.py`.
+
 The lab is shared by `nfs-rs`, `data-mover-rs`, and `deepsync-rs`.
 
 Evidence availability, November 16: the older `/tmp` artifacts cited below did
@@ -114,13 +120,13 @@ CLI 对同一目标重新执行，独立核验 SHA-256、大小、inode 和 mode
 | Source | 10.131.9.12 | 10.10.1.12 | NFSv3, NFSv4.1, RustFS |
 | Destination | 10.131.9.13 | 10.10.1.13 | NFSv3, NFSv4.1, RustFS |
 | Worker | 10.131.9.14 | 10.10.1.14 | RustFS, fault injection |
-| HDFS NameNodes | 10.131.9.30, 10.131.9.33 | - | HDFS HA, Kerberos |
-| HDFS DataNodes | 10.131.9.31, 10.131.9.32 | - | HDFS data plane |
+| HDFS NameNodes | 10.128.135.160, .162 | 10.30.3.160, .162 | HDFS HA, RPC 8020 |
+| HDFS DataNodes | 10.128.135.161, .163, .164 | 10.30.3.161, .163, .164 | HDFS data 9866, KDC 88 on .164 and .161 |
 
 Every run must call `prepare-run.sh` with a unique `nightly-*` or `release-*`
 identifier and call `cleanup-run.sh` from an `always()` step.
 
-Management traffic uses `10.131.9.0/20`. Test data uses `10.10.1.0/24`.
+Outside the HDFS cluster, management traffic uses `10.131.9.0/20`. Test data uses `10.10.1.0/24`.
 Credentials are provisioned on the self-hosted runner and must not be committed.
 
 `python3 tests/lab/run-version-entry-count-local.py` provides an isolated real S3 check for
@@ -385,14 +391,12 @@ HTTP proxy. Rust 1.95.0 with Clippy and rustfmt must be preinstalled; nightly
 sets `RUSTUP_TOOLCHAIN=1.95.0` and verifies it instead of downloading tools at
 runtime.
 
-The `TS-SINGLE` matrix additionally requires CI-only `LAB_CIFS_USERNAME`,
-`LAB_CIFS_PASSWORD`, `LAB_DXN_S3_ACCESS_KEY`, and `LAB_DXN_S3_SECRET_KEY`.
-The FAS2750 share defaults to `ontap_lisaauto_cifs`; all values can be
-overridden by runner-only `LAB_*` settings and must never enter logs or reports.
-Its writable lab root is `ci/deepsync-data-mover` by default
-(`LAB_CIFS_WRITABLE_ROOT`), rather than the share root. This is required because
-the FAS volume uses UNIX security style and the SMB user receives ordinary
-`Change` permissions, not ownership or ACL-administration rights.
+The DXN-1 matrix uses the dedicated NFSv4.0 export `/deepsync_nightly`
+and private unversioned bucket `deepsync-rs-nightly-dxn` at `10.131.7.201:8184`.
+The full `TS-SINGLE` matrix reads the dedicated CIFS identity from
+`LAB_CIFS_NIGHTLY_USERNAME` and `LAB_CIFS_NIGHTLY_PASSWORD`. Nightly and Release
+validation bind these Actions secrets to the matrix and its recovery step. The DXN profile
+also requires `LAB_DXN_S3_ACCESS_KEY` and `LAB_DXN_S3_SECRET_KEY`.
 
 `run-e2e.sh` retains the directed 4-by-4 compatibility suite across Local,
 NFSv3, NFSv4.1, and standard S3, verifies every destination by
@@ -401,34 +405,74 @@ same-backend incremental synchronization and the local filter contract. The
 nightly workflow separately runs the real two-process QUIC tests. Each run uses
 an isolated ClickHouse database that is created and dropped for every run.
 
-Nightly reaches the five-node `hdfscluster` through `with-hdfs-tunnel.sh`:
+Nightly and Release reach the five-node `hdfscluster` through `with-hdfs-tunnel.sh`:
 NameNodes `10.30.3.160/162`, DataNodes `10.30.3.161/163/164`, and the
-KDC on `.164`. The runner cannot route directly to this data network. The
-wrapper opens loopback-only SSH forwards through `10.128.135.164`, creates
-per-process Kerberos, HDFS and hostname configuration, and removes them and
-the tunnel afterward. Both HDFS gates hold the shared lab lock while the
-forwards are active. The gateway is a single point of failure for the test
-path; NameNode HA does not make the gateway highly available.
+primary and replica KDCs on `.164/161`. Both HDFS gates hold the shared lab
+lock while the wrapper opens loopback-only forwards and installs per-process
+HDFS, Kerberos and hostname configuration. The client keeps the `hdfscluster`
+nameservice.
+
+Startup tries SSH gateway `10.128.135.164` first and `10.128.135.161` second.
+Each candidate has a 10-second readiness budget. A private Unix socket checks
+TCP routes through the same authenticated session. Readiness requires both
+NameNodes, at least two DataNodes and at least one KDC. After a failed attempt,
+the wrapper reaps that SSH process before starting the next. In normal mode it removes the
+readiness socket before launching the gate and records the selected gateway
+in the HDFS routing fingerprint. The Kerberos configuration lists the reachable
+KDC first and includes the other for client failover. TCP readiness proves
+reachability. The existing HDFS operations prove authentication and service
+availability. The wrapper requires Bash 5.1 or later to monitor its children. If SSH or the
+fault proxy exits during a gate, the wrapper stops the command group and fails
+the gate. A managed gate has ten seconds to reap its receiver after losing
+the tunnel. Normal managed cancellation retains its 65-second deadline.
+The wrapper only tries another gateway before launching the workload.
+
+On a dual-KDC runner, the manual Nightly input `certify_hdfs_kdcs` checks
+both KDCs through the selected gateway before preparing fixtures. The
+wrapper's `--certify-kdcs` mode uses MIT `kinit`, separate single-endpoint
+configurations and a fresh in-memory ticket cache in each process. It
+reports each result and starts the command only after both checks pass.
+Hold the shared lab lock for manual calls to this mode.
+
+For the data-mover fault gate, `with-hdfs-tunnel.sh --client-faults <command>`
+attaches a fault proxy to the same firewall-guarded NameNode and DataNode
+listeners. It forwards through the selected gateway's private Unix socket and
+exposes a per-run control socket to the command. Faults affect only those test
+connections. Kerberos uses the existing direct forwards. Use Python 3.11+
+and hold the shared lab lock throughout the run. Inside the wrapped command,
+call `python3 "$LAB_HDFS_CLIENT_FAULT_PROXY" "$LAB_HDFS_CLIENT_FAULT_SOCKET" state`
+to inspect active connections and affected counts. Replace `state` with
+`down dn1` to disconnect a target or `stall namenodes` to drop traffic silently.
+Targets include `nn1`, `nn2`, `dn1` through `dn3`, `namenodes` and `datanodes`.
+Use `clear` before cleanup. This closes stalled streams and permits fresh
+connections without replaying dropped bytes.
 
 The runner-only directory `~/.local/share/deepsync-hdfs-ci` contains
 `tunnel_key`, pinned `known_hosts`, `client.keytab`, and the extracted Ubuntu
-`libnss-wrapper` library under `pkg/usr/lib/x86_64-linux-gnu/`. The dedicated
-`deepsync-fwd` SSH key is restricted to the six required TCP destinations;
-`deepsync-lab-ci@HDFS.INTERNAL` owns only its private test directory under
-`/tmp/deepsync-nightly/deepsync-lab-ci`. Protect these files as credentials.
-No node service keytab or HDFS administrator keytab belongs on the runner.
-The runner also installs `hdfs-runner/loopback.nft` at
-`/etc/deepsync-hdfs/loopback.nft`, enables the adjacent systemd service, and
-installs `hdfs-runner/sudoers-read-rules` through `visudo`. These rules reject
-access to the six local forward ports from every OS UID except the CI UID
-1000; the sudo rule permits only reading this nftables table. The wrapper
-checks the rules before opening a tunnel. Jobs using the same `github-runner`
-account share its credentials and remain in the same trust boundary.
+`libnss-wrapper` library under `pkg/usr/lib/x86_64-linux-gnu/`. Install pins for
+both gateways, restrict the forwarding key on each to the seven approved
+NameNode, DataNode and KDC destinations, and provision the replica for the
+same Kerberos realm and principals. The test principal owns only its private
+directory under `/tmp/deepsync-nightly/deepsync-lab-ci`. Keep node service and
+administrator keytabs off the runner.
+
+Stage the updated `hdfs-runner/loopback.nft` to
+`/etc/deepsync-hdfs/loopback.nft` and apply it through the existing systemd unit
+while holding the lab lock and with no running tunnel. The rules reject access
+to the seven forwarded address and port pairs from every OS UID except the CI
+UID 1000. The installed read-only sudoers rule lets the wrapper validate that
+table before opening SSH. During rollout a runner with the exact previous table
+continues to use the primary gateway and KDC only. Any other rule mismatch stops
+before forwarding. Jobs running as the same runner account share its trust
+boundary.
 The HDFS connector currently does not expose a typed cause for every
 connection-stage failure, so cleanup reports `connection_unknown` when that
 cause is unavailable; operation-stage failures retain their typed class.
-The wrapper is Nightly-specific; callers of the underlying scripts can still
-supply their own HDFS environment and `LAB_HDFS_BASE_PATH`.
+Release checks that the selected ref includes the v2 tunnel, v5 lifecycle, v3 matrix
+runner, evidence writer and matching validator before preparing fixtures. Both workflows hold the same lock through
+matrix cleanup. Direct callers can set their own HDFS location, principal,
+configuration directory, keytab, `LAB_HDFS_BASE_PATH` and routing fingerprint.
+The default principal and base path match the isolated CI directory.
 
 The HDFS certification runs the pinned `data-mover` revision against the
 lab's Kerberos HDFS cluster. It exercises single-process and separate QUIC
@@ -476,11 +520,21 @@ already published certification with build evidence. The original caller owns th
 certification. For a fresh attempt use a new run ID.
 Use `hdfs_lab.py reconcile <run-id> --cancel --output <directory>` to stop
 and inspect an attempt, or omit `--cancel` to observe an active one.
-The recovery command performs local operations only. A receiver that had
-to be terminated leaves the remote scope for manual verification. For an
+The recovery command performs local operations only. The gate uses Linux
+pidfds to wait for and stop the original receiver. A terminated receiver or
+an unconfirmed exit leaves the remote scope for manual verification. For an
 unknown or failed HDFS cleanup, use the recorded scope and routing details to locate
 the original cluster and verify it independently before manual cleanup.
 A known alias or routing fingerprint alone does not prove cluster identity.
+
+For a scope recorded before writes on a guarded connection, the matrix
+driver supports explicit `--delete-verified-hdfs-run HDFS_BASE SCOPE`.
+Set both `LAB_HDFS_NAMESPACE_ANCHOR` to the administrator-owned identity
+file outside the scope and `LAB_HDFS_BLOCK_POOL_ID` to its independently
+recorded block pool ID. The same settings guard matrix writes, reads and
+cleanup. The verified command prints `HDFS_CLEANUP_VERIFIED` only after
+deletion or confirmed absence on a connection that verified the namespace.
+Apply it under the lab lock after confirming the previous writer stopped.
 
 The systemd stop hook records the actual worker exit before cleanup. The
 workflow publishes a diagnostic artifact for failures and cancellations,
@@ -490,38 +544,175 @@ and ClickHouse tests continue to exercise their existing database endpoints.
 Previously leaked databases on shared ClickHouse require a separate
 operator review.
 
-`run-single-process-matrix.sh` is the authoritative `TS-SINGLE` evidence gate.
-It emits 64 independent cell records for Local, NFSv3, NFSv4.0, NFSv4.1,
-FAS2750 CIFS, standard S3, DXN S3, and HDFS. Every cell preloads its source,
-runs the protocol-neutral `Storage + run_local_transfer` single-process path,
-verifies every stream with copy-time BLAKE3, reads the destination back, and
-records the exact deepsync and data-mover commits. Its aggregate also requires
-successful HDFS and DXN prefix cleanup; the dedicated DXN test bucket must have
-versioning disabled and its object/multipart prefix is checked afterward. This runner intentionally
-does not route through the legacy URL-dispatching CLI. FAS2750 and DXN
-credentials are CI secrets; reports contain only profile-level environment
-fingerprints.
+`run-single-process-matrix.sh` produces the `TS-SINGLE` cell evidence.
+`reconcile-single-process-matrix.sh` finalizes and validates the gate. The full
+matrix covers 64 ordered pairs of Local, NFSv3, NFSv4.0, NFSv4.1, FAS2750 CIFS,
+standard S3, DXN S3, and HDFS. Each cell preloads its source, uses the
+protocol-neutral `Storage + run_local_transfer` path, verifies the copy with
+BLAKE3 and compares the fixture and destination readback SHA-256 digests.
+Nightly and Release require all 64 cells. The latest preload, copy and readback
+attempts must succeed for each cell with the expected endpoints. The latest
+attempts must also confirm CIFS setup and HDFS, CIFS and DXN cleanup.
+`TS_SINGLE_DEFER_CIFS=true` runs the 49 non-CIFS pairs as a diagnostic.
 
-While FAS2750 CIFS root provisioning is explicitly deferred, nightly sets
-`TS_SINGLE_DEFER_CIFS=true`. This emits and validates the 49-cell product of
-the remaining seven profiles, with `cifs_fas2750` recorded in
-`deferred_profiles`; it is not a substitute for the 64-cell acceptance gate.
-Release validation remains on the full matrix.
+Recovery reports retain the producer outcome, the initial finalizer outcome,
+and the lifecycle step outcome separately when known. The wrapper records the
+initial finalizer's exit outcome before releasing the lab lock. A finished,
+successful producer with a failed lifecycle or initial finalizer reports
+`failed`, even if cleanup eventually passes.
+A producer that stops before finishing the matrix reports `incomplete`.
+A completed collection with failed cells reports `failed` and a nonzero
+execution code. An unexpected tunnel exit reports failure even when its
+child receives TERM. Explicit workflow cancellation takes precedence. Known phase outcomes are persisted and cannot be downgraded by later
+reconciliation; unknown outcomes are omitted and unconfirmed exit codes remain null.
 
-Nightly sets the DXN S3 endpoint and private test bucket through
+Dispatch Release validation from `main`. It defaults to the dispatch commit.
+A supplied branch, commit or tag must resolve to a commit reachable from
+`main` and include `TS-SINGLE lifecycle contract v6`. The job checks the
+selected checkout before starting lab checks or fixture setup.
+
+Enforcing the dispatch ref at runner admission requires GitHub runner-group
+policy that allows only trusted workflow paths pinned to protected refs.
+Workflow YAML guards can be edited on other dispatch refs. Verify this policy
+for every runner with lab access before relying on the workflow as a security
+boundary.
+[GitHub runner-group policy](https://docs.github.com/en/rest/actions/self-hosted-runner-groups#update-a-self-hosted-runner-group-for-an-organization)
+
+The producer requires a clean checkout, including untracked files. It captures
+HEAD and the resolved data-mover commit from the lockfile before building, then
+checks the source again after building and before finishing. A dirty source
+report has no exact commit and cannot pass validation.
+
+The CIFS profile pins the `deepsync_nightly` share at source `10.128.61.102`
+and destination `10.128.61.103`. Both LIFs serve the same private namespace.
+Keep the UNIX volume root owned by UID/GID 32001 with mode 0700, restrict the
+share ACL to `USMP_TEST\dsnightly`, and keep `unix_symlink` disabled. The client
+requires signed, authenticated sessions. Protect the volume from other writers
+through SMB, alternate exports and local access. Trusted CI uses the shared lab
+lock. Path-based ownership checks depend on this exclusive-writer property.
+
+Before the first CIFS mutation, the driver durably records a receipt with the
+run ID, a random share-relative scope and a private marker token. It records
+the create intent before sending the request and the acknowledged exclusive
+scope create before creating the marker. Cell writes require a record of the
+destination's marker verification.
+The driver derives each CIFS path from that receipt, the cell ID and the role.
+
+Reconciliation checks each endpoint with a fresh connection. It recursively
+removes only the matrix data subtree. Before deleting the marker, the driver
+records whether the marker was verified on both endpoints during setup and
+still present when cleanup began. This evidence lets a retry remove a late
+cell create under the exact scope even after the marker is gone. Cell requests
+can only create descendants of the scope. Removing the empty scope prevents
+them from creating paths there afterward. Fresh checks confirm absence on both
+endpoints. An unconfirmed scope create leaves cleanup failed and retains the
+receipt and driver even when both endpoints currently show no directory. The
+pinned CIFS namespace API cannot establish whether the create may still commit
+or prove that a directory appearing later belongs to the run. A collision
+leaves the scope for inspection. If either endpoint denies a cleanup check or
+reports an ownership conflict, including an unexpectedly missing marker, the
+reconciler stops CIFS cleanup on both endpoints. The block survives manual
+and automatic retries. Transport failures and timeouts still allow recovery.
+Finalization without two-endpoint verification authorizes only non-recursive
+deletion of the private marker and empty scope.
+
+The receipt, exact driver and incrementally written evidence live in the
+self-hosted runner account's persistent
+`~/.local/state/deepsync-single-matrix/<run-id>/` directory.
+`TS_SINGLE_STATE_ROOT` overrides the parent directory for manual runs. Each
+new run requires a fresh ID. A duplicate start fails and leaves the existing
+state untouched. Automatic recovery, report publication and artifact upload
+require confirmation that this attempt created the state directory. Use the
+manual reconciliation command below to recover an existing run.
+The run's temporary payloads and Kerberos caches are separate. Both workflows hold
+the shared lab lock from production through reconciliation. A bounded
+`always()` step tries to recover unfinished reconciliation. The workflows upload
+the `evidence/` subdirectory on failure and cancellation. It includes operation
+attempts, interrupted or unknown write outcomes, and allowlisted role, phase and
+cause fields. Acknowledged mutations are recorded alongside any later error in
+the same attempt. The private receipt and raw backend output stay on the runner. The pinned
+data-mover CIFS connector formats SMB connect errors as text. The report
+identifies known SMB statuses and transport errors with `adapter_diagnostic`
+provenance and leaves other connect causes unclassified.
+
+Claim and peer verification each have a 20-second deadline. Cell operations
+have 120 seconds, with four seconds after TERM before forced exit. CIFS cell
+preparation checks cancellation before directory creation and stops waiting
+when cancelled. The pinned API cannot withdraw a pending create, so an
+interrupted request has an unknown outcome and the owned scope remains subject
+to reconciliation. The driver records successful cell preparation before
+connecting to the cell, preserving the acknowledgement if that connection
+fails. CIFS cleanup allows 30 seconds per endpoint. When one endpoint
+confirms absence, the reconciler makes one fresh read-only check through the
+other endpoint after a transport failure, timeout or unknown mutation outcome.
+The operation supervisor holds the locks through cancellation, the kill grace
+period and worker reaping. Set both `LAB_HDFS_NAMESPACE_ANCHOR` and
+`LAB_HDFS_BLOCK_POOL_ID` in the repository Actions secrets to enable
+HDFS recovery. Obtain the block-pool ID independently from the trusted NameNode
+metadata. The anchor is an administrator-owned, nonempty file outside the
+matrix's deletable paths. The first cleanup uses the producer's live tunnel.
+Before accessing HDFS, the producer records the scope, target, expected
+namespace identity, starting gateway and exact driver hash in private run state.
+Recovery opens a new tunnel, preferring the other gateway. It matches the
+persisted configuration and driver before asking the driver to authenticate
+and check the identity on its new HDFS connection. The report records at most
+three delete attempts, with a 45-second deadline per attempt. The original
+failure remains in the evidence.
+
+An unfinished HDFS cell operation can leave a remote directory creation in
+flight. Both cleanup paths leave that scope for operator inspection. Identity
+and authorization failures also block retries. Runs without a recorded
+identity use the producer's legacy one-time cleanup.
+
+Recorded cancellation remains in effect even if reconciliation succeeds.
+Cancelling a recovery changes the report status and preserves the original
+phase outcomes. If Actions force-stops the job or the runner goes offline,
+use the same runner account, run ID, credentials and endpoints to rerun
+reconciliation under the lab lock.
+Use the outcomes already stored for the run by omitting all three outcome
+arguments.
+
+```sh
+flock --no-fork --wait 60 /tmp/deepsync-lab-tests.lock \
+  tests/lab/reconcile-single-process-matrix.sh "$RUN_ID" --hdfs-tunnel
+```
+
+After `--hdfs-tunnel`, the optional arguments are producer outcome, original
+lifecycle step outcome, and initial finalizer outcome, in that order. Each
+accepts `success`, `failure`, or `cancelled`. Pass `""` for each unknown
+outcome when supplying another one. This command records a known failure of
+the original Actions lifecycle step.
+
+```sh
+flock --no-fork --wait 60 /tmp/deepsync-lab-tests.lock \
+  tests/lab/reconcile-single-process-matrix.sh "$RUN_ID" --direct "" failure ""
+```
+
+These commands apply to Nightly and Release. Keep the private run state
+across retries and until the cleanup result has been verified.
+
+Nightly and Release set the DXN S3 endpoint and private test bucket through
 `LAB_DXN_NIGHTLY_ENDPOINT` and `LAB_DXN_NIGHTLY_BUCKET` repository variables.
 The DXN test identity is supplied through `LAB_DXN_NIGHTLY_ACCESS_KEY` and
 `LAB_DXN_NIGHTLY_SECRET_KEY` Actions secrets. Its RGW HTTP endpoint must be
 reachable from the runner. The matrix cleans up objects and unfinished uploads
-under its own DXN prefix and records the configured endpoint in the evidence.
+under its own DXN prefix and records the configured endpoint and bucket in the evidence.
+Each cleanup attempt rechecks bucket versioning before any DXN mutation.
 If a transfer cell fails, the matrix records that failure and continues to
-collect results. The evidence validator still requires every active cell to pass.
+collect results. The validator requires every active cell and both run phases
+to pass. The v3 `matrix.json` records execution and initial cleanup exit codes
+independently. The runner replaces it atomically at phase boundaries. A null
+exit code means the corresponding phase has no confirmed result. A backend
+marked `unknown` may have received writes or cleanup requests. Treat an
+interrupted report as diagnostic evidence only. Nightly and Release attempt
+to upload it on failure or cancellation. Use a new run ID for a new attempt so the
+original evidence stays available.
 
 `run-source-metadata-guard.py` requires a unique `nightly-source-metadata-guard-*`
 prefix already held by a `prepare-run.sh` / `cleanup-run.sh` lifecycle and
 `LAB_SOURCE_GUARD_RUN_ID`, `LAB_SSH_KEY` plus root fixture control. It connects a
 private TCP relay to the source NFS v4.1 data interface, then runs the ignored
-`source_cleanup::real_tests` cases. It independently checks actual server files
+`migration::source_cleanup::real_tests` cases. It independently checks actual server files
 and target bytes: unchanged source removal, post-copy source mode changes,
 idempotence, recovered disconnect, continuous loss, silent loss and cancellation.
 A counting namespace delegates to the real NFS role and requires zero purge calls
@@ -536,7 +727,7 @@ not power-cut, network-target persistence/ownership, task-wide deadlines,
 ClickHouse/callback outages or full migration performance.
 
 Ordinary file-copy requests explicitly opt in to data-mover's owned Direct failure
-cleanup. The four `file_copy::transfer_contract_tests` verify removal of created
+cleanup. The four `migration::file_copy::transfer_contract_tests` verify removal of created
 and overwritten Local bad output, source retention, typed diagnostic preservation,
 and metadata-failure data retention and byte accounting. Native coverage adds
 eight backend and five engine real-file tests, including cancellation with settled
@@ -687,7 +878,7 @@ and task error classification in the application. No new outward Native API was 
 
 ## NFS 目标持久化与删源原语
 
-`source_cleanup::real_tests::target_nfs::real_target_nfs_persistence_gates_source_removal`
+`migration::source_cleanup::real_tests::target_nfs::real_target_nfs_persistence_gates_source_removal`
 是 app lib 的 ignored 真实回归，需准备独占的 NFSv4.1 目标前缀和 COMMIT 感知的私有代理。
 使用 data-mover 实验室的 RPC framing／XID 代理，通过 `LAB_NFS_DIRECT_PROXY_URL`
 配置目标、`LAB_SOURCE_GUARD_CONTROL` 配置该代理的 HTTP 控制地址。只影响本次测试连接。
@@ -702,7 +893,7 @@ TargetPersistenceUnconfirmed 类型。独立读取检查七个目标内容正确
 
 ### NFS 目录与符号链接目标
 
-`source_cleanup::real_tests::target_nfs::real_target_nfs_nonfile_persistence_gates_source_removal`
+`migration::source_cleanup::real_tests::target_nfs::real_target_nfs_nonfile_persistence_gates_source_removal`
 使用同一个 app lib ignored 真实测试入口和独占目标前缀，代理选择 `--contract nonfile`
 并触发实际 `lookup_path`。每种类型覆盖正常、闪断、持续断连、静默超时、取消和丢回复：
 6 个正常／恢复场景确认后删除 Local 源，6 个未确认场景保留源，返回准确的
@@ -716,7 +907,7 @@ TargetPersistenceUnconfirmed 分类；服务端独立检查 12 个目标类型�
 
 ### NFS 源端受保护清理接入
 
-`source_cleanup::real_tests::source_nfs::real_source_nfs_purge_uses_target_ready_and_original_source_facts`
+`migration::source_cleanup::real_tests::source_nfs::real_source_nfs_purge_uses_target_ready_and_original_source_facts`
 是 app lib ignored 真实用例，需独立准备 `LAB_SOURCE_PURGE_NFS_URL` 和
 `LAB_SOURCE_PURGE_TARGET_URL` 两个独占 NFS 子前缀。用例自行从临时 Local 源准备数据，
 通过生产复制和删源原语验证 quick/full、重复清理、恢复 mtime 的等长改写、源端／目标端
@@ -740,7 +931,7 @@ CLI／ClickHouse／callback、NFSv4.0／4.2／pNFS、掉电及吞吐／RSS 仍�
 
 ### NFS 元数据计划的实际请求审计
 
-`migration_plan::nfs_real_tests::real_nfs_metadata_plan_controls_acl_reads_and_preserves_data_on_failure`
+`migration::plan::nfs_real_tests::real_nfs_metadata_plan_controls_acl_reads_and_preserves_data_on_failure`
 是 app lib ignored 真实用例，使用原生 `run-nfs-direct-contract.py --contract metadata-plan
 --test-name <该用例名>` 及独占源前缀，通过 `LAB_METADATA_PLAN_TARGET_URL` 指定独立目标子前缀。
 对象目标计划使用 S3 能力投影，实际复制目标为 NFS；该用例不宣称已运行 S3 服务。
@@ -762,7 +953,7 @@ SourceMetadataAcquisitionFailed 的 ACL／PermissionDenied 原因；目标数据
 
 ### S3 目标持久化与已复制项删源
 
-`source_cleanup::real_tests::target_s3::real_target_s3_persistence_gates_unchanged_source_removal`
+`migration::source_cleanup::real_tests::target_s3::real_target_s3_persistence_gates_unchanged_source_removal`
 是 app lib ignored 真实用例，使用 data-mover 的隔离 RustFS runner：
 `tests/lab/run-source-purge-local.py --namespace-persistence`，并以
 `LAB_S3_PURGE_TEST_BINARY` 指定编译好的 app lib 测试程序，`LAB_S3_PURGE_TEST_NAME` 指定上述精确名称。
@@ -785,7 +976,7 @@ NAS 桶持久化、掉电、全历史永久删除、统一网络预算或整轮�
 
 ### 全量 worker 的共享失败与初始化取消
 
-`sender::cancellation_tests` 在旧实现中分别复现预取消仍发请求、等待扫描输入不退出、
+`migration::local::sender::cancellation_tests` 在旧实现中分别复现预取消仍发请求、等待扫描输入不退出、
 发送背压无法取消三个 500 ms 超时；修复后与原有三个 Sender 回归一起通过。
 作用域复用 CopyDatabaseExecution，模拟一个 worker 的原始 TimedOut 终态错误后，
 等待发送的 worker 及时退出；两个结果持有同一个原始错误，活动计数归零、发送 future 释放。
@@ -794,7 +985,7 @@ NAS 桶持久化、掉电、全历史永久删除、统一网络预算或整轮�
 
 `python3 tests/lab/run-copy-worker-cancellation-local.py --binary <app-lib-test-binary>`
 运行精确 ignored 用例
-`orchestrator::cancellation_tests::real_storage_initialization_observes_cancellation_without_source_or_object_mutation`。
+`migration::local::cancellation_tests::real_storage_initialization_observes_cancellation_without_source_or_object_mutation`。
 runner 先用 --list 确认测试存在，然后创建独占 RustFS 容器、桶、哨兵版本和 Local 源文件。
 正常初始化发送一次真实 S3 请求；取消场景在请求抵达代理后等待 250 ms 再取消，
 未返回响应的初始化总计约 301 ms，取消发出后不到一秒返回 Cancelled。
@@ -812,7 +1003,7 @@ runner 先用 --list 确认测试存在，然后创建独占 RustFS 容器、桶
 
 ### 增量搬迁跳过项的数据全量校验
 
-`source_cleanup::content_tests` 在旧实现复现相同长度、相同 mtime 的坏目标被放行并删源。
+`migration::source_cleanup::content_tests` 在旧实现复现相同长度、相同 mtime 的坏目标被放行并删源。
 修复后，显式全量校验复用原生完整性比较，绑定原始源观察及已确认目标身份，
 检查实际源读取量和两端 BLAKE3；源／目标读取失败保留原始类型、出错侧与诊断。
 新增 5 项确定性测试覆盖内容损坏、quick 零内容读取、空／非空文件的 full 双端读取、
@@ -822,7 +1013,7 @@ runner 先用 --list 确认测试存在，然后创建独占 RustFS 容器、桶
 
 `python3 tests/lab/run-source-content-local.py --binary <app-lib-test-binary>`
 运行精确 ignored 用例
-`source_cleanup::content_tests::real_existing_s3_content_verification_gates_source_removal`。
+`migration::source_cleanup::content_tests::real_existing_s3_content_verification_gates_source_removal`。
 独占 RustFS 的 9 类验证包括 quick、full、相同大小的错误内容、403、持续断连、
 静默超时、取消、闪断后显式重试及超时后显式重试。quick 零数据 GET，正常 full 一次
 固定最新版本 ID 的 GET；断连约 15 ms、配置的静默检测约 1 秒、取消约 270 ms。
@@ -865,7 +1056,7 @@ Single／双副本的 12 轮迁移及 HTTP 204／报告归档再验证通过。
 
 `python3 tests/lab/run-notification-archive-local.py --copy-ready-cleanup`
 运行精确 ignored 用例
-`copy_execution::ready_cleanup_tests::real_full_move_ready_window_does_not_wait_for_fact_receipts`。
+`migration::execution::ready_cleanup_tests::real_full_move_ready_window_does_not_wait_for_fact_receipts`。
 真实 Local＋Single／双副本 ClickHouse 共 12 轮，覆盖成功、INSERT 转发前 403、
 目录退回原流程、窗口外条目、数据读取失败、元数据写入失败。
 父进程在真实事实 INSERT 尚未转发时核验窗口内源已删除、目标数据正确；
@@ -904,7 +1095,7 @@ Direct、Checkpointed 和迟到状态场景均覆盖单机及集群各分片，�
 该实验覆盖同一 Linux 网络命名空间中使用同一 ClickHouse DSN 的多个进程。
 
 `python3 tests/lab/run-source-ready-nfs.py` 运行精确 ignored 用例
-`copy_execution::ready_cleanup_nfs_tests::real_nfs_full_move_ready_window_and_combined_failure`。
+`migration::execution::ready_cleanup_nfs_tests::real_nfs_full_move_ready_window_and_combined_failure`。
 复用实验室授权的 PVE SSH／qm guest exec 通道，仅创建随机独占 NFS 前缀；
 两个隔离 ClickHouse 容器使用 localhost 随机端口，不修改共享服务、导出或防火墙。
 真实 v3／v4.1、quick／full、Single／双副本的 8 轮正常用例，在 INSERT 转发前通过
@@ -945,7 +1136,7 @@ NFS 协议继续由 backend／SDK 负责；未增加公开存储入口，也未�
 
 `python3 tests/lab/run-notification-archive-local.py --copy-object-cleanup`
 运行精确 ignored 用例
-`copy_execution::object_cleanup_tests::real_unversioned_object_source_cleanup_and_failures`。
+`migration::execution::object_cleanup_tests::real_unversioned_object_source_cleanup_and_failures`。
 使用已有隔离 RustFS 与 Single／双副本 ClickHouse 夹具，只访问独占桶／前缀和本机 HTTP 204 callback。
 先在旧代码复现未开版本的 `tree/file` 被 PermanentVersionCleanupUnavailable 拒绝清理，
 再发现并修复 Native 对 LIST 毫秒／HEAD 秒直接比较的误判；最终固定 data-mover `cd1ede0b`。

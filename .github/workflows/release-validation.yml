@@ -4,9 +4,8 @@ on:
   workflow_dispatch:
     inputs:
       ref:
-        description: Commit or tag to validate
-        required: true
-        default: main
+        description: Branch, commit, or tag with TS-SINGLE lifecycle contract v6 (defaults to the dispatch commit)
+        required: false
 
 permissions:
   contents: read
@@ -17,29 +16,51 @@ concurrency:
 
 jobs:
   release:
+    # Runner access must also enforce the trusted workflow ref.
+    if: ${{ always() && github.ref == 'refs/heads/main' }}
     runs-on: [self-hosted, linux, x64, deepsync-lab, deepsync-rs]
     environment: release
     timeout-minutes: 360
     env:
       RUN_ID: release-${{ github.run_id }}-${{ github.run_attempt }}
-      LAB_HDFS_LOCATION: hdfs://hdfs%2Fdeepsync-runner%40HDFS.LOCAL@hdfs-ha/
-      LAB_HDFS_ADMIN_USER: hdfs/deepsync-runner@HDFS.LOCAL
-      LAB_HDFS_CONFIG_DIR: /var/lib/data-mover-lab/hadoop
-      LAB_HDFS_KEYTAB: /var/lib/data-mover-lab/deepsync-runner.keytab
-      LAB_CIFS_USERNAME: ${{ secrets.LAB_CIFS_USERNAME }}
-      LAB_CIFS_PASSWORD: ${{ secrets.LAB_CIFS_PASSWORD }}
-      LAB_DXN_S3_ACCESS_KEY: ${{ secrets.LAB_DXN_S3_ACCESS_KEY }}
-      LAB_DXN_S3_SECRET_KEY: ${{ secrets.LAB_DXN_S3_SECRET_KEY }}
     steps:
       - uses: actions/checkout@v5
         with:
-          ref: ${{ inputs.ref }}
+          ref: ${{ inputs.ref || github.sha }}
+          fetch-depth: 0
+      - name: Verify release ref belongs to main
+        shell: bash
+        run: |
+          git fetch --no-tags origin +refs/heads/main:refs/remotes/origin/main
+          if ! git merge-base --is-ancestor HEAD refs/remotes/origin/main; then
+            echo '::error::Release validation requires a commit reachable from the main branch.'
+            exit 2
+          fi
+      - name: Verify release ref supports the matrix lifecycle
+        shell: bash
+        run: |
+          lifecycle=tests/lab/run-and-reconcile-single-process-matrix.sh
+          if [[ ! -x "$lifecycle" || ! -x tests/lab/run-single-process-matrix.sh ||
+                ! -x tests/lab/reconcile-single-process-matrix.sh || ! -x tests/lab/validate-single-process-matrix.py ||
+                ! -x tests/lab/with-hdfs-tunnel.sh || ! -r tests/lab/single-matrix-evidence.py ||
+                ! -r tests/lab/common.sh || ! -r tests/lab/single-process-matrix-common.sh ||
+                ! -r tests/lab/run-single-matrix-operation.py ]] ||
+             ! grep -Fxq '# HDFS matrix tunnel v2' tests/lab/with-hdfs-tunnel.sh ||
+             ! grep -Fxq '# TS-SINGLE matrix report v3' tests/lab/run-single-process-matrix.sh ||
+             ! grep -Fxq '# TS-SINGLE matrix report v3' tests/lab/validate-single-process-matrix.py ||
+             ! grep -Fxq '# TS-SINGLE matrix report v3' tests/lab/single-matrix-evidence.py ||
+             ! grep -Fxq '# TS-SINGLE lifecycle contract v6' "$lifecycle"; then
+            echo '::error::The selected release ref does not support TS-SINGLE lifecycle contract v6. Select a ref containing the current matrix producer and reconciler.'
+            exit 2
+          fi
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
         with:
           cache-targets: false
       - run: tests/lab/health-check.sh
-      - run: tests/lab/prepare-run.sh "$RUN_ID"
+      - name: Prepare lab fixtures
+        id: prepare
+        run: tests/lab/prepare-run.sh "$RUN_ID"
       - name: Start from a clean release build
         run: cargo clean
       - run: flock --wait 10800 /tmp/deepsync-lab-tests.lock cargo test --workspace --all-features --exclude deepsync-rs --locked --no-fail-fast
@@ -48,7 +69,59 @@ jobs:
       - run: flock --wait 10800 /tmp/deepsync-lab-tests.lock cargo test --locked --test remote_process_e2e --no-fail-fast
       - run: cargo build --release --all-features --locked
       - name: TS-SINGLE 64-cell matrix
-        run: flock --wait 10800 /tmp/deepsync-lab-tests.lock tests/lab/run-single-process-matrix.sh "$RUN_ID"
+        id: single_matrix
+        if: ${{ success() && !cancelled() }}
+        env:
+          TS_SINGLE_DEFER_CIFS: "false"
+          LAB_HDFS_NAMESPACE_ANCHOR: ${{ secrets.LAB_HDFS_NAMESPACE_ANCHOR }}
+          LAB_HDFS_BLOCK_POOL_ID: ${{ secrets.LAB_HDFS_BLOCK_POOL_ID }}
+          LAB_CIFS_NIGHTLY_USERNAME: ${{ secrets.LAB_CIFS_NIGHTLY_USERNAME }}
+          LAB_CIFS_NIGHTLY_PASSWORD: ${{ secrets.LAB_CIFS_NIGHTLY_PASSWORD }}
+          LAB_DXN_S3_ENDPOINT: ${{ vars.LAB_DXN_NIGHTLY_ENDPOINT }}
+          LAB_DXN_S3_BUCKET: ${{ vars.LAB_DXN_NIGHTLY_BUCKET }}
+          LAB_DXN_S3_ACCESS_KEY: ${{ secrets.LAB_DXN_NIGHTLY_ACCESS_KEY }}
+          LAB_DXN_S3_SECRET_KEY: ${{ secrets.LAB_DXN_NIGHTLY_SECRET_KEY }}
+        run: |
+          : "${LAB_DXN_S3_ENDPOINT:?Set the LAB_DXN_NIGHTLY_ENDPOINT repository variable}"
+          : "${LAB_DXN_S3_BUCKET:?Set the LAB_DXN_NIGHTLY_BUCKET repository variable}"
+          exec flock --no-fork --wait 10800 /tmp/deepsync-lab-tests.lock tests/lab/run-and-reconcile-single-process-matrix.sh "$RUN_ID" --hdfs-tunnel
+      - name: Recover interrupted TS-SINGLE reconciliation
+        id: reconcile_matrix
+        if: ${{ always() && steps.single_matrix.outputs.state_created == 'true' && steps.single_matrix.outputs.reconciled != 'true' }}
+        timeout-minutes: 9
+        env:
+          MATRIX_OUTCOME: ${{ steps.single_matrix.outputs.producer_outcome }}
+          LIFECYCLE_OUTCOME: ${{ steps.single_matrix.outcome }}
+          TS_SINGLE_WORKFLOW_CANCELLED: ${{ job.status == 'cancelled' }}
+          FINALIZER_OUTCOME: ${{ steps.single_matrix.outputs.finalizer_outcome }}
+          LAB_HDFS_NAMESPACE_ANCHOR: ${{ secrets.LAB_HDFS_NAMESPACE_ANCHOR }}
+          LAB_HDFS_BLOCK_POOL_ID: ${{ secrets.LAB_HDFS_BLOCK_POOL_ID }}
+          LAB_CIFS_NIGHTLY_USERNAME: ${{ secrets.LAB_CIFS_NIGHTLY_USERNAME }}
+          LAB_CIFS_NIGHTLY_PASSWORD: ${{ secrets.LAB_CIFS_NIGHTLY_PASSWORD }}
+          LAB_DXN_S3_ENDPOINT: ${{ vars.LAB_DXN_NIGHTLY_ENDPOINT }}
+          LAB_DXN_S3_BUCKET: ${{ vars.LAB_DXN_NIGHTLY_BUCKET }}
+          LAB_DXN_S3_ACCESS_KEY: ${{ secrets.LAB_DXN_NIGHTLY_ACCESS_KEY }}
+          LAB_DXN_S3_SECRET_KEY: ${{ secrets.LAB_DXN_NIGHTLY_SECRET_KEY }}
+        run: exec flock --no-fork --wait 60 /tmp/deepsync-lab-tests.lock tests/lab/reconcile-single-process-matrix.sh "$RUN_ID" --hdfs-tunnel "$MATRIX_OUTCOME" "$LIFECYCLE_OUTCOME" "$FINALIZER_OUTCOME"
+      - name: Finalize interrupted TS-SINGLE evidence
+        if: >-
+          ${{ always() && steps.single_matrix.outputs.state_created == 'true' &&
+              (cancelled() || (steps.reconcile_matrix.outcome != 'success' &&
+                               steps.reconcile_matrix.outcome != 'skipped' && steps.reconcile_matrix.outcome != '')) }}
+        timeout-minutes: 1
+        env:
+          MATRIX_OUTCOME: ${{ steps.single_matrix.outputs.producer_outcome }}
+          LIFECYCLE_OUTCOME: ${{ steps.single_matrix.outcome }}
+          TS_SINGLE_WORKFLOW_CANCELLED: ${{ job.status == 'cancelled' }}
+          FINALIZER_OUTCOME: ${{ steps.single_matrix.outputs.finalizer_outcome }}
+        run: tests/lab/reconcile-single-process-matrix.sh "$RUN_ID" --report-only "$MATRIX_OUTCOME" "$LIFECYCLE_OUTCOME" "$FINALIZER_OUTCOME"
+      - name: Upload TS-SINGLE matrix evidence
+        if: ${{ always() && steps.single_matrix.outputs.state_created == 'true' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: single-process-matrix-${{ env.RUN_ID }}
+          path: ~/.local/state/deepsync-single-matrix/${{ env.RUN_ID }}/evidence
+          if-no-files-found: ${{ steps.single_matrix.outcome == 'success' && 'error' || 'warn' }}
       - name: Checksums
         run: sha256sum target/release/deepsync | tee release-sha256.txt
       - name: Build manifest
@@ -64,7 +137,6 @@ jobs:
             target/release/deepsync
             release-sha256.txt
             build-manifest.txt
-            ${{ runner.temp }}/deepsync-harness-results/${{ env.RUN_ID }}-single-process
       - name: Cleanup
-        if: always()
+        if: ${{ always() && steps.prepare.outcome != 'skipped' && steps.prepare.outcome != '' }}
         run: tests/lab/cleanup-run.sh "$RUN_ID"

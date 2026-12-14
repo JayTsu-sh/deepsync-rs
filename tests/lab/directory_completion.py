@@ -3,7 +3,7 @@
 import http.server
 import json
 from pathlib import Path
-import subprocess
+from rust_cases import run_cases
 import tempfile
 import threading
 
@@ -34,10 +34,10 @@ def run(repository, environment):
             root.chmod(0o777)
             environment = dict(environment, LAB_DIRECTORY_ROOT=str(root),
                                LAB_DIRECTORY_CALLBACK=f"http://127.0.0.1:{callback.server_port}/callback")
-            subprocess.run(["cargo", "test", "--offline", "--locked", "-p", "app", "--lib",
-                            "copy_execution::directory_completion_tests::real_directory_metadata_failures_are_all_reported_and_recoverable",
-                            "--", "--ignored", "--exact", "--nocapture", "--test-threads=1"],
-                           cwd=repository, env=environment, check=True, timeout=360)
+            run_cases(
+                'real_directory_metadata_failures_are_all_reported_and_recoverable',
+                cwd=repository, env=environment, timeout=360,
+            )
             summaries = [report for report in reports if report["is_final"] and not report.get("diagnostics")]
             assert len(summaries) == 10, summaries
             failed = [report for report in summaries if report["migration"]["phase"] == "failed"]

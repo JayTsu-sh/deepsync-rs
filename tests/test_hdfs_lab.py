@@ -718,7 +718,7 @@ if [ "$3" = scan ]; then
 fi
 """
 
-    def run_gate(self, cli_script, matrix_script=None, *, cancel_at_cleanup=False):
+    def run_gate(self, cli_script, matrix_script=None, *, cancel_at_cleanup=False, record_shell_signals=False):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             attempt = root / "attempt"
@@ -741,6 +741,18 @@ fi
             candidate = "a" * 40
             command = [str(LAB / "run-hdfs-e2e.sh"), "nightly-negative-timeout"]
             env = os.environ.copy()
+            if record_shell_signals:
+                bash_env = root / "record-shell-signals"
+                bash_env.write_text(
+                    "kill() {\n"
+                    '    if [[ "$1" == -TERM || "$1" == -KILL ]]; then\n'
+                    '        echo raw-receiver-signal >> "$LAB_PROBE_LOG"\n'
+                    "    fi\n"
+                    '    builtin kill "$@"\n'
+                    "}\n",
+                    encoding="utf-8",
+                )
+                env["BASH_ENV"] = str(bash_env)
             if cancel_at_cleanup:
                 python = root / "python3"
                 python.write_text(
@@ -813,13 +825,32 @@ fi
         self.assertEqual(cleanup["status"], "not_attempted")
         self.assertFalse(certified)
 
+    def test_integrity_report_requires_one_checked_and_passed_payload(self):
+        passed = "   ├─ Checked:       1\n   └─ Passed:        1\n"
+        for report, status, expected in (
+            (passed, 0, 0),
+            (passed, 7, 7),
+            (passed.replace("Passed:        1", "Passed:        0"), 0, 1),
+            (passed.replace("Checked:       1", "Checked:       2"), 0, 1),
+            (passed + "  └─ Issues: 1 (50%)\n", 0, 1),
+            ("   ├─ Skipped: 1\n" + passed, 0, 1),
+            ("Checked: 1\n", 0, 1),
+        ):
+            with self.subTest(report=report, status=status):
+                command = 'source "$1"; sample() { echo "$2"; return "$3"; }; verify_integrity_report sample "$@"'
+                result = subprocess.run(
+                    ["bash", "-c", command, "_", str(LAB / "common.sh"), report, str(status)],
+                    check=False, capture_output=True, text=True,
+                )
+                self.assertEqual(result.returncode, expected, result.stderr)
+
     def test_killed_receiver_leaves_hdfs_cleanup_unknown(self):
         result, calls, cleanup, certified = self.run_gate(
             self.negative_checks
             + """case "$3" in
   sync)
     case " $* " in *" --remote "*) exit 1 ;; esac ;;
-  integrity-check) printf 'Checked: 1\\nAll Passed ✓\\n' ;;
+  integrity-check) printf 'Checked: 1\\nPassed: 1\\n' ;;
   serve)
     trap '' TERM
     printf ready > "$7"
@@ -833,10 +864,12 @@ else
   printf 'deepsync-hdfs-nightly-negative-timeout\\n' > "$6/payload.bin"
 fi
 """,
+            record_shell_signals=True,
         )
         self.assertEqual(result.returncode, 1, result.stderr)
         self.assertEqual(calls.count("sync"), 3, calls)
         self.assertIn("serve", calls)
+        self.assertNotIn("raw-receiver-signal", calls)
         self.assertNotIn("delete", calls)
         self.assertEqual(cleanup["status"], "unknown")
         self.assertEqual(cleanup["reason"], "receiver_terminated")

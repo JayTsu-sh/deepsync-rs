@@ -1,7 +1,7 @@
 #![allow(clippy::unwrap_used)]
 
 use crate::error::AppError;
-use crate::file_copy::{CopyOptions, copy_file};
+use crate::migration::file_copy::{CopyOptions, copy_file};
 use crate::scan::{observe_path, observe_path_with_plan};
 use std::path::Path;
 use std::sync::Arc;

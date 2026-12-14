@@ -1,4 +1,5 @@
 //! 检查点扫描：先确认结果与事件持久化，再将 opaque 游标写入 ClickHouse。
+use super::statistics::scan_capabilities;
 use crate::job_execution::JobLease;
 use std::{
     mem::take,
@@ -21,7 +22,7 @@ use db::{DatabaseError, scan::ScanResumeStatistics};
 use task_model::GenerationCommitResult;
 use tokio::{join, select, task::spawn_blocking};
 use tracing::{info, warn};
-use utils::app_config::AppConfig;
+use utils::app_config::{AppConfig, DatabaseConfig};
 
 use crate::{
     config::{JobType, initialize_consumer_config},
@@ -142,7 +143,7 @@ pub(super) async fn run_persisted(request: ScanRequest<'_>, config: AppConfig) -
                 &options,
                 &mut database,
                 &mut state,
-                consumers,
+                &consumers.task_statistics(),
                 config.database.batch_size.max(1) as usize,
                 cancellation.clone(),
                 resume,
@@ -169,26 +170,24 @@ pub(super) async fn run_persisted(request: ScanRequest<'_>, config: AppConfig) -
     if report_generation {
         consumers.set_generation_commit_result(outcome).await;
     }
-    if cancel.is_cancelled() {
-        consumers.end_cancelled_lifecycle().await;
-    } else {
-        consumers.end_lifecycle().await;
-    }
+    consumers
+        .end_lifecycle(cancel.is_cancelled() && result.as_ref().is_err_and(AppError::is_confirmed_cancellation))
+        .await;
     result
 }
 
 async fn initialize_report(
     consumers: &ConsumerManager, state: &ScanResumeState, storage: &StorageContext, include_tags: bool,
 ) -> Result<()> {
+    let consumers = consumers.task_statistics();
     let restored = consumers.restore_statistics(&state.statistics).await;
     consumers
-        .initialize_scan_statistics(storage, include_tags, Some(state.event_time))
+        .initialize_scan_statistics(scan_capabilities(storage, include_tags), Some(state.event_time))
         .await?;
     restored?;
     // 累计数与目录贡献必须来自同一已确认检查点。
     if (!state.checkpoint.is_empty() || state.observed_entries > 0)
         && !consumers
-            .task_statistics()
             .snapshot()
             .await
             .is_some_and(|scan| scan.valid_checkpoint(state.observed_entries))
@@ -276,7 +275,7 @@ fn checkpoint_interval() -> Duration {
 #[allow(clippy::too_many_arguments)]
 async fn run(
     storage: &StorageContext, options: &WalkOptions, database: &mut ScanStore, state: &mut ScanResumeState,
-    consumers: &ConsumerManager, batch_size: usize, cancel: ScanCancellation, resume: bool,
+    consumers: &TaskStatistics, batch_size: usize, cancel: ScanCancellation, resume: bool,
     outcome: &mut GenerationCommitResult,
 ) -> Result<()> {
     if state.phase == RUNNING {
@@ -392,7 +391,7 @@ fn sort_batch(batch: &mut [Arc<ObservedEntry>]) {
 }
 
 async fn final_statistics(
-    database: &ScanStore, state: &ScanResumeState, consumers: &ConsumerManager, batch_size: usize,
+    database: &ScanStore, state: &ScanResumeState, consumers: &TaskStatistics, batch_size: usize,
     cancel: &ScanCancellation,
 ) -> Result<ScanResumeStatistics> {
     if !state.incremental {
@@ -416,7 +415,7 @@ async fn final_statistics(
 }
 
 async fn finalize_events(
-    database: &ScanStore, state: &ScanResumeState, consumers: &ConsumerManager, batch_size: usize,
+    database: &ScanStore, state: &ScanResumeState, consumers: &TaskStatistics, batch_size: usize,
     cancel: &ScanCancellation,
 ) -> Result<()> {
     let deleted = database.resolve_final_events(state.event_time).await?;
@@ -435,7 +434,7 @@ async fn finalize_events(
 }
 
 async fn flush_final_events(
-    database: &ScanStore, state: &ScanResumeState, consumers: &ConsumerManager, events: &mut Vec<ScanFinalEvent>,
+    database: &ScanStore, state: &ScanResumeState, consumers: &TaskStatistics, events: &mut Vec<ScanFinalEvent>,
     cancel: &ScanCancellation,
 ) -> Result<()> {
     cancel.check()?;
@@ -508,8 +507,7 @@ mod tests {
 }
 
 /// 清理一个扫描作业的数据；表布局及其他作业隔离由数据库层负责。
-pub async fn clear_scan(job_id: &str) -> Result<()> {
-    let config = AppConfig::fetch_database()?;
+pub async fn clear_scan(job_id: &str, config: &DatabaseConfig) -> Result<()> {
     if !config.enabled {
         return Err(AppError::ConfigError("ClickHouse is not enabled".into()));
     }
@@ -519,8 +517,7 @@ pub async fn clear_scan(job_id: &str) -> Result<()> {
 }
 
 /// 根据持久化轮次识别执行类型，不能用作业目录是否存在来区分全量续扫和增量。
-pub async fn scan_execution_is_incremental(job_id: &str) -> Result<bool> {
-    let config = AppConfig::fetch_database()?;
+pub async fn scan_execution_is_incremental(job_id: &str, config: &DatabaseConfig) -> Result<bool> {
     let store = ScanStore::new(&config.clickhouse, job_id)?;
     Ok(store.resume_execution_is_incremental().await?)
 }

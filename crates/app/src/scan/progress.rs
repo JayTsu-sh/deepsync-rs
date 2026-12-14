@@ -1,5 +1,5 @@
 //! Blocks 以完整目录前缀提交；Unordered 仅保留活跃目录，恢复时从根重新开始。
-use super::statistics::ScanCounts;
+use super::statistics::directory_counts;
 use crate::{
     consumer::TaskStatistics,
     error::{AppError, Result},
@@ -8,6 +8,7 @@ use data_mover::traversal::{
     Checkpoint, DirectoryStatistics, ListingOutcome, TraversalOrder, TraversalOutcome, TraversalResume,
 };
 use std::collections::BTreeMap;
+use task_model::report::ScanCounts;
 
 pub(crate) struct ScanProgress {
     order: TraversalOrder,
@@ -45,7 +46,7 @@ impl ScanProgress {
             ));
         }
         let old = previous.map_or_else(ScanCounts::default, |(counts, _)| counts);
-        let new = ScanCounts::from_directory(&value);
+        let new = directory_counts(&value);
         statistics.replace_directory_contributions(&[(old, new.clone())]).await;
         match value.outcome {
             Some(ListingOutcome::Complete) => {
