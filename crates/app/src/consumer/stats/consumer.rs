@@ -518,23 +518,17 @@ mod tests {
     use super::{GenerationCommitResult, StatisticConsumer};
     use crate::callback::CallbackEndpoint;
     use crate::config::JobType;
-    use crate::consumer::stats::{FullStats, IncrementalStats, ProgressBar, StatsKind};
-    use crate::error::Result;
+    use crate::consumer::stats::delivery::tests::{Reply, server};
+    use crate::consumer::stats::{FullStats, IncrementalStats, ProgressBar, ProgressReport, StatsKind};
     use std::{
-        future::pending,
         sync::Arc,
         time::{Duration, Instant},
     };
-    use tokio::{net::TcpListener, sync::Mutex};
+    use tokio::sync::Mutex;
 
     #[tokio::test]
-    async fn cancelled_lifecycle_does_not_wait_for_a_stalled_final_callback() -> Result<()> {
-        let listener = TcpListener::bind("127.0.0.1:0").await?;
-        let address = listener.local_addr()?;
-        let stalled = tokio::spawn(async move {
-            let _connection = listener.accept().await;
-            pending::<()>().await;
-        });
+    async fn cancelled_lifecycle_does_not_wait_for_a_stalled_final_callback() {
+        let stalled = server(vec![Reply::Stall; 4]).await;
         let consumer = Arc::new(Mutex::new(StatisticConsumer {
             stats: StatsKind::Full(FullStats::new(
                 JobType::Scan,
@@ -543,24 +537,32 @@ mod tests {
                 String::new(),
             )),
             progress_bar: ProgressBar::new(),
-            callback_url: Some(CallbackEndpoint::parse(&format!("http://{address}/progress"))?),
+            callback_url: Some(stalled.endpoint.clone()),
             generation_commit_result: Some(GenerationCommitResult::NotCommitted),
             migration: None,
             pb_handle: None,
             scan_snapshot: None,
             callback: Default::default(),
         }));
-        StatisticConsumer::start_progress_bar(&consumer).await;
+        // 和生产任务一样，在开始阶段构造客户端，计时只覆盖取消收尾。
+        let guard = StatisticConsumer::begin(consumer.clone()).await;
+        assert!(guard.is_some());
         let started = Instant::now();
-        StatisticConsumer::end_with_database(consumer.clone(), None, None, true).await;
-        stalled.abort();
-        let _ = stalled.await;
+        StatisticConsumer::end_with_database(consumer.clone(), guard, None, true).await;
         assert!(started.elapsed() < Duration::from_secs(2));
+        assert!(
+            stalled
+                .bodies
+                .lock()
+                .await
+                .iter()
+                .any(|body| { serde_json::from_str::<ProgressReport>(body).is_ok_and(|report| report.is_final) }),
+            "final callback must actually be sent"
+        );
         assert!(
             consumer.lock().await.pb_handle.is_none(),
             "display thread must also be joined"
         );
-        Ok(())
     }
 
     #[test]

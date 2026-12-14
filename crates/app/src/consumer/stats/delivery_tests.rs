@@ -6,6 +6,8 @@ use super::*;
 use crate::config::JobType;
 use clickhouse::Client as DatabaseClient;
 use db::ClickHouseConfig;
+#[cfg(target_os = "linux")]
+use std::process::Command;
 use std::time::SystemTime;
 use std::{env, thread};
 use task_model::diagnostics::{CallbackAck, DiagnosticBatch};
@@ -208,6 +210,35 @@ pub(crate) fn consumer(endpoint: &CallbackEndpoint) -> Arc<Mutex<StatisticConsum
         callback,
         pb_handle: None,
     }))
+}
+
+#[tokio::test]
+#[cfg(target_os = "linux")]
+async fn callback_client_initialization_failure_keeps_diagnostics_pending() {
+    // 仅在子进程中清空系统根证书来源，避免影响并行测试的 HTTP 客户端。
+    const CHILD: &str = "TERRASYNC_TEST_EMPTY_ROOTS";
+    if env::var_os(CHILD).is_none() {
+        let empty = tempfile::tempdir().unwrap();
+        let output = Command::new(env::current_exe().unwrap())
+            .arg("callback_client_initialization_failure_keeps_diagnostics_pending")
+            .env(CHILD, "1")
+            .env("SSL_CERT_FILE", "/dev/null")
+            .env("SSL_CERT_DIR", empty.path())
+            .output()
+            .unwrap();
+        let log = String::from_utf8_lossy(&output.stdout);
+        assert!(output.status.success() && log.contains("1 passed"), "{log}");
+        return;
+    }
+    let server = server(vec![Reply::NoContent]).await;
+    let consumer = consumer(&server.endpoint);
+    let guard = StatisticConsumer::begin(consumer.clone()).await;
+    assert!(guard.is_none());
+    StatisticConsumer::end_with_database(consumer.clone(), guard, None, true).await;
+    assert!(server.bodies.lock().await.is_empty());
+    let mut state = consumer.lock().await;
+    assert!(state.pb_handle.is_none());
+    assert!(state.callback.outbox.prepare_batch().is_some());
 }
 
 #[tokio::test]
