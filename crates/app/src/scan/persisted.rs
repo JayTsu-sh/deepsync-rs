@@ -17,9 +17,9 @@ use super::{
 use crate::storage_factory::{StorageContext, canonicalize_path};
 use data_mover::model::ObservedEntry;
 use data_mover::traversal::{Resumable, TraversalOrder};
-use db::scan::{COMPLETED, FINALIZING, RUNNING, ScanRecovery, ScanResumeState};
-use db::scan::{ScanFinalEvent, ScanStore};
-use db::{DatabaseError, scan::ScanResumeStatistics};
+use db::scan::{
+    COMPLETED, FINALIZING, RUNNING, ScanFinalEvent, ScanRecovery, ScanResumeState, ScanResumeStatistics, ScanStore,
+};
 use task_model::GenerationCommitResult;
 use tokio::{join, select, task::spawn_blocking};
 use tracing::{info, warn};
@@ -235,27 +235,17 @@ async fn begin_generation(
     cancel.operation(database.initialize()).await?;
     cancel.operation(database.prepare_incremental()).await?;
     let baseline_snapshot = cancel.operation(database.capture_scan_baseline()).await?;
-    let generation = cancel.operation(database.begin_scan_generation()).await?;
-    // begin 可能改写 manifest。新轮次的版本和身份必须严格前进，即使时钟回拨或没有变更事件。
-    let previous = cancel.operation(database.load_resume_state()).await?;
     let now = i64::try_from(SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos())?;
-    let now = now.max(
-        previous
-            .as_ref()
-            .map_or(0, |state| state.event_time)
-            .checked_add(1)
-            .ok_or(DatabaseError::ConversionError("Scan epoch overflow".into()))?,
-    );
-    let event_time = cancel.operation(database.resume_event_epoch(now)).await?;
+    let start = cancel.operation(database.begin_scan_generation(now)).await?;
     let mut fresh = ScanResumeState {
         id: 1,
         schema_version: 1,
-        version: previous.as_ref().map_or(0, |value| value.version),
+        version: start.previous_version,
         request_key,
-        generation,
+        generation: start.generation,
         incremental,
         phase: RUNNING,
-        event_time,
+        event_time: start.event_time,
         observed_entries: 0,
         checkpoint: Vec::new(),
         statistics: String::new(),

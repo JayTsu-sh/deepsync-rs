@@ -63,10 +63,10 @@ class Relay(http.server.BaseHTTPRequestHandler):
         write = "INSERT INTO STATE (JOB_ID,GENERATION,EPOCH,VER)" in query or (
             "INSERT INTO STATE_SCAN_RESULT " in query and "SCAN_EPOCH" in query
         )
-        if "LOG_COMMENT=TERRASYNC-SCAN-" in query and "SELECT 1" in query:
-            if fault.mode == "preflight":
-                self.send_error(403, "owned fixture rejects the initial scanner ping")
-                return
+        ping = "SELECT COUNT() FROM SYSTEM.CLUSTERS WHERE CLUSTER=" if self.server.mode == "cluster" else "SELECT 1"
+        if fault.mode == "preflight" and "LOG_COMMENT=TERRASYNC-SCAN-" in query and ping in query:
+            self.send_error(403, "owned fixture rejects the initial scanner ping")
+            return
         headers = {key: value for key, value in self.headers.items()
                    if key.lower() not in ("host", "content-length", "connection", "transfer-encoding")}
         headers["Content-Length"] = str(len(body))

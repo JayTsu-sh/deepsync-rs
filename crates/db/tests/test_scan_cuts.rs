@@ -378,7 +378,9 @@ async fn exercise_special_statistics(fixture: &Fixture) -> Result<()> {
         checkpoint_snapshot: String::new(),
     };
     store.save_resume_state(&state).await?;
-    store.begin_scan_generation().await?;
+    let next = store.begin_scan_generation(epoch).await?;
+    assert!(next.previous_version >= state.version);
+    assert!(next.event_time > epoch);
     let backend = BackendIdentity::new(BackendKind::Nfs, "special-statistics")?;
     let mut entries = Vec::new();
     for (index, kind) in [
@@ -470,12 +472,15 @@ async fn exercise_final_pages(fixture: &Fixture) -> Result<()> {
             identity,
         )?))
     };
+    let first = store.begin_scan_generation(epoch).await?;
+    assert_eq!(first.previous_version, 0);
+    assert_eq!(first.event_time, epoch);
     let mut state = ScanResumeState {
         id: 1,
         schema_version: 1,
         version: 1,
         request_key: "pages".into(),
-        generation: store.begin_scan_generation().await?,
+        generation: first.generation,
         incremental: false,
         phase: RUNNING,
         event_time: epoch,
@@ -507,10 +512,12 @@ async fn exercise_final_pages(fixture: &Fixture) -> Result<()> {
     state.phase = COMPLETED;
     state.advance()?;
     store.save_resume_state(&state).await?;
-    state.generation = store.begin_scan_generation().await?;
+    let next = store.begin_scan_generation(epoch + 10).await?;
+    assert_eq!(next.previous_version, state.version);
+    state.generation = next.generation;
     state.incremental = true;
     state.phase = RUNNING;
-    state.event_time += 10;
+    state.event_time = next.event_time;
     state.advance()?;
     store.save_resume_state(&state).await?;
     let time = state.event_time;

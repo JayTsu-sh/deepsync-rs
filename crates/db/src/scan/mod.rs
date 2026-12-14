@@ -1,4 +1,5 @@
 //! 扫描持久化接口：单机按作业分表；集群使用按 job_id 隔离的共享表。
+use crate::execution::queries::check_scan_cancellation;
 use crate::scan::cluster::ClusterScanStore;
 use crate::schema::entry::EntrySummary as StorageEntryRecord;
 use crate::{
@@ -126,6 +127,22 @@ impl ScanStore {
         match &self.inner {
             Store::Single(store) => store.load_resume_state().await,
             Store::Cluster(store) => store.load_resume_state().await,
+        }
+    }
+    /// 已加载启动状态、处理旧轮次并保存基线后调用。单机 begin 可能推进旧 manifest。
+    pub async fn begin_scan_generation(&self, now: i64) -> Result<ScanGenerationStart> {
+        match &self.inner {
+            Store::Cluster(store) => store.begin_scan_generation(now).await,
+            Store::Single(store) => {
+                let generation = store.begin_scan_generation().await?;
+                check_scan_cancellation()?;
+                let previous = store.load_resume_state().await?;
+                let mut start = ScanGenerationStart::from_manifest(generation, previous, now)?;
+                // 单机事件表可能包含 manifest 之外的时间戳。
+                check_scan_cancellation()?;
+                start.event_time = store.resume_event_epoch(start.event_time).await?;
+                Ok(start)
+            }
         }
     }
     /// 在 generation 的回标、旧状态失效等操作之前封存本轮原始基线。
@@ -275,8 +292,6 @@ impl ScanStore {
         ping()->Result<()>;
         resume_execution_is_incremental()->Result<bool>;
         save_resume_state(state:&ScanResumeState)->Result<()>;
-        begin_scan_generation()->Result<u8>;
-        resume_event_epoch(now:i64)->Result<i64>;
         cleanup_resume_batch()->Result<()>;
 
 

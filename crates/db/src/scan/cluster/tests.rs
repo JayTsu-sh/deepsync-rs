@@ -15,21 +15,95 @@ use tokio::{join, sync::Barrier, task::JoinSet};
 use tokio_util::sync::CancellationToken;
 use utils::app_config::ClickHouseMode;
 
+fn mock_config(mock: &Mock) -> ClickHouseConfig {
+    ClickHouseConfig {
+        mode: ClickHouseMode::Cluster,
+        cluster: Some("clickhouse".into()),
+        dsn: mock.url().into(),
+        database: "schema_once".into(),
+        username: "default".into(),
+        password: None,
+        dial_timeout: 1,
+        read_timeout: 1,
+    }
+}
+
 fn mock_schema_store(mock: &Mock) -> Result<ClusterScanStore> {
-    ClusterScanStore::new(
-        &ClickHouseConfig {
-            mode: ClickHouseMode::Cluster,
-            cluster: Some("clickhouse".into()),
-            dsn: mock.url().into(),
-            database: "schema_once".into(),
-            username: "default".into(),
-            password: None,
-            dial_timeout: 1,
-            read_timeout: 1,
-        },
-        "clickhouse",
-        "job",
-    )
+    ClusterScanStore::new(&mock_config(mock), "clickhouse", "job")
+}
+
+#[tokio::test]
+async fn cluster_ping_checks_connectivity_and_membership_in_one_request() -> Result<()> {
+    let mock = Mock::new();
+    let store = mock_schema_store(&mock)?;
+    mock.add(handlers::provide([6u64]));
+    store.ping().await?;
+    mock.add(handlers::provide([0u64]));
+    assert!(matches!(store.ping().await, Err(DatabaseError::ConfigError(_))));
+    Ok(())
+}
+
+#[tokio::test]
+async fn generation_start_rejects_invalid_committed_generation() -> Result<()> {
+    let mock = Mock::new();
+    let store = mock_schema_store(&mock)?;
+    mock.add(handlers::provide([CommittedScan {
+        job_id: "job".into(),
+        generation: 2,
+        epoch: 31,
+        ver: 31,
+    }]));
+    assert!(matches!(
+        store.begin_scan_generation(32).await,
+        Err(DatabaseError::ConversionError(_))
+    ));
+    Ok(())
+}
+
+#[tokio::test]
+async fn generation_start_rejects_epoch_overflow() -> Result<()> {
+    let mock = Mock::new();
+    let store = crate::scan::ScanStore::new(&mock_config(&mock), "job")?;
+    mock.add(handlers::provide::<CommittedScan>([]));
+    mock.add(handlers::provide([state(i64::MAX, false, 1)]));
+    assert!(matches!(
+        store.begin_scan_generation(12).await,
+        Err(DatabaseError::ConversionError(message)) if message.contains("epoch overflow")
+    ));
+    Ok(())
+}
+
+#[tokio::test]
+async fn generation_start_reads_latest_manifest_once_after_startup_cleanup() -> Result<()> {
+    let mock = Mock::new();
+    let store = crate::scan::ScanStore::new(&mock_config(&mock), "job")?;
+    for _ in 0..3 {
+        mock.add(handlers::provide([0u64]));
+    }
+    mock.add(handlers::provide(
+        ["job_id", "epoch", "batch_id", "current_state", "is_deleted"].map(String::from),
+    ));
+    mock.add(handlers::provide([(72u64, 6u64)]));
+    mock.add(handlers::provide::<(u8, u64)>([]));
+    mock.add(handlers::provide([state(31, false, 1)]));
+    assert_eq!(store.load_resume_state().await?.map(|s| s.version), Some(31));
+
+    // 恢复旧轮次可能推进 manifest。新轮次只需读已提交代次和最新 manifest。
+    mock.add(handlers::provide([CommittedScan {
+        job_id: "job".into(),
+        generation: 1,
+        epoch: 31,
+        ver: 31,
+    }]));
+    let mut latest = state(41, true, 0);
+    latest.version = 53;
+    latest.phase = crate::scan::ABANDONED;
+    mock.add(handlers::provide([latest]));
+    let start = store.begin_scan_generation(20).await?;
+    assert_eq!(start.generation, 0);
+    assert_eq!(start.previous_version, 53);
+    assert_eq!(start.event_time, 42);
+    Ok(())
 }
 
 #[tokio::test]

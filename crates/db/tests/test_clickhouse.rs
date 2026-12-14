@@ -397,7 +397,7 @@ mod clickhouse_integration_tests {
         store.initialize().await.unwrap();
         store.prepare_incremental().await.unwrap();
         store.load_resume_state().await.unwrap();
-        let generation = store.begin_scan_generation().await.unwrap();
+        let generation = store.begin_scan_generation(10).await.unwrap().generation;
         let state = ScanResumeState {
             id: 1,
             schema_version: 1,
@@ -537,7 +537,7 @@ mod clickhouse_integration_tests {
             schema_version: 1,
             version: 1,
             request_key: "native-single".into(),
-            generation: store.begin_scan_generation().await.unwrap(),
+            generation: store.begin_scan_generation(10).await.unwrap().generation,
             incremental: false,
             phase: 0,
             event_time: 10,
@@ -566,10 +566,15 @@ mod clickhouse_integration_tests {
             .commit_scan_generation(&state, &mut GenerationCommitResult::NotCommitted)
             .await
             .unwrap();
-        state.generation = store.begin_scan_generation().await.unwrap();
+        let next = store.begin_scan_generation(20).await.unwrap();
+        // 单机 begin 会把旧的 FINALIZING 标记为已放弃，必须从回读的新版本继续。
+        assert_eq!(next.previous_version, state.version + 1);
+        assert_eq!(next.event_time, 20);
+        state.version = next.previous_version;
+        state.generation = next.generation;
         state.incremental = true;
         state.phase = 0;
-        state.event_time = 20;
+        state.event_time = next.event_time;
         state.advance().unwrap();
         store.save_resume_state(&state).await.unwrap();
         let current = vec![

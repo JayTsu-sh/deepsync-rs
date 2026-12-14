@@ -25,8 +25,8 @@ use crate::error::{DatabaseError, Result};
 use crate::execution::base_client;
 #[cfg(test)]
 use crate::scan::FINALIZING;
-use crate::scan::ScanResumeState;
 use crate::scan::ScanResumeStatistics;
+use crate::scan::{ScanGenerationStart, ScanResumeState};
 use crate::schema::columns::FILE_SCAN_COLUMNS_LIST;
 use crate::schema::columns::{FILE_INCREMENTAL_SCAN_COLUMNS_DEFINITION, FILE_SCAN_COLUMNS_DEFINITION};
 #[cfg(test)]
@@ -157,7 +157,7 @@ impl ClusterScanStore {
     }
 
     pub(crate) async fn ping(&self) -> Result<()> {
-        self.client.query("SELECT 1").fetch_quorum_one::<u8>().await?;
+        // 集群配置查询本身已经验证连接，执行中的故障探测仍由独立监控负责。
         let count: u64 = self
             .client
             .query("SELECT count() FROM system.clusters WHERE cluster=?")
@@ -404,10 +404,23 @@ impl ClusterScanStore {
     }
 
     pub(crate) async fn load_resume_state(&self) -> Result<Option<ScanResumeState>> {
-        let database = identifier(&self.database)?;
         self.initialize().await?;
         self.cleanup_abandoned_batches().await?;
-        let row=self.client.query(&format!("SELECT id,schema_version,version,request_key,generation,incremental,phase,event_time,observed_entries,checkpoint,statistics,baseline_snapshot,checkpoint_snapshot FROM {database}.scan_resume FINAL WHERE job_id=?")).bind(&self.job_id).fetch_quorum_one::<ScanResumeState>().await;
+        self.read_resume_state().await
+    }
+
+    async fn read_resume_state(&self) -> Result<Option<ScanResumeState>> {
+        let database = identifier(&self.database)?;
+        let row = self
+            .client
+            .query(&format!(
+                "SELECT id,schema_version,version,request_key,generation,incremental,phase,event_time,\
+             observed_entries,checkpoint,statistics,baseline_snapshot,checkpoint_snapshot \
+             FROM {database}.scan_resume FINAL WHERE job_id=?"
+            ))
+            .bind(&self.job_id)
+            .fetch_quorum_one::<ScanResumeState>()
+            .await;
         match row {
             Ok(state) => {
                 state.validate(&state.request_key)?;
@@ -495,8 +508,17 @@ impl ClusterScanStore {
             .await?;
         Ok(count > 0)
     }
-    pub(crate) async fn begin_scan_generation(&self) -> Result<u8> {
-        Ok(1 - self.committed().await?.map_or(0, |state| state.generation))
+    pub(super) async fn begin_scan_generation(&self, now: i64) -> Result<ScanGenerationStart> {
+        let committed = self.committed().await?.map_or(0, |state| state.generation);
+        let generation = 1u8.checked_sub(committed).ok_or_else(|| {
+            DatabaseError::ConversionError(format!(
+                "Invalid committed scan generation {committed}; expected 0 or 1"
+            ))
+        })?;
+        check_scan_cancellation()?;
+        // 启动时已清理遗留分区。按 job_id 分片且 FINAL 后只剩一行，时间和版本取自同一行。
+        let previous = self.read_resume_state().await?;
+        ScanGenerationStart::from_manifest(generation, previous, now)
     }
     pub(crate) async fn restore_resume_generation(&self, state: &ScanResumeState) -> Result<bool> {
         self.epoch.store(state.event_time as u64, Ordering::Relaxed);
@@ -530,21 +552,6 @@ impl ClusterScanStore {
             .bind(state.version)
     }
 
-    pub(crate) async fn resume_event_epoch(&self, now: i64) -> Result<i64> {
-        let database = identifier(&self.database)?;
-        let last: i64 = self
-            .client
-            .query(&format!(
-                "SELECT ifNull(max(event_time),0) FROM {database}.scan_resume FINAL WHERE job_id=?"
-            ))
-            .bind(&self.job_id)
-            .fetch_quorum_one()
-            .await?;
-        Ok(now.max(
-            last.checked_add(1)
-                .ok_or_else(|| DatabaseError::ConversionError("Scan epoch overflow".into()))?,
-        ))
-    }
     pub(crate) async fn prepare_incremental(&self) -> Result<()> {
         Ok(())
     }
