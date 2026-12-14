@@ -32,6 +32,7 @@ class Fault:
         self.snapshot_collections = []
         self.snapshot_creates = 0
         self.candidate_cleanups = 0
+        self.old_metadata_reads = 0
         self.stage_drops = []
         self.disconnected_at = None
         self.first_probe_at = None
@@ -115,6 +116,11 @@ class Relay(http.server.BaseHTTPRequestHandler):
             fault.snapshot_creates += 1
         if "ALTER TABLE " in query and "DELETE WHERE" in query and "CANDIDATE_NEW" in query:
             fault.candidate_cleanups += 1
+        if fault.mode == "deletion-boundary" and body.startswith(b"SELECT"):
+            # 流式查询也使用键集合，只有试读旧元数据的子查询带一页加一行的上限。
+            if (b"AND (relative_path,version_id) IN (SELECT relative_path,version_id FROM" in body[:8192]
+                    and b"LIMIT 4097)" in body[:8192]):
+                fault.old_metadata_reads += 1
         if fault.mode == "summary-refused" and "SELECT OPERATION_TYPE,IS_DIR,IS_SYMLINK,IS_REGULAR_FILE,COUNT()" in query:
             self.send_error(403, "owned fixture rejects the event summary")
             return
@@ -423,7 +429,42 @@ def check_stage_recovery(scan, config, source, database, relay):
     config.write_text(original)
 
 
-def run_mode(binary, work, mode, database, relay, callback_driver, *, full_only=False):
+def check_deletion_boundary(scan, source, database, mode, relay):
+    # 两轮各混入一条 4096 字符的 ASCII 路径。用目录描述符创建文件，避免绝对路径超过 PATH_MAX。
+    files = [source / f"item-{index:05}" for index in range(8191)]
+    for path in files:
+        path.touch()
+    parts = [f"{index:03}" + "d" * 237 for index in range(16)]
+    names = ["a" * 240, "b" * 240]
+    fd = os.open(source, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        for part in parts:
+            os.mkdir(part, dir_fd=fd)
+            child = os.open(part, os.O_RDONLY | os.O_DIRECTORY, dir_fd=fd)
+            os.close(fd)
+            fd = child
+        for name in names:
+            os.close(os.open(name, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600, dir_fd=fd))
+        scan("full", kind="Full")
+        table = "incremental" if mode == "cluster" else "incremental_scan_result"
+        for name, count, reads in zip(names, (4096, 4097), (1, 0), strict=True):
+            for _ in range(count - 1):
+                files.pop().unlink()
+            os.unlink(name, dir_fd=fd)
+            detail = scan(f"delete-{count}", fault="deletion-boundary")["detail"]
+            assert detail["deleted_count"] == count, detail
+            assert relay.fault.old_metadata_reads == reads, relay.fault.old_metadata_reads
+            path = "/".join([*parts, name])
+            assert len(path.encode("ascii")) == 4096
+            match, = rows(f"SELECT count() AS n FROM {database}.{table} FINAL "
+                          f"WHERE relative_path='{path}' AND operation_type='deleted'")
+            assert int(match["n"]) == 1, match
+        assert scan("stable")["detail"]["deleted_count"] == 0
+    finally:
+        os.close(fd)
+
+
+def run_mode(binary, work, mode, database, relay, callback_driver, *, group):
     relay.mode = mode
     source = work / "source"
     source.mkdir(parents=True)
@@ -436,7 +477,7 @@ level = "info"
 concurrency = 2
 [database]
 enabled = true
-batch_size = 10
+batch_size = {10000 if group == "deletions" else 10}
 [database.clickhouse]
 mode = "{mode}"
 {('cluster = "notification_cluster"' if mode == "cluster" else '')}
@@ -450,6 +491,10 @@ read_timeout = 1
     def scan(name, **kwargs):
         return run_scan(binary, work, config, source, database, name, relay, callback_driver=callback_driver, **kwargs)
 
+    if group == "deletions":
+        check_deletion_boundary(scan, source, database, mode, relay)
+        return
+    full_only = group == "cli-resume"
     if callback_driver or full_only:
         full_attempt = scan("full-before", resume=True, fault="before", outcome="not_committed",
                             failed=True, kind="Full")["callback_identity"]
@@ -627,12 +672,12 @@ def run():
         try:
             for mode in ("single", "cluster"):
                 cluster = " ON CLUSTER notification_cluster" if mode == "cluster" else ""
-                for group, driver in (("cli", None), ("cli-resume", None), ("callback", callback_driver)):
+                for group, driver in (("cli", None), ("cli-resume", None), ("callback", callback_driver),
+                                      ("deletions", None)):
                     database = f"ts_scan_result_{uuid.uuid4().hex}"
                     sql(f"CREATE DATABASE {database}{cluster}")
                     try:
-                        run_mode(binary, logs / group / mode, mode, database, relay, driver,
-                                 full_only=group == "cli-resume")
+                        run_mode(binary, logs / group / mode, mode, database, relay, driver, group=group)
                     finally:
                         sql(f"DROP DATABASE {database}{cluster} SYNC")
             check_stream(binary, callback_driver, logs, relay)
