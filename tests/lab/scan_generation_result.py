@@ -180,6 +180,13 @@ def check_report(report, outcome, *, failed):
         assert (report["detail"]["error_count"] > 0 or report["task_error_count"] > 0) == failed, report
 
 
+def exhausted_window(log_lines):
+    # 先前的副本滞后可能已经恢复。全部请求恢复后才会重置窗口，取唯一耗尽记录前的最后一次开始。
+    end, = [i for i, line in enumerate(log_lines) if "ClickHouse connection recovery window exhausted" in line]
+    start = next(line for line in reversed(log_lines[:end]) if "ClickHouse connection recovery started" in line)
+    return (datetime.fromisoformat(log_lines[end].split()[0]) - datetime.fromisoformat(start.split()[0])).total_seconds()
+
+
 def run_scan(binary, work, config, source, database, name, relay, *, resume=False,
              fault=None, outcome="committed", failed=False, kind="Incremental", callback_driver=None, replay=None):
     job = "scan_result"
@@ -258,9 +265,7 @@ def run_scan(binary, work, config, source, database, name, relay, *, resume=Fals
         assert 2.6 <= lower <= upper < 5.5, (name, lower, upper)
     if not callback_driver and fault in ("pending", "pending-timeout", "missing", "stage-timeout"):
         log_lines = scanner_log.read_text().splitlines()
-        started, = [line for line in log_lines if "ClickHouse connection recovery started" in line]
-        expired, = [line for line in log_lines if "ClickHouse connection recovery window exhausted" in line]
-        recovery_window = (datetime.fromisoformat(expired.split()[0]) - datetime.fromisoformat(started.split()[0])).total_seconds()
+        recovery_window = exhausted_window(log_lines)
         assert 2.9 <= recovery_window <= 3.25, (name, recovery_window)
     print(f"{work.parent.name}/{work.name} {name} {outcome} failed={failed} writes={result.writes} "
           f"readbacks={result.probes} recovery_seconds=({lower},{upper}) internal_window={recovery_window} "
