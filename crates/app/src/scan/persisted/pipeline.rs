@@ -1,5 +1,6 @@
 //! 扫描分发及检查点协调。数据库批次 B 写入时，下一批 A 在有界队列中积累。
 use super::{flush_batch, input::ScanInput, workers};
+use crate::consumer::batch::{MAX_PATH_BYTES, observation_path_bytes};
 use crate::error::StorageError;
 use crate::scan::cancellation::ScanCancellation;
 use crate::scan::progress::ScanProgress;
@@ -387,6 +388,7 @@ async fn produce_items(
     mut progress: ScanProgress,
 ) -> Result<()> {
     let mut pending = Vec::with_capacity(DISPATCH_BATCH);
+    let mut path_bytes = 0usize;
     let mut next_save = SaveAction::Capture;
     let mut tick = interval(Duration::from_millis(100));
     tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
@@ -404,6 +406,7 @@ async fn produce_items(
             match item {
                 ResumableScanItem::Resumed(event) => {
                     pending.clear();
+                    path_bytes = 0;
                     cancel.interrupt(forwarder.barrier()).await??;
                     next_save = cancel.interrupt(save(&control, state, SaveAction::Restore)).await??;
                     progress.resumed(&event, statistics).await?;
@@ -411,9 +414,15 @@ async fn produce_items(
                 }
                 ResumableScanItem::Entry(entry) => {
                     next_save = SaveAction::Capture;
+                    path_bytes = path_bytes.saturating_add(observation_path_bytes(&entry));
                     pending.push(Arc::from(entry));
-                    if pending.len() >= DISPATCH_BATCH {
+                    if pending.len() >= DISPATCH_BATCH || path_bytes >= MAX_PATH_BYTES {
                         cancel.interrupt(deliver(&forwarder, &mut pending)).await??;
+                    }
+                    if path_bytes >= MAX_PATH_BYTES {
+                        // 跨分发队列和并行写入者共用预算。仅冲刷，不推进目录检查点。
+                        cancel.interrupt(forwarder.barrier()).await??;
+                        path_bytes = 0;
                     }
                 }
                 ResumableScanItem::Statistics(value) => cancel.interrupt(progress.push(*value, statistics)).await??,
@@ -428,6 +437,7 @@ async fn produce_items(
                     info!(barrier_ms=started.elapsed().as_millis(),prefetched_batches_before=?before,
                         prefetched_batches_after=?source.prefetched_batches(),"Scan checkpoint consumer barrier finished");
 
+                    path_bytes = 0;
                     state.checkpoint = checkpoint.clone();
                     let prefix = progress.checkpoint_counts()?.clone();
                     state.observed_entries = prefix.scanned.total();

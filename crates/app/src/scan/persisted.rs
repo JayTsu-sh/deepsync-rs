@@ -1,5 +1,6 @@
 //! 检查点扫描：先确认结果与事件持久化，再将 opaque 游标写入 ClickHouse。
 use super::statistics::scan_capabilities;
+use crate::consumer::batch::PathBatch;
 use crate::job_execution::JobLease;
 use std::{
     mem::take,
@@ -464,7 +465,7 @@ async fn finalize_events(
     cancel: &ScanCancellation,
 ) -> Result<()> {
     let mut pages = database.resolve_final_events(state.event_time).await?;
-    let mut events = Vec::new();
+    let mut events = PathBatch::new(batch_size);
     loop {
         cancel.check()?;
         let page = pages.next_page().await?;
@@ -473,8 +474,11 @@ async fn finalize_events(
         }
         for entry in page {
             cancel.check()?;
-            events.push(entry);
-            if events.len() >= batch_size {
+            let bytes = entry.item().relative_path.len().saturating_add(match &entry {
+                ScanFinalEvent::Renamed { from_path, .. } => from_path.len(),
+                _ => 0,
+            });
+            if events.push(entry, bytes) {
                 flush_final_events(database, state, consumers, &mut events, cancel).await?;
             }
         }
@@ -486,15 +490,15 @@ async fn finalize_events(
 }
 
 async fn flush_final_events(
-    database: &ScanStore, state: &ScanResumeState, consumers: &TaskStatistics, events: &mut Vec<ScanFinalEvent>,
+    database: &ScanStore, state: &ScanResumeState, consumers: &TaskStatistics, events: &mut PathBatch<ScanFinalEvent>,
     cancel: &ScanCancellation,
 ) -> Result<()> {
     cancel.check()?;
-    database.write_final_events(events, state.event_time).await?;
+    database.write_final_events(events.rows(), state.event_time).await?;
     cancel.check()?;
-    let keys: Vec<_> = events.iter().filter_map(ScanFinalEvent::deletion_key).collect();
+    let keys: Vec<_> = events.rows().iter().filter_map(ScanFinalEvent::deletion_key).collect();
     database.delete_resume_entries(&keys).await?;
-    consumers.record_final_events(events).await;
+    consumers.record_final_events(events.rows()).await;
     events.clear();
     Ok(())
 }
