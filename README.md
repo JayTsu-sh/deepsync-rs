@@ -1145,7 +1145,9 @@ python tools/log_analyzer.py --app /tmp/app.json.log --error /tmp/error.log -o /
 依赖版本见 [Cargo.toml](Cargo.toml) 和 [Cargo.lock](Cargo.lock)。
 app 通过 data-mover 访问存储，db 负责数据库布局，transport 负责跨进程消息。
 恢复进度由目标存储负责。
-旧 `.deepsync-part` 和本地 offset 记录不能授权新引擎恢复。
+旧版 TerraSync 的 `.terrasync-part` 文件和本地 offset 记录不能用于恢复新引擎的任务。
+
+**复用目标目录时，先不要启用 `--delete-target`。** 即使使用新库和新任务，远端接收端清理孤儿文件时也只按 `.deepsync-part` 后缀保护续传临时文件，未匹配的 `.terrasync-part` 文件可能被删除。先结束旧任务并确认写入已停止，检查目标目录及其子目录，将仍需保留的临时文件备份到清理范围之外。核对备份和待清理范围后，再按需开启目标清理。
 
 Sender 和 Receiver 需使用兼容的[远端协议版本](crates/transport/src/message.rs)，当前双方均要求 v14。SMB URL 不再接受
 `smb2_only` 查询参数。观察快照解码需要提供对应连接的 `BackendIdentity`；

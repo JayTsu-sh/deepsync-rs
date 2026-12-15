@@ -574,7 +574,7 @@ functional_passed=true、cleanup_passed=true、performance_passed=null；其 1ms
   当时仅部分专项性能通过，明确未完成当前路径的完整性能矩阵；历史 #137 成绩不能充当该路径通过的证据。
 
 这些是已合并记录和提交文档中的历史实测值。旧的原始 acceptance-report.json、RSS 文件及
-`/work/terrasync-scan-revalidation-20261104/deepsync-production` 未在原位置找到，不宣称再次核验了旧二进制身份。
+`/work/terrasync-scan-revalidation-20261104/terrasync-production` 未在原位置找到，不宣称再次核验了旧二进制身份。
 现存证据已归档 `/work/terrasync-db-refactor-evidence/remote-223-ab/history-reference/`。
 
 按用户明确要求，正式 whole-share A/B 改为 concurrency=16、batch_size=100000，两版真实 CLI 及独立运行库保持同一摘要。
