@@ -4,7 +4,10 @@
 
 ## 目录收尾与元数据取消
 
-从仓库根目录执行。准备 Rust 工具链和 Docker，确认可启动隔离的 ClickHouse 容器。S3 用例还需要 RustFS 镜像。每次只选择一个场景。
+在 Linux 上从仓库根目录执行，每次只选择一个场景。准备 Python 3、Rust 工具链、Docker 和 `nsenter`。运行账号须能启动隔离的 ClickHouse 容器，并通过 `nsenter -n` 进入容器的网络命名空间。测试默认使用 Cargo 离线模式，请提前用同一账号执行 `cargo fetch --locked` 或确认依赖已缓存。
+
+- `--directory-completion` 需要修改临时目录和文件的属主，并以 UID/GID 65534 启动子进程。请确认运行账号具备这些权限。
+- `--metadata-cancel` 还需要 RustFS 镜像。用运行脚本的同一个 Python 解释器执行 `python3 -c "import boto3, botocore"`，确认两个模块均可导入。
 
 ```bash
 python3 tests/lab/run-notification-archive-local.py --directory-completion
