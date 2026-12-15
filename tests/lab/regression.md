@@ -1,6 +1,6 @@
 # 迁移与清理回归指南
 
-执行前先核对[实验室准备和资源约束](README.md)。各节保留当时验证的环境和测量结果。
+执行前先核对[实验室准备和资源约束](README.md)。各节保留当时验证的环境和测量结果。环境刷新后，部分旧 `/tmp` 样本和日志已丢失，相关路径仅供追溯。参见[历史证据可用性说明](../../docs/archive/validation/lab-2026-11.md)。当前验收需重新采集证据。
 
 ## 目录收尾与元数据取消
 
@@ -139,9 +139,17 @@ CLI／ClickHouse／callback、NFSv4.0／4.2／pNFS、掉电及吞吐／RSS 仍�
 
 ### NFS 元数据计划的实际请求审计
 
-`migration::plan::nfs_real_tests::real_nfs_metadata_plan_controls_acl_reads_and_preserves_data_on_failure`
-是 app lib ignored 真实用例，使用原生 `run-nfs-direct-contract.py --contract metadata-plan
---test-name <该用例名>` 及独占源前缀，通过 `LAB_METADATA_PLAN_TARGET_URL` 指定独立目标子前缀。
+在锁定的 data-mover-rs（`c52c210`）仓库根目录运行。将 `APP_LIB_TEST_BINARY` 设为预编译的 app lib 测试程序绝对路径，
+`NFS_SOURCE_URL` 设为已准备好的独占 NFS 源 URL（路径须匹配 `/srv/nfs/v4:/ci/nightly-nfs-direct-[A-Za-z0-9_-]+`），
+`NFS_TARGET_URL` 设为独立的 NFS 目标 URL。两个前缀不得重叠。
+
+```bash
+LAB_METADATA_PLAN_TARGET_URL="${NFS_TARGET_URL:?}" \
+  python3 tests/lab/run-nfs-direct-contract.py --contract metadata-plan \
+  --binary "${APP_LIB_TEST_BINARY:?}" --url "${NFS_SOURCE_URL:?}" \
+  --test-name migration::plan::nfs_real_tests::real_nfs_metadata_plan_controls_acl_reads_and_preserves_data_on_failure
+```
+
 对象目标计划使用 S3 能力投影，实际复制目标为 NFS；该用例不宣称已运行 S3 服务。
 
 锁定 nfs-rs fdc541c、data-mover a655be9 后，实际 GETATTR／LOOKUP／READDIR 掩码审计
@@ -163,7 +171,7 @@ SourceMetadataAcquisitionFailed 的 ACL／PermissionDenied 原因；目标数据
 
 `migration::source_cleanup::real_tests::target_s3::real_target_s3_persistence_gates_unchanged_source_removal`
 是 app lib ignored 真实用例，使用 data-mover 的[隔离 RustFS runner](https://github.com/JayTsu-sh/data-mover-rs/blob/c52c2100a8d248b157cfaea7d91984dd0b5bc045/tests/lab/run-source-purge-local.py)。在对应版本的 data-mover-rs 仓库根目录执行
-`tests/lab/run-source-purge-local.py --namespace-persistence`，并以
+`python3 tests/lab/run-source-purge-local.py --namespace-persistence`，并以
 `LAB_S3_PURGE_TEST_BINARY` 指定编译好的 app lib 测试程序，`LAB_S3_PURGE_TEST_NAME` 指定上述精确名称。
 先用 `--list` 确认测试存在，防止过滤为空被当作通过。runner 创建独占版本化桶和前缀，
 播种三份相同内容的目标版本及哨兵；Local 源文件与既有目标一致，用于模拟本轮跳过数据的项。
