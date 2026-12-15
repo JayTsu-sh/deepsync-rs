@@ -1,4 +1,4 @@
-# Deepsync integration lab
+# DeepSync integration lab
 
 Python fixtures use [rust_cases.py](rust_cases.py) to resolve each scenario by
 its function name against the selected binary's ignored tests. An absent or

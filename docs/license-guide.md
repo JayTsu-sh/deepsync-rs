@@ -1,8 +1,8 @@
-# Deepsync License 使用指南
+# DeepSync License 使用指南
 
 ## 概述
 
-Deepsync 使用离线 license 授权系统。License 文件（JSON 格式）包含被授权人信息、有效期和机器绑定信息。License 有**激活有效期**，签发后必须在规定时间内完成激活，过期后 license 文件将无法再被激活。
+DeepSync 使用离线 license 授权系统。License 文件（JSON 格式）包含被授权人信息、有效期和机器绑定信息。License 有**激活有效期**，签发后必须在规定时间内完成激活，过期后 license 文件将无法再被激活。
 
 ---
 

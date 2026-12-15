@@ -1,6 +1,6 @@
-# Rust Deepsync
+# Rust DeepSync
 
-Rust Deepsync 是一个高性能的文件系统同步和扫描工具，使用Rust语言开发。它提供了强大的文件扫描、过滤和同步功能，支持校验和验证和访问控制列表(ACL)同步。
+Rust DeepSync 是一个高性能的文件系统同步和扫描工具，使用Rust语言开发。它提供了强大的文件扫描、过滤和同步功能，支持校验和验证和访问控制列表(ACL)同步。
 
 开发者可从[领域与代码导航](docs/architecture.md)查找任务入口、模块职责和状态边界。
 
@@ -19,7 +19,7 @@ Rust Deepsync 是一个高性能的文件系统同步和扫描工具，使用Rus
 
 ## Feature支持
 
-Rust Deepsync支持通过Feature机制启用可选功能，您可以在构建时选择启用特定的Feature：
+Rust DeepSync 支持通过Feature机制启用可选功能，您可以在构建时选择启用特定的Feature：
 
 ### 可用的Feature
 
@@ -83,7 +83,7 @@ cargo run --features gui -- gui --port 8080
 
 ## 存储协议支持
 
-Rust Deepsync 支持多种存储协议，每种协议都提供了特定的功能和优化：
+Rust DeepSync 支持多种存储协议，每种协议都提供了特定的功能和优化：
 
 ### 本地文件系统
 
@@ -154,7 +154,7 @@ Rust Deepsync 支持多种存储协议，每种协议都提供了特定的功能
 
 ## License 授权
 
-Deepsync 使用离线 license 授权系统。首次使用前需要获取并激活 license 文件。
+DeepSync 使用离线 license 授权系统。首次使用前需要获取并激活 license 文件。
 
 ### 获取 License
 
@@ -201,7 +201,7 @@ License activated successfully.
 
 ## 命令行用法
 
-Rust Deepsync 提供了以下主要子命令：`scan`、`sync`、`integrity-check`、`rm`、`config`、`gui`（需要 gui Feature）和 `ace`（仅Windows可用）。
+Rust DeepSync 提供了以下主要子命令：`scan`、`sync`、`integrity-check`、`rm`、`config`、`gui`（需要 gui Feature）和 `ace`（仅Windows可用）。
 
 ### 基本语法
 
@@ -386,7 +386,7 @@ deepsync -c config.toml copy-changes my_sync <EXECUTION_ID> --limit 50
 结果包含执行阶段、普通文件按分类及处理结果分组的数量，以及具体路径。修改分为内容变化、仅元数据变化和两者均变化。已识别的重命名保留旧路径和新路径。旧目标缺失后通过复制恢复时显示 `copied`。目标已移动但后续更新失败时，移动和更新分别显示结果。处理失败的新增、修改和重命名保留原分类及原因，成功数以任务报告为准。删除相关行分别显示源端存在性和目标端处理结果。按策略保留目标或执行失败留下尚未核验的范围时，`Target preserved` 行给出保留范围、源端未核验状态和原因。`archive coverage` 显示 `Complete`、`Partial` 或 `Unavailable`，分别表示完整归档、仅返回已归档的部分和归档表缺失。若还有结果，命令会打印下一页的 `--offset`。
 
 **跨协议同步支持：**
-Rust Deepsync 支持在不同存储协议之间进行文件同步，包括：
+Rust DeepSync 支持在不同存储协议之间进行文件同步，包括：
 - 本地文件系统 ↔ 本地文件系统
 - 本地文件系统 ↔ NFS v3/v4.1
 - 本地文件系统 ↔ S3兼容对象存储
@@ -398,7 +398,7 @@ Rust Deepsync 支持在不同存储协议之间进行文件同步，包括：
 - SMB/CIFS ↔ SMB/CIFS
 
 **QoS流量控制：**
-Rust Deepsync提供了灵活的QoS（服务质量）流量控制机制，支持带宽限制和IOPS限制两个维度，可以精细管理同步过程中的资源使用：
+Rust DeepSync 提供了灵活的QoS（服务质量）流量控制机制，支持带宽限制和IOPS限制两个维度，可以精细管理同步过程中的资源使用：
 
 - **带宽限制（--qos）**：设置同步过程中的平均带宽速率限制，支持多种单位格式，如 `1GiB/s`、`100MiB/s`、`500KB/s` 等
 - **峰值速率乘数（--peak-qos-rate）**：设置允许的峰值速率与平均速率的倍数关系，默认值为2.0
@@ -758,7 +758,7 @@ Note: 具体示例可以参见app\tests\test_scan.rs里的相关测试用例。
 
 ## 配置文件
 
-Rust Deepsync 使用TOML格式的配置文件。配置优先级为：**CLI 命令行参数 > `-c` 配置文件 > 内置默认配置**。
+Rust DeepSync 使用TOML格式的配置文件。配置优先级为：**CLI 命令行参数 > `-c` 配置文件 > 内置默认配置**。
 
 **默认配置路径：** 程序内置了默认配置，也可以通过 `-c` / `--config` 选项指定自定义配置文件来覆盖默认值。完整的当前配置可以通过 `deepsync config` 命令查看。
 
@@ -768,11 +768,11 @@ Rust Deepsync 使用TOML格式的配置文件。配置优先级为：**CLI 命�
 - `[scan]` 下的 `depth`、`match`、`exclude`
 - `[sync]` 下的 `enable_integrity_check`、`enable_acl`、`qos`、`peak_qos_rate`、`block_size`
 
-Rust Deepsync 使用 ClickHouse 存储扫描和同步状态。
+Rust DeepSync 使用 ClickHouse 存储扫描和同步状态。
 
 **ClickHouse 远程访问配置：**
 
-ClickHouse 默认仅监听本地回环地址（`127.0.0.1`），如果 Rust Deepsync 与 ClickHouse 不在同一台机器上，需要修改 ClickHouse Server 配置文件以允许远程访问。
+ClickHouse 默认仅监听本地回环地址（`127.0.0.1`），如果 Rust DeepSync 与 ClickHouse 不在同一台机器上，需要修改 ClickHouse Server 配置文件以允许远程访问。
 
 编辑 `/etc/clickhouse-server/config.xml`（或 `config.d/` 下的自定义配置文件），取消注释或添加 `<listen_host>` 配置：
 
@@ -954,7 +954,7 @@ deepsync integrity-check --id nfs_check nfs://fileserver:/share/data?uid=1000&gi
 
 ## 任务（Job）管理
 
-每个扫描、同步或ACE操作任务执行时，Rust Deepsync 会在程序运行目录下的 `jobs` 文件夹中生成对应的任务目录。任务目录具有以下重要作用：
+每个扫描、同步或ACE操作任务执行时，Rust DeepSync 会在程序运行目录下的 `jobs` 文件夹中生成对应的任务目录。任务目录具有以下重要作用：
 
 1. **存储任务状态**：任务目录保存任务运行时状态；扫描结果和同步状态存储在 ClickHouse 中。
 2. **增量操作依据**：任务目录作为全量操作和增量操作的评判标准。如果job目录已存在并再次执行相同id的任务，则系统会自动视为增量操作。
@@ -967,7 +967,7 @@ deepsync integrity-check --id nfs_check nfs://fileserver:/share/data?uid=1000&gi
 
 ## 日志与调用链追踪
 
-Rust Deepsync 使用 [tracing](https://docs.rs/tracing) 提供分层日志和调用链追踪能力。
+Rust DeepSync 使用 [tracing](https://docs.rs/tracing) 提供分层日志和调用链追踪能力。
 
 ### 日志文件
 
@@ -1147,7 +1147,20 @@ app 通过 data-mover 访问存储，db 负责数据库布局，transport 负责
 恢复进度由目标存储负责。
 旧版 TerraSync 的 `.terrasync-part` 文件和本地 offset 记录不能用于恢复新引擎的任务。
 
-**复用目标目录时，先不要启用 `--delete-target`。** 即使使用新库和新任务，远端接收端清理孤儿文件时也只按 `.deepsync-part` 后缀保护续传临时文件，未匹配的 `.terrasync-part` 文件可能被删除。先结束旧任务并确认写入已停止，检查目标目录及其子目录，将仍需保留的临时文件备份到清理范围之外。核对备份和待清理范围后，再按需开启目标清理。
+#### TerraSync 与 DeepSync 之间切换
+
+**升级和回退都要先停调度，再切换版本。** 禁用定时任务和自动重启，等待现有任务结束，停止原版本的 Web 服务和接收端，确认目标目录已停止写入。新旧版本使用不同的数据库作业锁和 Web 锁，即使任务 ID 相同也不能依赖这些锁跨版本互斥。不要滚动切换或让两个版本并行调度同一批任务。
+
+复用目标目录时，在恢复调度前先禁用 `--delete-target`。远端接收端清理孤儿文件时仅识别本版本的续传后缀。即使使用新库和新任务，另一版本留下的未匹配文件仍可能被删除。
+
+| 切换方向 | 需要检查的临时文件 |
+|---|---|
+| 升级到 DeepSync | `*.terrasync-part` |
+| 回退到 TerraSync | `*.deepsync-part` |
+
+递归检查目标目录，将仍需保留的临时文件备份到清理范围之外并核验。确认只有目标版本在运行后再恢复调度，核对待清理范围后再按需启用目标清理。
+
+#### 远端协议与快照
 
 Sender 和 Receiver 需使用兼容的[远端协议版本](crates/transport/src/message.rs)，当前双方均要求 v14。SMB URL 不再接受
 `smb2_only` 查询参数。观察快照解码需要提供对应连接的 `BackendIdentity`；

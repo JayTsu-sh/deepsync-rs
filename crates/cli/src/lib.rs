@@ -241,9 +241,9 @@ pub async fn cli_match() -> error::Result<()> {
     }
     // ========================
 
-    println!(" 🚀 Deepsync {APP_VERSION} | (c) 2025 LenovoNetapp, Inc. \n");
+    println!(" 🚀 DeepSync {APP_VERSION} | (c) 2025 LenovoNetapp, Inc. \n");
 
-    info!(" 🚀 Deepsync {} | (c) 2025 LenovoNetapp, Inc.", APP_VERSION);
+    info!(" 🚀 DeepSync {} | (c) 2025 LenovoNetapp, Inc.", APP_VERSION);
 
     // Execute the subcommand（job 类命令使用 resolved_job_id）
     let job_id_ref = resolved_job_id.as_deref();
