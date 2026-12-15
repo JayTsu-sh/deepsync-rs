@@ -21,7 +21,7 @@ if [[ -n "${LAB_S3_ACCESS_KEY:-}" && -n "${LAB_S3_SECRET_KEY:-}" ]]; then
   done
 fi
 
-rm -rf -- "/tmp/terrasync-lab/$run_id"
+rm -rf -- "/tmp/deepsync-lab/$run_id"
 
 for host in "$LAB_SOURCE_MGMT" "$LAB_DEST_MGMT"; do
   ssh_lab_root "$host" \

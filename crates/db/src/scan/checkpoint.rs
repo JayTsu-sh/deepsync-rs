@@ -198,7 +198,7 @@ impl ScanCuts {
         }
         self.synchronize(source).await?;
         let (target, original) = (self.qualified(cut)?, self.qualified(source)?);
-        let path = format!("/clickhouse/terrasync/{}/{cut}/{{shard}}", self.database);
+        let path = format!("/clickhouse/deepsync/{}/{cut}/{{shard}}", self.database);
         let tombstone = if events { "" } else { ",is_deleted" };
         self.client
             .query(&format!(

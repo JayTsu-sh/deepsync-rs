@@ -71,7 +71,7 @@ class Relay(http.server.BaseHTTPRequestHandler):
             "INSERT INTO STATE_SCAN_RESULT " in query and "SCAN_EPOCH" in query
         )
         ping = "SELECT COUNT() FROM SYSTEM.CLUSTERS WHERE CLUSTER=" if self.server.mode == "cluster" else "SELECT 1"
-        if fault.mode == "preflight" and "LOG_COMMENT=TERRASYNC-SCAN-" in query and ping in query:
+        if fault.mode == "preflight" and "LOG_COMMENT=DEEPSYNC-SCAN-" in query and ping in query:
             self.send_error(403, "owned fixture rejects the initial scanner ping")
             return
         headers = {key: value for key, value in self.headers.items()
@@ -244,10 +244,10 @@ def run_scan(binary, work, config, source, database, name, relay, *, resume=Fals
     command = [str(binary), "-c", str(config), "scan", "--id", job]
     if resume:
         command.append("--resume")
-    environment = {key: value for key, value in os.environ.items() if not key.startswith("TERRASYNC_LAB_SCAN_")}
+    environment = {key: value for key, value in os.environ.items() if not key.startswith("DEEPSYNC_LAB_SCAN_")}
     environment["RUST_LOG"] = "info,db::scan::checkpoint=debug,app::scan::persisted=debug,db::scan::rows=debug"
     if fault in ("before", "rollback"):
-        environment["TERRASYNC_LAB_SCAN_FAIL_AFTER_FINALIZING"] = "1"
+        environment["DEEPSYNC_LAB_SCAN_FAIL_AFTER_FINALIZING"] = "1"
     # 将每个子进程的内部诊断日志放到本轮证据目录，与同键的其他实验隔离。
     log_root = work / name
     environment["CARGO_MANIFEST_DIR"] = str(log_root / "fixture")
@@ -690,7 +690,7 @@ def check_stream(binary, callback_driver, logs, relay):
 
 
 def run():
-    binary = Path(os.environ["LAB_TERRASYNC_BIN"]).resolve(strict=True)
+    binary = Path(os.environ["LAB_DEEPSYNC_BIN"]).resolve(strict=True)
     callback_driver = Path(os.environ["LAB_SCAN_CALLBACK_DRIVER"]).resolve(strict=True)
     logs = Path(os.environ["LAB_SCAN_RESULT_LOG_DIR"]).resolve()
     logs.mkdir(parents=True, exist_ok=False)

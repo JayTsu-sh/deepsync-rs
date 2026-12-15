@@ -78,7 +78,7 @@ class SingleProcessMatrixTest(unittest.TestCase):
                 "setup": "passed",
                 "cleanup": {"source": "passed", "destination": "passed"},
             },
-            "mode": "terrasync_single_process",
+            "mode": "deepsync_single_process",
             "cleanup": {"hdfs": "passed", "s3_dxn": "passed", "cifs": "passed"},
             "operations": transfers + [
                 {"operation": name, "status": "passed", "exit_code": 0, "write_outcome": outcome}
@@ -369,10 +369,10 @@ class SingleProcessMatrixTest(unittest.TestCase):
         self.assertIn("profiles=(local nfs3 nfs40 nfs41 cifs_fas2750 s3_standard s3_dxn hdfs)", runner)
         self.assertIn("run-single-process-matrix.sh", LIFECYCLE_PATH.read_text())
         self.assertNotIn("continue-on-error", workflow)
-        self.assertNotIn("run_terrasync sync", runner)
-        self.assertNotIn("run_terrasync integrity-check", runner)
+        self.assertNotIn("run_deepsync sync", runner)
+        self.assertNotIn("run_deepsync integrity-check", runner)
         self.assertIn("single_process_matrix", runner)
-        self.assertNotIn("terrasync rm", runner)
+        self.assertNotIn("deepsync rm", runner)
         self.assertIn('if [[ "$source" == "local" ]]; then', runner)
         self.assertIn('mkdir -p "$source_root"', runner)
         self.assertIn('if [[ "$destination" == "local" ]]; then', runner)
@@ -407,7 +407,7 @@ class SingleProcessMatrixTest(unittest.TestCase):
             self.assertEqual(workflow_text[reconcile:upload].count("LIFECYCLE_OUTCOME: ${{ steps.single_matrix.outcome }}"), 2)
             self.assertEqual(workflow_text[reconcile:upload].count("TS_SINGLE_WORKFLOW_CANCELLED: ${{ job.status == 'cancelled' }}"), 2)
             self.assertIn("always()", workflow_text[upload:])
-            self.assertIn("~/.local/state/terrasync-single-matrix/", workflow_text[upload:])
+            self.assertIn("~/.local/state/deepsync-single-matrix/", workflow_text[upload:])
         for secret in ("LAB_CIFS_NIGHTLY_USERNAME", "LAB_CIFS_NIGHTLY_PASSWORD",
                        "LAB_DXN_NIGHTLY_ACCESS_KEY", "LAB_DXN_NIGHTLY_SECRET_KEY"):
             self.assertIn(f"${{{{ secrets.{secret} }}}}", workflow)
@@ -433,6 +433,12 @@ class SingleProcessMatrixTest(unittest.TestCase):
             ):
                 shutil.copy2(ROOT / "tests/lab" / filename, lab)
             subprocess.run(["bash", "-ec", command], cwd=directory, check=True)
+            # 旧版脚本即使齐全，v6 仍可能产出 terrasync 二进制和证据目录。
+            lifecycle = lab / LIFECYCLE_PATH.name
+            lifecycle.write_text(lifecycle.read_text().replace("lifecycle contract v7", "lifecycle contract v6"))
+            result = subprocess.run(["bash", "-ec", command], cwd=directory, capture_output=True)
+            self.assertEqual(result.returncode, 2)
+            shutil.copy2(LIFECYCLE_PATH, lifecycle)
             for script in lab.iterdir():
                 with self.subTest(missing=script.name):
                     script.unlink()
@@ -849,7 +855,7 @@ class MatrixRunnerTest(unittest.TestCase):
         self.addCleanup(temp.cleanup)
         self.root = pathlib.Path(temp.name)
         self.run_id = f"nightly-cifs-mock-{uuid.uuid4().hex}"
-        self.lab_root = pathlib.Path("/tmp/terrasync-lab") / self.run_id
+        self.lab_root = pathlib.Path("/tmp/deepsync-lab") / self.run_id
         self.addCleanup(shutil.rmtree, self.lab_root, ignore_errors=True)
         self.state = self.root / "state" / self.run_id
         self.report_path = self.state / "evidence" / "matrix.json"

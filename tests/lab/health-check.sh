@@ -29,4 +29,4 @@ done
   exit 1
 }
 
-echo "terrasync lab is healthy"
+echo "deepsync lab is healthy"

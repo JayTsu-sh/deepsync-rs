@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# TS-SINGLE lifecycle contract v6
+# TS-SINGLE lifecycle contract v7
 # The caller holds the shared lab lock until this command exits.
 set -euo pipefail
 run_id="${1:?run id required}"
@@ -33,7 +33,7 @@ run_phase() {
 }
 
 # 只认本次生产进程成功创建状态目录的回执，不能凭 run ID 接管旧目录。
-TS_SINGLE_CLAIM_FILE="$(mktemp "${RUNNER_TEMP:-/tmp}/terrasync-matrix-claim.XXXXXXXX")"
+TS_SINGLE_CLAIM_FILE="$(mktemp "${RUNNER_TEMP:-/tmp}/deepsync-matrix-claim.XXXXXXXX")"
 export TS_SINGLE_CLAIM_FILE
 trap 'rm -f -- "$TS_SINGLE_CLAIM_FILE"' EXIT
 producer_status=0

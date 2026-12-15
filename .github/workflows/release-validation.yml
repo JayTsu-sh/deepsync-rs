@@ -4,14 +4,14 @@ on:
   workflow_dispatch:
     inputs:
       ref:
-        description: Branch, commit, or tag with TS-SINGLE lifecycle contract v6 (defaults to the dispatch commit)
+        description: Branch, commit, or tag with TS-SINGLE lifecycle contract v7 (defaults to the dispatch commit)
         required: false
 
 permissions:
   contents: read
 
 concurrency:
-  group: terrasync-release
+  group: deepsync-release
   cancel-in-progress: false
 
 jobs:
@@ -49,8 +49,8 @@ jobs:
              ! grep -Fxq '# TS-SINGLE matrix report v3' tests/lab/run-single-process-matrix.sh ||
              ! grep -Fxq '# TS-SINGLE matrix report v3' tests/lab/validate-single-process-matrix.py ||
              ! grep -Fxq '# TS-SINGLE matrix report v3' tests/lab/single-matrix-evidence.py ||
-             ! grep -Fxq '# TS-SINGLE lifecycle contract v6' "$lifecycle"; then
-            echo '::error::The selected release ref does not support TS-SINGLE lifecycle contract v6. Select a ref containing the current matrix producer and reconciler.'
+             ! grep -Fxq '# TS-SINGLE lifecycle contract v7' "$lifecycle"; then
+            echo '::error::The selected release ref does not support TS-SINGLE lifecycle contract v7. Select a ref containing the current matrix producer and reconciler.'
             exit 2
           fi
       - uses: dtolnay/rust-toolchain@stable
@@ -63,7 +63,7 @@ jobs:
         run: tests/lab/prepare-run.sh "$RUN_ID"
       - name: Start from a clean release build
         run: cargo clean
-      - run: flock --wait 10800 /tmp/terrasync-lab-tests.lock cargo test --workspace --all-features --exclude terrasync-rs --locked --no-fail-fast
+      - run: flock --wait 10800 /tmp/terrasync-lab-tests.lock cargo test --workspace --all-features --exclude deepsync-rs --locked --no-fail-fast
       - name: TS-SINGLE matrix contract
         run: python3 -m unittest tests/test_single_process_matrix.py
       - run: flock --wait 10800 /tmp/terrasync-lab-tests.lock cargo test --locked --test remote_process_e2e --no-fail-fast
@@ -120,10 +120,10 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: single-process-matrix-${{ env.RUN_ID }}
-          path: ~/.local/state/terrasync-single-matrix/${{ env.RUN_ID }}/evidence
+          path: ~/.local/state/deepsync-single-matrix/${{ env.RUN_ID }}/evidence
           if-no-files-found: ${{ steps.single_matrix.outcome == 'success' && 'error' || 'warn' }}
       - name: Checksums
-        run: sha256sum target/release/terrasync | tee release-sha256.txt
+        run: sha256sum target/release/deepsync | tee release-sha256.txt
       - name: Build manifest
         run: |
           rustc --version --verbose > build-manifest.txt
@@ -132,9 +132,9 @@ jobs:
           cat release-sha256.txt >> build-manifest.txt
       - uses: actions/upload-artifact@v4
         with:
-          name: terrasync-release-validation-${{ github.run_id }}
+          name: deepsync-release-validation-${{ github.run_id }}
           path: |
-            target/release/terrasync
+            target/release/deepsync
             release-sha256.txt
             build-manifest.txt
       - name: Cleanup

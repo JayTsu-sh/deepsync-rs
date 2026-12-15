@@ -12,7 +12,7 @@ fn rm_only_removes_contents_of_the_exact_requested_directory() -> std::io::Resul
             fs::create_dir(&dir)?;
             fs::write(dir.join("file"), name)?;
         }
-        let output = Command::new(env!("CARGO_BIN_EXE_terrasync"))
+        let output = Command::new(env!("CARGO_BIN_EXE_deepsync"))
             .current_dir(root.path())
             .args(["rm", requested])
             .output()?;

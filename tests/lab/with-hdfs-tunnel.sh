@@ -159,7 +159,7 @@ if [[ "$managed" == false ]]; then
   # 故障控制端需要从工作进程访问绝对路径，避免超过 Unix socket 路径上限。
   runtime_parent="${RUNNER_TEMP:-/tmp}"
   if [[ "$client_faults" == true ]]; then runtime_parent=/tmp; fi
-  runtime="$(mktemp -d "$runtime_parent/terrasync-hdfs-tunnel.XXXXXXXX")"
+  runtime="$(mktemp -d "$runtime_parent/deepsync-hdfs-tunnel.XXXXXXXX")"
   trap terminate_command INT TERM HUP
   trap cleanup EXIT
 fi
@@ -221,6 +221,7 @@ start_tunnel() {
   (
     cd -- "$runtime" || exit 1
     # 私有 Unix socket 通过同一 SSH 会话确认远端 TCP 路由。
+    # 网关 SSH 账号由独立环境提供，不随仓库名称改动。
     exec ssh -F /dev/null -N -T -D "$socket" -i "$ci_dir/tunnel_key" \
       -o BatchMode=yes -o IdentitiesOnly=yes -o IdentityAgent=none -o ConnectTimeout=10 -o ExitOnForwardFailure=yes \
       -o ServerAliveInterval=10 -o ServerAliveCountMax=3 -o StrictHostKeyChecking=yes \
@@ -404,7 +405,7 @@ if [[ "$certify_kdcs" == true ]]; then
     local role="$1" forward="$2" config="$runtime/krb5-$1.conf"
     write_krb5_config "$config" "$forward" || return 1
     # 单 KDC 配置和进程内票据让两个结果独立于回退路由及调用者的缓存。
-    if KRB5_CONFIG="$config" KRB5CCNAME=MEMORY:terrasync-kdc-check KRB5_TRACE=/dev/null \
+    if KRB5_CONFIG="$config" KRB5CCNAME=MEMORY:deepsync-kdc-check KRB5_TRACE=/dev/null \
       timeout --foreground --kill-after=1s 5s kinit -k -t "$LAB_HDFS_KEYTAB" "$LAB_HDFS_ADMIN_USER" \
       </dev/null >/dev/null 2>&1; then
       echo "HDFS $role KDC ticket: passed" >&2

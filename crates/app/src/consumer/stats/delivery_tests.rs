@@ -216,7 +216,7 @@ pub(crate) fn consumer(endpoint: &CallbackEndpoint) -> Arc<Mutex<StatisticConsum
 #[cfg(target_os = "linux")]
 async fn callback_client_initialization_failure_keeps_diagnostics_pending() {
     // 仅在子进程中清空系统根证书来源，避免影响并行测试的 HTTP 客户端。
-    const CHILD: &str = "TERRASYNC_TEST_EMPTY_ROOTS";
+    const CHILD: &str = "DEEPSYNC_TEST_EMPTY_ROOTS";
     if env::var_os(CHILD).is_none() {
         let empty = tempfile::tempdir().unwrap();
         let output = Command::new(env::current_exe().unwrap())

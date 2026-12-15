@@ -45,7 +45,7 @@ clickhouse_query() {
 
 clickhouse_database_name() {
   local run_id="$1"
-  printf 'terrasync_ci_%s' "${run_id//[^A-Za-z0-9_]/_}"
+  printf 'deepsync_ci_%s' "${run_id//[^A-Za-z0-9_]/_}"
 }
 
 verify_integrity_report() {

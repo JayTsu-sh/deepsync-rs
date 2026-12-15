@@ -59,9 +59,9 @@ if name == "hdfs-cleanup":
 elif name == "gate-phase":
     record["phase"], = values
 else:
-    terrasync_sha, data_mover_sha, payload_hash = values
+    deepsync_sha, data_mover_sha, payload_hash = values
     record.update(
-        terrasync_candidate=terrasync_sha,
+        deepsync_candidate=deepsync_sha,
         data_mover_candidate=data_mover_sha,
         gates={
             "negative_missing_source_config": "pass",
@@ -149,7 +149,7 @@ cleanup() {
   rm -rf -- "$runtime_root" || status=1
   [[ "$cancelled" == false ]] || exit 143
   if (( status == 0 )) && [[ "$hdfs_cleanup" == passed ]]; then
-    write_evidence gate-report "$TERRASYNC_CANDIDATE" "$DATA_MOVER_CANDIDATE" "$expected_hash" || exit 1
+    write_evidence gate-report "$DEEPSYNC_CANDIDATE" "$DATA_MOVER_CANDIDATE" "$expected_hash" || exit 1
     echo "HDFS single-process and remote-process gates passed: $state_root/gate-report.json"
   fi
   [[ "$cancelled" == false ]] || exit 143
@@ -174,12 +174,12 @@ database_name="${LAB_CLICKHOUSE_DATABASE-terrasync_lab}"
   echo 'LAB_CLICKHOUSE_DATABASE must be a SQL identifier' >&2
   exit 2
 }
-[[ "${TERRASYNC_CANDIDATE:-}" =~ ^[a-f0-9]{40}$ && "${DATA_MOVER_CANDIDATE:-}" =~ ^[a-f0-9]{40}$ ]] || {
-  echo 'TERRASYNC_CANDIDATE and DATA_MOVER_CANDIDATE must be full commit SHAs' >&2
+[[ "${DEEPSYNC_CANDIDATE:-}" =~ ^[a-f0-9]{40}$ && "${DATA_MOVER_CANDIDATE:-}" =~ ^[a-f0-9]{40}$ ]] || {
+  echo 'DEEPSYNC_CANDIDATE and DATA_MOVER_CANDIDATE must be full commit SHAs' >&2
   exit 2
 }
-binary="$(realpath -e -- "${TERRASYNC_BINARY:?TERRASYNC_BINARY is required}")"
-matrix_binary="$(realpath -e -- "${TERRASYNC_SINGLE_MATRIX_BINARY:?TERRASYNC_SINGLE_MATRIX_BINARY is required}")"
+binary="$(realpath -e -- "${DEEPSYNC_BINARY:?DEEPSYNC_BINARY is required}")"
+matrix_binary="$(realpath -e -- "${DEEPSYNC_SINGLE_MATRIX_BINARY:?DEEPSYNC_SINGLE_MATRIX_BINARY is required}")"
 [[ -f "$binary" && -x "$binary" && -f "$matrix_binary" && -x "$matrix_binary" ]] || {
   echo 'Both prebuilt HDFS gate binaries must be executable files' >&2
   exit 2
@@ -382,7 +382,7 @@ negative_gate "$invalid_config" \
   'Error: failed to connect Hdfs backend: HDFS get storage root failed (Authentication): authentication failed' \
   negative_invalid_credentials_secret_safe
 
-printf 'terrasync-hdfs-%s\n' "$run_id" > "$fixture_root/payload.bin"
+printf 'deepsync-hdfs-%s\n' "$run_id" > "$fixture_root/payload.bin"
 expected_hash="$(sha256sum "$fixture_root/payload.bin" | cut -d' ' -f1)"
 
 # Readback uses the protocol-neutral data path without mapping HDFS names to local ownership.

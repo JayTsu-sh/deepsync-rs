@@ -36,7 +36,7 @@ def docker(*arguments):
 def isolated(arguments):
     binary = str(Path(arguments.binary).resolve())
     binary_case(binary, TEST)
-    name = f"terrasync-content-{uuid.uuid4().hex[:12]}"
+    name = f"deepsync-content-{uuid.uuid4().hex[:12]}"
     image = os.environ.get("CONTENT_TEST_S3_IMAGE", "rustfs/rustfs:latest")
     container = docker(
         "run", "-d", "--pull", "never", "--name", name, "--network", "none",
@@ -74,7 +74,7 @@ def inside(arguments):
     stopped = threading.Event()
     lock = threading.Lock()
     state = {"mode": "normal", "data_get": [], "writes": 0, "active": 0}
-    with tempfile.TemporaryDirectory(prefix="terrasync-source-content-") as directory:
+    with tempfile.TemporaryDirectory(prefix="deepsync-source-content-") as directory:
         root = Path(directory)
         control = root / "control"
         seen = root / "seen"

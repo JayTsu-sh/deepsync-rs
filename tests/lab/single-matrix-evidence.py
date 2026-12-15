@@ -76,7 +76,7 @@ def init(evidence, run_id, commit, dependency, source_state, profiles, deferred)
         "dependency_commits": {"data-mover-rs": dependency},
         "source_state": source_state,
         "run_id": run_id,
-        "mode": "terrasync_single_process",
+        "mode": "deepsync_single_process",
         "profiles": profiles.split(","),
         "deferred_profiles": deferred.split(",") if deferred else [],
         "producer": "running",

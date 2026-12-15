@@ -23,7 +23,7 @@ if [[ "$mode" == --hdfs-worker ]]; then
   driver_sha="$(matrix_driver_sha)"
   evidence match-hdfs "$hdfs_scope" "$hdfs_base" "${LAB_HDFS_NAMESPACE_ANCHOR:-}" \
     "${LAB_HDFS_BLOCK_POOL_ID:-}" "$driver_sha"
-  cleanup_runtime="$(mktemp -d "${RUNNER_TEMP:-/tmp}/terrasync-hdfs-recovery.XXXXXXXX")"
+  cleanup_runtime="$(mktemp -d "${RUNNER_TEMP:-/tmp}/deepsync-hdfs-recovery.XXXXXXXX")"
   trap 'rm -rf -- "$cleanup_runtime"' EXIT
   raw_log="$cleanup_runtime/operation.log"
   export LAB_HDFS_DESTINATION_CCACHE="FILE:$cleanup_runtime/krb5cc"
@@ -68,7 +68,7 @@ check_cancelled() {
 }
 
 check_cancelled
-cleanup_runtime="$(mktemp -d "${RUNNER_TEMP:-/tmp}/terrasync-matrix-cleanup.XXXXXXXX")"
+cleanup_runtime="$(mktemp -d "${RUNNER_TEMP:-/tmp}/deepsync-matrix-cleanup.XXXXXXXX")"
 raw_log="$cleanup_runtime/operation.log"
 
 status=0

@@ -196,7 +196,7 @@ run_cell() {
   python3 - "$fixture" "$cell" <<'PY'
 import pathlib, sys
 path, cell = sys.argv[1:]
-payload = (f"terrasync-single-process:{cell}\n".encode() * 8193) + b"tail"
+payload = (f"deepsync-single-process:{cell}\n".encode() * 8193) + b"tail"
 pathlib.Path(path).write_bytes(payload)
 PY
   expected="$(sha256sum "$fixture" | cut -d' ' -f1)"
