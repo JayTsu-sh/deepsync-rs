@@ -863,7 +863,7 @@ cross-host exclusion, earlier per-file asynchronous source purge, or throughput/
 
 The pinned data-mover revision `378bd9e4667563ad7960ba9c91e1895fb15cd40d`
 cancels in-flight read-only verification through its existing `verify_published`
-entry. Its `tests/lab/run-version-metadata-local.py` runner independently checked
+entry. Its [version metadata runner](https://github.com/JayTsu-sh/data-mover-rs/blob/378bd9e4667563ad7960ba9c91e1895fb15cd40d/tests/lab/run-version-metadata-local.py) independently checked
 historical/current HEAD, tags GET and empty-plan stat stalls against an owned
 versioned RustFS container: cancellation issued after 250 ms returned typed
 `Cancelled` in 252–254 ms, both original versions and tags were unchanged, and
@@ -969,7 +969,7 @@ SourceMetadataAcquisitionFailed 的 ACL／PermissionDenied 原因；目标数据
 ### S3 目标持久化与已复制项删源
 
 `migration::source_cleanup::real_tests::target_s3::real_target_s3_persistence_gates_unchanged_source_removal`
-是 app lib ignored 真实用例，使用 data-mover 的隔离 RustFS runner：
+是 app lib ignored 真实用例，使用 data-mover 的[隔离 RustFS runner](https://github.com/JayTsu-sh/data-mover-rs/blob/c52c2100a8d248b157cfaea7d91984dd0b5bc045/tests/lab/run-source-purge-local.py)。在对应版本的 data-mover-rs 仓库根目录执行
 `tests/lab/run-source-purge-local.py --namespace-persistence`，并以
 `LAB_S3_PURGE_TEST_BINARY` 指定编译好的 app lib 测试程序，`LAB_S3_PURGE_TEST_NAME` 指定上述精确名称。
 先用 `--list` 确认测试存在，防止过滤为空被当作通过。runner 创建独占版本化桶和前缀，

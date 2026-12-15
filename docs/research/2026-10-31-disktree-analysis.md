@@ -77,7 +77,7 @@ disktree 是围绕“发现占用 → 逐层定位 → 标记 → 复核 → 清
 
 ### 7.1 应先解决的数据语义
 
-1. **逻辑容量与物理占用分开。** 当前通用 Entry 的 size 及观测投影没有可直接用于跨后端统计的 allocated_bytes 列；NAS 投影目前也把 hard_links/ino 置为 None。因此第一版应标注“扫描到的逻辑数据量”，不能叫“实际磁盘占用”或“删除后可释放容量”。跨协议去重、压缩、稀疏、快照和存储侧计费无法从 size 推导。[Entry 定义](../../crates/storage-adapter/src/entry.rs)、[投影实现](../../crates/storage-adapter/src/projection.rs)。
+1. **逻辑容量与物理占用分开。** 调研时通用 Entry 的 size 及观测投影没有可直接用于跨后端统计的 allocated_bytes 列；NAS 投影目前也把 hard_links/ino 置为 None。因此第一版应标注“扫描到的逻辑数据量”，不能叫“实际磁盘占用”或“删除后可释放容量”。跨协议去重、压缩、稀疏、快照和存储侧计费无法从 size 推导。[Entry 定义](https://github.com/JayTsu-sh/deepsync-rs/blob/9250907e2bab640efb1737a4e8de646515eb308c/crates/storage-adapter/src/entry.rs)、[投影实现](https://github.com/JayTsu-sh/deepsync-rs/blob/9250907e2bab640efb1737a4e8de646515eb308c/crates/storage-adapter/src/projection.rs)。
 2. **修改年龄不等于访问冷度。** 通用投影可用修改时间；访问时间的可得性和含义随协议变化。年龄图应叫“距上次修改”，用于发现归档候选。未知时间单独分桶，不把零值当作很久未访问；按扫描时刻固定年龄基准。
 3. **观测范围不等于整个端点。** 每次分析必须标明端点身份、扫描根、深度限制、match/exclude、版本范围、时间和错误数。经过过滤或限制深度的结果不能标成全盘总量。
 4. **S3 版本要有明确口径。** 当前记录有 version_id 等字段，但不能据此假设当前扫描保留了所有“是否最新/删除标记”信息。先核实写入路径，再决定是否能分别显示当前对象与历史版本；不要把多个版本相加却标成当前文件数。

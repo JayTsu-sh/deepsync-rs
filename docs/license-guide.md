@@ -24,7 +24,7 @@ cargo build -p licensing --features generate --release
 输出：
 - `keys/private.key` — 私钥（**妥善保管，不要泄露**）
 - `keys/public.key` — 公钥
-- 终端会输出 Rust 代码片段，需要复制到 `licensing/src/keys.rs` 并重新编译 deepsync
+- 终端会输出 Rust 代码片段，需要复制到 [`crates/licensing/src/keys.rs`](../crates/licensing/src/keys.rs) 并重新编译 deepsync
 
 ### 3. 签发 License
 
@@ -124,7 +124,7 @@ License 有一个**激活有效期**（`activation_window_days`），默认 7 �
 ### 6. 密钥轮换
 
 1. 运行 `license-gen keygen --output ./new-keys/`
-2. 将输出的 Rust 代码片段更新到 `licensing/src/keys.rs`
+2. 将输出的 Rust 代码片段更新到 [`crates/licensing/src/keys.rs`](../crates/licensing/src/keys.rs)
 3. 重新编译 deepsync
 4. 旧密钥签发的 license 将无法通过新版本的验证
 5. 需要用新密钥重新签发所有 license
