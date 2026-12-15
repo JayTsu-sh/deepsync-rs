@@ -597,8 +597,8 @@ functional_passed=true、cleanup_passed=true、performance_passed=null；其 1ms
 ## 性能暂停与历史基准归档
 
 2026-11-06 22:41:58（UTC+8）用户明确暂停性能测试。控制器及实际 CLI 已停止，确认本次扫描进程为零；独立源夹具保留，性能测试没有继续执行。
-历史 PR #135／#137 已按用户要求固化为 [后续性能基准](../perf/scan-performance-baseline.md)，并接入开发规范。
-本轮完整／中断／受干扰结果、RSS 曲线、版本摘要及原始报告 SHA 见 [性能实测记录](../perf/2026-11-06-db-refactor-ab.md)。
+历史 PR #135／#137 已按用户要求固化为 [后续性能基准](../../perf/scan-performance-baseline.md)，并接入开发规范。
+本轮完整／中断／受干扰结果、RSS 曲线、版本摘要及原始报告 SHA 见 [性能实测记录](../../perf/2026-11-06-db-refactor-ab.md)。
 两次 16／100000 NoDB 对照中，首轮两版完整，重复轮仅旧版完整；同一旧版耗时变化 -19.07%，尚不能将首轮差值归因为固定代码回退。
 完整性能矩阵未完成，后续功能审查和合入决定须保持这一状态表述。
 
@@ -645,7 +645,7 @@ data 组的 fault_requests 统计代理活动期间的请求，可能包括并�
 初版辅助查询存在表名大小写和集群共享 state 漏 job_id 过滤的问题，导致代理解析错误、未命中预期注入；两个失败整组保留并排除通过统计。另外两次 manifest 整组在集群首项注入前遇到 InvalidAccessKeyId：脚本清理字段的模块级循环覆盖了 S3 access-key 变量，切换部署后 URL 使用了错误凭据；同样保留并排除，修正变量名后独立整组复测。
 修正脚本的任务隔离后重测通过，没有据此修改产品代码、恢复预算或错误分类。
 
-可核验汇总、各组原始报告路径、SHA-256、注入阶段及最终计数见 [最终功能证据](evidence/2026-11-06-db-native-final-functional.json)。
+可核验汇总、各组原始报告路径、SHA-256、注入阶段及最终计数见 [最终功能证据](../../specs/evidence/2026-11-06-db-native-final-functional.json)。
 原始日志、驱动和报告保留在 `/work/terrasync-db-refactor-evidence/`；性能证据及独立源夹具按暂停时状态保留。
 
 Standards 轴：固定基点 bedb632、候选 aeeb5e9，未发现新增且未解决的规范／架构阻断；职责、模块边界、目录／文件／函数内聚以及共享借用边界通过。

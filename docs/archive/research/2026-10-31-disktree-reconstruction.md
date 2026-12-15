@@ -31,11 +31,11 @@ macOS 发布 ZIP SHA-256：`16ddba6c3d983651cb6389d1c7fd6a070ba443aafcf03c2bc857
 | 复核和导出 | 复核选择后导出 JSON，保留任务、扫描范围、时间、完整性与逻辑容量口径 |
 | 状态 | 加载、失败、结果互斥；请求竞态保护；切换任务清空旧选择；重新扫描时不挂载旧目录分析 |
 
-前端主要文件：[StorageExplorer.vue](../../web-ui/src/components/StorageExplorer.vue)、[StorageTreemap.vue](../../web-ui/src/components/StorageTreemap.vue)、[useStorageExplorer.ts](../../web-ui/src/composables/useStorageExplorer.ts)。
+前端主要文件：[StorageExplorer.vue](../../../web-ui/src/components/StorageExplorer.vue)、[StorageTreemap.vue](../../../web-ui/src/components/StorageTreemap.vue)、[useStorageExplorer.ts](../../../web-ui/src/composables/useStorageExplorer.ts)。
 
 后端新增 `GET /api/v1/tasks/{id}/analysis/tree?path=&metric=size|count&limit=120`。由任务 ID 确定扫描表，路径单独绑定，ClickHouse 聚合当前目录直接孩子的后代数据；最多 500 个主要条目，超限部分在数据库内合并为“其他”。不把整棵文件树拉入浏览器或 Web 服务内存。
 
-后端主要文件：[领域与接口契约](../../crates/web/src/domain/analysis.rs)、[分析服务](../../crates/web/src/application/storage_analysis_service.rs)、[ClickHouse 查询](../../crates/web/src/infrastructure/analysis_repo.rs)。
+后端主要文件：[领域与接口契约](../../../crates/web/src/domain/analysis.rs)、[分析服务](../../../crates/web/src/application/storage_analysis_service.rs)、[ClickHouse 查询](../../../crates/web/src/infrastructure/analysis_repo.rs)。
 
 ## 验证
 

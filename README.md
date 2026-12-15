@@ -140,9 +140,9 @@ Rust DeepSync 支持多种存储协议，每种协议都提供了特定的功能
 1. 确保已安装 Rust 和 Cargo
 2. 克隆代码仓库
    ```bash
-   # 克隆rust-deepsync仓库
-   git clone http://gitlab.ln.ad/lisa/rust-deepsync.git
-   cd rust-deepsync
+   # 克隆 DeepSync 仓库
+   git clone https://github.com/JayTsu-sh/deepsync-rs.git
+   cd deepsync-rs
    ```
 3. 构建项目
     ```bash
@@ -1150,6 +1150,10 @@ app 通过 data-mover 访问存储，db 负责数据库布局，transport 负责
 #### TerraSync 与 DeepSync 之间切换
 
 **升级和回退都要先停调度，再切换版本。** 禁用定时任务和自动重启，等待现有任务结束，停止原版本的 Web 服务和接收端，确认目标目录已停止写入。新旧版本使用不同的数据库作业锁和 Web 锁，即使任务 ID 相同也不能依赖这些锁跨版本互斥。不要滚动切换或让两个版本并行调度同一批任务。
+
+切换前备份 ClickHouse 库、任务目录、Web SQLite、配置和密钥。升级时使用独立新库和新任务，从全量扫描建立基线。新旧版本的持久化身份和通知批次标识不同，不能跨版本续扫、复用检查点或依赖跨版本去重。
+
+Web 默认库从 `data/terrasync_web.db` 变为 `data/deepsync_web.db`，默认加密密钥也会变化。启动前显式设置 `DEEPSYNC_CRYPTO_KEY`，在新库中重新录入凭据并验证连接。回退时先保存切换后的新增写入，再恢复原版本的程序、配置、数据库、任务目录和密钥。核对新增写入及目标文件，完成对账后再恢复调度。
 
 复用目标目录时，在恢复调度前先禁用 `--delete-target`。远端接收端清理孤儿文件时仅识别本版本的续传后缀。即使使用新库和新任务，另一版本留下的未匹配文件仍可能被删除。
 

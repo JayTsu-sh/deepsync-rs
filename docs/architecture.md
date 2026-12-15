@@ -12,6 +12,12 @@
 
 代次提交结果描述 ClickHouse 中的事实，任务终态还包括必要的收尾。即使代次已经提交，收尾失败仍可能导致任务失败。持久化扫描与复制按提交回执或数据库回查证据报告 `generation_commit_result`，取值为 `committed`、`not_committed` 或 `pending_confirmation`。流式扫描和未确认续扫身份的尝试省略该字段。[任务统计](../crates/app/src/consumer/stats/task.rs) 管理检查点、恢复与对账。回调确认只覆盖对应的交付批次。相关术语见[领域词汇表](../GLOSSARY.md)。
 
+## 开发入口
+
+- 从 [CLI](../crates/cli/src/commands.rs) 或 [Web](../crates/web/src/application/task_runner.rs) 进入 [扫描](../crates/app/src/scan.rs) 和 [迁移](../crates/app/src/migration.rs)。[消费者管理](../crates/app/src/consumer/manager.rs) 负责统计和数据库写入的生命周期。
+- 默认构建启用 `basic` 和 `remote`。可选功能及依赖版本以 [Cargo.toml](../Cargo.toml) 为准。检查和编码要求见[开发规范](development.md)与[前端规范](web-development.md)。
+- 复现问题前先看[实验室准备](../tests/lab/README.md)和[回归场景](../tests/lab/regression.md)。查阅过去的测量、设计和取舍时使用[历史资料索引](archive/README.md)。
+
 ## 从调用入口跟踪业务
 
 `app` 按扫描、迁移、校验和删除组织用例。只有迁移需要选择执行拓扑。一个进程直接操作两个端点走 `migration::local`，包括 S3 到本地、NFS 到 S3。两个进程通过 Sender 和 Receiver 协作走 `migration::remote`，即使两端都是本地磁盘。后端协议由存储适配层处理。
@@ -57,3 +63,11 @@
 单进程和双进程迁移共享存储上下文、文件操作、错误和取消机制，因此会话放在 app 内部，只有启用 `remote` 时才提供网络入口。把会话单列为 crate 会迫使 app 公开这些内部协作细节。单进程的编排、文件发布与源端清理都由 migration 管理。
 
 更改边界后按[开发规范](development.md)选择验证范围。涉及外部存储、ClickHouse 和通知时，同时核对[故障约束](external-dependency-failures.md)。双进程测试需串行运行，命令见 [CI](../.github/workflows/ci.yml)。
+
+## 扫描恢复和资源边界
+
+扫描依据 ClickHouse 中的代次、阶段和检查点区分全量、增量和续扫。作业目录用于互斥和本地输出，不能证明全量基线已完成。普通扫描使用 Unordered，计划续扫的首次扫描和续扫使用 Blocks。检查点只推进到已确认写入的完整目录或目录块。恢复时避免重复累计已确认的统计和回调。
+
+共享不可变的 `ObservedEntry`，逐版本事件只传索引。SQL 和传输层需要独立字节时再分批编码。热路径使用有界队列提供背压，批量写入数据库，避免在异步执行线程直接运行密集计算。
+
+扫描识别故障后的恢复预算与单次请求超时分开计算。恢复失败时保留原始错误类型，区分内部停止与用户取消。具体规则见[外部依赖故障约束](external-dependency-failures.md)。扫描性能的比较口径和证据见[性能基线](perf/scan-performance-baseline.md)。
