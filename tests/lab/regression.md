@@ -2,6 +2,29 @@
 
 执行前先核对[实验室准备和资源约束](README.md)。各节保留当时验证的环境和测量结果。
 
+## 目录收尾与元数据取消
+
+从仓库根目录执行。准备 Rust 工具链和 Docker，确认可启动隔离的 ClickHouse 容器。S3 用例还需要 RustFS 镜像。每次只选择一个场景。
+
+```bash
+python3 tests/lab/run-notification-archive-local.py --directory-completion
+python3 tests/lab/run-notification-archive-local.py --metadata-cancel
+```
+
+第一项检查目录属性写入失败后的错误报告和恢复。第二项检查 S3 标签写入或回读被取消后，任务能否及时收尾。分别核对退出状态和各场景断言。
+
+### NFS 目录取消和根目录元数据
+
+以下命令会通过 PVE 在 VM 104 的 NFSv4.1 导出中创建临时目录。先确认实验室访问权限和 `LAB_PVE_SSH_KEY`，并检查同级 `data-mover-rs/tests/lab/nfs_fault_rpc.py`。若仓库在其他位置，设置 `LAB_DATA_MOVER_ROOT` 指向其根目录。在共享主机上逐项持锁执行。
+
+```bash
+flock --no-fork --wait 10800 /tmp/terrasync-lab-tests.lock python3 tests/lab/run-directory-cancel-nfs.py
+flock --no-fork --wait 10800 /tmp/terrasync-lab-tests.lock python3 tests/lab/run-directory-cancel-nfs.py --root-metadata
+flock --no-fork --wait 10800 /tmp/terrasync-lab-tests.lock python3 tests/lab/run-directory-cancel-nfs.py --root-metadata --source-metadata-failure
+```
+
+依次检查目录属性写入中断、根目录属性写入中断和源根目录元数据读取失败。最后一个场景必须同时传入两个选项。结束后核对本次 `nightly-directory-cancel-*` 目录和容器的清理结果。以本次脚本断言为准，[历史测量结果](../../docs/archive/validation/lab-2026-11.md)仅供对照。
+
 ## Source-deleting generation base retirement
 
 `python3 tests/lab/run-notification-archive-local.py --copy-generations` also runs

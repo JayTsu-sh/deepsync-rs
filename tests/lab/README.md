@@ -824,8 +824,7 @@ same cancellation and producer join ownership as directory traversal.
 prepare/cleanup lifecycle, provisions four read-only-observed NFS fixtures and
 checks flash recovery, sustained disconnect, silent timeout and in-flight
 cancellation. Server-side reads independently check all four retained payloads.
-Observed times were about 24 ms, 3.3 s, 4.0 s and 251 ms with a 1 s detection limit
-and a 3 s recovery budget. The actual migration configuration defaults to a 30 s
-detection limit, so those test timings do not certify the default whole task.
-These are separate real NFS and ClickHouse link tests, not a combined outage or
-whole-job throughput/RSS acceptance. The lab prefix was cleaned after this run.
+The fixture uses a 1 s detection limit and a 3 s recovery budget. The
+migration default is 30 s for detection. Validate NFS and ClickHouse failures
+separately. See the [file-list measurements](../../docs/archive/validation/lab-2026-11.md#nfs-file-list-recovery)
+for the original timing and cleanup results.
