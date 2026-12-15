@@ -169,7 +169,7 @@ if [[ ! "$LAB_CLICKHOUSE_DSN" =~ ^http://(127\.0\.0\.1|\[::1\]):([1-9][0-9]{0,4}
   echo 'LAB_CLICKHOUSE_DSN must be a loopback HTTP origin with a valid port' >&2
   exit 2
 fi
-database_name="${LAB_CLICKHOUSE_DATABASE-deepsync_lab}"
+database_name="${LAB_CLICKHOUSE_DATABASE-terrasync_lab}"
 [[ "$database_name" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] || {
   echo 'LAB_CLICKHOUSE_DATABASE must be a SQL identifier' >&2
   exit 2

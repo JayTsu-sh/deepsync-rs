@@ -393,7 +393,7 @@ class SingleProcessMatrixTest(unittest.TestCase):
             finalize = workflow_text.index("--report-only", reconcile)
             upload = workflow_text.index("Upload TS-SINGLE matrix evidence", finalize)
             self.assertIn("if: ${{ always()", workflow_text[:matrix])
-            self.assertIn(f'/tmp/deepsync-lab-tests.lock tests/lab/{LIFECYCLE_PATH.name}', workflow_text[matrix:reconcile])
+            self.assertIn(f'/tmp/terrasync-lab-tests.lock tests/lab/{LIFECYCLE_PATH.name}', workflow_text[matrix:reconcile])
             self.assertIn('"$RUN_ID" --hdfs-tunnel', workflow_text[matrix:reconcile])
             self.assertIn("always()", workflow_text[reconcile:finalize])
             for step in (reconcile, workflow_text.index("Finalize interrupted TS-SINGLE evidence", reconcile), upload):
@@ -433,6 +433,12 @@ class SingleProcessMatrixTest(unittest.TestCase):
             ):
                 shutil.copy2(ROOT / "tests/lab" / filename, lab)
             subprocess.run(["bash", "-ec", command], cwd=directory, check=True)
+            # 旧版脚本即使齐全，v6 仍可能产出 terrasync 二进制和证据目录。
+            lifecycle = lab / LIFECYCLE_PATH.name
+            lifecycle.write_text(lifecycle.read_text().replace("lifecycle contract v7", "lifecycle contract v6"))
+            result = subprocess.run(["bash", "-ec", command], cwd=directory, capture_output=True)
+            self.assertEqual(result.returncode, 2)
+            shutil.copy2(LIFECYCLE_PATH, lifecycle)
             for script in lab.iterdir():
                 with self.subTest(missing=script.name):
                     script.unlink()

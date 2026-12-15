@@ -14,7 +14,7 @@
 
 macOS 发布 ZIP SHA-256：`16ddba6c3d983651cb6389d1c7fd6a070ba443aafcf03c2bc857e35e73b43f4d`。实际执行的 Linux 程序 SHA-256：`9abea1be419d923981d007ff2231a6f9b894ab63263054d223c9be219f9b120b`。下载后均核对发布方校验文件。
 
-完整 REA 证据记录保存在本次工作环境的 `/work/deepsync-gui-validation/`。这次交付是依据上述证据进行的 Web 交互重建，不声明桌面程序与 Web 版本的全局行为等价。
+完整 REA 证据记录保存在本次工作环境的 `/work/terrasync-gui-validation/`。这次交付是依据上述证据进行的 Web 交互重建，不声明桌面程序与 Web 版本的全局行为等价。
 
 ## 实现结果
 
@@ -65,7 +65,7 @@ macOS 发布 ZIP SHA-256：`16ddba6c3d983651cb6389d1c7fd6a070ba443aafcf03c2bc857
 
 修正后增加独立导航、扫描结果选择页和明确空态，并在完成扫描的端点详情直接挂载目录探索组件。保留用户已经完成的 ClickHouse 配置，不自动修改配置或重新扫描。
 
-验证更新：137 项前端单元测试、19 项相关浏览器测试与生产构建通过。另在实际 `8080` 服务上运行 `/work/deepsync-gui-validation/visibility-check.mjs`，从默认页面点击全局菜单进入真实扫描树图，结果为 PASS；真实扫描为 374,053 个文件、182,348,305,308 逻辑字节。新增回归覆盖普通导航路径，避免仅验证已知深链接而遗漏功能可见性。
+验证更新：137 项前端单元测试、19 项相关浏览器测试与生产构建通过。另在实际 `8080` 服务上运行 `/work/terrasync-gui-validation/visibility-check.mjs`，从默认页面点击全局菜单进入真实扫描树图，结果为 PASS；真实扫描为 374,053 个文件、182,348,305,308 逻辑字节。新增回归覆盖普通导航路径，避免仅验证已知深链接而遗漏功能可见性。
 
 ## 界面截图
 
@@ -79,4 +79,4 @@ macOS 发布 ZIP SHA-256：`16ddba6c3d983651cb6389d1c7fd6a070ba443aafcf03c2bc857
 
 默认提供两层真实目录预览，并允许切换单层。最多额外读取 6 个占比至少 2% 的目录，每个目录最多 32 个主要条目及汇总桶；只在快照身份、路径、文件数和逻辑容量均一致时采用预览，失败或不一致时继续显示原父级。未合成虚构子区块，也未改变面积权重。
 
-新增验证覆盖预览预算、失败回退、快照一致性、年龄未知值、文字对比度和层级切换保留标记。实际服务上的 `/work/deepsync-gui-validation/redesign-check.mjs` 验证了现有扫描的两层预览、年龄模式与浏览器无异常。新版实际截图保存在 `/work/deepsync-gui-validation/storage-analysis-redesign.png`；上方 REA 截图保留为初始实现证据。
+新增验证覆盖预览预算、失败回退、快照一致性、年龄未知值、文字对比度和层级切换保留标记。实际服务上的 `/work/terrasync-gui-validation/redesign-check.mjs` 验证了现有扫描的两层预览、年龄模式与浏览器无异常。新版实际截图保存在 `/work/terrasync-gui-validation/storage-analysis-redesign.png`；上方 REA 截图保留为初始实现证据。

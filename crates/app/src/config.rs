@@ -95,7 +95,7 @@ pub struct ConsumerConfig {
     pub job_dir: String,
     pub db_config: DatabaseConfig,
     pub console_config: ConsoleConfig,
-    /// 进度回调 URL（由环境变量 `DEEPSYNC_PROGRESS_CALLBACK_URL` 拼接而成）
+    /// 进度回调 URL（Web 任务由适配器根据服务基础 URL 和任务标识生成）
     /// 当 web 层启动任务时设置，CLI 模式下为 None
     pub progress_callback_url: Option<CallbackEndpoint>,
 }

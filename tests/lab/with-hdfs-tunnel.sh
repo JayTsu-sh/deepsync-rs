@@ -98,7 +98,7 @@ if [[ -v LAB_HDFS_MANAGED_DIR ]]; then
   trap terminate_command INT TERM HUP
 fi
 
-ci_dir="${LAB_HDFS_CI_DIR:-$HOME/.local/share/deepsync-hdfs-ci}"
+ci_dir="${LAB_HDFS_CI_DIR:-$HOME/.local/share/terrasync-hdfs-ci}"
 [[ "$ci_dir" == /* ]] || ci_dir="$PWD/$ci_dir"
 nss="$ci_dir/pkg/usr/lib/x86_64-linux-gnu/libnss_wrapper.so"
 for file in "$ci_dir/tunnel_key" "$ci_dir/known_hosts" "$ci_dir/client.keytab" "$nss"; do
@@ -109,7 +109,7 @@ done
 # unless the root-owned, narrow output rules are still installed. Jobs running
 # as github-runner already share the same runner credentials and trust boundary.
 [[ "$(id -u)" == 1000 ]] || { echo 'HDFS tunnel requires the CI uid 1000' >&2; exit 2; }
-rules="$(timeout --kill-after=1s 5s sudo -n /usr/sbin/nft list table inet deepsync_hdfs)" || {
+rules="$(timeout --kill-after=1s 5s sudo -n /usr/sbin/nft list table inet terrasync_hdfs)" || {
   echo 'HDFS tunnel firewall cannot be verified' >&2; exit 2;
 }
 normalized_rules="$(printf '%s' "$rules" | python3 -c 'import sys; print(" ".join(sys.stdin.read().split()))')"
@@ -127,7 +127,7 @@ forwards=(
   127.0.0.164:9866:10.30.3.164:9866
   "$primary_kdc_forward:$primary_kdc"
 )
-single_rules='table inet deepsync_hdfs { chain output { type filter hook output priority filter; policy accept; ip daddr { 127.0.0.160, 127.0.0.162 } tcp dport 8020 meta skuid != 1000 reject with icmp port-unreachable ip daddr { 127.0.0.161, 127.0.0.163, 127.0.0.164 } tcp dport 9866 meta skuid != 1000 reject with icmp port-unreachable ip daddr 127.0.0.164 tcp dport 10088 meta skuid != 1000 reject with icmp port-unreachable } }'
+single_rules='table inet terrasync_hdfs { chain output { type filter hook output priority filter; policy accept; ip daddr { 127.0.0.160, 127.0.0.162 } tcp dport 8020 meta skuid != 1000 reject with icmp port-unreachable ip daddr { 127.0.0.161, 127.0.0.163, 127.0.0.164 } tcp dport 9866 meta skuid != 1000 reject with icmp port-unreachable ip daddr 127.0.0.164 tcp dport 10088 meta skuid != 1000 reject with icmp port-unreachable } }'
 dual_kdc_rule='ip daddr { 127.0.0.161, 127.0.0.164 } tcp dport 10088'
 dual_rules="${single_rules/ip daddr 127.0.0.164 tcp dport 10088/$dual_kdc_rule}"
 if [[ "$normalized_rules" == "$dual_rules" ]]; then
