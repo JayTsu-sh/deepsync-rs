@@ -6,6 +6,8 @@ use super::*;
 use crate::config::JobType;
 use clickhouse::Client as DatabaseClient;
 use db::ClickHouseConfig;
+#[cfg(target_os = "linux")]
+use std::process::Command;
 use std::time::SystemTime;
 use std::{env, thread};
 use task_model::diagnostics::{CallbackAck, DiagnosticBatch};
@@ -15,6 +17,7 @@ use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpStream},
     runtime::Builder,
+    sync::Notify,
     task::JoinHandle,
 };
 use utils::app_config::ClickHouseMode;
@@ -46,9 +49,12 @@ async fn http_2xx_clears_only_current_details_and_keeps_cumulative_errors_withou
         assert!(state.callback.outbox.prepare_batch().is_none());
         assert_eq!(errors(&state.stats).total(), index);
     }
+    StatisticConsumer::send_final_callback(&consumer, Some(&client)).await;
     let bodies = server.bodies.lock().await;
-    assert_eq!(bodies.len(), 3);
-    for (index, raw) in bodies.iter().enumerate() {
+    assert_eq!(bodies.len(), 4);
+    let summary: ProgressReport = serde_json::from_str(&bodies[3]).unwrap();
+    assert!(summary.is_final && summary.diagnostics_complete && summary.diagnostics.is_none());
+    for (index, raw) in bodies[..3].iter().enumerate() {
         let report: ProgressReport = serde_json::from_str(raw).unwrap();
         let events = report.diagnostics.unwrap().events;
         assert_eq!(events.len(), 1);
@@ -56,8 +62,9 @@ async fn http_2xx_clears_only_current_details_and_keeps_cumulative_errors_withou
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub(crate) enum Reply {
+    Wait(Arc<Notify>),
     Disconnect,
     Refuse,
     WrongAck,
@@ -69,6 +76,7 @@ pub(crate) enum Reply {
 }
 
 pub(crate) struct Server {
+    received: Arc<Notify>,
     pub(crate) endpoint: CallbackEndpoint,
     pub(crate) bodies: Arc<Mutex<Vec<String>>>,
     pub(crate) received_at: Arc<Mutex<Vec<SystemTime>>>,
@@ -112,7 +120,7 @@ pub(crate) async fn server(mut replies: Vec<Reply>) -> Server {
         .last()
         .is_some_and(|reply| matches!(reply, Reply::Ack | Reply::WrongAck | Reply::NoContent | Reply::Accepted))
     {
-        replies.extend([Reply::Ack; 2]);
+        replies.extend([Reply::Ack, Reply::Ack]);
     }
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let endpoint = CallbackEndpoint::parse(&format!(
@@ -122,6 +130,8 @@ pub(crate) async fn server(mut replies: Vec<Reply>) -> Server {
     .unwrap();
     let bodies = Arc::new(Mutex::new(Vec::new()));
     let recorded = bodies.clone();
+    let received = Arc::new(Notify::new());
+    let arrival = received.clone();
     let received_at = Arc::new(Mutex::new(Vec::new()));
     let timestamps = Arc::clone(&received_at);
     let handle = tokio::spawn(async move {
@@ -138,10 +148,14 @@ pub(crate) async fn server(mut replies: Vec<Reply>) -> Server {
             timestamps.lock().await.push(SystemTime::now());
             let report: ProgressReport = serde_json::from_str(&raw).unwrap();
             recorded.lock().await.push(raw);
+            arrival.notify_one();
             if matches!(reply, Reply::Disconnect) {
                 continue;
             }
             connections.push(tokio::spawn(async move {
+                if let Reply::Wait(release) = &reply {
+                    release.notified().await;
+                }
                 if matches!(reply, Reply::Stall) {
                     let mut buffer = [0; 1];
                     let _ = stream.read(&mut buffer).await;
@@ -165,6 +179,7 @@ pub(crate) async fn server(mut replies: Vec<Reply>) -> Server {
         }
     });
     Server {
+        received,
         endpoint,
         bodies,
         received_at,
@@ -195,6 +210,85 @@ pub(crate) fn consumer(endpoint: &CallbackEndpoint) -> Arc<Mutex<StatisticConsum
         callback,
         pb_handle: None,
     }))
+}
+
+#[tokio::test]
+#[cfg(target_os = "linux")]
+async fn callback_client_initialization_failure_keeps_diagnostics_pending() {
+    // 仅在子进程中清空系统根证书来源，避免影响并行测试的 HTTP 客户端。
+    const CHILD: &str = "DEEPSYNC_TEST_EMPTY_ROOTS";
+    if env::var_os(CHILD).is_none() {
+        let empty = tempfile::tempdir().unwrap();
+        let output = Command::new(env::current_exe().unwrap())
+            .arg("callback_client_initialization_failure_keeps_diagnostics_pending")
+            .env(CHILD, "1")
+            .env("SSL_CERT_FILE", "/dev/null")
+            .env("SSL_CERT_DIR", empty.path())
+            .output()
+            .unwrap();
+        let log = String::from_utf8_lossy(&output.stdout);
+        assert!(output.status.success() && log.contains("1 passed"), "{log}");
+        return;
+    }
+    let server = server(vec![Reply::NoContent]).await;
+    let consumer = consumer(&server.endpoint);
+    let guard = StatisticConsumer::begin(consumer.clone()).await;
+    assert!(guard.is_none());
+    StatisticConsumer::end_with_database(consumer.clone(), guard, None, true).await;
+    assert!(server.bodies.lock().await.is_empty());
+    let mut state = consumer.lock().await;
+    assert!(state.pb_handle.is_none());
+    assert!(state.callback.outbox.prepare_batch().is_some());
+}
+
+#[tokio::test]
+async fn shutdown_accepts_inflight_progress_before_sending_the_final_summary() {
+    let release = Arc::new(Notify::new());
+    let server = server(vec![Reply::Wait(release.clone()), Reply::NoContent]).await;
+    let consumer = consumer(&server.endpoint);
+    let guard = StatisticConsumer::begin(consumer.clone()).await;
+    timeout(Duration::from_secs(2), server.received.notified())
+        .await
+        .unwrap();
+
+    // 先轮询收尾，再允许服务端响应已收到的周期请求。
+    tokio::join!(biased;
+        StatisticConsumer::end_with_database(consumer, guard, None, false),
+        async { release.notify_one() }
+    );
+    let bodies = server.bodies.lock().await;
+    assert_eq!(bodies.len(), 2);
+    let progress: ProgressReport = serde_json::from_str(&bodies[0]).unwrap();
+    let summary: ProgressReport = serde_json::from_str(&bodies[1]).unwrap();
+    assert!(!progress.is_final && progress.diagnostics.is_some());
+    assert!(summary.is_final && summary.diagnostics_complete && summary.diagnostics.is_none());
+}
+
+#[tokio::test]
+async fn cancelled_shutdown_replays_only_unconfirmed_progress_with_the_same_identity() {
+    let server = server(vec![Reply::Stall, Reply::NoContent, Reply::NoContent]).await;
+    let consumer = consumer(&server.endpoint);
+    let guard = StatisticConsumer::begin(consumer.clone()).await;
+    timeout(Duration::from_secs(2), server.received.notified())
+        .await
+        .unwrap();
+
+    // 首次请求不返回响应。收尾不能等满客户端的两秒超时，也不能假定已送达。
+    timeout(
+        Duration::from_secs(1),
+        StatisticConsumer::end_with_database(consumer, guard, None, true),
+    )
+    .await
+    .unwrap();
+    let bodies = server.bodies.lock().await;
+    assert_eq!(bodies.len(), 3);
+    let progress: ProgressReport = serde_json::from_str(&bodies[0]).unwrap();
+    let replay: ProgressReport = serde_json::from_str(&bodies[1]).unwrap();
+    let summary: ProgressReport = serde_json::from_str(&bodies[2]).unwrap();
+    assert!(!progress.is_final && progress.diagnostics.is_some());
+    assert!(replay.is_final && !replay.diagnostics_complete);
+    assert_eq!(progress.diagnostics, replay.diagnostics);
+    assert!(summary.is_final && summary.diagnostics_complete && summary.diagnostics.is_none());
 }
 
 #[tokio::test]
