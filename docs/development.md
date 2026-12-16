@@ -167,7 +167,3 @@ storage_op().map_err(|e| AppError::CopyFailed { path: path.clone(), source: e })
 ## 迁移行为测试资料
 
 迁移策略切换、失败后源端变化及同 job ID 的代表场景整理在 [迁移代次测试用例](../tests/scenarios/migration-generations.md)。该文件是待实现／执行的测试规格，不能据此宣称功能已覆盖或通过。
-
-## 提交粒度
-
-完成一个可独立验证且语义完整的小功能或修复，通过适用检查后及时 commit。结构重构与行为变化分开；相互依赖才能成立的跨文件修改作为一个原子提交，避免积累大量无关改动，也不按文件数或机械频率制造半成品提交。推送与合入分别遵守当前 review 和检查要求。
