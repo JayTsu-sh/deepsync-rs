@@ -32,7 +32,7 @@ impl ClickHouseDatabase {
         let _write = self.catalogue_write_guard().await;
         debug!("Executing ClickHouse statement: {}", sql);
 
-        let client = self.catalogue_write_client(&self.sync_client);
+        let client = self.catalogue_write_client(&self.sync_client).await?;
         let mut query = client.query(sql);
 
         // 绑定参数
@@ -121,7 +121,7 @@ impl ClickHouseDatabase {
         } else {
             &self.sync_client
         };
-        let client = self.catalogue_write_client(client).with_validation(false);
+        let client = self.catalogue_write_client(client).await?.with_validation(false);
         // 同一逻辑批次共用去重身份；有恢复作用域时用同步批次提交，避免异步缓冲确认不明。
         let client = if execution_active() {
             idempotent_insert_client(&client).with_option("async_insert", "0")
@@ -218,7 +218,7 @@ impl ClickHouseDatabase {
         }
         let record_count = records.len();
 
-        let client = self.catalogue_write_client(&self.async_client);
+        let client = self.catalogue_write_client(&self.async_client).await?;
         let mut insert = client
             .insert::<IncrementalStorageEntryRecord>(&table_name)
             .await
@@ -291,7 +291,7 @@ impl ClickHouseDatabase {
 
         let table_name = get_tar_manifest_table_name(&self.job_id);
 
-        let client = self.catalogue_write_client(&self.async_client);
+        let client = self.catalogue_write_client(&self.async_client).await?;
         let mut insert = client
             .insert::<TarManifestRecord>(&table_name)
             .await

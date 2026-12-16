@@ -290,8 +290,8 @@ impl ClickHouseDatabase {
             hash.update(record.record_id.as_bytes());
         }
         let client = self
-            .sync_client
-            .clone()
+            .catalogue_write_client(&self.sync_client)
+            .await?
             .with_validation(false)
             .with_option("async_insert", "0")
             .with_option("deduplicate_insert", "enable")

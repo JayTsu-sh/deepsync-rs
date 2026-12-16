@@ -33,6 +33,8 @@ class Fault:
         self.snapshot_creates = 0
         self.candidate_cleanups = 0
         self.event_summaries = 0
+        self.quorums = set()
+        self.topology_queries = 0
         self.extension_queries = 0
         self.extension_started = None
         self.extension_error = None
@@ -70,6 +72,14 @@ class Relay(http.server.BaseHTTPRequestHandler):
             return
         query = urllib.parse.unquote_plus(self.path).upper() + body[:512].decode(errors="ignore").upper()
         fault = self.server.fault
+        if "INSERT INTO" in query:
+            options = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
+            fault.quorums.add(options.get("insert_quorum", [None])[0])
+        if "FROM SYSTEM.CLUSTERS" in query and "GROUP BY SHARD_NUM" in query:
+            fault.topology_queries += 1
+            if fault.mode == "topology-flash" and fault.topology_queries == 1:
+                self.disconnect()
+                return
         extension_query = "GROUPARRAYSORTEDIF(" in query and "TOP_EXTENSIONS" in query
         if extension_query:
             fault.extension_queries += 1
@@ -561,6 +571,12 @@ def check_extensions(scan, source, relay, work, callback_driver):
         assert report["scan"]["distributions_reconciled"]
 
     check(scan("extension-full", kind="Full"), 21)
+    if relay.mode == "cluster":
+        assert relay.fault.quorums == {relay.expected_quorum}, relay.fault.quorums
+        if not callback_driver:
+            check(scan("topology-retry", fault="topology-flash"), 21)
+            assert relay.fault.topology_queries >= 2
+            assert relay.fault.quorums == {relay.expected_quorum}, relay.fault.quorums
     (source / "b.jpg").write_bytes(b"d" * 21)
     check(scan("extension-incremental", fault="extension-flash"), 31)
     assert relay.fault.extension_queries >= 2
@@ -599,8 +615,9 @@ def check_extensions(scan, source, relay, work, callback_driver):
     assert "TOP 5 FILE EXTENSIONS" not in (work / "extension-empty.log").read_text()
 
 
-def run_mode(binary, work, mode, database, relay, callback_driver, *, group):
+def run_mode(binary, work, mode, database, relay, callback_driver, *, group, cluster_name="notification_cluster"):
     relay.mode = mode
+    relay.expected_quorum = "1" if cluster_name == "solo" else "auto"
     # 两分片各两副本的同步变更可能超过一秒。单独区分请求超时与识别后的三秒恢复窗口。
     relay.extension_timeout = 3 if mode == "cluster" and group == "extensions" else 1
     source = work / "source"
@@ -617,7 +634,7 @@ enabled = true
 batch_size = {10000 if group == "deletions" else 10}
 [database.clickhouse]
 mode = "{mode}"
-{('cluster = "notification_cluster"' if mode == "cluster" else '')}
+{('cluster = "' + cluster_name + '"' if mode == "cluster" else '')}
 dsn = "http://127.0.0.1:{relay.server_port}"
 database = "{database}"
 username = "default"
@@ -835,6 +852,14 @@ def run():
                         run_mode(binary, logs / directory / mode, mode, database, relay, driver, group=group)
                     finally:
                         sql(f"DROP DATABASE {database}{cluster} SYNC")
+            # 独立库只在第一台服务器建表，确保 Keeper 实际只注册一个副本。
+            database = f"ts_scan_solo_{uuid.uuid4().hex}"
+            sql(f"CREATE DATABASE {database} ON CLUSTER solo")
+            try:
+                run_mode(binary, logs / "extensions" / "solo", "cluster", database, relay, None,
+                         group="extensions", cluster_name="solo")
+            finally:
+                sql(f"DROP DATABASE {database} ON CLUSTER solo SYNC")
             check_stream(binary, callback_driver, logs, relay)
         finally:
             relay.shutdown()

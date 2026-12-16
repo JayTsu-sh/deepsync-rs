@@ -600,7 +600,10 @@ async fn cluster_shared_tables_isolate_jobs_and_resume_rounds() -> Result<()> {
     full.phase = FINALIZING;
     full.version += 1;
     a.save_resume_state(&full).await?;
-    a.persisted_scan_commit_query(&full).execute_idempotent_scan().await?;
+    a.persisted_scan_commit_query(&full)
+        .await?
+        .execute_idempotent_scan()
+        .await?;
     assert!(
         a.restore_resume_generation(&full).await?,
         "recover committed finalization"
@@ -686,6 +689,7 @@ async fn cluster_shared_tables_isolate_jobs_and_resume_rounds() -> Result<()> {
     resumed.save_resume_state(&incremental).await?;
     resumed
         .persisted_scan_commit_query(&incremental)
+        .await?
         .execute_idempotent_scan()
         .await?;
     resumed.cleanup_resume_batch().await?;
@@ -1008,6 +1012,7 @@ async fn cluster_native_key_stage_replays_events_before_direct_base_write() -> R
     store.save_resume_state(&full).await?;
     store
         .persisted_scan_commit_query(&full)
+        .await?
         .execute_idempotent_scan()
         .await?;
     let incremental = state(epoch + 10, true, 0);
@@ -1110,6 +1115,7 @@ async fn cluster_native_parallel_unchanged_batches_never_create_candidates() -> 
     store.save_resume_state(&full).await?;
     store
         .persisted_scan_commit_query(&full)
+        .await?
         .execute_idempotent_scan()
         .await?;
     store.save_resume_state(&state(epoch + 10, true, 0)).await?;
@@ -1171,6 +1177,7 @@ async fn cluster_native_parallel_batches_preserve_reused_paths_and_hardlinks() -
     store.save_resume_state(&full).await?;
     store
         .persisted_scan_commit_query(&full)
+        .await?
         .execute_idempotent_scan()
         .await?;
     let incremental = state(epoch + 10, true, 0);
@@ -1255,6 +1262,7 @@ async fn cluster_native_replayed_path_restoring_original_identity_is_not_deleted
     store.save_resume_state(&full).await?;
     store
         .persisted_scan_commit_query(&full)
+        .await?
         .execute_idempotent_scan()
         .await?;
     let incremental = state(epoch + 10, true, 0);
@@ -1308,6 +1316,7 @@ async fn cluster_shared_native_observations_roundtrip_merge_replay_and_deletions
     store.save_resume_state(&full).await?;
     store
         .persisted_scan_commit_query(&full)
+        .await?
         .execute_idempotent_scan()
         .await?;
     let incremental = state(epoch + 10, true, 0);
@@ -1780,6 +1789,7 @@ async fn cluster_native_path_scoped_unchanged_batches_never_create_events() -> R
     store.save_resume_state(&full).await?;
     store
         .persisted_scan_commit_query(&full)
+        .await?
         .execute_idempotent_scan()
         .await?;
     store.save_resume_state(&state(epoch + 10, true, 0)).await?;
@@ -2214,5 +2224,24 @@ async fn first_binding_does_not_wait_for_a_silent_or_late_retry() -> Result<()> 
         );
         assert!((Duration::from_millis(2700)..Duration::from_millis(4000)).contains(&start.elapsed()));
     }
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires LAB_CLICKHOUSE_CLUSTER with one replica per shard"]
+async fn single_replica_manifest_is_visible_after_acknowledgement() -> Result<()> {
+    let (config, admin, _guard, cluster, epoch) = fixture().await?;
+    let replicas: u64 = admin
+        .query("SELECT max(n) FROM (SELECT count() AS n FROM system.clusters WHERE cluster=? GROUP BY shard_num)")
+        .bind(&cluster)
+        .fetch_one()
+        .await?;
+    assert_eq!(replicas, 1);
+    let client = base_client(&config)?.with_option("insert_quorum_timeout", "2000");
+    let store = ClusterScanStore::with_client(&config, &cluster, "single_replica", client)?;
+    store.initialize().await?;
+    let saved = state(epoch, false, 0);
+    store.save_resume_state(&saved).await?;
+    assert_eq!(store.load_resume_state().await?.map(|row| row.event_time), Some(epoch));
     Ok(())
 }

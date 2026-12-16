@@ -90,6 +90,7 @@ pub(crate) struct ClusterScanStore {
     writes: Arc<NativeWriteGates>,
     schema_ready: Arc<OnceCell<()>>,
     shards: Option<Arc<PathShards>>,
+    quorum: crate::execution::WriteQuorum,
 }
 
 /// 同一作业内的顺序 quorum 写入按表协调，避免并行 worker 重传整批数据。
@@ -153,6 +154,7 @@ impl ClusterScanStore {
             writes: Arc::clone(&self.writes),
             schema_ready: Arc::clone(&self.schema_ready),
             shards: self.shards.clone(),
+            quorum: self.quorum.clone(),
         }
     }
 
@@ -197,7 +199,16 @@ impl ClusterScanStore {
             batch_id: 0,
             writes: Arc::new(NativeWriteGates::default()),
             schema_ready: Arc::new(OnceCell::new()),
+            quorum: Default::default(),
         })
+    }
+
+    async fn write_client(&self) -> Result<Client> {
+        // 路径分片已在初始化时验证每片两个副本，保留显式双副本确认。
+        if self.shards.is_some() {
+            return Ok(self.client.clone());
+        }
+        self.quorum.client(&self.client, &self.cluster, &self.database).await
     }
 
     pub(crate) async fn ping(&self) -> Result<()> {
@@ -433,7 +444,7 @@ impl ClusterScanStore {
 
     pub(crate) async fn save_resume_state(&self, state: &ScanResumeState) -> Result<()> {
         state.validate_envelope()?;
-        let client = idempotent_insert_client(&self.client);
+        let client = idempotent_insert_client(&self.write_client().await?);
         retry_quorum(RequestSafety::IdempotentWrite, || async {
             self.epoch.store(state.event_time as u64, Ordering::Relaxed);
             self.generation.store(state.generation, Ordering::Relaxed);
@@ -504,9 +515,9 @@ impl ClusterScanStore {
         }
     }
 
-    pub(crate) fn persisted_scan_commit_query(&self, state: &ScanResumeState) -> Query {
-        let client = idempotent_insert_client(&self.client);
-        client
+    pub(crate) async fn persisted_scan_commit_query(&self, state: &ScanResumeState) -> Result<Query> {
+        let client = idempotent_insert_client(&self.write_client().await?);
+        Ok(client
             .query(
                 "INSERT INTO state (job_id,generation,epoch,ver) \
                  SELECT ?,?,?,fromUnixTimestamp64Nano(?) WHERE throwIf((SELECT argMax(tuple(event_time,generation,phase,version),version) \
@@ -520,7 +531,7 @@ impl ClusterScanStore {
             .bind(state.event_time)
             .bind(state.generation)
             .bind(state.phase)
-            .bind(state.version)
+            .bind(state.version))
     }
 
     pub(crate) async fn prepare_incremental(&self) -> Result<()> {
@@ -586,7 +597,8 @@ impl ClusterScanStore {
                 .as_nanos(),
         )
         ?;
-        let mut insert = self.client.insert::<EntryKey>("scan_resume_keys").await?;
+        let client = self.write_client().await?;
+        let mut insert = client.insert::<EntryKey>("scan_resume_keys").await?;
         for (path, version) in entries {
             insert
                 .write(&EntryKey {
@@ -599,7 +611,7 @@ impl ClusterScanStore {
         }
         insert.end().await?;
         let columns = FILE_SCAN_COLUMNS_LIST;
-        self.client.query(&format!("INSERT INTO {database}.base (job_id,epoch,ver,is_deleted,{columns}) SELECT job_id,?,fromUnixTimestamp64Nano(?),1,{columns} FROM {database}.base FINAL WHERE job_id=? AND is_deleted=0 AND epoch!=? AND (relative_path,version_id) IN (SELECT relative_path,version_id FROM {database}.scan_resume_keys WHERE job_id=? AND batch_id=?)")).bind(self.epoch.load(Ordering::Relaxed)).bind(self.epoch.load(Ordering::Relaxed) as i64).bind(&self.job_id).bind(self.epoch.load(Ordering::Relaxed)).bind(&self.job_id).bind(keys_id).execute_scan().await?;
+        client.query(&format!("INSERT INTO {database}.base (job_id,epoch,ver,is_deleted,{columns}) SELECT job_id,?,fromUnixTimestamp64Nano(?),1,{columns} FROM {database}.base FINAL WHERE job_id=? AND is_deleted=0 AND epoch!=? AND (relative_path,version_id) IN (SELECT relative_path,version_id FROM {database}.scan_resume_keys WHERE job_id=? AND batch_id=?)")).bind(self.epoch.load(Ordering::Relaxed)).bind(self.epoch.load(Ordering::Relaxed) as i64).bind(&self.job_id).bind(self.epoch.load(Ordering::Relaxed)).bind(&self.job_id).bind(keys_id).execute_scan().await?;
         self.client
             .query(&format!(
                 "ALTER TABLE {database}.scan_resume_keys_local ON CLUSTER {} DROP PARTITION (?,?)",

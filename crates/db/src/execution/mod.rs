@@ -4,7 +4,9 @@ use clickhouse::Client;
 
 pub(crate) mod commit;
 mod monitor;
+mod quorum;
 pub use monitor::DatabaseExecutionMonitor;
+pub(crate) use quorum::WriteQuorum;
 pub(crate) mod queries;
 pub(crate) mod recovery;
 pub(crate) mod transport;

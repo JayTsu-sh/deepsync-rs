@@ -117,7 +117,7 @@ impl ClickHouseDatabase {
 
         debug!("Inserting scan state: id=1, scan_state={}", scan_state);
 
-        let client = idempotent_insert_client(&self.catalogue_write_client(&self.sync_client));
+        let client = idempotent_insert_client(&self.catalogue_write_client(&self.sync_client).await?);
         execute_request(RequestSafety::IdempotentWrite, || {
             let query = client
                 .query(&insert_sql)
@@ -137,18 +137,19 @@ impl ClickHouseDatabase {
         &self, scan_state: u8, execution_id: &str, facts: CopyFactRange,
     ) -> Result<()> {
         let _write = self.catalogue_write_guard().await;
-        self.copy_scan_state_query(scan_state, false, execution_id, facts)?
+        self.copy_scan_state_query(scan_state, false, execution_id, facts)
+            .await?
             .execute_scan()
             .await
     }
 
-    fn copy_scan_state_query(
+    async fn copy_scan_state_query(
         &self, scan_state: u8, committed: bool, execution_id: &str, facts: CopyFactRange,
     ) -> Result<Query> {
         let table = get_scan_state_table_name(&self.job_id);
         let version = copy_state_version(facts.last)? + u64::from(committed);
         let baseline = facts.first;
-        let client = self.catalogue_write_client(&self.sync_client);
+        let client = self.catalogue_write_client(&self.sync_client).await?;
         Ok(client.query(&format!("INSERT INTO {table} (id,scan_state,baseline_committed,copy_execution_id,state_version,copy_baseline_sequence) VALUES (1,{scan_state},{committed},?,{version},{baseline})"))
             .bind(execution_id))
     }
@@ -219,7 +220,7 @@ impl ClickHouseDatabase {
                 }
             } else {
                 let _write = self.catalogue_write_guard().await;
-                let query = self.copy_scan_state_query(working, true, execution_id, facts)?;
+                let query = self.copy_scan_state_query(working, true, execution_id, facts).await?;
                 let mut outcome = GenerationCommitResult::NotCommitted;
                 let result = commit_with_readback(query, async || {
                     let confirmed = self.copy_scan_commit_confirmed(working, execution_id, facts).await?;

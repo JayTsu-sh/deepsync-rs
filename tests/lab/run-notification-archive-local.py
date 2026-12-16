@@ -113,7 +113,12 @@ def configuration(replica, shards=1):
       <mark_cache_size>33554432</mark_cache_size><uncompressed_cache_size>16777216</uncompressed_cache_size>
       <macros><shard>{(replica + 1) // 2:02d}</shard><replica>r{replica}</replica></macros>
       <zookeeper><node><host>127.0.0.1</host><port>9181</port></node></zookeeper>
-      <remote_servers><notification_cluster>{remote_shards}</notification_cluster></remote_servers>
+      <remote_servers>
+        <notification_cluster>{remote_shards}</notification_cluster>
+        <solo><shard><internal_replication>true</internal_replication>
+          <replica><host>127.0.0.1</host><port>9000</port></replica>
+        </shard></solo>
+      </remote_servers>
       {keeper}
     </clickhouse>"""
 

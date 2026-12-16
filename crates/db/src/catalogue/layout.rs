@@ -17,6 +17,7 @@ pub(super) const SINGLE_WRITE_SETTINGS: &str = "non_replicated_deduplication_win
 #[derive(Clone)]
 pub(super) struct ClusterCatalogue {
     cluster: String,
+    quorum: crate::execution::WriteQuorum,
     database: String,
     job_id: String,
 }
@@ -54,11 +55,16 @@ impl ClusterCatalogue {
                 identifier(&config.database)?;
                 Ok(Self {
                     cluster: cluster.into(),
+                    quorum: Default::default(),
                     database: config.database.clone(),
                     job_id: job_id.into(),
                 })
             })
             .transpose()
+    }
+
+    pub(super) fn reset_quorum(&mut self) {
+        self.quorum = Default::default();
     }
 
     pub(super) fn client(&self, client: Client) -> Client {
@@ -123,14 +129,16 @@ impl ClusterCatalogue {
 }
 
 impl ClickHouseDatabase {
-    pub(super) fn catalogue_write_client(&self, client: &Client) -> Client {
-        if self.catalogue_cluster.is_some() {
+    pub(super) async fn catalogue_write_client(&self, client: &Client) -> Result<Client> {
+        if let Some(cluster) = &self.catalogue_cluster {
             // 0/1 代次会复用相同 payload，但新一轮确认不能被历史 block 去重吞掉。
-            client
-                .clone()
-                .with_option("insert_deduplication_token", Uuid::new_v4().to_string())
+            Ok(cluster
+                .quorum
+                .client(client, &cluster.cluster, &cluster.database)
+                .await?
+                .with_option("insert_deduplication_token", Uuid::new_v4().to_string()))
         } else {
-            client.clone()
+            Ok(client.clone())
         }
     }
     pub(super) async fn catalogue_write_guard(&self) -> Option<MutexGuard<'_, ()>> {
@@ -163,7 +171,7 @@ impl ClickHouseDatabase {
 
     pub(super) async fn write_catalogue_exclusions(&self, table: &str, paths: &[(String, String, bool)]) -> Result<()> {
         let _write = self.catalogue_write_guard().await;
-        let client = self.catalogue_write_client(&self.sync_client);
+        let client = self.catalogue_write_client(&self.sync_client).await?;
         let mut insert = client.insert::<ExcludeRecord<'_>>(table).await?;
         for (path, version, data_unchanged) in paths {
             insert
