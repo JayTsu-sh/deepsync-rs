@@ -1,7 +1,7 @@
 //! 真正经过六个副本的读写，验证共享表不会跨 job 比较或删除。
 use super::*;
 use crate::scan::ObservationTarget;
-use crate::scan::ScanFinalEvent;
+use crate::scan::{ScanFinalEvent, extension_summary};
 use crate::scan::with_scan_cancellation;
 use crate::scan::{COMPLETED, RUNNING, ScanStore};
 use clickhouse::test::{Mock, handlers};
@@ -1638,7 +1638,15 @@ async fn aggregate_statistics_keep_unique_rows_histograms_and_job_scope() -> Res
         (statistics.summary.total_name_length, statistics.summary.max_name_length),
         (29, 12)
     );
-    assert_eq!(statistics.extensions, vec![("txt".into(), 4097, 2)]);
+    assert_eq!(
+        statistics.extensions.top_extensions,
+        vec![(String::new(), 65536, 1), ("txt".into(), 4097, 2)]
+    );
+    assert_eq!(
+        (statistics.extensions.total_files, statistics.extensions.total_bytes),
+        (3, 69633)
+    );
+    assert!(!statistics.extensions.approximate);
     assert_eq!(statistics.ages, vec![(5, 70657, 5)]);
     assert_eq!(statistics.sizes, vec![(0, 1, 1), (1, 4096, 1), (2, 65536, 1)]);
     assert!(statistics.events.is_empty());
@@ -1653,7 +1661,7 @@ async fn aggregate_statistics_keep_unique_rows_histograms_and_job_scope() -> Res
         (next.summary.files, next.summary.file_bytes, next.summary.dirs),
         (1, 1, 0)
     );
-    assert_eq!(next.extensions, vec![("txt".into(), 1, 1)]);
+    assert_eq!(next.extensions.top_extensions, vec![("txt".into(), 1, 1)]);
     let empty = ClusterScanStore::new(&config, &cluster, "empty_stats")?;
     empty.save_resume_state(&state(epoch + 20, false, 0)).await?;
     let empty = empty.resume_statistics(0, None).await?;
@@ -1661,7 +1669,47 @@ async fn aggregate_statistics_keep_unique_rows_histograms_and_job_scope() -> Res
         (empty.summary.files, empty.summary.dirs, empty.summary.links),
         (0, 0, 0)
     );
-    assert!(empty.extensions.is_empty() && empty.ages.is_empty() && empty.sizes.is_empty());
+    assert!(empty.extensions.top_extensions.is_empty() && empty.ages.is_empty() && empty.sizes.is_empty());
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires a real multi-shard ClickHouse cluster"]
+async fn extension_ranking_uses_global_bytes_with_stable_ties_and_exact_totals() -> Result<()> {
+    let (config, admin, _guard, cluster, epoch) = fixture().await?;
+    // 真实表按作业分片。用独立分片数据额外验证每片第 21 名在全局成为第一名。
+    let name = identifier(&cluster)?;
+    let scope = format!(
+        "FROM (SELECT if(number=0, 'JPG', concat(toString(_shard_num),'-',toString(number))) AS ext,
+        if(number=0,60,100) AS size, 1 AS is_regular_file
+        FROM cluster({name}, view(SELECT number FROM numbers(21))) WHERE _shard_num<=2) WHERE 1"
+    );
+    let global = extension_summary(&admin, &scope).await?;
+    assert_eq!(global.top_extensions[0], ("jpg".into(), 120, 2));
+    assert_eq!((global.total_files, global.total_bytes), (42, 4120));
+    let store = ClusterScanStore::new(&config, &cluster, "extension_rank")?;
+    store.initialize().await?;
+    store.save_resume_state(&state(epoch, false, 0)).await?;
+    let mut entries = (0..32)
+        .map(|i| native_entry(&format!("item.x{i:02}"), 10, None))
+        .collect::<Result<Vec<_>>>()?;
+    entries.push(native_entry("late.JPG", 7, None)?);
+    entries.push(native_entry("more.jpg", 8, None)?);
+    entries.push(native_entry("no-extension", 1000, None)?);
+    entries.push(native_entry(&format!("item.{}", "z".repeat(1025)), 2000, None)?);
+    entries.push(native_entry(&format!("small.{}", "K".repeat(342)), 3000, None)?);
+    entries.push(native_entry(&format!("large.{}", "İ".repeat(342)), 4000, None)?);
+    store.write_native(&entries, false).await?;
+    let stats = store.resume_statistics(0, None).await?;
+    assert_eq!(
+        (stats.extensions.total_bytes, stats.extensions.total_files),
+        (10335, 38)
+    );
+    assert_eq!(stats.extensions.top_extensions.len(), 20);
+    assert_eq!(stats.extensions.top_extensions[0], (String::new(), 1000, 1));
+    assert_eq!(stats.extensions.top_extensions[1], ("jpg".into(), 15, 2));
+    assert_eq!(stats.extensions.top_extensions[19], ("x17".into(), 10, 1));
+    assert!(stats.extensions.approximate);
     Ok(())
 }
 
@@ -1706,7 +1754,7 @@ async fn aggregate_statistics_cover_every_size_and_age_bucket() -> Result<()> {
         .collect();
     assert_eq!(statistics.ages, expected_ages);
     assert_eq!(
-        statistics.extensions,
+        statistics.extensions.top_extensions,
         vec![("dat".into(), sizes.iter().sum::<u64>() as i64, 12)]
     );
     Ok(())

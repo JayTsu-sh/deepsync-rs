@@ -61,3 +61,91 @@ fn scan_attempt_cannot_predate_its_persisted_round() -> Result<()> {
     }
     Ok(())
 }
+
+mod bounded_checkpoint_tests {
+    use super::*;
+    use crate::config::JobType;
+    use crate::consumer::stats::{FullStats, StatsKind};
+    use task_model::report::ProgressDetail;
+
+    fn report() -> ProgressReport {
+        ProgressReport {
+            target_preserved_count: 0,
+            skipped_count: 0,
+            job_id: "legacy".into(),
+            job_type: "Scan".into(),
+            elapsed_secs: 0.0,
+            speed_bytes_per_sec: 0.0,
+            detail: ProgressDetail::Full {
+                scanned_files: 0,
+                scanned_dirs: 0,
+                total_bytes: 0,
+                transferred_bytes: 0,
+                error_count: 0,
+            },
+            in_flight_bytes: 0,
+            is_final: false,
+            diagnostics_complete: false,
+            task_error_count: 0,
+            scan: None,
+            callback_identity: None,
+            diagnostics: None,
+            scan_runtime: None,
+            generation_commit_result: None,
+            migration: None,
+            final_stats: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn restores_legacy_full_checkpoint_without_buffering_unbounded_extension_map() -> Result<()> {
+        let stats = StatsKind::Full(FullStats::new(
+            JobType::Scan,
+            "legacy".into(),
+            String::new(),
+            String::new(),
+        ));
+        let saved = StatisticsCheckpoint {
+            version: 2,
+            stats,
+            report: report(),
+            callback: CallbackState::default(),
+        };
+        let json = serde_json::to_string(&saved)?;
+        let mut legacy = vec![r#""$extension_stats":[9,2]"#.to_owned()];
+        legacy.extend((0..4096).map(|i| format!(r#""bmp{i}":[1,1]"#)));
+        legacy.push(format!(r#""{}":[9,2]"#, "z".repeat(1025)));
+        let legacy = legacy.join(",");
+        let bounded = r#""extension_stats":{"$extension_stats":1,"totals":[0,0],"candidates":{},"approximate":false}"#;
+        assert!(json.contains(bounded));
+        let mut json = json.replace(bounded, &format!(r#""extension_stats":{{{legacy}}}"#));
+        let restored = SavedStatistics::read_bounded(&mut json).await?;
+        assert!(json.len() < 32768);
+        assert!(!json.contains(&"z".repeat(1025)));
+        let replay: SavedStatistics = serde_json::from_str(&json)?;
+        let SavedStatistics::Current(replay) = replay else {
+            panic!("expected current checkpoint")
+        };
+        let StatsKind::Full(full) = replay.stats else {
+            panic!("expected full stats")
+        };
+        assert_eq!(
+            full.extension_stats
+                .report()
+                .iter()
+                .map(|entry| entry.total_size)
+                .sum::<i64>(),
+            4114
+        );
+        let SavedStatistics::Current(restored) = restored else {
+            panic!("expected current checkpoint")
+        };
+        let StatsKind::Full(stats) = restored.stats else {
+            panic!("expected full stats")
+        };
+        let distribution = stats.extension_stats.report();
+        assert_eq!(distribution.iter().map(|entry| entry.count).sum::<usize>(), 4100);
+        assert!(distribution.iter().all(|entry| entry.approximate));
+        Ok(())
+    }
+}

@@ -19,6 +19,8 @@ pub struct AnalyticsData {
 
 #[derive(Debug, Serialize)]
 pub struct FileTypeEntry {
+    pub is_other: bool,
+    pub approximate: bool,
     pub ext: String,
     pub count: u64,
     pub total_size: u64,
@@ -101,11 +103,9 @@ fn convert_final_stats(stats: &FinalStats) -> AnalyticsData {
             entries
                 .iter()
                 .map(|e| FileTypeEntry {
-                    ext: if e.extension.is_empty() {
-                        "(无扩展名)".to_string()
-                    } else {
-                        e.extension.clone()
-                    },
+                    is_other: e.is_other,
+                    approximate: e.approximate,
+                    ext: e.extension.clone(),
                     count: e.count as u64,
                     total_size: e.total_size.max(0) as u64,
                 })

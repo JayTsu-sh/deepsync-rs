@@ -1,5 +1,6 @@
 //! 统计更新、检查点和持久化对账共享同一个统计实例。
 use super::callback_state::{SavedStatistics, StatisticsCheckpoint};
+use super::extensions::ExtensionStats;
 use super::recovery_progress::RecoveryProgress;
 use super::{FileSizeRange, StatisticConsumer, StatsKind, TimeRange, journal};
 use crate::error::{AppError, Result};
@@ -197,6 +198,8 @@ impl TaskStatistics {
             let mut callback = std::mem::take(&mut sc.callback);
             callback.initialize_scan(&job_id, round)?;
             sc.callback = callback;
+            // 持久化扫描只发布已对账的快照。提交已生效的续扫会直接收尾，不能丢弃已有摘要。
+            sc.stats.scanned_mut().defer_distributions = round.is_some();
             if sc.scan_snapshot.is_none() {
                 sc.scan_snapshot = Some(ScanSnapshot::new(capabilities));
             }
@@ -249,10 +252,7 @@ impl TaskStatistics {
                     }
                 }
             }
-            let full = match &mut sc.stats {
-                StatsKind::Full(full) => full,
-                StatsKind::Incremental(incremental) => &mut incremental.scanned,
-            };
+            let full = sc.stats.scanned_mut();
             let s = values.summary;
             full.dir_count = s.dirs as usize;
             full.dir_size = s.dir_bytes;
@@ -264,11 +264,7 @@ impl TaskStatistics {
             full.max_dir_depth = s.max_depth as usize;
             full.total_name_length = s.total_name_length;
             full.max_name_length = s.max_name_length as usize;
-            full.extension_stats = values
-                .extensions
-                .into_iter()
-                .map(|(key, size, count)| (key, (size, count as usize)))
-                .collect();
+            full.extension_stats = ExtensionStats::from(values.extensions);
             let ages = [
                 TimeRange::WithinDay,
                 TimeRange::DayToWeek,
@@ -305,11 +301,11 @@ impl TaskStatistics {
         }
     }
 
-    pub(crate) async fn restore_statistics(&self, saved: &str) -> Result<()> {
+    pub(crate) async fn restore_statistics(&self, saved: &mut String) -> Result<()> {
         if saved.is_empty() {
             return Ok(());
         }
-        let (mut stats, report, callback) = match serde_json::from_str::<SavedStatistics>(saved)? {
+        let (mut stats, report, callback) = match SavedStatistics::read_bounded(saved).await? {
             SavedStatistics::Current(saved) if saved.version == 2 => (saved.stats, saved.report, Some(saved.callback)),
             SavedStatistics::Current(_) => {
                 return Err(AppError::ScanError(
@@ -357,6 +353,118 @@ impl TaskStatistics {
                 sc.callback.restore_checkpoint(callback)?;
             }
         }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+    use super::*;
+    use crate::config::JobType;
+    use crate::consumer::stats::{FullStats, ProgressBar};
+    use db::scan::{ExtensionSummary, ScanResumeSummary};
+    use task_model::report::StatisticSupport;
+
+    fn capabilities() -> ScanCapabilities {
+        ScanCapabilities {
+            backend: "local".into(),
+            symlinks: StatisticSupport::Supported,
+            special_files: StatisticSupport::Supported,
+            directory_objects: false,
+            metadata: vec![],
+        }
+    }
+
+    fn scan() -> TaskStatistics {
+        TaskStatistics {
+            inner: Some(Arc::new(Mutex::new(StatisticConsumer {
+                stats: StatsKind::Full(FullStats::new(
+                    JobType::Scan,
+                    "resume".into(),
+                    String::new(),
+                    String::new(),
+                )),
+                progress_bar: ProgressBar::new(),
+                callback_url: None,
+                generation_commit_result: None,
+                migration: None,
+                scan_snapshot: None,
+                callback: Default::default(),
+                pb_handle: None,
+            }))),
+        }
+    }
+
+    #[tokio::test]
+    async fn committed_extension_summary_survives_resume_without_rescanning() -> Result<()> {
+        let task = scan();
+        task.initialize_scan_statistics(capabilities(), Some(123)).await?;
+        let mut counts = ScanCounts::default();
+        counts.retained.regular_files = 1;
+        counts.scanned.regular_files = 1;
+        counts.regular_file_bytes = 42;
+        task.replace_directory_contributions(&[(ScanCounts::default(), counts)])
+            .await;
+        task.complete_scan().await;
+        // 遍历已结束但数据库对账未成功，不能将未取得的数据表示为空分布。
+        let pending = task.inner.as_ref().unwrap().lock().await.to_report(true);
+        assert!(pending.final_stats.unwrap().extension_stats.is_none());
+        assert!(!pending.scan.unwrap().distributions_complete);
+        task.reconcile_scan_statistics(ScanResumeStatistics {
+            summary: ScanResumeSummary {
+                dirs: 0,
+                dir_bytes: 0,
+                files: 1,
+                file_bytes: 42,
+                links: 0,
+                link_bytes: 0,
+                total_depth: 0,
+                max_depth: 0,
+                total_name_length: 5,
+                max_name_length: 5,
+            },
+            extensions: ExtensionSummary {
+                top_extensions: vec![("txt".into(), 42, 1)],
+                total_bytes: 42,
+                total_files: 1,
+                approximate: false,
+            },
+            ages: vec![],
+            sizes: vec![],
+            events: vec![],
+        })
+        .await;
+        let mut checkpoint = task.statistics_checkpoint().await?;
+        let mut old: serde_json::Value = serde_json::from_str(&checkpoint)?;
+        old["stats"]["Full"]["extension_stats"] = serde_json::json!({"txt":[5,1]});
+        old["stats"]["Full"]["regular_file_count"] = 2.into();
+        old["stats"]["Full"]["regular_file_size"] = 15.into();
+        old["report"]["scan"]["scanned_entries"] = 2.into();
+        old["report"]["scan"]["retained_entries"] = 2.into();
+        old["report"]["scan"]["counts"]["scanned"]["regular_files"] = 2.into();
+        old["report"]["scan"]["counts"]["retained"]["regular_files"] = 2.into();
+        old["report"]["scan"]["counts"]["regular_file_bytes"] = 15.into();
+        let legacy = scan();
+        legacy.restore_statistics(&mut old.to_string()).await?;
+        legacy.initialize_scan_statistics(capabilities(), Some(123)).await?;
+        let report = legacy.inner.as_ref().unwrap().lock().await.to_report(true);
+        let entries = report.final_stats.unwrap().extension_stats.unwrap();
+        assert_eq!(
+            (entries[0].extension.as_str(), entries[0].total_size, entries[0].count),
+            ("", 10, 1)
+        );
+        assert_eq!(entries[1].extension, "txt");
+        let restored = scan();
+        restored.restore_statistics(&mut checkpoint).await?;
+        restored.initialize_scan_statistics(capabilities(), Some(123)).await?;
+        let report = restored.inner.as_ref().unwrap().lock().await.to_report(true);
+        let entries = report.final_stats.unwrap().extension_stats.unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(
+            (entries[0].extension.as_str(), entries[0].total_size, entries[0].count),
+            ("txt", 42, 1)
+        );
         Ok(())
     }
 }

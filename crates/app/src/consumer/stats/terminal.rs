@@ -81,12 +81,7 @@ impl fmt::Display for FullStats {
                 self.regular_file_count,
                 self.regular_file_size,
             )?;
-            fmt_top_extensions(
-                f,
-                self.get_top_extensions(),
-                self.regular_file_count,
-                self.regular_file_size,
-            )?;
+            write!(f, "{}", ExtensionTable(self))?;
         }
 
         Ok(())
@@ -181,7 +176,7 @@ impl fmt::Display for IncrementalStats {
         writeln!(f, "  Skipped entries: {}", self.skipped_count)?;
         fmt_time_range_table(f, &s.time_range_stats, s.total_count(), s.total_size())?;
         fmt_file_size_range_table(f, &s.file_size_range_stats, s.regular_file_count, s.regular_file_size)?;
-        fmt_top_extensions(f, s.get_top_extensions(), s.regular_file_count, s.regular_file_size)?;
+        write!(f, "{}", ExtensionTable(s))?;
 
         Ok(())
     }
@@ -386,81 +381,96 @@ fn fmt_file_size_range_table(
     writeln!(f)
 }
 
-fn fmt_top_extensions(
-    f: &mut fmt::Formatter<'_>, top: Vec<(&String, &(i64, usize))>, total_regular_files: usize, total_files_size: i64,
-) -> fmt::Result {
-    const C1: usize = 14;
-    const C2: usize = 14;
-    const C3: usize = 9;
-    const C4: usize = 14;
-    const C5: usize = 11;
-    const C6: usize = 9;
+pub(super) struct ExtensionTable<'a>(pub(super) &'a FullStats);
 
-    if top.is_empty() {
-        return Ok(());
-    }
+impl fmt::Display for ExtensionTable<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let top = self.0.get_top_extensions();
+        let approximate = self.0.extension_stats.approximate();
+        let total_regular_files = self.0.regular_file_count;
+        let total_files_size = self.0.regular_file_size;
+        const C1: usize = 14;
+        const C2: usize = 14;
+        const C3: usize = 9;
+        const C4: usize = 14;
+        const C5: usize = 11;
+        const C6: usize = 9;
 
-    writeln!(f, "  TOP 5 FILE EXTENSIONS:")?;
-    writeln!(
-        f,
-        "    ┌{}┬{}┬{}┬{}┬{}┬{}┐",
-        "─".repeat(C1),
-        "─".repeat(C2),
-        "─".repeat(C3),
-        "─".repeat(C4),
-        "─".repeat(C5),
-        "─".repeat(C6)
-    )?;
-    writeln!(
-        f,
-        "    │ {:^12} │ {:^12} │ {:^7} │ {:^12} │ {:^9} │ {:^7} │",
-        "Extension", "Total Size", "Size %", "Avg Size", "Count", "Count %"
-    )?;
-    writeln!(
-        f,
-        "    ├{}┼{}┼{}┼{}┼{}┼{}┤",
-        "─".repeat(C1),
-        "─".repeat(C2),
-        "─".repeat(C3),
-        "─".repeat(C4),
-        "─".repeat(C5),
-        "─".repeat(C6)
-    )?;
+        if top.is_empty() {
+            return Ok(());
+        }
 
-    for (ext, (sz, cnt)) in top {
-        let avg = if *cnt > 0 { *sz as f64 / *cnt as f64 } else { 0.0 };
-        let cnt_pct = if total_regular_files > 0 {
-            *cnt as f64 / total_regular_files as f64 * 100.0
-        } else {
-            0.0
-        };
-        let sz_pct = if total_files_size > 0 {
-            *sz as f64 / total_files_size as f64 * 100.0
-        } else {
-            0.0
-        };
         writeln!(
             f,
-            "    │ .{:<11} │ {:>12} │ {:>7} │ {:>12} │ {:^9} │ {:>7} │",
-            ext,
-            format_bytes(*sz as f64, true),
-            fmt_pct(sz_pct),
-            format_bytes(avg, true),
-            cnt,
-            fmt_pct(cnt_pct)
+            "  TOP 5 FILE EXTENSIONS{}:",
+            if approximate { " (approximate)" } else { "" }
         )?;
+        writeln!(
+            f,
+            "    ┌{}┬{}┬{}┬{}┬{}┬{}┐",
+            "─".repeat(C1),
+            "─".repeat(C2),
+            "─".repeat(C3),
+            "─".repeat(C4),
+            "─".repeat(C5),
+            "─".repeat(C6)
+        )?;
+        writeln!(
+            f,
+            "    │ {:^12} │ {:^12} │ {:^7} │ {:^12} │ {:^9} │ {:^7} │",
+            "Extension", "Total Size", "Size %", "Avg Size", "Count", "Count %"
+        )?;
+        writeln!(
+            f,
+            "    ├{}┼{}┼{}┼{}┼{}┼{}┤",
+            "─".repeat(C1),
+            "─".repeat(C2),
+            "─".repeat(C3),
+            "─".repeat(C4),
+            "─".repeat(C5),
+            "─".repeat(C6)
+        )?;
+
+        for (ext, (sz, cnt)) in top {
+            let avg = if *cnt > 0 { *sz as f64 / *cnt as f64 } else { 0.0 };
+            let cnt_pct = if total_regular_files > 0 {
+                *cnt as f64 / total_regular_files as f64 * 100.0
+            } else {
+                0.0
+            };
+            let sz_pct = if total_files_size > 0 {
+                *sz as f64 / total_files_size as f64 * 100.0
+            } else {
+                0.0
+            };
+            let label = if ext.is_empty() {
+                "(无扩展名)".to_owned()
+            } else {
+                format!(".{ext}")
+            };
+            writeln!(
+                f,
+                "    │ {:<12} │ {:>12} │ {:>7} │ {:>12} │ {:^9} │ {:>7} │",
+                label,
+                format_bytes(*sz as f64, true),
+                fmt_pct(sz_pct),
+                format_bytes(avg, true),
+                cnt,
+                fmt_pct(cnt_pct)
+            )?;
+        }
+        writeln!(
+            f,
+            "    └{}┴{}┴{}┴{}┴{}┴{}┘",
+            "─".repeat(C1),
+            "─".repeat(C2),
+            "─".repeat(C3),
+            "─".repeat(C4),
+            "─".repeat(C5),
+            "─".repeat(C6)
+        )?;
+        writeln!(f)
     }
-    writeln!(
-        f,
-        "    └{}┴{}┴{}┴{}┴{}┴{}┘",
-        "─".repeat(C1),
-        "─".repeat(C2),
-        "─".repeat(C3),
-        "─".repeat(C4),
-        "─".repeat(C5),
-        "─".repeat(C6)
-    )?;
-    writeln!(f)
 }
 
 pub(crate) fn fmt_pct(pct: f64) -> String {

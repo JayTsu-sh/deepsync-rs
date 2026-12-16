@@ -21,6 +21,7 @@ mod terminal;
 
 #[cfg(test)]
 mod entry_count_tests;
+mod extensions;
 
 // 重新导出：上层只需 `use crate::consumer::stats::*` 即可拿到常用类型
 #[cfg(test)]

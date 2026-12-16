@@ -142,6 +142,17 @@ pub struct ScanSnapshot {
 }
 
 impl ScanSnapshot {
+    /// CLI 与最终报告只发布完整且与逻辑条目口径一致的分布。
+    pub fn has_distributions(&self) -> bool {
+        let retained = self.counts.retained;
+        let ordinary = retained.directories + retained.regular_files + retained.symlinks;
+        self.complete
+            && self.counts.versions == 0
+            && self.counts.delete_markers == 0
+            && ordinary == retained.total()
+            && (self.distributions_complete || self.distributions_reconciled)
+    }
+
     pub fn valid_checkpoint(&self, observed: u64) -> bool {
         let accounted = self
             .counts

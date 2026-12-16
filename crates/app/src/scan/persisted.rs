@@ -1,6 +1,7 @@
 //! 检查点扫描：先确认结果与事件持久化，再将 opaque 游标写入 ClickHouse。
 use super::statistics::scan_capabilities;
-use crate::consumer::batch::PathBatch;
+use crate::consumer::batch::{PathBatch, observation_path_bytes};
+use crate::consumer::stats::callback_state::SavedStatistics;
 use crate::job_execution::JobLease;
 use std::time::{Duration, Instant};
 
@@ -147,8 +148,8 @@ pub(super) async fn run_persisted(request: ScanRequest<'_>, config: AppConfig) -
                 );
                 state.clone()
             } else {
-                let state = begin_generation(&database, request_key, incremental, &cancellation).await?;
-                initialize_report(consumers, &state, &storage, options.include_tags).await?;
+                let mut state = begin_generation(&database, request_key, incremental, &cancellation).await?;
+                initialize_report(consumers, &mut state, &storage, options.include_tags).await?;
                 state
             };
             // 选择条件已校验。用同一基准构建遍历过滤器和断点指纹，根重启复用该请求。
@@ -213,10 +214,10 @@ pub(super) async fn run_persisted(request: ScanRequest<'_>, config: AppConfig) -
 }
 
 async fn initialize_report(
-    consumers: &ConsumerManager, state: &ScanResumeState, storage: &StorageContext, include_tags: bool,
+    consumers: &ConsumerManager, state: &mut ScanResumeState, storage: &StorageContext, include_tags: bool,
 ) -> Result<()> {
     let consumers = consumers.task_statistics();
-    let restored = consumers.restore_statistics(&state.statistics).await;
+    let restored = consumers.restore_statistics(&mut state.statistics).await;
     consumers
         .initialize_scan_statistics(scan_capabilities(storage, include_tags), Some(state.event_time))
         .await?;
@@ -239,6 +240,10 @@ async fn settle_previous_generation(
     database: &ScanStore, old: Option<&mut ScanResumeState>, cancel: &ScanCancellation,
 ) -> Result<()> {
     if let Some(state) = old.filter(|state| state.active()) {
+        // 重启同一作业也可能回写尚未确认提交的旧轮次。
+        if state.needs_commit_reconciliation() && !state.statistics.is_empty() {
+            SavedStatistics::read_bounded(&mut state.statistics).await?;
+        }
         let mut outcome = GenerationCommitResult::NotCommitted;
         cancel
             .operation(database.recover_scan_generation(state, ScanRecovery::Restart, &mut outcome))

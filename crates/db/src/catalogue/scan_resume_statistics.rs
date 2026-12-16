@@ -4,7 +4,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use super::ClickHouseDatabase;
 use crate::execution::read::QuorumRead;
-use crate::scan::model::{ScanEventStatistics, ScanEventSummary, ScanResumeStatistics, ScanResumeSummary};
+use crate::scan::{ScanEventStatistics, ScanEventSummary, ScanResumeStatistics, ScanResumeSummary, extension_summary};
 use crate::{Result, get_incremental_scan_base_table_name, get_scan_base_table_name};
 
 impl ClickHouseDatabase {
@@ -14,8 +14,7 @@ impl ClickHouseDatabase {
         let regular = "is_regular_file";
         let summary = self.sync_client.query(&format!("SELECT countIf(is_dir) AS dirs, toInt64(sumIf(size,is_dir)) AS dir_bytes, countIf({regular}) AS files, toInt64(sumIf(size,{regular})) AS file_bytes, countIf(NOT is_dir AND is_symlink) AS links, toInt64(sumIf(size,NOT is_dir AND is_symlink)) AS link_bytes, toInt64(sumIf(countMatches(relative_path,'/')+1,is_dir)) AS total_depth, toUInt64(maxIf(countMatches(relative_path,'/')+1,is_dir)) AS max_depth, toInt64(sum(length(name))) AS total_name_length, toUInt64(max(length(name))) AS max_name_length {scope}"))
             .fetch_quorum_one::<ScanResumeSummary>().await?;
-        let extensions = self.sync_client.query(&format!("SELECT lower(ifNull(ext,'')), toInt64(sum(size)), count() {scope} AND {regular} AND ext IS NOT NULL GROUP BY lower(ifNull(ext,''))"))
-            .fetch_quorum_all::<(String,i64,u64)>().await?;
+        let extensions = extension_summary(&self.sync_client, &scope).await?;
         let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
         let ages = self.sync_client.query(&format!("SELECT toUInt8(multiIf(toUnixTimestamp64Nano(mtime)>{now}-86400000000000,0,toUnixTimestamp64Nano(mtime)>{now}-604800000000000,1,toUnixTimestamp64Nano(mtime)>{now}-2592000000000000,2,toUnixTimestamp64Nano(mtime)>{now}-15552000000000000,3,toUnixTimestamp64Nano(mtime)>{now}-31536000000000000,4,5)) AS bucket, toInt64(sum(size)), count() {scope} GROUP BY bucket"))
             .fetch_quorum_all::<(u8,i64,u64)>().await?;
@@ -55,11 +54,12 @@ mod tests {
 
     #[tokio::test]
     async fn final_summary_retries_a_transient_network_error_without_replaying_finalization() {
-        // summary 的十个字段均为 64 位；其余三条分布查询返回空集合。
+        // summary 的十个字段均为 64 位；扩展名汇总返回空数组、总量和精度标记。
         let (url, server) = server(vec![
             (503, b"Code: 210. NETWORK_ERROR".to_vec()),
             (200, vec![0; 80]),
-            (200, vec![]),
+            // 空数组长度、两个 64 位总量及一字节精度标记。
+            (200, vec![0; 18]),
             (200, vec![]),
             (200, vec![]),
         ])

@@ -1,7 +1,11 @@
 #![allow(clippy::unwrap_used)]
 
+use crate::application::analytics_service::AnalyticsService;
+use serde_json::json;
 use std::net::SocketAddr;
+use std::sync::Arc;
 use std::time::Duration;
+use task_model::report::ErrorStats;
 
 use app::callback::DiagnosticOutbox;
 use axum::Router;
@@ -592,5 +596,82 @@ async fn resumed_scan_after_an_early_failure_accepts_the_older_round_and_dedupli
             .scanned_files,
         17
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn analytics_bounds_legacy_extensions_and_preserves_the_empty_suffix() -> Result<()> {
+    let (pool, repo) = fixture().await?;
+    let mut entries: Vec<_> = (1..=100)
+        .map(|i| json!({"extension":format!("x{i}"),"count":1,"total_size":i}))
+        .collect();
+    // 旧格式把尾点计为空串，普通无后缀文件只计入父级总量。
+    entries.push(json!({"extension":"","count":1,"total_size":0}));
+    let report = json!({
+        "job_id":"task","job_type":"Scan","target_preserved_count":0,"is_final":true,
+        "elapsed_secs":1,"speed_bytes_per_sec":0,
+        "detail":{"kind":"Full","scanned_files":102,"scanned_dirs":0,"total_bytes":5151,
+                  "transferred_bytes":0,"error_count":0},
+        "final_stats":{"dirs":0,"regular_files":102,"regular_file_size":5151,"symlinks":0,
+                       "errors":ErrorStats::default(),"extension_stats":entries}
+    });
+    sqlx::query("INSERT INTO task_progress(task_id,report_json,is_final,updated_at) VALUES('task',?,1,?)")
+        .bind(report.to_string())
+        .bind(Utc::now().to_rfc3339())
+        .execute(&pool)
+        .await?;
+    let data = AnalyticsService::new(Arc::new(repo)).get_analytics("task").await?;
+    assert_eq!(data.db_error, None);
+    let types = data.file_type_distribution;
+    assert_eq!(types.len(), 21);
+    assert_eq!((&*types[0].ext, types[0].count), ("", 2));
+    assert_eq!(types[19].ext, "x82");
+    assert!(types[20].is_other && !types[20].approximate);
+    assert_eq!((types[20].count, types[20].total_size), (81, 3321));
+    Ok(())
+}
+
+#[test]
+fn current_extension_reports_keep_estimated_order_and_do_not_invent_suffixes() -> Result<()> {
+    let report = json!({
+        "dirs":0, "regular_files":3, "regular_file_size":20, "symlinks":0,
+        "errors":ErrorStats::default(),
+        "extension_stats":[
+            {"extension":"late","total_size":1,"count":1,"approximate":true,"is_other":false},
+            {"extension":"early","total_size":12,"count":1,"approximate":true,"is_other":false},
+            {"extension":"(others)","total_size":7,"count":1,"approximate":true,"is_other":true}
+        ]
+    });
+    let read = |value| serde_json::from_value::<task_model::report::FinalStats>(value);
+    let stats = read(report.clone())?;
+    let entries = stats.extension_stats.unwrap();
+    assert_eq!(entries[0].extension, "late");
+    assert_eq!(entries[1].extension, "early");
+    assert!(entries[2].is_other && entries.iter().all(|e| e.approximate));
+    // 新格式即使收到不完整的输入，也不能按旧查询的 NULL 规则凭空补出无后缀类别。
+    let mut partial = report;
+    partial["extension_stats"].as_array_mut().unwrap().pop();
+    let entries = read(partial)?.extension_stats.unwrap();
+    assert_eq!(entries.len(), 2);
+    assert_eq!(entries[0].extension, "late");
+    Ok(())
+}
+
+#[test]
+fn legacy_reports_distinguish_missing_empty_and_oversized_extensions() -> Result<()> {
+    let mut report = json!({
+        "dirs":0, "regular_files":1, "regular_file_size":8, "symlinks":0,
+        "errors":ErrorStats::default()
+    });
+    let read = |value| serde_json::from_value::<task_model::report::FinalStats>(value);
+    assert!(read(report.clone())?.extension_stats.is_none());
+    report["extension_stats"] = json!([]);
+    let entries = read(report.clone())?.extension_stats.unwrap();
+    assert_eq!((entries[0].extension.as_str(), entries[0].total_size), ("", 8));
+    report["extension_stats"] = json!([{"extension":"x".repeat(1025),"count":1,"total_size":8}]);
+    let entries = read(report)?.extension_stats.unwrap();
+    assert_eq!(entries.len(), 1);
+    assert!(entries[0].is_other && entries[0].approximate);
+    assert_eq!((entries[0].count, entries[0].total_size), (1, 8));
     Ok(())
 }

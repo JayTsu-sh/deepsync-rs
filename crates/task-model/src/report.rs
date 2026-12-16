@@ -5,6 +5,7 @@ use crate::{GenerationCommitResult, migration::MigrationReport};
 use serde::{Deserialize, Serialize};
 
 mod counts;
+mod extensions;
 mod scan;
 pub use counts::{DeltaCounts, ErrorStats};
 pub use scan::{
@@ -207,7 +208,7 @@ pub enum JobSummary {
     },
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize)]
 pub struct FinalStats {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub integrity: Option<IntegritySummary>,
@@ -240,8 +241,16 @@ pub struct IncrementalDeltaStats {
     pub renamed: DeltaCounts,
 }
 
+pub const EXTENSION_TOP_N: usize = 20;
+/// 扩展名原文和小写键均须满足字节上限。
+pub const MAX_EXTENSION_KEY_BYTES: usize = 1024;
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ExtensionStatEntry {
+    #[serde(default)]
+    pub is_other: bool,
+    #[serde(default)]
+    pub approximate: bool,
     pub extension: String,
     pub total_size: i64,
     pub count: usize,
@@ -272,18 +281,15 @@ impl FinalStats {
             self.dir_size = None;
             self.symlink_size = None;
         }
-        let ordinary =
-            scan.counts.retained.directories + scan.counts.retained.regular_files + scan.counts.retained.symlinks;
-        if !scan.complete
-            || scan.counts.versions > 0
-            || scan.counts.delete_markers > 0
-            || ordinary != scan.counts.retained.total()
-            || (!scan.distributions_complete && !scan.distributions_reconciled)
-        {
+        if !scan.has_distributions() {
             // 旧分布按版本/交付流累积，不能冒充去重后的逻辑 entry 分布。
-            self.extension_stats = None;
-            self.time_range_stats = None;
-            self.file_size_range_stats = None;
+            self.clear_distributions();
         }
+    }
+
+    pub fn clear_distributions(&mut self) {
+        self.extension_stats = None;
+        self.time_range_stats = None;
+        self.file_size_range_stats = None;
     }
 }

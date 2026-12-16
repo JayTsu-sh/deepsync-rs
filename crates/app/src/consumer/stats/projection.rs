@@ -3,9 +3,7 @@ use std::collections::HashMap;
 
 use super::accumulator::{FileSizeRange, StatsKind, TimeRange};
 use crate::config::JobType;
-use task_model::report::{
-    ExtensionStatEntry, FileSizeRangeStatEntry, FinalStats, IncrementalDeltaStats, TimeRangeStatEntry,
-};
+use task_model::report::{FileSizeRangeStatEntry, FinalStats, IncrementalDeltaStats, TimeRangeStatEntry};
 
 #[cfg(test)]
 use task_model::report::{JobResult, JobSummary};
@@ -144,6 +142,9 @@ impl StatisticConsumer {
                 let mut stats = stats.to_final_stats();
                 if let Some(scan) = snapshot {
                     stats.apply_scan_snapshot(scan);
+                } else if matches!(progress.job_type, JobType::Scan | JobType::IncrementalScan) {
+                    // 启动阶段失败，尚无可发布的扫描快照。
+                    stats.clear_distributions();
                 }
                 stats
             }),
@@ -206,11 +207,7 @@ impl StatsKind {
                     symlinks: s.symlink_count,
                     symlink_size: Some(s.symlink_size),
                     errors: s.error_stats.clone(),
-                    extension_stats: if is_ic {
-                        None
-                    } else {
-                        Some(convert_extension_stats(&s.extension_stats))
-                    },
+                    extension_stats: if is_ic { None } else { Some(s.extension_stats.report()) },
                     time_range_stats: if is_ic {
                         None
                     } else {
@@ -234,7 +231,7 @@ impl StatsKind {
                 symlinks: s.scanned.symlink_count,
                 symlink_size: Some(s.scanned.symlink_size),
                 errors: s.error_stats.clone(),
-                extension_stats: Some(convert_extension_stats(&s.scanned.extension_stats)),
+                extension_stats: Some(s.scanned.extension_stats.report()),
                 time_range_stats: Some(convert_time_range_stats(&s.scanned.time_range_stats)),
                 file_size_range_stats: Some(convert_file_size_range_stats(&s.scanned.file_size_range_stats)),
                 incremental: Some(IncrementalDeltaStats {
@@ -246,19 +243,6 @@ impl StatsKind {
             },
         }
     }
-}
-
-fn convert_extension_stats(stats: &HashMap<String, (i64, usize)>) -> Vec<ExtensionStatEntry> {
-    let mut v: Vec<_> = stats
-        .iter()
-        .map(|(ext, (size, count))| ExtensionStatEntry {
-            extension: ext.clone(),
-            total_size: *size,
-            count: *count,
-        })
-        .collect();
-    v.sort_by(|a, b| b.total_size.cmp(&a.total_size));
-    v
 }
 
 fn convert_time_range_stats(stats: &HashMap<TimeRange, (i64, usize)>) -> Vec<TimeRangeStatEntry> {

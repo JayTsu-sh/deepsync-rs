@@ -3,10 +3,19 @@ use super::journal::{self, DiagnosticJournal};
 use super::{accumulator::StatsKind, diagnostics::DiagnosticOutbox};
 use crate::error::{AppError, Result};
 use db::{ClickHouseDatabase, NotificationRecord};
-use serde::{Deserialize, Serialize};
+use serde::{
+    Deserialize, Deserializer, Serialize,
+    de::{
+        MapAccess, SeqAccess, Visitor,
+        value::{MapAccessDeserializer, SeqAccessDeserializer},
+    },
+};
+use std::mem;
 use std::time::{SystemTime, UNIX_EPOCH};
+use std::{fmt, result::Result as StdResult};
 use task_model::diagnostics::{CallbackIdentity, MAX_DIAGNOSTIC_BATCH_EVENTS};
 use task_model::report::{ErrorStats, ProgressReport, ScanRuntimePhase, ScanRuntimeState};
+use tokio::{sync::Semaphore, task::spawn_blocking};
 use uuid::Uuid;
 
 #[derive(Deserialize, Serialize)]
@@ -17,11 +26,68 @@ pub(crate) struct StatisticsCheckpoint {
     pub callback: CallbackState,
 }
 
-#[derive(Deserialize)]
+#[derive(Serialize)]
 #[serde(untagged)]
 pub(crate) enum SavedStatistics {
     Current(StatisticsCheckpoint),
     Previous((StatsKind, ProgressReport)),
+}
+
+impl SavedStatistics {
+    /// 在恢复协议首次复制或回写 manifest 前，释放旧 JSON，保留原轮次的通知身份。
+    pub(crate) async fn read_bounded(json: &mut String) -> Result<Self> {
+        // 每个作业同步等待本次解析完成。限制并行解析数，避免旧大映射占用异步执行线程。
+        static READERS: Semaphore = Semaphore::const_new(2);
+        let permit = READERS
+            .acquire()
+            .await
+            .map_err(|_| AppError::ScanError("checkpoint reader stopped".into()))?;
+        let input = mem::take(json);
+        let (saved, bounded) = spawn_blocking(move || -> Result<_> {
+            let _permit = permit;
+            let mut saved: Self = serde_json::from_str(&input)?;
+            drop(input);
+            let (stats, report) = match &mut saved {
+                Self::Current(checkpoint) => (&mut checkpoint.stats, &checkpoint.report),
+                Self::Previous((stats, report)) => (stats, &*report),
+            };
+            if let Some(snapshot) = report
+                .scan
+                .as_ref()
+                .filter(|s| s.distributions_reconciled && s.has_distributions())
+            {
+                stats.scanned_mut().extension_stats.restore_empty_suffix(
+                    snapshot.counts.regular_file_bytes as i64,
+                    snapshot.counts.retained.regular_files as usize,
+                );
+            }
+            let bounded = serde_json::to_string(&saved)?;
+            Ok((saved, bounded))
+        })
+        .await??;
+        *json = bounded;
+        Ok(saved)
+    }
+}
+
+impl<'de> Deserialize<'de> for SavedStatistics {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> StdResult<Self, D::Error> {
+        struct SavedVisitor;
+        impl<'de> Visitor<'de> for SavedVisitor {
+            type Value = SavedStatistics;
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a scan statistics checkpoint object or a legacy two-item tuple")
+            }
+            fn visit_map<A: MapAccess<'de>>(self, map: A) -> StdResult<Self::Value, A::Error> {
+                StatisticsCheckpoint::deserialize(MapAccessDeserializer::new(map)).map(SavedStatistics::Current)
+            }
+            fn visit_seq<A: SeqAccess<'de>>(self, seq: A) -> StdResult<Self::Value, A::Error> {
+                <(StatsKind, ProgressReport)>::deserialize(SeqAccessDeserializer::new(seq))
+                    .map(SavedStatistics::Previous)
+            }
+        }
+        deserializer.deserialize_any(SavedVisitor)
+    }
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]

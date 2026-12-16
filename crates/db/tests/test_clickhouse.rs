@@ -268,7 +268,7 @@ mod clickhouse_integration_tests {
             filter_time_anchor: 0,
             observed_entries: 10,
             checkpoint: vec![1, 2, 3],
-            statistics: String::new(),
+            statistics: r#"{"extension_stats":{"txt":[7,1]}}"#.into(),
             baseline_snapshot: String::new(),
             checkpoint_snapshot: String::new(),
         };
@@ -278,6 +278,7 @@ mod clickhouse_integration_tests {
         let database = ClickHouseDatabase::new(&config, &job).unwrap();
         let loaded = database.load_resume_state().await.unwrap().unwrap();
         assert_eq!(loaded.checkpoint, state.checkpoint);
+        assert_eq!(loaded.statistics, state.statistics);
         assert!(!database.restore_resume_generation(&loaded).await.unwrap());
         let event = StorageEntryMessage::New(Arc::new(make_nas("file", 3, 0, None)).into());
         database
@@ -390,6 +391,7 @@ mod clickhouse_integration_tests {
         let abandoned = database.load_resume_state().await.unwrap().unwrap();
         assert_eq!(abandoned.phase, ABANDONED);
         assert!(abandoned.checkpoint.is_empty());
+        assert!(abandoned.statistics.is_empty());
         cleanup.cleanup().await;
     }
 

@@ -687,7 +687,7 @@ mod resume_tests {
                 total_name_length: 0,
                 max_name_length: 0,
             },
-            extensions: vec![],
+            extensions: Default::default(),
             ages: vec![],
             sizes: vec![],
             events: [
@@ -708,8 +708,8 @@ mod resume_tests {
             .collect(),
         };
         manager.task_statistics().reconcile_scan_statistics(values).await;
-        let checkpoint = manager.task_statistics().statistics_checkpoint().await?;
-        manager.task_statistics().restore_statistics(&checkpoint).await?;
+        let mut checkpoint = manager.task_statistics().statistics_checkpoint().await?;
+        manager.task_statistics().restore_statistics(&mut checkpoint).await?;
         let stats = manager
             .stats_consumer
             .as_ref()
@@ -759,12 +759,12 @@ mod resume_tests {
             copy_pipeline_prepared: false,
             copy_database_execution: None,
         };
-        let json = manager.task_statistics().statistics_checkpoint().await?;
+        let mut json = manager.task_statistics().statistics_checkpoint().await?;
         assert!(
             !json.contains("redacted"),
             "runtime command must not enter durable statistics"
         );
-        manager.task_statistics().restore_statistics(&json).await?;
+        manager.task_statistics().restore_statistics(&mut json).await?;
         let restored = manager
             .stats_consumer
             .as_ref()
