@@ -44,6 +44,21 @@ source observation diagnostics and conservative retained ranges separately.
 This does not establish recovery for ambiguous historical data publication,
 source purge readiness, whole-job network budgets or throughput/RSS.
 
+## 扩展名与写入确认门禁
+
+CI 运行 DB 并发初始化、取消、失败重试单测及 `extension_cli`。Nightly 和 Release Validation
+另调用同一个 [真实库工作流](../../.github/workflows/scan-extensions.yml)，可在本地执行以下命令。
+
+```sh
+python3 tests/lab/run-scan-generation-result.py --extensions
+```
+
+该入口使用下节相同的工具链，创建两分片各两副本的隔离集群及单副本别名 `solo`。
+对当前 checkout 构建的 DB 测试二进制按名称查找并执行三个 ignored 用例，名称缺失或重复即失败。
+随后运行单机、多副本 CLI 与回调、单副本 CLI 的扩展名场景，检查实际 INSERT 参数、
+拓扑查询闪断恢复、报告、取消和提交结果。发布任务只接受该门禁通过的同一个提交。
+旧提交若缺少该入口，发布验证将失败。完整代次套件仍使用下节独立命令。
+
 ## 扫描代次提交结果
 
 ```sh

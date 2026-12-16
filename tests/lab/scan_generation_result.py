@@ -16,6 +16,7 @@ import time
 import urllib.parse
 import uuid
 
+from rust_cases import binary_case
 from copy_takeover import generations, request_body, rows, sql
 
 CANCEL_FAULTS = ("cancel-extension", "cancel-before", "cancel-commit", "cancel-cleanup", "cancel-stage")
@@ -828,9 +829,28 @@ def check_stream(binary, callback_driver, logs, relay):
     print("streaming CLI and HTTP report omit generation result", flush=True)
 
 
-def run():
-    binary = Path(os.environ["LAB_DEEPSYNC_BIN"]).resolve(strict=True)
+def run_quorum_cases():
+    driver = Path(os.environ["LAB_SCAN_DB_DRIVER"]).resolve(strict=True)
+    cases = [
+        ("solo", "single_replica_manifest_is_visible_after_acknowledgement"),
+        ("notification_cluster", "aggregate_statistics_keep_unique_rows_histograms_and_job_scope"),
+        ("notification_cluster", "extension_ranking_uses_global_bytes_with_stable_ties_and_exact_totals"),
+    ]
+    for cluster, case in cases:
+        env = {k: v for k, v in os.environ.items() if not k.startswith("LAB_CLICKHOUSE_")}
+        env["LAB_CLICKHOUSE_CLUSTER"] = cluster
+        subprocess.run([driver, "--ignored", "--exact", binary_case(driver, case)],
+                       env=env, check=True, timeout=180)
+
+
+def run(*, extensions_only=False):
     callback_driver = Path(os.environ["LAB_SCAN_CALLBACK_DRIVER"]).resolve(strict=True)
+    groups = [("extensions", None), ("extensions", callback_driver)]
+    if extensions_only:
+        run_quorum_cases()
+    else:
+        groups = [("cli", None), ("cli-resume", None), ("callback", callback_driver), ("deletions", None)] + groups
+    binary = Path(os.environ["LAB_DEEPSYNC_BIN"]).resolve(strict=True)
     logs = Path(os.environ["LAB_SCAN_RESULT_LOG_DIR"]).resolve()
     logs.mkdir(parents=True, exist_ok=False)
     for path in (binary, callback_driver):
@@ -843,8 +863,7 @@ def run():
         try:
             for mode in ("single", "cluster"):
                 cluster = " ON CLUSTER notification_cluster" if mode == "cluster" else ""
-                for group, driver in (("cli", None), ("cli-resume", None), ("callback", callback_driver),
-                                      ("deletions", None), ("extensions", None), ("extensions", callback_driver)):
+                for group, driver in groups:
                     database = f"ts_scan_result_{uuid.uuid4().hex}"
                     sql(f"CREATE DATABASE {database}{cluster}")
                     try:
@@ -860,6 +879,7 @@ def run():
                          group="extensions", cluster_name="solo")
             finally:
                 sql(f"DROP DATABASE {database} ON CLUSTER solo SYNC")
-            check_stream(binary, callback_driver, logs, relay)
+            if not extensions_only:
+                check_stream(binary, callback_driver, logs, relay)
         finally:
             relay.shutdown()

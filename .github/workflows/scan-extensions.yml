@@ -1,0 +1,41 @@
+name: Scan extensions and write quorum
+
+on:
+  workflow_call:
+    inputs:
+      ref:
+        type: string
+        required: true
+    outputs:
+      sha:
+        value: ${{ jobs.scan.outputs.sha }}
+
+permissions:
+  contents: read
+
+jobs:
+  scan:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 75
+    outputs:
+      sha: ${{ steps.checkout.outputs.commit }}
+    steps:
+      - uses: actions/checkout@v5
+        id: checkout
+        with:
+          ref: ${{ inputs.ref }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Verify release ancestry
+        if: github.workflow == 'Release validation'
+        run: git merge-base --is-ancestor HEAD refs/remotes/origin/main
+      - uses: dtolnay/rust-toolchain@1.95.0
+      - uses: Swatinem/rust-cache@v2
+      - name: Exercise single, solo and replicated scans
+        run: python3 tests/lab/run-scan-generation-result.py --extensions --output-dir "$RUNNER_TEMP/scan-results"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: scan-results-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/scan-results
+          if-no-files-found: error

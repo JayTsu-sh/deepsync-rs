@@ -126,7 +126,7 @@ def configuration(replica, shards=1):
 def run_isolated():
     image = os.environ.get("NOTIFICATION_CLICKHOUSE_IMAGE", "clickhouse/clickhouse-server:26.3-alpine")
     remote = "--remote-terminal" in sys.argv
-    shards = 0 if remote else (3 if "--multi-shard" in sys.argv else 1)
+    shards = 0 if remote else (2 if "--scan-extensions" in sys.argv else 3 if "--multi-shard" in sys.argv else 1)
     containers = []
     with tempfile.TemporaryDirectory(prefix="ts-notification-archive-") as directory:
         try:
@@ -157,7 +157,7 @@ def run_isolated():
                 print(f"isolated notification image={docker('inspect', containers[0], '--format', '{{.Image}}')}", flush=True)
             pid = docker("inspect", containers[0], "--format", "{{.State.Pid}}")
             suite = [flag for flag in ("--copy-generations", "--copy-content", "--copy-ready-cleanup", "--directory-completion", "--copy-object-cleanup", "--copy-versioned-source-cleanup", "--catalogue-recovery", "--consumer-recovery", "--copy-execution", "--copy-data-cancel", "--copy-file-list-cancel", "--rename-generations", "--retention-events", "--source-absence", "--request-policy", "--copy-contracts", "--version-catalogue", "--mutable-catalogue", "--version-metadata", "--metadata-cancel", "--scan-wire") if flag in sys.argv]
-            suite.extend(flag for flag in ("--remote-terminal", "--multi-shard", "--copy-takeover", "--scan-generation-result", "--copy-generation-result", "--copy-independent-failures") if flag in sys.argv)
+            suite.extend(flag for flag in ("--remote-terminal", "--multi-shard", "--copy-takeover", "--scan-extensions", "--scan-generation-result", "--copy-generation-result", "--copy-independent-failures") if flag in sys.argv)
             run_in_network_namespace(pid, suite)
         except BaseException:
             for container in containers:
@@ -1061,7 +1061,7 @@ def run_inside():
         run()
         return
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-    shards = 3 if "--multi-shard" in sys.argv else 1
+    shards = 2 if "--scan-extensions" in sys.argv else (2 if "--scan-extensions" in sys.argv else 3 if "--multi-shard" in sys.argv else 1)
     for port in range(8123, 8123 + 2 * shards):
         for _ in range(100):
             try:
@@ -1092,7 +1092,7 @@ def run_inside():
         return
     if "--scan-generation-result" in sys.argv:
         from scan_generation_result import run
-        run()
+        run(extensions_only="--scan-extensions" in sys.argv)
         return
     if "--copy-takeover" in sys.argv:
         from copy_takeover import run

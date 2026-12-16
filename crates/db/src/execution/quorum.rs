@@ -65,6 +65,11 @@ fn policy(min: u64, max: u64) -> Result<&'static str> {
 mod tests {
     use super::*;
     use clickhouse::test::{Mock, handlers};
+    use std::error::Error;
+    use std::future::{pending, ready};
+    use std::result::Result as TestResult;
+    use std::time::Duration;
+    use tokio::time::timeout;
 
     #[test]
     fn only_uniformly_single_replica_shards_use_one() -> Result<()> {
@@ -91,6 +96,43 @@ mod tests {
         quorum.client(&client, "test", "db").await?;
         quorum.clone().client(&client, "test", "db").await?;
         assert_eq!(quorum.0.get(), Some(&"1"));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn concurrent_workers_resolve_topology_once() -> Result<()> {
+        let mock = Mock::new();
+        let client = Client::default().with_url(mock.url());
+        let quorum = WriteQuorum::default();
+        // Only one pair of responses is available to all workers.
+        mock.add(handlers::provide([(1u64, 1u64)]));
+        mock.add(handlers::provide([0u64]));
+        let worker = |shared: WriteQuorum| {
+            let client = client.clone();
+            async move { shared.client(&client, "test", "db").await }
+        };
+        tokio::try_join!(worker(quorum.clone()), worker(quorum.clone()), worker(quorum))?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn cancelled_initializer_releases_waiting_worker() -> TestResult<(), Box<dyn Error>> {
+        let mock = Mock::new();
+        let client = Client::default().with_url(mock.url());
+        let quorum = WriteQuorum::default();
+        let mut initializer = Box::pin(quorum.0.get_or_init(pending));
+        let mut waiter = Box::pin(quorum.client(&client, "test", "db"));
+        // Poll both in order, without relying on wall-clock delays.
+        tokio::select! {
+            biased;
+            _ = &mut initializer => panic!("pending initializer completed"),
+            _ = &mut waiter => panic!("worker bypassed initialization"),
+            () = ready(()) => {}
+        }
+        mock.add(handlers::provide([(2u64, 2u64)]));
+        drop(initializer);
+        timeout(Duration::from_secs(5), waiter).await??;
+        assert_eq!(quorum.0.get(), Some(&"auto"));
         Ok(())
     }
 }
