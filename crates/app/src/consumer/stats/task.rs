@@ -15,6 +15,7 @@ use task_model::observation::ObservedScanEvent;
 use task_model::report::{ProgressDetail, ScanCapabilities, ScanCounts, ScanSnapshot};
 use task_model::{ErrorEvent, StorageEntryMessage, diagnostics::safe_diagnostic_text};
 use tokio::sync::Mutex;
+use tokio_util::sync::CancellationToken;
 use tracing::warn;
 
 /// 工作任务共享统计状态，不持有生命周期守卫或其他消费者。
@@ -216,10 +217,25 @@ impl TaskStatistics {
         }
     }
     /// 最终报告以持久化唯一条目为准；恢复时重放的目录不能重复计入结果统计。
-    pub(crate) async fn reconcile_scan_statistics(&self, values: ScanResumeStatistics) {
+    pub(crate) async fn reconcile_scan_statistics(&self, values: ScanResumeStatistics) -> Result<()> {
         if let Some(sc) = &self.inner {
             let mut sc = sc.lock().await;
+            let summary = &values.summary;
+            let totals = (summary.files, summary.file_bytes);
+            if totals != (values.extensions.total_files, values.extensions.total_bytes) {
+                return Err(AppError::ScanError(
+                    "Extension totals differ from persisted regular files".into(),
+                ));
+            }
             if let Some(scan) = &mut sc.scan_snapshot {
+                if scan.can_reconcile_distributions()
+                    && (summary.files != scan.counts.retained.regular_files
+                        || u64::try_from(summary.file_bytes).ok() != Some(scan.counts.regular_file_bytes))
+                {
+                    return Err(AppError::ScanError(
+                        "Persisted regular files differ from confirmed scan counts".into(),
+                    ));
+                }
                 scan.distributions_reconciled = true;
             }
             if let StatsKind::Incremental(incremental) = &mut sc.stats {
@@ -299,13 +315,14 @@ impl TaskStatistics {
                 .collect();
             sc.sync_scan_progress();
         }
+        Ok(())
     }
 
-    pub(crate) async fn restore_statistics(&self, saved: &mut String) -> Result<()> {
+    pub(crate) async fn restore_statistics(&self, saved: &mut String, cancel: &CancellationToken) -> Result<()> {
         if saved.is_empty() {
             return Ok(());
         }
-        let (mut stats, report, callback) = match SavedStatistics::read_bounded(saved).await? {
+        let (mut stats, report, callback) = match SavedStatistics::read_bounded(saved, cancel).await? {
             SavedStatistics::Current(saved) if saved.version == 2 => (saved.stats, saved.report, Some(saved.callback)),
             SavedStatistics::Current(_) => {
                 return Err(AppError::ScanError(
@@ -411,7 +428,7 @@ mod tests {
         let pending = task.inner.as_ref().unwrap().lock().await.to_report(true);
         assert!(pending.final_stats.unwrap().extension_stats.is_none());
         assert!(!pending.scan.unwrap().distributions_complete);
-        task.reconcile_scan_statistics(ScanResumeStatistics {
+        let summary = || ScanResumeStatistics {
             summary: ScanResumeSummary {
                 dirs: 0,
                 dir_bytes: 0,
@@ -433,8 +450,16 @@ mod tests {
             ages: vec![],
             sizes: vec![],
             events: vec![],
-        })
-        .await;
+        };
+        let mut missing = summary();
+        missing.extensions = ExtensionSummary::default();
+        assert!(task.reconcile_scan_statistics(missing).await.is_err());
+        let mut truncated = summary();
+        truncated.extensions.total_bytes = 41;
+        truncated.summary.file_bytes = 41;
+        assert!(task.reconcile_scan_statistics(truncated).await.is_err());
+        assert!(!task.snapshot().await.unwrap().distributions_reconciled);
+        task.reconcile_scan_statistics(summary()).await?;
         let mut checkpoint = task.statistics_checkpoint().await?;
         let mut old: serde_json::Value = serde_json::from_str(&checkpoint)?;
         old["stats"]["Full"]["extension_stats"] = serde_json::json!({"txt":[5,1]});
@@ -446,7 +471,9 @@ mod tests {
         old["report"]["scan"]["counts"]["retained"]["regular_files"] = 2.into();
         old["report"]["scan"]["counts"]["regular_file_bytes"] = 15.into();
         let legacy = scan();
-        legacy.restore_statistics(&mut old.to_string()).await?;
+        legacy
+            .restore_statistics(&mut old.to_string(), &CancellationToken::new())
+            .await?;
         legacy.initialize_scan_statistics(capabilities(), Some(123)).await?;
         let report = legacy.inner.as_ref().unwrap().lock().await.to_report(true);
         let entries = report.final_stats.unwrap().extension_stats.unwrap();
@@ -456,7 +483,9 @@ mod tests {
         );
         assert_eq!(entries[1].extension, "txt");
         let restored = scan();
-        restored.restore_statistics(&mut checkpoint).await?;
+        restored
+            .restore_statistics(&mut checkpoint, &CancellationToken::new())
+            .await?;
         restored.initialize_scan_statistics(capabilities(), Some(123)).await?;
         let report = restored.inner.as_ref().unwrap().lock().await.to_report(true);
         let entries = report.final_stats.unwrap().extension_stats.unwrap();

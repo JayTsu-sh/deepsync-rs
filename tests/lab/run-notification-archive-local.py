@@ -124,6 +124,8 @@ def configuration(replica, shards=1):
 
 
 def shard_count():
+    if "--remote-terminal" in sys.argv:
+        return 0
     if "--scan-extensions" in sys.argv:
         return 2
     return 3 if "--multi-shard" in sys.argv else 1

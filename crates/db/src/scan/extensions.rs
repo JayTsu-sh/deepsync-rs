@@ -26,6 +26,7 @@ pub(crate) async fn extension_summary(client: &clickhouse::Client, scope: &str) 
          )
          SETTINGS max_bytes_before_external_group_by=134217728, max_memory_usage=1073741824,
                   distributed_aggregation_memory_efficient=1, group_by_overflow_mode='throw',
+                  read_overflow_mode='throw', read_overflow_mode_leaf='throw', result_overflow_mode='throw',
                   max_temporary_data_on_disk_size_for_query=17179869184"
     );
     client.query(&query).fetch_quorum_one().await

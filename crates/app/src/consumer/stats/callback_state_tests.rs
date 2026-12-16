@@ -119,7 +119,7 @@ mod bounded_checkpoint_tests {
         let bounded = r#""extension_stats":{"$extension_stats":1,"totals":[0,0],"candidates":{},"approximate":false}"#;
         assert!(json.contains(bounded));
         let mut json = json.replace(bounded, &format!(r#""extension_stats":{{{legacy}}}"#));
-        let restored = SavedStatistics::read_bounded(&mut json).await?;
+        let restored = SavedStatistics::read_bounded(&mut json, &Default::default()).await?;
         assert!(json.len() < 32768);
         assert!(!json.contains(&"z".repeat(1025)));
         let replay: SavedStatistics = serde_json::from_str(&json)?;
@@ -148,4 +148,23 @@ mod bounded_checkpoint_tests {
         assert!(distribution.iter().all(|entry| entry.approximate));
         Ok(())
     }
+}
+
+#[tokio::test]
+async fn cancelled_checkpoint_reader_stops_before_taking_input_and_between_chunks() {
+    let token = CancellationToken::new();
+    let mut json = String::from("large checkpoint");
+    let mut reader = CheckpointReader {
+        input: json.as_bytes(),
+        cancel: &token,
+    };
+    let mut buffer = [0; 4];
+    assert_eq!(reader.read(&mut buffer).unwrap(), 4);
+    token.cancel();
+    assert!(reader.read(&mut buffer).is_err());
+    assert!(matches!(
+        SavedStatistics::read_bounded(&mut json, &token).await,
+        Err(AppError::ObservationScanCancelled)
+    ));
+    assert_eq!(json, "large checkpoint");
 }

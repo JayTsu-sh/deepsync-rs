@@ -10,12 +10,14 @@ use serde::{
         value::{MapAccessDeserializer, SeqAccessDeserializer},
     },
 };
+use std::io::{self, BufReader, Error as IoError, Read};
 use std::mem;
 use std::time::{SystemTime, UNIX_EPOCH};
 use std::{fmt, result::Result as StdResult};
 use task_model::diagnostics::{CallbackIdentity, MAX_DIAGNOSTIC_BATCH_EVENTS};
 use task_model::report::{ErrorStats, ProgressReport, ScanRuntimePhase, ScanRuntimeState};
-use tokio::{sync::Semaphore, task::spawn_blocking};
+use tokio::{select, sync::Semaphore, task::spawn_blocking};
+use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 #[derive(Deserialize, Serialize)]
@@ -33,19 +35,43 @@ pub(crate) enum SavedStatistics {
     Previous((StatsKind, ProgressReport)),
 }
 
+// 按缓冲块检查取消，避免在解析旧版大映射时阻塞任务退出。
+struct CheckpointReader<'a> {
+    input: &'a [u8],
+    cancel: &'a CancellationToken,
+}
+
+impl Read for CheckpointReader<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if self.cancel.is_cancelled() {
+            return Err(IoError::other("checkpoint read cancelled"));
+        }
+        self.input.read(buf)
+    }
+}
+
 impl SavedStatistics {
     /// 在恢复协议首次复制或回写 manifest 前，释放旧 JSON，保留原轮次的通知身份。
-    pub(crate) async fn read_bounded(json: &mut String) -> Result<Self> {
+    pub(crate) async fn read_bounded(json: &mut String, cancel: &CancellationToken) -> Result<Self> {
         // 每个作业同步等待本次解析完成。限制并行解析数，避免旧大映射占用异步执行线程。
         static READERS: Semaphore = Semaphore::const_new(2);
-        let permit = READERS
-            .acquire()
-            .await
-            .map_err(|_| AppError::ScanError("checkpoint reader stopped".into()))?;
+        let permit = select! {
+            biased;
+            () = cancel.cancelled() => return Err(AppError::ObservationScanCancelled),
+            result = READERS.acquire() => result.map_err(|_| AppError::ScanError("checkpoint reader stopped".into()))?,
+        };
+        let token = cancel.clone();
         let input = mem::take(json);
-        let (saved, bounded) = spawn_blocking(move || -> Result<_> {
+        let mut worker = spawn_blocking(move || -> Result<_> {
             let _permit = permit;
-            let mut saved: Self = serde_json::from_str(&input)?;
+            let mut saved: Self = if input.len() <= 65536 {
+                serde_json::from_str(&input)?
+            } else {
+                serde_json::from_reader(BufReader::new(CheckpointReader {
+                    input: input.as_bytes(),
+                    cancel: &token,
+                }))?
+            };
             drop(input);
             let (stats, report) = match &mut saved {
                 Self::Current(checkpoint) => (&mut checkpoint.stats, &checkpoint.report),
@@ -63,8 +89,16 @@ impl SavedStatistics {
             }
             let bounded = serde_json::to_string(&saved)?;
             Ok((saved, bounded))
-        })
-        .await??;
+        });
+        let (saved, bounded) = select! {
+            biased;
+            () = cancel.cancelled() => {
+                worker.abort();
+                let _ = worker.await;
+                return Err(AppError::ObservationScanCancelled);
+            }
+            result = &mut worker => result??,
+        };
         *json = bounded;
         Ok(saved)
     }

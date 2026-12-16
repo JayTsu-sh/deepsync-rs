@@ -303,7 +303,7 @@ impl ExtensionStats {
                 approximate: self.approximate,
             });
         }
-        if count > 0 {
+        if count > 0 || total_size != 0 {
             entries.push(ExtensionStatEntry {
                 extension: "(others)".into(),
                 total_size,
@@ -319,6 +319,19 @@ impl ExtensionStats {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn interrupted_version_segment_keeps_unfinished_bytes_in_remainder() {
+        let mut stats = ExtensionStats::default();
+        for i in 0..EXTENSION_TOP_N {
+            stats.record(&format!("ext{i}"), 10, 1);
+        }
+        stats.record("partial", 3, 0);
+        let report = stats.report();
+        assert_eq!(report.len(), EXTENSION_TOP_N + 1);
+        let rest = &report[EXTENSION_TOP_N];
+        assert_eq!((rest.is_other, rest.total_size, rest.count), (true, 3, 0));
+    }
 
     #[test]
     fn eviction_and_restore_preserve_totals_and_late_heavy_hitters() -> serde_json::Result<()> {

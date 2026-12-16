@@ -128,15 +128,15 @@ pub(super) async fn run_persisted(request: ScanRequest<'_>, config: AppConfig) -
             // 扫描管道确认事实，manager 负责统计与终态交付。
             let consumers = consumers.insert(ConsumerManager::statistics_only(&consumer_config)?);
 
-            let state = if let Some(state) = old.as_mut().filter(|_| resuming) {
-                initialize_report(consumers, state, &storage, options.include_tags).await?;
+            let state = if let Some(mut state) = old.filter(|_| resuming) {
+                initialize_report(consumers, &mut state, &storage, options.include_tags, &cancellation).await?;
                 if !cancellation.operation(database.results_exist()).await? {
                     return Err(AppError::ScanError(
                         "Saved scan results are missing; refusing to resume".into(),
                     ));
                 }
                 cancellation
-                    .operation(database.recover_scan_generation(state, ScanRecovery::Resume, &mut outcome))
+                    .operation(database.recover_scan_generation(&mut state, ScanRecovery::Resume, &mut outcome))
                     .await?;
                 if state.incremental && outcome == GenerationCommitResult::NotCommitted {
                     cancellation.operation(database.prepare_incremental()).await?;
@@ -146,10 +146,10 @@ pub(super) async fn run_persisted(request: ScanRequest<'_>, config: AppConfig) -
                     checkpoint = !state.checkpoint.is_empty(),
                     "Resuming scan from acknowledged ClickHouse progress"
                 );
-                state.clone()
+                state
             } else {
                 let mut state = begin_generation(&database, request_key, incremental, &cancellation).await?;
-                initialize_report(consumers, &mut state, &storage, options.include_tags).await?;
+                initialize_report(consumers, &mut state, &storage, options.include_tags, &cancellation).await?;
                 state
             };
             // 选择条件已校验。用同一基准构建遍历过滤器和断点指纹，根重启复用该请求。
@@ -215,9 +215,12 @@ pub(super) async fn run_persisted(request: ScanRequest<'_>, config: AppConfig) -
 
 async fn initialize_report(
     consumers: &ConsumerManager, state: &mut ScanResumeState, storage: &StorageContext, include_tags: bool,
+    cancel: &ScanCancellation,
 ) -> Result<()> {
     let consumers = consumers.task_statistics();
-    let restored = consumers.restore_statistics(&mut state.statistics).await;
+    let restored = consumers
+        .restore_statistics(&mut state.statistics, cancel.token())
+        .await;
     consumers
         .initialize_scan_statistics(scan_capabilities(storage, include_tags), Some(state.event_time))
         .await?;
@@ -242,7 +245,7 @@ async fn settle_previous_generation(
     if let Some(state) = old.filter(|state| state.active()) {
         // 重启同一作业也可能回写尚未确认提交的旧轮次。
         if state.needs_commit_reconciliation() && !state.statistics.is_empty() {
-            SavedStatistics::read_bounded(&mut state.statistics).await?;
+            SavedStatistics::read_bounded(&mut state.statistics, cancel.token()).await?;
         }
         let mut outcome = GenerationCommitResult::NotCommitted;
         cancel
@@ -329,7 +332,7 @@ async fn run(
     let finalizing = Instant::now();
     let (statistics, snapshot) = final_statistics(database, state, consumers, batch_size, &cancel).await?;
     cancel.check()?;
-    consumers.reconcile_scan_statistics(statistics).await;
+    consumers.reconcile_scan_statistics(statistics).await?;
     cancel.check()?;
     state.statistics = consumers.statistics_checkpoint().await?;
     state.phase = FINALIZING;

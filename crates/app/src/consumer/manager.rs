@@ -707,9 +707,12 @@ mod resume_tests {
             })
             .collect(),
         };
-        manager.task_statistics().reconcile_scan_statistics(values).await;
+        manager.task_statistics().reconcile_scan_statistics(values).await?;
         let mut checkpoint = manager.task_statistics().statistics_checkpoint().await?;
-        manager.task_statistics().restore_statistics(&mut checkpoint).await?;
+        manager
+            .task_statistics()
+            .restore_statistics(&mut checkpoint, &Default::default())
+            .await?;
         let stats = manager
             .stats_consumer
             .as_ref()
@@ -764,7 +767,10 @@ mod resume_tests {
             !json.contains("redacted"),
             "runtime command must not enter durable statistics"
         );
-        manager.task_statistics().restore_statistics(&mut json).await?;
+        manager
+            .task_statistics()
+            .restore_statistics(&mut json, &Default::default())
+            .await?;
         let restored = manager
             .stats_consumer
             .as_ref()
