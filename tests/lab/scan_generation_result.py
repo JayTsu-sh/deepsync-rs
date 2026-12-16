@@ -19,6 +19,8 @@ import uuid
 from rust_cases import binary_case
 from copy_takeover import generations, request_body, rows, sql
 
+LIMIT_CODES = {"extension-limit": "158", "extension-memory": "241", "extension-disk": "396"}
+
 CANCEL_FAULTS = ("cancel-extension", "cancel-before", "cancel-commit", "cancel-cleanup", "cancel-stage")
 
 
@@ -89,6 +91,23 @@ class Relay(http.server.BaseHTTPRequestHandler):
             if fault.mode == "extension-limit":
                 # 让真实服务端执行超限查询，不伪造错误响应。
                 self.path += ("&" if "?" in self.path else "?") + "max_rows_to_group_by=2"
+            if fault.mode in ("extension-memory", "extension-disk"):
+                # The product sets these limits inline. Override only this request's
+                # SETTINGS, keeping its real data, aggregation and server response.
+                prefix, separator, settings = body.rpartition(b"SETTINGS ")
+                assert separator and b"max_memory_usage=" in settings, self.path
+                limits = {"max_untracked_memory": 1, "max_threads": 2}
+                if fault.mode == "extension-memory":
+                    limits.update(max_memory_usage=1, memory_overcommit_ratio_denominator=0)
+                else:
+                    limits.update(max_bytes_before_external_group_by=1, group_by_two_level_threshold=1,
+                                  max_temporary_data_on_disk_size_for_query=1, max_block_size=4)
+                for key, value in limits.items():
+                    option = f"{key}={value}".encode()
+                    settings, count = re.subn(rb"\b" + key.encode() + rb"=\d+", option, settings)
+                    if not count:
+                        settings += b", " + option
+                body = prefix + separator + settings
             if fault.mode == "extension-flash" and fault.extension_queries == 1:
                 self.disconnect()
                 return
@@ -550,6 +569,21 @@ def check_deletion_boundary(scan, source, database, mode, relay):
         os.close(fd)
 
 
+def check_limit_cleanup(database):
+    # The lab owns all nodes. Include remote workers and allow asynchronous cleanup.
+    deadline = time.monotonic() + 5
+    while True:
+        busy = sql(f"""SELECT count() FROM clusterAllReplicas('notification_cluster',system.processes)
+            WHERE query_kind='Select' AND position(query,'system.processes')=0
+            AND (current_database='{database}' OR position(query,'{database}')>0)""")
+        files = sql("""SELECT sum(value) FROM clusterAllReplicas('notification_cluster',system.metrics)
+            WHERE metric='TemporaryFilesForAggregation'""")
+        if int(busy) == int(files) == 0:
+            return
+        assert time.monotonic() < deadline, (busy, files)
+        time.sleep(0.1)
+
+
 def check_extensions(scan, source, relay, work, callback_driver):
     # file 为无后缀的 8 字节文件；24 个同大小的后缀中只有前 17 个进入排名。
     for i in range(24):
@@ -582,15 +616,21 @@ def check_extensions(scan, source, relay, work, callback_driver):
     check(scan("extension-incremental", fault="extension-flash"), 31)
     assert relay.fault.extension_queries >= 2
 
-    failures = ["extension-limit"]
+    failures = list(LIMIT_CODES)
     if not callback_driver:
         failures.extend(["extension-offline", "extension-timeout", "cancel-extension"])
     for failure in failures:
         report = scan(failure, resume=True, fault=failure, outcome="not_committed",
                       failed=None if failure == "cancel-extension" else True)
         assert relay.fault.extension_queries and not relay.fault.published
-        if failure == "extension-limit":
-            assert relay.fault.extension_error == "158", relay.fault.extension_error
+        if failure in LIMIT_CODES:
+            code = LIMIT_CODES[failure]
+            assert relay.fault.extension_error == code, (failure, relay.fault.extension_error)
+            runtime = report["scan_runtime"]
+            assert runtime["state"] == "failed" and f"Code: {code}." in runtime["current_error"], runtime
+            assert runtime["network_faults"] == runtime["recovery_attempts"] == 0, runtime
+            assert relay.fault.extension_queries == 1 and report["task_error_count"] == 1
+            check_limit_cleanup(relay.fault.database)
         assert report["scan"]["complete"] and not report["scan"]["distributions_reconciled"]
         assert not report["scan"]["distributions_complete"]
         assert "extension_stats" not in report["final_stats"]

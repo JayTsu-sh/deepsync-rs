@@ -123,10 +123,16 @@ def configuration(replica, shards=1):
     </clickhouse>"""
 
 
+def shard_count():
+    if "--scan-extensions" in sys.argv:
+        return 2
+    return 3 if "--multi-shard" in sys.argv else 1
+
+
 def run_isolated():
     image = os.environ.get("NOTIFICATION_CLICKHOUSE_IMAGE", "clickhouse/clickhouse-server:26.3-alpine")
     remote = "--remote-terminal" in sys.argv
-    shards = 0 if remote else (2 if "--scan-extensions" in sys.argv else 3 if "--multi-shard" in sys.argv else 1)
+    shards = shard_count()
     containers = []
     with tempfile.TemporaryDirectory(prefix="ts-notification-archive-") as directory:
         try:
@@ -1061,7 +1067,7 @@ def run_inside():
         run()
         return
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-    shards = 2 if "--scan-extensions" in sys.argv else (2 if "--scan-extensions" in sys.argv else 3 if "--multi-shard" in sys.argv else 1)
+    shards = shard_count()
     for port in range(8123, 8123 + 2 * shards):
         for _ in range(100):
             try:
