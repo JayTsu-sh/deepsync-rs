@@ -1,4 +1,5 @@
 //! 共享表的集群扫描存储。所有读写在这里绑定 job_id，业务层不拼接集群 SQL。
+use crate::execution::WriteQuorum;
 use crate::execution::queries::{ScanExecute, check_scan_cancellation, scan_retry_delay};
 use crate::execution::read::QuorumRead;
 use crate::execution::{
@@ -90,7 +91,7 @@ pub(crate) struct ClusterScanStore {
     writes: Arc<NativeWriteGates>,
     schema_ready: Arc<OnceCell<()>>,
     shards: Option<Arc<PathShards>>,
-    quorum: crate::execution::WriteQuorum,
+    quorum: WriteQuorum,
 }
 
 /// 同一作业内的顺序 quorum 写入按表协调，避免并行 worker 重传整批数据。

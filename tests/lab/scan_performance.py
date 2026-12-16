@@ -61,7 +61,7 @@ def fixture(database, cluster, work, record, nodes):
         raise
     finally:
         try:
-            # Even a timed-out CREATE may have reached some replicas.
+            # 即使建库超时，也可能已有部分副本执行成功。
             sql(f"DROP DATABASE IF EXISTS {database} ON CLUSTER {cluster} SYNC")
             remaining = rows(f"""SELECT _shard_num AS node, countIf(name='{database}') AS remaining
                 FROM clusterAllReplicas('{cluster}',system.databases) GROUP BY node""")
@@ -203,7 +203,7 @@ def main():
     for commit in (args.base_commit, args.candidate_commit):
         if not re.fullmatch("[a-f0-9]{40}", commit):
             parser.error("expected full commit hashes")
-    # A baseline built before the quorum fix never issued this query.
+    # 写入确认修复前的基线不会发出这条查询。
     quorum_file = subprocess.check_output(
         ["git", "ls-tree", args.base_commit, "--", "crates/db/src/execution/quorum.rs"], cwd=ROOT)
     source = args.source.resolve(strict=True)

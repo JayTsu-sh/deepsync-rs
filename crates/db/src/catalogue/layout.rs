@@ -8,6 +8,7 @@ use super::ClickHouseDatabase;
 use super::lifecycle::CopyFactRange;
 use crate::config::ClickHouseConfig;
 use crate::error::{DatabaseError, Result};
+use crate::execution::WriteQuorum;
 use crate::schema::identifier;
 use crate::schema::records::ExcludeRecord;
 
@@ -17,7 +18,7 @@ pub(super) const SINGLE_WRITE_SETTINGS: &str = "non_replicated_deduplication_win
 #[derive(Clone)]
 pub(super) struct ClusterCatalogue {
     cluster: String,
-    quorum: crate::execution::WriteQuorum,
+    quorum: WriteQuorum,
     database: String,
     job_id: String,
 }

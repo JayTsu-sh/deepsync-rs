@@ -5,7 +5,7 @@ use serde_json::json;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
-use task_model::report::ErrorStats;
+use task_model::report::{ErrorStats, FinalStats};
 
 use app::callback::DiagnosticOutbox;
 use axum::Router;
@@ -642,7 +642,7 @@ fn current_extension_reports_keep_estimated_order_and_do_not_invent_suffixes() -
             {"extension":"(others)","total_size":7,"count":1,"approximate":true,"is_other":true}
         ]
     });
-    let read = |value| serde_json::from_value::<task_model::report::FinalStats>(value);
+    let read = |value| serde_json::from_value::<FinalStats>(value);
     let stats = read(report.clone())?;
     let entries = stats.extension_stats.unwrap();
     assert_eq!(entries[0].extension, "late");
@@ -663,7 +663,7 @@ fn legacy_reports_distinguish_missing_empty_and_oversized_extensions() -> Result
         "dirs":0, "regular_files":1, "regular_file_size":8, "symlinks":0,
         "errors":ErrorStats::default()
     });
-    let read = |value| serde_json::from_value::<task_model::report::FinalStats>(value);
+    let read = |value| serde_json::from_value::<FinalStats>(value);
     assert!(read(report.clone())?.extension_stats.is_none());
     report["extension_stats"] = json!([]);
     let entries = read(report.clone())?.extension_stats.unwrap();

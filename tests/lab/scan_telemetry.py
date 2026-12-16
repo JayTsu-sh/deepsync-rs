@@ -18,7 +18,7 @@ def discover(cluster):
 
 
 def check_logs(cluster, marker, nodes):
-    # Exercise every replica, including those not selected by the scan's sharding key.
+    # 逐一验证所有副本，包括扫描分片键未选中的副本。
     rows(f"""SELECT _shard_num FROM clusterAllReplicas('{cluster}',system.one)
         SETTINGS prefer_localhost_replica=0, log_comment='{marker}'""")
     sql(f"SYSTEM FLUSH LOGS ON CLUSTER {cluster}")
@@ -39,8 +39,8 @@ def summarize(records, nodes, job_shard):
         parents = [r for r in group if int(r["initial"])]
         children = [r for r in group if not int(r["initial"])]
         shards = {nodes[int(r["node"])] for r in children}
-        # prefer_localhost_replica=0 produces a child even on the coordinator.
-        # optimize_skip_unused_shards may prune every shard except the job's.
+        # prefer_localhost_replica=0 时协调节点也会生成子查询。
+        # optimize_skip_unused_shards 可能只保留作业所在分片。
         if (len(parents) != 1 or job_shard not in shards or len(shards) != len(children)
                 or int(parents[0]["connections"]) != len(children)
                 or any(int(r["memory"]) <= 0 for r in group)):

@@ -104,7 +104,7 @@ mod tests {
         let mock = Mock::new();
         let client = Client::default().with_url(mock.url());
         let quorum = WriteQuorum::default();
-        // Only one pair of responses is available to all workers.
+        // 所有并发调用只允许消费一组拓扑响应。
         mock.add(handlers::provide([(1u64, 1u64)]));
         mock.add(handlers::provide([0u64]));
         let worker = |shared: WriteQuorum| {
@@ -122,7 +122,7 @@ mod tests {
         let quorum = WriteQuorum::default();
         let mut initializer = Box::pin(quorum.0.get_or_init(pending));
         let mut waiter = Box::pin(quorum.client(&client, "test", "db"));
-        // Poll both in order, without relying on wall-clock delays.
+        // 依次轮询初始化和等待任务，不依赖定时延迟。
         tokio::select! {
             biased;
             _ = &mut initializer => panic!("pending initializer completed"),
