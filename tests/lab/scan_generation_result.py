@@ -38,6 +38,8 @@ class Fault:
         self.event_summaries = 0
         self.quorums = set()
         self.topology_queries = 0
+        self.registration_queries = 0
+        self.early_insert = False
         self.extension_queries = 0
         self.extension_started = None
         self.extension_error = None
@@ -78,9 +80,16 @@ class Relay(http.server.BaseHTTPRequestHandler):
         if "INSERT INTO" in query:
             options = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
             fault.quorums.add(options.get("insert_quorum", [None])[0])
+            if fault.mode == "registration-flash" and fault.registration_queries < 2:
+                fault.early_insert = True
         if "FROM SYSTEM.CLUSTERS" in query and "GROUP BY SHARD_NUM" in query:
             fault.topology_queries += 1
             if fault.mode == "topology-flash" and fault.topology_queries == 1:
+                self.disconnect()
+                return
+        if "SYSTEM.REPLICAS" in query and "TOTAL_REPLICAS != 1" in query:
+            fault.registration_queries += 1
+            if fault.mode == "registration-flash" and fault.registration_queries == 1:
                 self.disconnect()
                 return
         extension_query = "GROUPARRAYSORTEDIF(" in query and "TOP_EXTENSIONS" in query
@@ -92,8 +101,7 @@ class Relay(http.server.BaseHTTPRequestHandler):
                 # 让真实服务端执行超限查询，不伪造错误响应。
                 self.path += ("&" if "?" in self.path else "?") + "max_rows_to_group_by=2"
             if fault.mode in ("extension-memory", "extension-disk"):
-                # The product sets these limits inline. Override only this request's
-                # SETTINGS, keeping its real data, aggregation and server response.
+                # 仅覆盖这次请求的内联上限，保留真实数据、聚合和服务端响应。
                 prefix, separator, settings = body.rpartition(b"SETTINGS ")
                 assert separator and b"max_memory_usage=" in settings, self.path
                 limits = {"max_untracked_memory": 1, "max_threads": 2}
@@ -570,7 +578,7 @@ def check_deletion_boundary(scan, source, database, mode, relay):
 
 
 def check_limit_cleanup(database):
-    # The lab owns all nodes. Include remote workers and allow asynchronous cleanup.
+    # 隔离环境覆盖所有节点，等待远端执行器完成异步清理。
     deadline = time.monotonic() + 5
     while True:
         busy = sql(f"""SELECT count() FROM clusterAllReplicas('notification_cluster',system.processes)
@@ -612,6 +620,10 @@ def check_extensions(scan, source, relay, work, callback_driver):
             check(scan("topology-retry", fault="topology-flash"), 21)
             assert relay.fault.topology_queries >= 2
             assert relay.fault.quorums == {relay.expected_quorum}, relay.fault.quorums
+            if relay.expected_quorum == "1":
+                check(scan("registration-retry", fault="registration-flash"), 21)
+                assert relay.fault.registration_queries >= 2 and not relay.fault.early_insert
+                assert relay.fault.quorums == {"1"}, relay.fault.quorums
     (source / "b.jpg").write_bytes(b"d" * 21)
     check(scan("extension-incremental", fault="extension-flash"), 31)
     assert relay.fault.extension_queries >= 2
