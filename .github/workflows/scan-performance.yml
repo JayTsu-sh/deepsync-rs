@@ -65,6 +65,7 @@ jobs:
         run: |
           exec flock --no-fork --wait 10800 /tmp/terrasync-lab-tests.lock \
             python3 tests/lab/scan_performance.py --base "$CARGO_TARGET_DIR/baseline" \
+              --base-commit "$BASE" --candidate-commit "$GITHUB_SHA" \
               --candidate "$CARGO_TARGET_DIR/release/deepsync" --source "$SOURCE" \
               --cluster "$CLUSTER" --output "$OUTPUT" --max-loss-percent "$LOSS" \
               --max-rss-growth-mib "$RSS" --max-topology-queries "$QUERIES"

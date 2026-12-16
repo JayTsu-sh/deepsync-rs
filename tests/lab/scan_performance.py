@@ -1,6 +1,8 @@
 """Manual full-scan A/B on an isolated lab cluster and immutable high-cardinality tree."""
 
 import argparse
+from contextlib import contextmanager
+from datetime import datetime, timezone
 import hashlib
 import json
 import math
@@ -15,9 +17,11 @@ import uuid
 
 from copy_takeover import rows, sql
 from scan_generation_result import archived_reports, check_report
+from scan_telemetry import DiskMonitor, check_logs, discover, metrics, temporary_disks
 
 ROOT = Path(__file__).resolve().parents[2]
 FILES = 60_000_000
+JOB = "scan_perf"
 
 
 def verify(report):
@@ -34,29 +38,85 @@ def verify(report):
     return stats["dirs"]
 
 
-def metrics(database, cluster):
-    sql(f"SYSTEM FLUSH LOGS ON CLUSTER {cluster}")
-    # Match the initial queries at the coordinator. Count child queries for
-    # memory and spill diagnostics only, using their parent query IDs.
-    parent = f"""SELECT query_id FROM system.query_log
-        WHERE type='QueryFinish' AND current_database='{database}' AND is_initial_query
-        AND positionCaseInsensitive(query,'groupArraySortedIf(')>0
-        AND positionCaseInsensitive(query,'top_extensions')>0"""
-    record, = rows(f"""SELECT max(memory_usage) AS peak_query_bytes,
-        sum(ProfileEvents['ExternalAggregationWritePart']) AS spill_parts,
-        sum(ProfileEvents['ExternalProcessingCompressedBytesTotal']) AS external_compressed_bytes,
-        sum(ProfileEvents['ExternalProcessingUncompressedBytesTotal']) AS external_uncompressed_bytes
-        FROM clusterAllReplicas('{cluster}',system.query_log)
-        WHERE type='QueryFinish' AND initial_query_id GLOBAL IN ({parent})""")
-    topology = sql(f"""SELECT count() FROM system.query_log WHERE type='QueryFinish'
-        AND current_database='{database}' AND is_initial_query
-        AND positionCaseInsensitive(query,'FROM system.clusters')>0
-        AND positionCaseInsensitive(query,'GROUP BY shard_num')>0""")
-    assert int(record["peak_query_bytes"]) > 0, "missing extension query telemetry"
-    return dict(topology_queries=int(topology), **{k: int(v) for k, v in record.items()})
+@contextmanager
+def fixture(database, cluster, work, record, nodes):
+    record.update(database=database, cluster=cluster, status="running",
+                  started_utc=datetime.now(timezone.utc).isoformat())
+    result = work / "result.json"
+    result.write_text(json.dumps(record, indent=2))
+    created = False
+    try:
+        sql(f"CREATE DATABASE {database} ON CLUSTER {cluster}")
+        created = True
+        yield
+        record["status"] = "passed"
+    except BaseException as error:
+        record.update(status="failed", error=repr(error))
+        if created and not (work / "reports.json").exists():
+            try:
+                if not save_reports(database, work):
+                    record["archive_error"] = "no final reports available"
+            except Exception as archive_error:
+                record["archive_error"] = repr(archive_error)
+        raise
+    finally:
+        try:
+            # Even a timed-out CREATE may have reached some replicas.
+            sql(f"DROP DATABASE IF EXISTS {database} ON CLUSTER {cluster} SYNC")
+            remaining = rows(f"""SELECT _shard_num AS node, countIf(name='{database}') AS remaining
+                FROM clusterAllReplicas('{cluster}',system.databases) GROUP BY node""")
+            if {int(r["node"]) for r in remaining if not int(r["remaining"])} != set(nodes):
+                raise RuntimeError(f"database removal not confirmed on all replicas: {remaining}")
+            record["cleanup"] = "ok"
+        except BaseException as cleanup_error:
+            record.update(status="failed", cleanup="failed", cleanup_error=repr(cleanup_error))
+            if "error" not in record:
+                raise
+        finally:
+            record["finished_utc"] = datetime.now(timezone.utc).isoformat()
+            result.write_text(json.dumps(record, indent=2))
 
 
-def run(binary, source, work, cluster):
+def save_reports(database, work):
+    reports = archived_reports(database, JOB)
+    (work / "reports.json").write_text(json.dumps(reports, indent=2))
+    return reports
+
+
+def scan(command, work, monitor, record):
+    with (work / "scan.log").open("w") as log, (work / "rss.csv").open("w") as curve, \
+            (work / "temporary-disk.jsonl").open("w") as samples:
+        curve.write("seconds,rss_kib\n")
+        start = time.monotonic()
+        next_disk = start
+        with subprocess.Popen(command, cwd=work, stdout=log, stderr=subprocess.STDOUT) as proc:
+            try:
+                while True:
+                    pid, status, usage = os.wait4(proc.pid, os.WNOHANG)
+                    if pid:
+                        proc.returncode = os.waitstatus_to_exitcode(status)
+                        record.update(seconds=time.monotonic() - start, exit_code=proc.returncode,
+                                      peak_rss_mib=usage.ru_maxrss / 1024)
+                        break
+                    try:
+                        status_text = Path(f"/proc/{proc.pid}/status").read_text()
+                        rss = re.search(r"VmRSS:\s+(\d+)", status_text)
+                        if rss:
+                            curve.write(f"{time.monotonic()-start:.3f},{rss[1]}\n")
+                    except (FileNotFoundError, ProcessLookupError):
+                        pass
+                    if time.monotonic() >= next_disk:
+                        used = monitor.sample()
+                        samples.write(json.dumps(dict(seconds=time.monotonic()-start, used_bytes=used)) + "\n")
+                        next_disk = time.monotonic() + 1
+                    time.sleep(0.1)
+            finally:
+                record.update(sampled_temp_peak_bytes=monitor.peak, sampled_temp_peak_by_node=monitor.by_node)
+                if proc.returncode is None:
+                    proc.kill()
+
+
+def run(binary, source, work, cluster, commit, nodes, disks, *, expects_topology=True):
     work.mkdir()
     database = "ts_perf_" + uuid.uuid4().hex
     config = work / "scan.toml"
@@ -74,48 +134,41 @@ database = "{database}"
 username = "default"
 read_timeout = 600
 """)
+    digest = hashlib.sha256()
     with binary.open("rb") as stream:
-        digest = hashlib.file_digest(stream, "sha256").hexdigest()
-    sql(f"CREATE DATABASE {database} ON CLUSTER {cluster}")
-    try:
-        with (work / "scan.log").open("w") as log, (work / "rss.csv").open("w") as curve:
-            curve.write("seconds,rss_kib\n")
-            start = time.monotonic()
-            command = [binary, "-c", config, "scan", "--id", "scan_perf", source]
-            with subprocess.Popen(command, cwd=work, stdout=log, stderr=subprocess.STDOUT) as proc:
-                try:
-                    while True:
-                        pid, status, usage = os.wait4(proc.pid, os.WNOHANG)
-                        if pid:
-                            proc.returncode = os.waitstatus_to_exitcode(status)
-                            break
-                        try:
-                            status_text = Path(f"/proc/{proc.pid}/status").read_text()
-                            rss = re.search(r"VmRSS:\s+(\d+)", status_text)
-                            if rss:
-                                curve.write(f"{time.monotonic()-start:.3f},{rss[1]}\n")
-                        except (FileNotFoundError, ProcessLookupError):
-                            pass
-                        time.sleep(0.1)
-                finally:
-                    if proc.returncode is None:
-                        proc.kill()
-                elapsed = time.monotonic() - start
-                if proc.returncode:
-                    raise subprocess.CalledProcessError(proc.returncode, command)
-        report, = archived_reports(database, "scan_perf")
+        while block := stream.read(1024 * 1024):
+            digest.update(block)
+    record = dict(sha256=digest.hexdigest(), commit=commit, mode="cluster", source=str(source),
+                  rss_method="Linux wait4 ru_maxrss KiB / 1024, full process, VmRSS samples every ~100ms",
+                  expects_topology=expects_topology)
+    with fixture(database, cluster, work, record, nodes):
+        check_logs(cluster, database + "_start", nodes)
+        monitor = DiskMonitor(cluster, disks)
+        command = [binary, "-c", config, "scan", "--id", JOB, source]
+        scan(command, work, monitor, record)
+        reports = save_reports(database, work)
+        if len(reports) != 1:
+            raise ValueError(f"expected one final report, got {len(reports)}, exit={record['exit_code']}")
+        report, = reports
+        stats = report.get("final_stats") or {}
+        record.update(commit_result=report.get("generation_commit_result"), files=stats.get("regular_files"),
+                      directories=stats.get("dirs"), file_bytes=stats.get("regular_file_size"))
+        if record["exit_code"]:
+            raise subprocess.CalledProcessError(record["exit_code"], command)
         dirs = verify(report)
-        result = dict(sha256=digest, seconds=elapsed, files_per_second=FILES / elapsed,
-                      entries_per_second=(FILES + dirs) / elapsed, peak_rss_mib=usage.ru_maxrss / 1024,
-                      **metrics(database, cluster))
-        (work / "result.json").write_text(json.dumps(result, indent=2))
-        return result
-    finally:
-        sql(f"DROP DATABASE {database} ON CLUSTER {cluster} SYNC")
+        record.update(files_per_second=record["files"] / record["seconds"],
+                      entries_per_second=(record["files"] + dirs) / record["seconds"])
+        record.update(metrics(database, cluster, nodes, JOB, work))
+        if expects_topology and not record["topology_queries"]:
+            raise ValueError("missing quorum query telemetry")
+        if record["spill_parts"] and not monitor.peak:
+            raise ValueError("spilling detected but disk samples missed all temporary data")
+    return record
 
 
 def compare(base, candidate, loss, rss, queries):
     history = json.loads((ROOT / "docs/perf/evidence/scan-performance-baseline.json").read_text())
+
     def full(pr, key):
         return next(r[key] for r in history[pr]["results"] if r["scenario"] == "full")
 
@@ -127,6 +180,7 @@ def compare(base, candidate, loss, rss, queries):
                 pr135_delta_percent=100 * (speed / full("pr135", "files_per_second") - 1),
                 pr137_delta_mib=peak - full("pr137", "peak_rss_mib"),
                 passed=(delta >= -loss - 1e-9 and growth <= rss
+                        and (not base.get("expects_topology", True) or base["topology_queries"] > 0)
                         and 1 <= candidate["topology_queries"] <= queries))
 
 
@@ -135,6 +189,8 @@ def main():
     for name in ("base", "candidate", "source", "output"):
         parser.add_argument("--" + name, required=True, type=Path)
     parser.add_argument("--cluster", required=True)
+    parser.add_argument("--base-commit", required=True)
+    parser.add_argument("--candidate-commit", required=True)
     parser.add_argument("--max-loss-percent", required=True, type=float)
     parser.add_argument("--max-rss-growth-mib", required=True, type=float)
     parser.add_argument("--max-topology-queries", required=True, type=int)
@@ -144,15 +200,28 @@ def main():
     if not (0 <= args.max_loss_percent < 100 and math.isfinite(args.max_rss_growth_mib)
             and args.max_rss_growth_mib >= 0 and args.max_topology_queries > 0):
         parser.error("invalid gate thresholds")
+    for commit in (args.base_commit, args.candidate_commit):
+        if not re.fullmatch("[a-f0-9]{40}", commit):
+            parser.error("expected full commit hashes")
+    # A baseline built before the quorum fix never issued this query.
+    quorum_file = subprocess.check_output(
+        ["git", "ls-tree", args.base_commit, "--", "crates/db/src/execution/quorum.rs"], cwd=ROOT)
     source = args.source.resolve(strict=True)
     work = args.output.resolve()
     if not source.is_dir() or work.is_relative_to(source):
         parser.error("require a read-only source directory separate from results")
     work.mkdir(parents=True)
-    layout = rows(f"SELECT shard_num, count() AS n FROM system.clusters WHERE cluster='{args.cluster}' GROUP BY shard_num")
-    assert len(layout) == 2 and all(int(r["n"]) == 3 for r in layout), layout
-    base = run(args.base.resolve(strict=True), source, work / "base", args.cluster)
-    candidate = run(args.candidate.resolve(strict=True), source, work / "candidate", args.cluster)
+    manifest = dict(base_commit=args.base_commit, candidate_commit=args.candidate_commit,
+                    cluster=args.cluster, source=str(source), concurrency=16, batch_size=100000)
+    (work / "manifest.json").write_text(json.dumps(manifest, indent=2))
+    layout, nodes = discover(args.cluster)
+    disks = temporary_disks(args.cluster, nodes)
+    manifest.update(layout=layout, temporary_disks=disks)
+    (work / "manifest.json").write_text(json.dumps(manifest, indent=2))
+    base = run(args.base.resolve(strict=True), source, work / "base", args.cluster, args.base_commit,
+               nodes, disks, expects_topology=bool(quorum_file))
+    candidate = run(args.candidate.resolve(strict=True), source, work / "candidate", args.cluster,
+                    args.candidate_commit, nodes, disks)
     result = compare(base, candidate, args.max_loss_percent, args.max_rss_growth_mib, args.max_topology_queries)
     budgets = dict(max_loss_percent=args.max_loss_percent, max_rss_growth_mib=args.max_rss_growth_mib,
                    max_topology_queries=args.max_topology_queries)
