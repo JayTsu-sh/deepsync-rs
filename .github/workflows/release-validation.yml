@@ -23,7 +23,7 @@ jobs:
   release:
     needs: scan-extensions
     # Runner access must also enforce the trusted workflow ref.
-    if: ${{ needs.scan-extensions.result == 'success' && github.ref == 'refs/heads/main' }}
+    if: ${{ always() && needs.scan-extensions.result == 'success' && github.ref == 'refs/heads/main' }}
     runs-on: [self-hosted, linux, x64, terrasync-lab, terrasync-rs]
     environment: release
     timeout-minutes: 360
