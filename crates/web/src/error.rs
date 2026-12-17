@@ -79,6 +79,9 @@ pub enum WebError {
     #[error("Endpoint is in use by running task: {0}")]
     EndpointInUseByRunningTask(String),
 
+    #[error("仍有任务引用此迁移目标，请先在任务管理中解除引用或删除关联任务")]
+    EndpointReferenced(#[source] sqlx::Error),
+
     /// 端点连接测试失败
     #[error("Connection test failed: {0}")]
     ConnectionTestFailed(String),
@@ -180,6 +183,7 @@ impl IntoResponse for WebError {
             | WebError::JsonRejectionError(_) => StatusCode::BAD_REQUEST,
 
             WebError::EndpointInUseByRunningTask(_)
+            | WebError::EndpointReferenced(_)
             | WebError::DuplicateName { .. }
             | WebError::AnalysisUnavailable(_) => StatusCode::CONFLICT,
 

@@ -15,7 +15,7 @@ test.describe('后端拒绝 — 错误消息展示', () => {
       if (route.request().method() === 'DELETE') {
         await route.fulfill({
           status: 409,
-          json: { error: '端点正在被运行中的任务使用' },
+          json: { error: '仍有任务引用此迁移目标，请先在任务管理中解除引用或删除关联任务' },
         })
       } else {
         await route.fallback()
@@ -29,7 +29,7 @@ test.describe('后端拒绝 — 错误消息展示', () => {
     await page.locator('.n-dialog').getByRole('button', { name: '删除' }).click()
 
     // 验证错误消息显示
-    await expect(page.locator('.n-message')).toBeVisible()
+    await expect(page.locator('.n-message')).toContainText('仍有任务引用此迁移目标，请先在任务管理中解除引用或删除关联任务')
   })
 
   test('启动任务失败时显示错误消息', async ({ page }) => {
