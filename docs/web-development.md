@@ -8,6 +8,8 @@
 - 使用当前 WebError 及统一 IntoResponse 处理错误，保留类型与 source；输入格式、业务参数和权限分别在所属层验证，不能以反序列化成功代表业务合法。
 - 查询、分页等使用当前类型化 extractor／请求契约；CLI 与 Web 共用任务语义，故障行为按 [连通性约束](external-dependency-failures.md) 处理，任务交互按对应实际用例验证。
 
+DELETE `/api/v1/endpoints/{id}` 仅删除无任务引用的端点及其关联路径。任意状态的任务引用源端点或目标端点时返回 HTTP 409，保留任务、执行历史和路径。请先在任务管理中解除引用或通过任务删除流程完成清理。SQLite 在删除时检查外键，并发创建或编辑任务也受相同约束。
+
 ## 前端职责
 
 - 使用当前 Vue Composition API／TypeScript 技术栈；依赖与构建命令以 web-ui/package.json 为准。

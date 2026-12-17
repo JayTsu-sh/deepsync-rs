@@ -1,5 +1,5 @@
 use async_trait::async_trait;
-use sqlx::SqlitePool;
+use sqlx::{Error as SqlxError, SqlitePool};
 
 use crate::domain::endpoint::{Endpoint, EndpointConfig, EndpointType};
 use crate::domain::repository::EndpointRepository;
@@ -85,10 +85,15 @@ impl EndpointRepository for SqliteEndpointRepo {
     }
 
     async fn delete(&self, id: &str) -> Result<()> {
+        // 由同一条 DELETE 的外键检查阻止并发创建或编辑任务留下悬空引用。
         let result = sqlx::query("DELETE FROM endpoints WHERE id = ?")
             .bind(id)
             .execute(&self.pool)
-            .await?;
+            .await
+            .map_err(|error| match &error {
+                SqlxError::Database(db) if db.is_foreign_key_violation() => WebError::EndpointReferenced(error),
+                _ => WebError::DatabaseError(error),
+            })?;
 
         if result.rows_affected() == 0 {
             return Err(WebError::EndpointNotFound(id.to_string()));

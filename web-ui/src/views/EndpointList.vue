@@ -37,7 +37,7 @@ async function loadEndpoints() {
 function confirmDelete(row: Endpoint) {
   dialog.warning({
     title: '确认删除',
-    content: `确定要删除迁移目标「${row.name}」吗？关联的迁移路径也会被一起删除。`,
+    content: `确定要删除迁移目标「${row.name}」吗？如有任务引用此目标，将无法删除。删除成功后，关联的迁移路径也会一并删除。`,
     positiveText: '删除',
     negativeText: '取消',
     onPositiveClick: async () => {
