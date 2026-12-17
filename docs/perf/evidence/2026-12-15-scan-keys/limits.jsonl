@@ -1,0 +1,42 @@
+{"gid":"single_14_10000","name":"direct","reason":"outside_sparse"}
+{"gid":"single_14_10000","name":"typed","reason":"server_limit","error":"(500, b'Poco::Exception. Code: 1000, e.code() = 0, HTML Form Exception: Field value too long\\n')","url_bytes":415039}
+{"gid":"single_14_10000","name":"json","reason":"server_limit","error":"(500, b'Poco::Exception. Code: 1000, e.code() = 0, HTML Form Exception: Field value too long\\n')","url_bytes":415039}
+{"gid":"single_14_100000","name":"typed","reason":"uri_budget"}
+{"gid":"single_14_100000","name":"json","reason":"uri_budget"}
+{"gid":"single_14_100000","name":"direct","reason":"outside_sparse"}
+{"gid":"cluster_14_10000","name":"direct","reason":"outside_sparse"}
+{"gid":"cluster_14_10000","name":"typed","reason":"server_limit","error":"(500, b'Poco::Exception. Code: 1000, e.code() = 0, HTML Form Exception: Field value too long\\n')","url_bytes":415325}
+{"gid":"cluster_14_10000","name":"json","reason":"server_limit","error":"(500, b'Poco::Exception. Code: 1000, e.code() = 0, HTML Form Exception: Field value too long\\n')","url_bytes":415325}
+{"gid":"cluster_14_100000","name":"typed","reason":"uri_budget"}
+{"gid":"cluster_14_100000","name":"json","reason":"uri_budget"}
+{"gid":"cluster_14_100000","name":"direct","reason":"outside_sparse"}
+{"gid":"cluster_256_1024","name":"direct","reason":"uri_or_query_budget"}
+{"gid":"cluster_256_1024","name":"json","reason":"server_limit","error":"(500, b'Poco::Exception. Code: 1000, e.code() = 0, HTML Form Exception: Field value too long\\n')","url_bytes":290787}
+{"gid":"cluster_256_1024","name":"typed","reason":"server_limit","error":"(500, b'Poco::Exception. Code: 1000, e.code() = 0, HTML Form Exception: Field value too long\\n')","url_bytes":290817}
+{"gid":"cluster_256_10000","name":"typed","reason":"uri_budget"}
+{"gid":"cluster_256_10000","name":"json","reason":"uri_budget"}
+{"gid":"cluster_256_10000","name":"direct","reason":"outside_sparse"}
+{"gid":"cluster_256_100000","name":"typed","reason":"uri_budget"}
+{"gid":"cluster_256_100000","name":"json","reason":"uri_budget"}
+{"gid":"cluster_256_100000","name":"direct","reason":"outside_sparse"}
+{"gid":"single_256_1024","name":"direct","reason":"uri_or_query_budget"}
+{"gid":"single_256_1024","name":"json","reason":"server_limit","error":"(500, b'Poco::Exception. Code: 1000, e.code() = 0, HTML Form Exception: Field value too long\\n')","url_bytes":290501}
+{"gid":"single_256_1024","name":"typed","reason":"server_limit","error":"(500, b'Poco::Exception. Code: 1000, e.code() = 0, HTML Form Exception: Field value too long\\n')","url_bytes":290531}
+{"gid":"single_256_10000","name":"typed","reason":"uri_budget"}
+{"gid":"single_256_10000","name":"json","reason":"uri_budget"}
+{"gid":"single_256_10000","name":"direct","reason":"outside_sparse"}
+{"gid":"single_256_100000","name":"typed","reason":"uri_budget"}
+{"gid":"single_256_100000","name":"json","reason":"uri_budget"}
+{"gid":"single_256_100000","name":"direct","reason":"outside_sparse"}
+{"gid":"single_1024_256","name":"direct","reason":"uri_or_query_budget"}
+{"gid":"single_1024_256","name":"json","reason":"server_limit","error":"(500, b'Poco::Exception. Code: 1000, e.code() = 0, HTML Form Exception: Field value too long\\n')","url_bytes":269255}
+{"gid":"single_1024_256","name":"typed","reason":"server_limit","error":"(500, b'Poco::Exception. Code: 1000, e.code() = 0, HTML Form Exception: Field value too long\\n')","url_bytes":269261}
+{"gid":"single_1024_1024","name":"typed","reason":"uri_or_query_budget"}
+{"gid":"single_1024_1024","name":"json","reason":"uri_or_query_budget"}
+{"gid":"single_1024_1024","name":"direct","reason":"uri_or_query_budget"}
+{"gid":"cluster_1024_256","name":"direct","reason":"uri_or_query_budget"}
+{"gid":"cluster_1024_256","name":"json","reason":"server_limit","error":"(500, b'Poco::Exception. Code: 1000, e.code() = 0, HTML Form Exception: Field value too long\\n')","url_bytes":269541}
+{"gid":"cluster_1024_256","name":"typed","reason":"server_limit","error":"(500, b'Poco::Exception. Code: 1000, e.code() = 0, HTML Form Exception: Field value too long\\n')","url_bytes":269547}
+{"gid":"cluster_1024_1024","name":"typed","reason":"uri_or_query_budget"}
+{"gid":"cluster_1024_1024","name":"json","reason":"uri_or_query_budget"}
+{"gid":"cluster_1024_1024","name":"direct","reason":"uri_or_query_budget"}
