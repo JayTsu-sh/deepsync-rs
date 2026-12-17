@@ -1,4 +1,4 @@
-//! 持久化终态报告的 JSON 契约。Web 对 SQLite 历史记录的读取另作集成验证。
+//! 持久化终态报告的 JSON 契约。Web 对 `SQLite` 历史记录的读取另作集成验证。
 #![allow(clippy::unwrap_used)]
 
 use serde_json::{Result, json};

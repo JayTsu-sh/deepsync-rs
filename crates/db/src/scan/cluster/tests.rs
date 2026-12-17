@@ -2263,7 +2263,7 @@ async fn stalled_quorum_probe_releases_all_writers_before_retry() -> TestResult<
     let fault = env::var("LAB_QUORUM_FAULT")?;
     config.read_timeout = if fault == "cancel" { 10 } else { 1 };
     let store = ScanStore::new(&config, job)?;
-    let writer = store.batch_writer().ok_or("missing cluster writer")?;
+    let worker = store.batch_writer().ok_or("missing cluster writer")?;
     let saved = state(epoch, false, 0);
     let cancel = CancellationToken::new();
     let queries = store.query_cancellation();
@@ -2271,7 +2271,7 @@ async fn stalled_quorum_probe_releases_all_writers_before_retry() -> TestResult<
     let monitor = DatabaseExecutionMonitor::start(queries, cancel.clone(), None)?;
     let started = Instant::now();
     let writes = with_scan_cancellation(cancel.clone(), Some(execution.clone()), async {
-        join!(store.save_resume_state(&saved), writer.save_resume_state(&saved))
+        join!(store.save_resume_state(&saved), worker.save_resume_state(&saved))
     });
     tokio::pin!(writes);
     let results = if fault == "cancel" {
