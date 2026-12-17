@@ -104,12 +104,12 @@ impl Distribution {
                 .total_size
                 .checked_add(missing.1)
                 .ok_or("extension byte overflow")?;
-            self.sorted = true;
         }
         if let Some(empty) = self.empty {
             self.top.push(empty);
         }
-        if self.sorted {
+        // 旧报告只按字节排序，即使未截断也要统一并列顺序。新报告保留估算权重排名。
+        if self.legacy || self.sorted {
             self.top.sort_unstable_by(rank);
             if self.top.len() > EXTENSION_TOP_N {
                 let last = self.top.remove(EXTENSION_TOP_N);

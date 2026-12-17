@@ -5,7 +5,8 @@ use serde_json::json;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
-use task_model::report::{ErrorStats, FinalStats};
+use task_model::integrity::IntegritySummary;
+use task_model::report::{DeltaCounts, ErrorStats, FinalStats};
 
 use app::callback::DiagnosticOutbox;
 use axum::Router;
@@ -632,10 +633,38 @@ async fn analytics_bounds_legacy_extensions_and_preserves_the_empty_suffix() -> 
 }
 
 #[test]
-fn current_extension_reports_keep_estimated_order_and_do_not_invent_suffixes() -> Result<()> {
+fn legacy_extension_ties_follow_suffix_order_even_without_truncation() -> Result<()> {
+    for size in [0, 5] {
+        let stats: FinalStats = serde_json::from_value(json!({
+            "dirs":0, "regular_files":2, "regular_file_size":size * 2, "symlinks":0,
+            "errors":ErrorStats::default(),
+            "extension_stats":[
+                {"extension":"z","total_size":size,"count":1},
+                {"extension":"a","total_size":size,"count":1}
+            ]
+        }))?;
+        let entries = stats.extension_stats.unwrap();
+        assert_eq!(
+            entries.iter().map(|e| e.extension.as_str()).collect::<Vec<_>>(),
+            ["a", "z"]
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn final_stats_round_trip_preserves_all_fields_and_estimated_order() -> Result<()> {
+    let delta = |regular_file_count| DeltaCounts {
+        regular_file_count,
+        ..Default::default()
+    };
     let report = json!({
-        "dirs":0, "regular_files":3, "regular_file_size":20, "symlinks":0,
-        "errors":ErrorStats::default(),
+        "integrity":IntegritySummary { passed: 2, ..Default::default() }, "skipped_count":8,
+        "dirs":2, "dir_size":21, "regular_files":3, "regular_file_size":20, "symlinks":1, "symlink_size":4,
+        "errors":ErrorStats { scan: 3, ..Default::default() },
+        "time_range_stats":[{"range":"today","total_size":20,"count":3}],
+        "file_size_range_stats":[{"range":"small","total_size":20,"count":3}],
+        "incremental":{"new":delta(1),"changed":delta(2),"deleted":delta(3),"renamed":delta(4)},
         "extension_stats":[
             {"extension":"late","total_size":1,"count":1,"approximate":true,"is_other":false},
             {"extension":"early","total_size":12,"count":1,"approximate":true,"is_other":false},
@@ -644,6 +673,7 @@ fn current_extension_reports_keep_estimated_order_and_do_not_invent_suffixes() -
     });
     let read = |value| serde_json::from_value::<FinalStats>(value);
     let stats = read(report.clone())?;
+    assert_eq!(serde_json::to_value(&stats)?, report);
     let entries = stats.extension_stats.unwrap();
     assert_eq!(entries[0].extension, "late");
     assert_eq!(entries[1].extension, "early");
