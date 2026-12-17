@@ -51,6 +51,17 @@ impl Read for CheckpointReader<'_> {
 }
 
 impl SavedStatistics {
+    /// 首次续扫和遍历回退都可能读到同一份旧格式检查点。
+    pub(super) fn into_parts(self) -> Result<(StatsKind, ProgressReport, Option<CallbackState>)> {
+        match self {
+            Self::Current(saved) if saved.version == 2 => Ok((saved.stats, saved.report, Some(saved.callback))),
+            Self::Current(_) => Err(AppError::ScanError(
+                "Unsupported statistics checkpoint version; reset this scan job".into(),
+            )),
+            Self::Previous((stats, report)) => Ok((stats, report, None)),
+        }
+    }
+
     /// 在恢复协议首次复制或回写 manifest 前，释放旧 JSON，保留原轮次的通知身份。
     pub(crate) async fn read_bounded(json: &mut String, cancel: &CancellationToken) -> Result<Self> {
         // 每个作业同步等待本次解析完成。限制并行解析数，避免旧大映射占用异步执行线程。

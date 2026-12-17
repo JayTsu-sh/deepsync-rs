@@ -83,11 +83,8 @@ impl TaskStatistics {
         let saved = if saved.is_empty() {
             None
         } else {
-            let value: StatisticsCheckpoint = serde_json::from_str(saved)?;
-            if value.version != 2 {
-                return Err(AppError::ScanError("Unsupported scan statistics checkpoint".into()));
-            }
-            match value.stats {
+            let (stats, _, _) = serde_json::from_str::<SavedStatistics>(saved)?.into_parts()?;
+            match stats {
                 StatsKind::Incremental(value) => Some(value),
                 StatsKind::Full(_) => None,
             }
@@ -334,15 +331,7 @@ impl TaskStatistics {
         if saved.is_empty() {
             return Ok(());
         }
-        let (mut stats, report, callback) = match SavedStatistics::read_bounded(saved, cancel).await? {
-            SavedStatistics::Current(saved) if saved.version == 2 => (saved.stats, saved.report, Some(saved.callback)),
-            SavedStatistics::Current(_) => {
-                return Err(AppError::ScanError(
-                    "Unsupported statistics checkpoint version; reset this scan job".into(),
-                ));
-            }
-            SavedStatistics::Previous((stats, report)) => (stats, report, None),
-        };
+        let (mut stats, report, callback) = SavedStatistics::read_bounded(saved, cancel).await?.into_parts()?;
         let duration = Duration::try_from_secs_f64(report.elapsed_secs)
             .map_err(|_| AppError::ConfigError("Invalid saved scan duration".into()))?;
         let start = Instant::now().checked_sub(duration).unwrap_or_else(Instant::now);
@@ -423,6 +412,28 @@ mod tests {
                 pb_handle: None,
             }))),
         }
+    }
+
+    #[tokio::test]
+    async fn replay_restores_legacy_event_counts_without_rolling_back_diagnostics() -> Result<()> {
+        let task = scan();
+        let inner = task.inner.as_ref().unwrap();
+        let mut legacy = {
+            let mut sc = inner.lock().await;
+            sc.stats = StatsKind::new(JobType::IncrementalScan, "resume".into(), String::new(), String::new());
+            if let StatsKind::Incremental(stats) = &mut sc.stats {
+                stats.new.regular_file_count = 7;
+            }
+            serde_json::to_string(&(&sc.stats, sc.to_report(false)))?
+        };
+        task.restore_statistics(&mut legacy, &CancellationToken::new()).await?;
+        task.restore_scan_event_counts("").await?;
+        inner.lock().await.callback.task_error_count = 1;
+        task.restore_scan_event_counts(&legacy).await?;
+        let sc = inner.lock().await;
+        assert!(matches!(&sc.stats, StatsKind::Incremental(stats) if stats.new.regular_file_count == 7));
+        assert_eq!(sc.callback.task_error_count, 1);
+        Ok(())
     }
 
     #[tokio::test]
