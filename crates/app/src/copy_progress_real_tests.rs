@@ -40,6 +40,7 @@ async fn copy_progress_child() -> TestResult {
     AppConfig::init(
         Some(include_str!("../../cli/src/resources/default_config.toml")),
         config.as_deref().map(Path::new),
+        Default::default(),
     )?;
     AppConfig::override_with(|config| config.database.enabled = false)?;
     let root = env::var("DEEPSYNC_COPY_PROGRESS_ROOT")?;

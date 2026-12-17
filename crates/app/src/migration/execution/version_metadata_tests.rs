@@ -185,6 +185,7 @@ async fn historical_metadata_repair_preserves_versions_and_data_after_repeated_f
     AppConfig::init(
         Some(include_str!("../../../../cli/src/resources/default_config.toml")),
         None,
+        Default::default(),
     )?;
     let dsn = environment("LAB_COPY_GENERATION_DSN")?;
     let admin = Client::default().with_url(&dsn).with_user("default");

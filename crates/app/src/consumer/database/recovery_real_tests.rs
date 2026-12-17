@@ -369,6 +369,7 @@ async fn real_copy_consumers_recover_and_stop_after_final_failure() -> Result<()
     AppConfig::init(
         Some(include_str!("../../../../cli/src/resources/default_config.toml")),
         None,
+        Default::default(),
     )?;
     for cluster in [false, true] {
         let fixture = Fixture::new(cluster).await?;

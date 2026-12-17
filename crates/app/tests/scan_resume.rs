@@ -982,6 +982,7 @@ async fn scan_generation_callback_entrypoint() -> Result {
     AppConfig::init(
         Some(include_str!("../../cli/src/resources/default_config.toml")),
         Some(Path::new(&config)),
+        Default::default(),
     )?;
     let result = scan(
         ScanRequest {

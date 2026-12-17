@@ -96,7 +96,11 @@ mod tests {
     #[serial_test::serial]
     async fn deletion_preserves_the_exact_local_path() -> Result<()> {
         if AppConfig::fetch().is_err() {
-            AppConfig::init(Some(include_str!("../../cli/src/resources/default_config.toml")), None)?;
+            AppConfig::init(
+                Some(include_str!("../../cli/src/resources/default_config.toml")),
+                None,
+                Default::default(),
+            )?;
         }
         let root = tempdir()?;
         let neighbour = root.path().join("report");

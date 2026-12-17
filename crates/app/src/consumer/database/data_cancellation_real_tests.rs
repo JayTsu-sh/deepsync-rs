@@ -187,6 +187,7 @@ async fn run_cases(file_list: bool) -> Result<()> {
     AppConfig::init(
         Some(include_str!("../../../../cli/src/resources/default_config.toml")),
         None,
+        Default::default(),
     )?;
     for cluster in [false, true] {
         let fixture = Fixture::new(cluster).await?;

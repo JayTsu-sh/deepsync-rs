@@ -105,7 +105,11 @@ mod tests {
 
     fn initialize_config() -> utils::error::Result<()> {
         if AppConfig::fetch().is_err() {
-            AppConfig::init(Some(include_str!("../../cli/src/resources/default_config.toml")), None)?;
+            AppConfig::init(
+                Some(include_str!("../../cli/src/resources/default_config.toml")),
+                None,
+                Default::default(),
+            )?;
         }
         Ok(())
     }

@@ -12,11 +12,11 @@ use std::net::SocketAddr;
 use std::path::Path;
 use std::sync::Arc;
 
+use crate::job_execution::JobLease;
 use crate::storage_factory::{StorageRole, create_storage_for_role};
 use data_mover::filter::parse_filter_expression;
 use data_mover::redact_storage_url;
 use data_mover::time_util::now_secs;
-use db::ClickHouseDatabase;
 use rustls::pki_types::CertificateDer;
 use task_model::{ErrorEvent, StorageEntryMessage};
 use tokio::sync::Mutex as AsyncMutex;
@@ -77,11 +77,6 @@ pub async fn send(
     config: &SyncJobConfig, remote_addr: &str, tls_cert_bytes: Option<&[u8]>, auth_token: Option<&str>,
 ) -> Result<()> {
     let app_config = AppConfig::fetch()?;
-    let notification_database = app_config
-        .database
-        .enabled
-        .then(|| ClickHouseDatabase::new(&app_config.database.clickhouse, &config.job_id))
-        .transpose()?;
     // raw 命令行已经丢失 argv 边界；按实际鉴权值脱敏，包含空格的 token 也不会残留。
     let command = match auth_token.filter(|token| !token.is_empty()) {
         Some(token) => config.raw_command_line.replace(token, "***"),
@@ -104,7 +99,7 @@ pub async fn send(
         migration: None,
         pb_handle: None,
         scan_snapshot: None,
-        callback: CallbackState::with_database(notification_database.clone()),
+        callback: CallbackState::default(),
     }));
     let callback_guard = StatisticConsumer::begin(stats_consumer.clone()).await;
 
@@ -115,15 +110,15 @@ pub async fn send(
         "Remote migration filter time selected"
     );
     let mut connection = None;
+    // 收尾前始终保护检查点，抢锁失败也走统一的任务错误与终态通知。
+    let mut lease = None;
     let result = async {
+        lease = Some(JobLease::acquire(None, &config.job_id, &config.job_dir)?);
         if !config.source_cleanup.retains_source() {
             return Err(AppError::RemoteSourceCleanupUnavailable);
         }
         if config.packaged {
             return Err(AppError::ConfigError("双进程模式不支持打包迁移".into()));
-        }
-        if let Some(database) = &notification_database {
-            database.ping().await?;
         }
         info!("[Sender Remote] Connecting to Receiver at {}", remote_addr);
 
@@ -218,7 +213,8 @@ pub async fn send(
     if let Err(error) = &close {
         record_remote_task_failure(&stats_consumer, error.to_string()).await;
     }
-    StatisticConsumer::end_with_database(stats_consumer, callback_guard, notification_database.as_ref(), false).await;
+    StatisticConsumer::end_with_database(stats_consumer, callback_guard, None, false).await;
+    drop(lease);
     let summary = result?;
     close?;
     info!(

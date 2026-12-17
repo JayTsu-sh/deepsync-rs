@@ -13,6 +13,7 @@ async fn copy_generation_callback_entrypoint() -> Result<(), Box<dyn std::error:
     AppConfig::init(
         Some(include_str!("../../cli/src/resources/default_config.toml")),
         Some(Path::new(&config)),
+        Default::default(),
     )?;
     let job_dir = env::var("LAB_COPY_RESULT_JOB_DIR")?;
     let config = AppConfig::fetch()?;
