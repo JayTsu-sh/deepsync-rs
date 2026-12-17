@@ -71,7 +71,8 @@ struct Distribution {
     top: Vec<ExtensionStatEntry>,
     other: ExtensionStatEntry,
     empty: Option<ExtensionStatEntry>,
-    sorted: bool,
+    // 只有超出候选容量后才维护有序 Top N。
+    truncated: bool,
 }
 
 impl Distribution {
@@ -109,7 +110,7 @@ impl Distribution {
             self.top.push(empty);
         }
         // 旧报告只按字节排序，即使未截断也要统一并列顺序。新报告保留估算权重排名。
-        if self.legacy || self.sorted {
+        if self.legacy || self.truncated {
             self.top.sort_unstable_by(rank);
             if self.top.len() > EXTENSION_TOP_N {
                 let last = self.top.remove(EXTENSION_TOP_N);
@@ -175,7 +176,7 @@ impl<'de> Visitor<'de> for DistributionVisitor {
             approximate: false,
             is_other: true,
         };
-        let mut sorted = false;
+        let mut truncated = false;
         let mut empty = None;
         let mut legacy = true;
         let mut folded = false;
@@ -195,7 +196,7 @@ impl<'de> Visitor<'de> for DistributionVisitor {
                 entry.extension = key;
                 if folded && let Some(previous) = top.iter_mut().find(|e| e.extension == entry.extension) {
                     add_totals(previous, &entry).map_err(A::Error::custom)?;
-                    if sorted {
+                    if truncated {
                         top.sort_unstable_by(rank);
                     }
                     continue;
@@ -210,9 +211,9 @@ impl<'de> Visitor<'de> for DistributionVisitor {
                 top.push(entry);
                 continue;
             } else {
-                if !sorted {
+                if !truncated {
                     top.sort_unstable_by(rank);
-                    sorted = true;
+                    truncated = true;
                 }
                 let index = top.partition_point(|v| rank(v, &entry).is_le());
                 top.insert(index, entry);
@@ -225,13 +226,13 @@ impl<'de> Visitor<'de> for DistributionVisitor {
             add_totals(&mut other, &remainder).map_err(A::Error::custom)?;
         }
         // 截断后已进入 Others 的大小写变体不能再准确拆回。
-        other.approximate |= folded && sorted;
+        other.approximate |= folded && truncated;
         Ok(Distribution {
             legacy,
             top,
             other,
             empty,
-            sorted,
+            truncated,
         })
     }
 }
