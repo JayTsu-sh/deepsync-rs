@@ -464,7 +464,7 @@ impl ResumableScan {
             return Err(failure.into());
         }
         let outcome = result?;
-        if partial {
+        if partial && matches!(outcome, TraversalOutcome::Completed(_)) {
             return Err(operation("scan ended with an incomplete version history"));
         }
         Ok(outcome)
@@ -476,7 +476,7 @@ impl ResumableScan {
 mod stopping_tests {
     use super::*;
     use crate::storage_factory::{CreateStorageOptions, create_storage};
-    use data_mover::traversal::TraversalTerminalFailure;
+    use data_mover::traversal::{TraversalProducer, TraversalTerminalFailure};
     use std::{
         num::NonZeroUsize,
         sync::{
@@ -486,9 +486,7 @@ mod stopping_tests {
     };
     use tokio::time::{Duration, sleep};
 
-    #[tokio::test]
-    async fn stopping_partial_history_waits_for_the_source_without_cancelling_its_parent() {
-        let parent = CancellationToken::new();
+    async fn partial_scan(parent: &CancellationToken) -> (ResumableScan, TraversalProducer) {
         let cancel = parent.child_token();
         let (producer, session) = TraversalSession::bounded(NonZeroUsize::new(1).unwrap(), cancel.clone());
         let directory = tempfile::tempdir().unwrap();
@@ -503,6 +501,22 @@ mod stopping_tests {
             validation: ObservationValidation::new(false, MetadataScope::default()),
             cancel: cancel.clone(),
         };
+        (scan, producer)
+    }
+
+    #[tokio::test]
+    async fn cancelled_partial_history_is_not_a_corrupt_history() {
+        let (mut scan, producer) = partial_scan(&CancellationToken::new()).await;
+        producer.finish(Ok(TraversalOutcome::Cancelled));
+        assert!(scan.next().await.is_none());
+        assert!(matches!(scan.finish().await, Ok(TraversalOutcome::Cancelled)));
+    }
+
+    #[tokio::test]
+    async fn stopping_partial_history_waits_for_the_source_without_cancelling_its_parent() {
+        let parent = CancellationToken::new();
+        let (scan, producer) = partial_scan(&parent).await;
+        let cancel = scan.cancel.clone();
         let finished = Arc::new(AtomicBool::new(false));
         let flag = finished.clone();
         let source = tokio::spawn(async move {
