@@ -141,6 +141,18 @@ impl<'de> Deserialize<'de> for Distribution {
 
 struct DistributionVisitor;
 
+fn add_totals(target: &mut ExtensionStatEntry, entry: &ExtensionStatEntry) -> Result<(), &'static str> {
+    target.count = target
+        .count
+        .checked_add(entry.count)
+        .ok_or("extension count overflow")?;
+    target.total_size = target
+        .total_size
+        .checked_add(entry.total_size)
+        .ok_or("extension size overflow")?;
+    Ok(())
+}
+
 fn rank(a: &ExtensionStatEntry, b: &ExtensionStatEntry) -> Ordering {
     b.total_size
         .cmp(&a.total_size)
@@ -155,7 +167,7 @@ impl<'de> Visitor<'de> for DistributionVisitor {
     }
 
     fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Distribution, A::Error> {
-        let mut top = Vec::with_capacity(EXTENSION_TOP_N + 1);
+        let mut top: Vec<ExtensionStatEntry> = Vec::with_capacity(EXTENSION_TOP_N + 1);
         let mut other = ExtensionStatEntry {
             extension: "(others)".into(),
             count: 0,
@@ -166,15 +178,29 @@ impl<'de> Visitor<'de> for DistributionVisitor {
         let mut sorted = false;
         let mut empty = None;
         let mut legacy = true;
+        let mut folded = false;
         while let Some(raw) = seq.next_element::<InputEntry>()? {
             legacy &= raw.is_other.is_none() && raw.approximate.is_none();
-            let entry = ExtensionStatEntry {
+            let mut entry = ExtensionStatEntry {
                 extension: raw.extension,
                 count: raw.count,
                 total_size: raw.total_size,
                 is_other: raw.is_other.unwrap_or_default(),
                 approximate: raw.approximate.unwrap_or_default(),
             };
+            // 旧库的 lower 只转换 ASCII。归并仍在候选集内的同名项，不展开历史数组。
+            if legacy && entry.extension.len() <= MAX_EXTENSION_KEY_BYTES {
+                let key = entry.extension.to_lowercase();
+                folded |= key != entry.extension;
+                entry.extension = key;
+                if folded && let Some(previous) = top.iter_mut().find(|e| e.extension == entry.extension) {
+                    add_totals(previous, &entry).map_err(A::Error::custom)?;
+                    if sorted {
+                        top.sort_unstable_by(rank);
+                    }
+                    continue;
+                }
+            }
             let oversized = entry.extension.len() > MAX_EXTENSION_KEY_BYTES;
             other.approximate |= entry.approximate || oversized;
             let remainder = if entry.is_other || oversized {
@@ -196,15 +222,10 @@ impl<'de> Visitor<'de> for DistributionVisitor {
                 empty = Some(remainder);
                 continue;
             }
-            other.count = other
-                .count
-                .checked_add(remainder.count)
-                .ok_or_else(|| A::Error::custom("extension count overflow"))?;
-            other.total_size = other
-                .total_size
-                .checked_add(remainder.total_size)
-                .ok_or_else(|| A::Error::custom("extension size overflow"))?;
+            add_totals(&mut other, &remainder).map_err(A::Error::custom)?;
         }
+        // 截断后已进入 Others 的大小写变体不能再准确拆回。
+        other.approximate |= folded && sorted;
         Ok(Distribution {
             legacy,
             top,

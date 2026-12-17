@@ -705,3 +705,50 @@ fn legacy_reports_distinguish_missing_empty_and_oversized_extensions() -> Result
     assert_eq!((entries[0].count, entries[0].total_size), (1, 8));
     Ok(())
 }
+
+#[test]
+fn legacy_extension_keys_merge_before_ranking_and_obey_the_lowercase_byte_limit() -> Result<()> {
+    let mut report = json!({
+        "dirs":0, "regular_files":3, "regular_file_size":18, "symlinks":0,
+        "errors":ErrorStats::default(),
+        "extension_stats":[
+            {"extension":"b","total_size":8,"count":1},
+            {"extension":"Ä","total_size":5,"count":1},
+            {"extension":"ä","total_size":5,"count":1}
+        ]
+    });
+    let read = |value| serde_json::from_value::<FinalStats>(value);
+    let entries = read(report.clone())?.extension_stats.unwrap();
+    assert_eq!(entries.len(), 2);
+    assert_eq!(
+        (entries[0].extension.as_str(), entries[0].count, entries[0].total_size),
+        ("ä", 2, 10)
+    );
+    assert!(!entries[0].approximate);
+
+    report["extension_stats"][0]["extension"] = json!("İ".repeat(342));
+    let entries = read(report)?.extension_stats.unwrap();
+    assert_eq!(entries.len(), 2);
+    assert!(entries[1].is_other && entries.iter().all(|entry| entry.approximate));
+    assert_eq!((entries[1].count, entries[1].total_size), (1, 8));
+    Ok(())
+}
+
+#[test]
+fn legacy_case_fold_after_eviction_keeps_totals_and_marks_uncertainty() -> Result<()> {
+    let mut entries: Vec<_> = (0..20)
+        .map(|i| json!({"extension":format!("x{i}"),"count":1,"total_size":5}))
+        .collect();
+    entries.push(json!({"extension":"ä","count":1,"total_size":4}));
+    entries.push(json!({"extension":"Ä","count":1,"total_size":4}));
+    let stats: FinalStats = serde_json::from_value(json!({
+        "dirs":0, "regular_files":22, "regular_file_size":108, "symlinks":0,
+        "errors":ErrorStats::default(), "extension_stats":entries
+    }))?;
+    let items = stats.extension_stats.unwrap();
+    assert_eq!(items.len(), 21);
+    assert!(items[20].is_other && items.iter().all(|item| item.approximate));
+    assert_eq!(items.iter().map(|item| item.count).sum::<usize>(), 22);
+    assert_eq!(items.iter().map(|item| item.total_size).sum::<i64>(), 108);
+    Ok(())
+}
