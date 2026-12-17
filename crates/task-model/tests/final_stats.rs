@@ -125,3 +125,26 @@ fn legacy_case_fold_after_eviction_keeps_totals_and_marks_uncertainty() -> Resul
     assert_eq!(items.iter().map(|item| item.total_size).sum::<i64>(), 108);
     Ok(())
 }
+
+#[test]
+fn legacy_partial_history_keeps_bytes_before_the_file_is_counted() -> Result<()> {
+    // 旧版增量复制按段累计字节，末段才计一个文件，无后缀分段不会进入旧分布。
+    let delta = DeltaCounts::default();
+    let report = json!({
+        "dirs":0, "regular_files":1, "regular_file_size":12, "symlinks":0,
+        "errors":ErrorStats::default(),
+        "incremental":{"new":delta,"changed":delta,"deleted":delta,"renamed":delta},
+        "extension_stats":[{"extension":"txt","total_size":5,"count":1}]
+    });
+    let stats: FinalStats = serde_json::from_value(report)?;
+    let entries = stats.extension_stats.as_ref().unwrap();
+    assert_eq!(entries.iter().map(|e| e.total_size).sum::<i64>(), 12);
+    assert_eq!(entries.iter().map(|e| e.count).sum::<usize>(), 1);
+    assert_eq!(
+        (entries[0].extension.as_str(), entries[0].count, entries[0].total_size),
+        ("", 0, 7)
+    );
+    let restored: FinalStats = serde_json::from_value(serde_json::to_value(&stats)?)?;
+    assert_eq!(serde_json::to_value(restored)?, serde_json::to_value(stats)?);
+    Ok(())
+}

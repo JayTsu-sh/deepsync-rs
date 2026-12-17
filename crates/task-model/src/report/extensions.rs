@@ -88,7 +88,8 @@ impl Distribution {
                 .checked_sub(entry.total_size)
                 .ok_or("extension byte overflow")?;
         }
-        if self.legacy && missing.0 > 0 && missing.1 >= 0 {
+        // 旧版增量复制按段计字节，末段才计文件。中途退出可能只缺无后缀的字节数。
+        if self.legacy && missing.1 >= 0 && (missing.0 > 0 || missing.1 > 0) {
             let empty = if let Some(entry) = self.top.iter_mut().find(|entry| entry.extension.is_empty()) {
                 entry
             } else {
@@ -114,12 +115,7 @@ impl Distribution {
             self.top.sort_unstable_by(rank);
             if self.top.len() > EXTENSION_TOP_N {
                 let last = self.top.remove(EXTENSION_TOP_N);
-                self.other.count += last.count;
-                self.other.total_size = self
-                    .other
-                    .total_size
-                    .checked_add(last.total_size)
-                    .ok_or("extension byte overflow")?;
+                add_totals(&mut self.other, &last)?;
             }
         }
         if self.other.approximate {
