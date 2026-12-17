@@ -1,0 +1,13 @@
+scenario,mode,phase,queries,exceptions,checkpoint_acks,changed
+resume,single_recovery,full_stop,42,0,1,None
+resume,single_recovery,full_resume,101,0,5,None
+resume,single_recovery,incremental_stop,41,0,1,0
+resume,single_recovery,incremental_resume,167,0,7,2
+resume,cluster_recovery,full_stop,50,0,1,None
+resume,cluster_recovery,full_resume,116,0,5,None
+resume,cluster_recovery,incremental_stop,38,0,1,0
+resume,cluster_recovery,incremental_resume,172,0,5,2
+recover_path2,cluster_recovery,full_stop,54,0,1,None
+recover_path2,cluster_recovery,full_resume,119,0,5,None
+recover_path2,cluster_recovery,incremental_stop,41,0,1,0
+recover_path2,cluster_recovery,incremental_resume,175,0,5,2

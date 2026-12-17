@@ -1,0 +1,14 @@
+{"name":"async_insert","value":"0"}
+{"name":"async_insert_busy_timeout_ms","value":"200"}
+{"name":"async_insert_use_adaptive_busy_timeout","value":"1"}
+{"name":"distributed_product_mode","value":"local"}
+{"name":"http_max_field_value_size","value":"131072"}
+{"name":"http_max_uri_size","value":"1048576"}
+{"name":"insert_distributed_sync","value":"1"}
+{"name":"insert_quorum","value":"auto"}
+{"name":"insert_quorum_parallel","value":"0"}
+{"name":"max_query_size","value":"262144"}
+{"name":"max_threads","value":"'auto(4)'"}
+{"name":"prefer_localhost_replica","value":"0"}
+{"name":"select_sequential_consistency","value":"1"}
+{"name":"wait_for_async_insert","value":"1"}
