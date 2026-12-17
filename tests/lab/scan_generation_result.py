@@ -628,13 +628,24 @@ def check_extensions(scan, source, relay, work, callback_driver):
     check(scan("extension-incremental", fault="extension-flash"), 31)
     assert relay.fault.extension_queries >= 2
 
+    # 已对账的 FINALIZING 未发布。续扫先确认未提交，再让聚合失败，不能沿用旧排名。
+    pending = scan("extension-unpublished", resume=True, fault="missing",
+                   outcome="pending_confirmation", failed=True)
+    check(pending, 31)
+    assert relay.fault.writes and not relay.fault.published
+    active, baseline, phase = evidence(relay.fault.database, relay.mode)
+    assert active > baseline and phase == 1
+
     failures = list(LIMIT_CODES)
     if not callback_driver:
         failures.extend(["extension-offline", "extension-timeout", "cancel-extension"])
     for failure in failures:
         report = scan(failure, resume=True, fault=failure, outcome="not_committed",
                       failed=None if failure == "cancel-extension" else True)
-        assert relay.fault.extension_queries and not relay.fault.published
+        assert relay.fault.extension_queries and not relay.fault.writes and not relay.fault.published
+        if failure == failures[0]:
+            assert report["callback_identity"]["round_id"] == pending["callback_identity"]["round_id"]
+            assert evidence(relay.fault.database, relay.mode) == (active, baseline, 4)
         if failure in LIMIT_CODES:
             code = LIMIT_CODES[failure]
             assert relay.fault.extension_error == code, (failure, relay.fault.extension_error)
@@ -645,7 +656,7 @@ def check_extensions(scan, source, relay, work, callback_driver):
             check_limit_cleanup(relay.fault.database)
         assert report["scan"]["complete"] and not report["scan"]["distributions_reconciled"]
         assert not report["scan"]["distributions_complete"]
-        assert "extension_stats" not in report["final_stats"]
+        assert not {"extension_stats", "time_range_stats", "file_size_range_stats"} & report["final_stats"].keys()
         assert "TOP 5 FILE EXTENSIONS" not in (work / f"{failure}.log").read_text()
         check(scan(f"{failure}-retry", resume=True), 31)
 

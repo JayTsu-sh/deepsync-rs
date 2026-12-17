@@ -208,6 +208,18 @@ impl TaskStatistics {
         }
         Ok(())
     }
+    /// 只使本次尝试的分布失效，保留已确认的扫描计数和持久化检查点。
+    pub(crate) async fn invalidate_scan_distributions(&self) {
+        if let Some(sc) = &self.inner {
+            let mut sc = sc.lock().await;
+            if let Some(scan) = &mut sc.scan_snapshot {
+                scan.distributions_complete = false;
+                scan.distributions_reconciled = false;
+            }
+            sc.clear_scan_distributions();
+        }
+    }
+
     pub(crate) async fn record_final_events(&self, events: &[ScanFinalEvent]) {
         if let Some(sc) = &self.inner {
             let mut sc = sc.lock().await;
@@ -494,6 +506,24 @@ mod tests {
             (entries[0].extension.as_str(), entries[0].total_size, entries[0].count),
             ("txt", 42, 1)
         );
+
+        // 同一份快照若确认未提交，重新对账失败时不能发布旧排名或伪造空分布。
+        restored.invalidate_scan_distributions().await;
+        let mut inconsistent = summary();
+        inconsistent.extensions.total_bytes = 41;
+        assert!(restored.reconcile_scan_statistics(inconsistent).await.is_err());
+        let report = restored.inner.as_ref().unwrap().lock().await.to_report(true);
+        let snapshot = report.scan.unwrap();
+        assert!(snapshot.complete && !snapshot.has_distributions());
+        let stats = report.final_stats.unwrap();
+        assert_eq!((stats.regular_files, stats.regular_file_size), (1, 42));
+        assert!(
+            stats.extension_stats.is_none()
+                && stats.time_range_stats.is_none()
+                && stats.file_size_range_stats.is_none()
+        );
+        restored.reconcile_scan_statistics(summary()).await?;
+        assert!(restored.snapshot().await.unwrap().has_distributions());
         Ok(())
     }
 }

@@ -135,9 +135,14 @@ pub(super) async fn run_persisted(request: ScanRequest<'_>, config: AppConfig) -
                         "Saved scan results are missing; refusing to resume".into(),
                     ));
                 }
-                cancellation
+                let recovery = cancellation
                     .operation(database.recover_scan_generation(&mut state, ScanRecovery::Resume, &mut outcome))
-                    .await?;
+                    .await;
+                // 已确认未提交后，恢复快照、清理或取消仍可能返回错误。先撤销本次报告中的旧分布。
+                if outcome == GenerationCommitResult::NotCommitted {
+                    consumers.task_statistics().invalidate_scan_distributions().await;
+                }
+                recovery?;
                 if state.incremental && outcome == GenerationCommitResult::NotCommitted {
                     cancellation.operation(database.prepare_incremental()).await?;
                 }
