@@ -163,7 +163,7 @@ pub enum ClickHouseMode {
 
 pub const DEFAULT_DATABASE_BATCH_SIZE: u32 = 100_000;
 
-#[derive(Serialize, Deserialize, Clone)]
+#[derive(Default, Serialize, Deserialize, Clone)]
 pub struct ClickhouseConfig {
     #[serde(default)]
     pub mode: ClickHouseMode,
@@ -213,7 +213,7 @@ impl fmt::Debug for ClickhouseConfig {
     }
 }
 
-#[derive(Debug, Serialize, Deserialize, Clone)]
+#[derive(Debug, Default, Serialize, Deserialize, Clone)]
 pub struct DatabaseConfig {
     pub enabled: bool,
     pub batch_size: u32,
@@ -344,13 +344,22 @@ fn default_license_config() -> LicenseConfig {
     }
 }
 
+/// 只读取当前命令实际使用的配置段。
+#[derive(Clone, Copy, Default)]
+pub enum ConfigScope {
+    #[default]
+    All,
+    WithoutDatabase,
+}
+
 impl AppConfig {
     /// 一步初始化配置：`default_config`(最低优先级) → `config_file`(中优先级) → build → 存入 `OnceLock`
     ///
     /// 调用后通过 `override_with()` 设置 CLI 参数覆盖（最高优先级），
     /// 最终通过 `fetch()` 获取配置快照。
-    pub fn init(default_config: Option<&str>, config_file: Option<&Path>) -> Result<()> {
-        let app_config = Self::load(default_config, config_file)?;
+    /// 无库命令忽略整个数据库段，包括字段类型、凭据解密和部署校验。
+    pub fn init(default_config: Option<&str>, config_file: Option<&Path>, scope: ConfigScope) -> Result<()> {
+        let app_config = Self::load_for(default_config, config_file, scope)?;
         CONFIG
             .set(RwLock::new(app_config))
             .map_err(|_| UtilsError::ConfigConversionError("Config already initialized".to_string()))?;
@@ -359,6 +368,10 @@ impl AppConfig {
 
     /// 只构建当前调用所需的配置，不修改进程默认值。
     pub fn load(default_config: Option<&str>, config_file: Option<&Path>) -> Result<Self> {
+        Self::load_for(default_config, config_file, ConfigScope::All)
+    }
+
+    fn load_for(default_config: Option<&str>, config_file: Option<&Path>, scope: ConfigScope) -> Result<Self> {
         let mut builder = Config::builder();
 
         // 1. 默认配置（最低优先级）
@@ -375,11 +388,12 @@ impl AppConfig {
         }
 
         let config = builder.build()?;
-        let app_config: AppConfig = config.try_into()?;
-
-        // 校验配置值合理性
-        app_config.validate()?;
-        Ok(app_config)
+        let settings = match scope {
+            ConfigScope::All => Self::try_from(config)?,
+            ConfigScope::WithoutDatabase => Self::from_sections(&config, DatabaseConfig::default())?,
+        };
+        settings.validate()?;
+        Ok(settings)
     }
 
     /// CLI 参数覆盖配置值（最高优先级）
@@ -493,12 +507,21 @@ impl TryFrom<Config> for AppConfig {
     type Error = UtilsError;
 
     fn try_from(config: Config) -> Result<Self> {
-        // 获取原始配置
-        let mut app_config = AppConfig {
+        let mut database = config.get::<DatabaseConfig>("database")?;
+        if let Some(password) = &mut database.clickhouse.password {
+            *password = CryptoUtil::decrypt_password(password)?;
+        }
+        Self::from_sections(&config, database)
+    }
+}
+
+impl AppConfig {
+    fn from_sections(config: &Config, database: DatabaseConfig) -> Result<Self> {
+        Ok(Self {
             log: config.get::<LogConfig>("log")?,
             scan: config.get::<ScanConfig>("scan")?,
             sync: config.get::<SyncConfig>("sync")?,
-            database: config.get::<DatabaseConfig>("database")?,
+            database,
             integrity_check: config
                 .get::<IntegrityCheckConfig>("integrity_check")
                 .unwrap_or_default(),
@@ -507,14 +530,7 @@ impl TryFrom<Config> for AppConfig {
                 .get::<LicenseConfig>("license")
                 .unwrap_or_else(|_| default_license_config()),
             storage: config.get::<StorageConfig>("storage").unwrap_or_default(),
-        };
-
-        // 解密ClickHouse密码
-        if let Some(password) = &mut app_config.database.clickhouse.password {
-            *password = CryptoUtil::decrypt_password(password)?;
-        }
-
-        Ok(app_config)
+        })
     }
 }
 
@@ -658,7 +674,7 @@ username = "default"
 
     #[test]
     fn connection_config_reads_updates_while_tasks_keep_their_snapshots() -> Result<()> {
-        AppConfig::init(Some(BASE_CONFIG), None)?;
+        AppConfig::init(Some(BASE_CONFIG), None, Default::default())?;
         let started_task = AppConfig::fetch()?;
         let current_batch_size = started_task.database.batch_size.saturating_add(1);
         let updated_hdfs = HdfsClientConfig {

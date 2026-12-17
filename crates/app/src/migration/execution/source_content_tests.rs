@@ -321,6 +321,7 @@ async fn real_incremental_move_checks_existing_data_before_source_removal() -> R
     AppConfig::init(
         Some(include_str!("../../../../cli/src/resources/default_config.toml")),
         None,
+        Default::default(),
     )?;
     let dsn = environment("LAB_COPY_GENERATION_DSN")?;
     let admin = Client::default().with_url(&dsn).with_user("default");

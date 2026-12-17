@@ -229,6 +229,7 @@ async fn run_matrix(root_only: bool, source_capture: bool) -> Result<()> {
     AppConfig::init(
         Some(include_str!("../../../../cli/src/resources/default_config.toml")),
         None,
+        Default::default(),
     )?;
     let dsn = format!("http://{}", environment("LAB_DIRECTORY_CANCEL_CONTROL")?);
     let admin = Client::default().with_url(&dsn).with_user("default");

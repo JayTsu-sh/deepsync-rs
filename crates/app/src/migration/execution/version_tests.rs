@@ -294,6 +294,7 @@ async fn real_versioned_copy_catalogues_follow_destination_history() -> Result<(
     AppConfig::init(
         Some(include_str!("../../../../cli/src/resources/default_config.toml")),
         None,
+        Default::default(),
     )?;
     let dsn = std::env::var("LAB_COPY_GENERATION_DSN")
         .map_err(|_| AppError::ConfigError("owned ClickHouse required".into()))?;

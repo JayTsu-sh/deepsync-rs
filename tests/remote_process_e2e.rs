@@ -186,11 +186,10 @@ fn test_remote_process_e2e_handshake_and_sync() {
 
     let cert_path = tmp_path.join("server.crt");
     let config_path = tmp_path.join("config.toml");
-    // 绕开 ClickHouse 依赖：双进程 remote 模式本身不落库，只有 orchestrator 顶层为判定
-    // ScanType 会在 database.enabled=true 时构造真实 Database 连接，测试环境没有 ClickHouse。
+    // 双进程不依赖数据库。全局开启且地址不可用时也必须完成握手和同步。
     fs::write(
         &config_path,
-        "[database]\nenabled = false\n\n[scan]\nconcurrency = 1\ninclude_tags = false\n",
+        "[database]\nenabled = true\n[database.clickhouse]\ndsn = \"http://127.0.0.1:0\"\n[scan]\nconcurrency = 1\ninclude_tags = false\n",
     )
     .expect("write config");
 
@@ -298,7 +297,8 @@ fn test_remote_process_e2e_dir_mtime_preserved() {
 
     let cert_path = tmp_path.join("server.crt");
     let config_path = tmp_path.join("config.toml");
-    fs::write(&config_path, "[database]\nenabled = false\n").expect("write config");
+    // 即使单进程的数据库参数无法反序列化，也不影响远端会话。
+    fs::write(&config_path, "[database]\nenabled = true\nbatch_size = \"invalid\"\n").expect("write config");
     let fake_manifest_dir = tmp_path.join("fake_manifest");
     let port = free_loopback_port();
     let listen_addr = format!("127.0.0.1:{port}");

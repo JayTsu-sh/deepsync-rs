@@ -147,6 +147,7 @@ async fn real_mutable_object_identities_are_compared_even_with_equal_size_time_a
     AppConfig::init(
         Some(include_str!("../../../../cli/src/resources/default_config.toml")),
         None,
+        Default::default(),
     )?;
     let dsn = std::env::var("LAB_COPY_GENERATION_DSN")
         .map_err(|_| AppError::ConfigError("owned ClickHouse required".into()))?;

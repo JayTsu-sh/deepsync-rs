@@ -279,15 +279,6 @@ throughput/RSS; actual window plans have separate request-policy coverage.
 task-owned SourceCleanupPolicy against owned Single and two-replica ClickHouse.
 Three uncommitted attempts deliberately use a global source-retention setting
 opposite to the request, then independently read the persisted request policy.
-Remote move requests are rejected before transport/storage access; retained-source
-requests with an invalid remote address report that address error instead of
-inheriting the global deletion policy. Both errors reach the real HTTP 204 sink,
-clear their delivered details, retain cumulative task errors and final reports in
-ClickHouse, redact storage credentials and a whitespace-containing auth token,
-and create no copy base. The process-level wrong-token QUIC case additionally
-requires a final task-error count and no plaintext token in stdout/stderr. This is
-preflight and notification evidence; it does not certify remote source deletion
-or the whole-job recovery budget.
 The same suite now checks Local packaged-mode rejection, invalid filters, missing
 file lists and changed bindings before consumer startup. Rejections retain source
 bytes; changed bindings also retain the original target and base. Invalid database
@@ -299,10 +290,9 @@ Single and Cluster report one task error, receive HTTP 204, preserve source byte
 and archive the final report. Observed total times including final notification
 were 83/310 ms for disconnect and 1089/1306 ms for stall with one-second read
 budgets; these are startup cases, not whole-job recovery/cancellation evidence.
-There are 18 independently inspected rejected requests across both deployments,
-including 14 Local requests. Successful Local full and subsequent incremental
-runs verify actual target bytes, distinct execution identities, correct full/delta
-report kinds, and two archived final reports per deployment without a callback.
+Both deployments together cover 14 rejected Local requests. Successful Local
+full and subsequent incremental runs verify actual target bytes, distinct
+execution identities, correct full/delta report kinds, and two archived final reports per deployment without a callback.
 
 The request suite also executes 48 successful Local migrations with include,
 exclude and combined relative-time predicates across both database deployments.
@@ -828,3 +818,11 @@ The fixture uses a 1 s detection limit and a 3 s recovery budget. The
 migration default is 30 s for detection. Validate NFS and ClickHouse failures
 separately. See the [file-list measurements](../../docs/archive/validation/lab-2026-11.md#nfs-file-list-recovery)
 for the original timing and cleanup results.
+
+## 双进程准入和终态回调
+
+`python3 tests/lab/run-notification-archive-local.py --remote-request-policy`
+仅使用本机 HTTP 接收端，无需 Docker 或数据库。验证删源策略拒绝、同一检查点目录互斥和
+换目录后地址无效三项准入失败。前两次执行都在首次投递时断开连接，要求重试内容一致，
+HTTP 204 后收到更新序号的汇总。第三次执行持续返回 503，要求同一批最多发送四次。
+每次执行均检查任务错误计数和凭据脱敏。

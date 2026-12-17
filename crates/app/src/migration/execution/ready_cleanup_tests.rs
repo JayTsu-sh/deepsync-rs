@@ -350,6 +350,7 @@ async fn real_full_move_unprivileged_failure_preserves_sources() -> Result<()> {
     AppConfig::init(
         Some(include_str!("../../../../cli/src/resources/default_config.toml")),
         None,
+        Default::default(),
     )?;
     let config: ClickHouseConfig = serde_json::from_str(&environment("LAB_READY_CHILD_CONFIG")?)?;
     AppConfig::override_with(|global| {
@@ -384,6 +385,7 @@ async fn real_full_move_ready_window_does_not_wait_for_fact_receipts() -> Result
     AppConfig::init(
         Some(include_str!("../../../../cli/src/resources/default_config.toml")),
         None,
+        Default::default(),
     )?;
     let dsn = environment("LAB_COPY_GENERATION_DSN")?;
     let admin = Client::default().with_url(&dsn).with_user("default");

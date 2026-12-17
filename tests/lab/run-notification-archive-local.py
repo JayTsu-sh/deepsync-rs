@@ -871,15 +871,56 @@ def run_consumer_recovery(environment):
         callback.server_close()
 
 
-def run_request_policy(environment):
+def check_remote_rejections(reports, bodies):
+    attempts = {}
+    assert len(reports) == len(bodies)
+    for report, body in zip(reports, bodies):
+        if report["is_final"]:
+            attempts.setdefault(report["callback_identity"]["attempt_id"], []).append(body)
+    assert len(attempts) == 3, attempts
+    reasons = ("双进程模式尚未提供", "已有执行", "Invalid remote address")
+    for delivered, reason in zip(attempts.values(), reasons):
+        first = json.loads(delivered[0])
+        events = first["diagnostics"]["events"]
+        assert len(events) == 1 and reason in events[0]["message"], events
+        assert first["task_error_count"] == 1 and not first["diagnostics_complete"]
+        if reason == "Invalid remote address":
+            assert len(delivered) == 4 and len(set(delivered)) == 1
+            continue
+        assert len(delivered) == 3 and delivered[0] == delivered[1]
+        summary = json.loads(delivered[-1])
+        assert summary["task_error_count"] == 1 and summary["diagnostics_complete"]
+        assert not summary.get("diagnostics") and summary["detail"].get("new_count", 0) == 0
+        for field in ("round_id", "attempt_id"):
+            assert summary["callback_identity"][field] == events[0][field]
+        assert summary["callback_identity"]["sequence"] > first["callback_identity"]["sequence"]
+    serialized = json.dumps(reports)
+    assert all(secret not in serialized for secret in ("policy-secret", "policy-access", "policy auth secret"))
+    print("remote request-policy rejections=3 retry=confirmed persistent_503=4 credentials=redacted", flush=True)
+
+
+def run_request_policy(environment, *, remote=False):
     reports = []
+    bodies = []
 
     class Callback(http.server.BaseHTTPRequestHandler):
         def log_message(self, *_):
             pass
 
         def do_POST(self):
-            reports.append(json.loads(self.rfile.read(int(self.headers["Content-Length"]))))
+            body = self.rfile.read(int(self.headers["Content-Length"]))
+            report = json.loads(body)
+            if remote:
+                bodies.append(body)
+            reports.append(report)
+            if remote and report["is_final"] and report.get("diagnostics"):
+                message = report["diagnostics"]["events"][0]["message"]
+                if "Invalid remote address" in message:
+                    self.send_error(503)
+                    return
+                if reports.count(report) == 1:
+                    self.close_connection = True
+                    return
             self.send_response(204)
             self.send_header("Content-Length", "0")
             self.end_headers()
@@ -892,22 +933,20 @@ def run_request_policy(environment):
     environment = dict(environment)
     environment.setdefault("RUST_MIN_STACK", str(8 * 1024 * 1024))
     try:
-        run_cases(
-            'real_copy_requests_freeze_cleanup_and_report_preflight_rejections',
-            cwd=ROOT, env=environment,
-        )
-        rejected = [report for report in reports if report["job_id"].startswith(("local_preflight_", "remote_policy_"))]
+        if remote:
+            run_cases("real_remote_request_policy_reports_preflight_rejections", cwd=ROOT, env=environment,
+                      features=("remote",))
+            check_remote_rejections(reports, bodies)
+            return
+        run_cases("real_copy_requests_freeze_cleanup_and_report_preflight_rejections", cwd=ROOT, env=environment)
+        rejected = [report for report in reports if report["job_id"].startswith("local_preflight_")]
         final = [report for report in rejected if report["is_final"]]
         summaries = [report for report in final if not report.get("diagnostics")]
-        assert len(summaries) == 18, reports
+        assert len(summaries) == 14, reports
         assert all(report["task_error_count"] == 1 and report["diagnostics_complete"] for report in summaries), summaries
         assert all(report["detail"].get("new_count", 0) == 0 for report in final), final
         events = [event for report in rejected for event in (report.get("diagnostics") or {}).get("events", [])]
-        assert len(events) == 18, events
-        assert sum("双进程模式尚未提供" in event["message"] for event in events) == 2, events
-        assert sum("Invalid remote address" in event["message"] for event in events) == 2, events
-        local = [report for report in summaries if report["job_id"].startswith("local_preflight_")]
-        assert len(local) == 14, local
+        assert len(events) == 14, events
         planned = [report for report in reports if report["job_id"].startswith("plan_window_")
                    and report["is_final"] and not report.get("diagnostics")]
         successful = [report for report in planned if report["task_error_count"] == 0]
@@ -950,7 +989,7 @@ def run_request_policy(environment):
         print("independent retirement HTTP inspection failed_runs=6 recovered_full_runs=6 base_cleanup_cause_delivered=true final_reports_archived=true HTTP_204=accepted", flush=True)
         serialized = json.dumps(reports)
         assert "policy-secret" not in serialized and "policy-access" not in serialized and "policy auth secret" not in serialized, serialized
-        print("independent request-policy HTTP inspection deployments=2 rejections=18 local_preflight=14 task_errors_each=1 HTTP_204=accepted credentials=redacted", flush=True)
+        print("independent request-policy HTTP inspection deployments=2 rejections=14 local_preflight=14 task_errors_each=1 HTTP_204=accepted credentials=redacted", flush=True)
     finally:
         callback.shutdown()
         callback.server_close()
@@ -1159,7 +1198,9 @@ def run_inside():
 
 
 if __name__ == "__main__":
-    if "--inside" in sys.argv:
+    if "--remote-request-policy" in sys.argv:
+        run_request_policy(os.environ.copy(), remote=True)
+    elif "--inside" in sys.argv:
         run_inside()
     else:
         for signum in STOP_SIGNALS:

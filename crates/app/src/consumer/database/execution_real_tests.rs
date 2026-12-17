@@ -123,6 +123,7 @@ async fn real_copy_comparison_uses_task_database_execution() -> Result<()> {
     AppConfig::init(
         Some(include_str!("../../../../cli/src/resources/default_config.toml")),
         None,
+        Default::default(),
     )?;
     for cluster in [false, true] {
         let fixture = Fixture::new(cluster).await?;

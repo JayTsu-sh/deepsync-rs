@@ -98,6 +98,7 @@ async fn real_unprivileged_directory_metadata_failures_keep_all_sources() -> Res
     AppConfig::init(
         Some(include_str!("../../../../cli/src/resources/default_config.toml")),
         None,
+        Default::default(),
     )?;
     let config: ClickHouseConfig = serde_json::from_str(&environment("LAB_DIRECTORY_CHILD_CONFIG")?)?;
     AppConfig::override_with(|global| {
@@ -213,6 +214,7 @@ async fn real_directory_metadata_failures_are_all_reported_and_recoverable() -> 
     AppConfig::init(
         Some(include_str!("../../../../cli/src/resources/default_config.toml")),
         None,
+        Default::default(),
     )?;
     let dsn = environment("LAB_COPY_GENERATION_DSN")?;
     let admin = Client::default().with_url(&dsn).with_user("default");
