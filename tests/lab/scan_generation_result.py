@@ -40,6 +40,7 @@ class Fault:
         self.topology_queries = 0
         self.registration_queries = 0
         self.early_insert = False
+        self.restore_refused = False
         self.extension_queries = 0
         self.extension_started = None
         self.extension_error = None
@@ -146,6 +147,10 @@ class Relay(http.server.BaseHTTPRequestHandler):
                    if key.lower() not in ("host", "content-length", "connection", "transfer-encoding")}
         headers["Content-Length"] = str(len(body))
         rollback = " DROP PARTITION " in query and any(table in query for table in ("BASE_LOCAL", "BASE_SCAN_RESULT"))
+        if fault.mode == "extension-restore-refused" and rollback:
+            fault.restore_refused = True
+            self.send_error(403, "owned fixture rejects restore after non-commit")
+            return
         if fault.held and not fault.replayed and (
             fault.mode == "rollback" and rollback or fault.mode == "resume-commit" and write
         ):
@@ -402,7 +407,7 @@ def run_scan(binary, work, config, source, database, name, relay, *, resume=Fals
         log_lines = scanner_log.read_text().splitlines()
         recovery_window = exhausted_window(log_lines)
         assert 2.9 <= recovery_window <= 3.25, (name, recovery_window)
-        if result.extension_started is not None:
+        if fault in ("extension-offline", "extension-timeout"):
             detected = next(log_time(line).timestamp()
                             for line in reversed(log_lines) if "ClickHouse connection recovery started" in line)
             detection = detected - result.extension_started
@@ -636,13 +641,28 @@ def check_extensions(scan, source, relay, work, callback_driver):
     active, baseline, phase = evidence(relay.fault.database, relay.mode)
     assert active > baseline and phase == 1
 
+    def check_unpublished(failure, report):
+        assert not relay.fault.writes and not relay.fault.published
+        assert report["scan"]["complete"] and not report["scan"]["distributions_reconciled"]
+        assert not report["scan"]["distributions_complete"]
+        assert not {"extension_stats", "time_range_stats", "file_size_range_stats"} & report["final_stats"].keys()
+        assert "TOP 5 FILE EXTENSIONS" not in (work / f"{failure}.log").read_text()
+
+    # 先让恢复自身失败，覆盖确认未提交与再次对账之间的错误出口。
+    refused = scan("extension-restore-refused", resume=True, fault="extension-restore-refused",
+                   outcome="not_committed", failed=True)
+    assert relay.fault.restore_refused and not relay.fault.extension_queries
+    assert refused["callback_identity"]["round_id"] == pending["callback_identity"]["round_id"]
+    assert evidence(relay.fault.database, relay.mode) == (active, baseline, 4)
+    check_unpublished("extension-restore-refused", refused)
+
     failures = list(LIMIT_CODES)
     if not callback_driver:
         failures.extend(["extension-offline", "extension-timeout", "cancel-extension"])
     for failure in failures:
         report = scan(failure, resume=True, fault=failure, outcome="not_committed",
                       failed=None if failure == "cancel-extension" else True)
-        assert relay.fault.extension_queries and not relay.fault.writes and not relay.fault.published
+        assert relay.fault.extension_queries
         if failure == failures[0]:
             assert report["callback_identity"]["round_id"] == pending["callback_identity"]["round_id"]
             assert evidence(relay.fault.database, relay.mode) == (active, baseline, 4)
@@ -654,10 +674,7 @@ def check_extensions(scan, source, relay, work, callback_driver):
             assert runtime["network_faults"] == runtime["recovery_attempts"] == 0, runtime
             assert relay.fault.extension_queries == 1 and report["task_error_count"] == 1
             check_limit_cleanup(relay.fault.database)
-        assert report["scan"]["complete"] and not report["scan"]["distributions_reconciled"]
-        assert not report["scan"]["distributions_complete"]
-        assert not {"extension_stats", "time_range_stats", "file_size_range_stats"} & report["final_stats"].keys()
-        assert "TOP 5 FILE EXTENSIONS" not in (work / f"{failure}.log").read_text()
+        check_unpublished(failure, report)
         check(scan(f"{failure}-retry", resume=True), 31)
 
     failed = scan("extension-committed", resume=True, fault="extension-committed", failed=True)
