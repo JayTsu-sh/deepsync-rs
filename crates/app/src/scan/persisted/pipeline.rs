@@ -360,9 +360,9 @@ async fn save(
 async fn produce(
     source: ResumableScan, state: &mut ScanResumeState, statistics: &TaskStatistics,
     forwarder: ObservedForwarder<Entries>, control: mpsc::Sender<SaveState>, cancel: ScanCancellation,
-    prefetch_capacity: Option<usize>, progress: ScanProgress,
+    prefetch_capacity: Option<usize>, mut progress: ScanProgress,
 ) -> Result<()> {
-    let mut input = ScanInput::new(source, prefetch_capacity);
+    let mut input = ScanInput::new(source, prefetch_capacity, progress.observed_failures());
     let result = produce_items(
         &mut input,
         state,
@@ -370,23 +370,22 @@ async fn produce(
         forwarder,
         control,
         cancel.clone(),
-        progress,
+        &mut progress,
     )
     .await;
-    if result
-        .as_ref()
-        .is_err_and(|error| !matches!(error, AppError::ObservationScanIncomplete { .. }))
-    {
-        cancel.cancel();
-        input.stop().await;
+    match result {
+        Err(error) if !matches!(error, AppError::ObservationScanIncomplete { .. }) => {
+            cancel.cancel();
+            Err(input.stop(error, progress.observed_failures()).await)
+        }
+        result => result,
     }
-    result
 }
 
 async fn produce_items(
     source: &mut ScanInput, state: &mut ScanResumeState, statistics: &TaskStatistics,
     forwarder: ObservedForwarder<Entries>, control: mpsc::Sender<SaveState>, cancel: ScanCancellation,
-    mut progress: ScanProgress,
+    progress: &mut ScanProgress,
 ) -> Result<()> {
     let mut pending = Vec::with_capacity(DISPATCH_BATCH);
     let mut path_bytes = 0usize;
@@ -426,9 +425,9 @@ async fn produce_items(
                         path_bytes = 0;
                     }
                 }
-                ResumableScanItem::Statistics(value) => cancel.interrupt(progress.push(*value, statistics)).await??,
+                ResumableScanItem::Statistics(value) => progress.push(*value, statistics, &cancel).await?,
                 ResumableScanItem::UnnamedChildFailure(failure) => {
-                    cancel.interrupt(statistics.record_unnamed_child(&failure)).await?;
+                    progress.record_unnamed(&failure, statistics, &cancel).await?;
                 }
                 ResumableScanItem::Checkpoint(checkpoint) => {
                     cancel.interrupt(deliver(&forwarder, &mut pending)).await??;

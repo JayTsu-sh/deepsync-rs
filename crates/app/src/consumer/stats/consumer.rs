@@ -166,7 +166,8 @@ impl StatisticConsumer {
         }
     }
     pub(crate) fn finish_incomplete_scan(&mut self, entry_failures: u64) {
-        self.stats.set_scan_entry_errors(entry_failures);
+        // 预读已发现错误，但取消可能打断诊断入队。
+        self.callback.diagnostics_incomplete |= self.stats.set_scan_entry_errors(entry_failures);
         self.callback.runtime.state = ScanRuntimePhase::Failed;
         self.callback.runtime.current_error = Some(AppError::ObservationScanIncomplete { entry_failures }.to_string());
     }

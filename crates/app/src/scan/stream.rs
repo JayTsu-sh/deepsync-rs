@@ -52,8 +52,8 @@ pub(super) async fn run(request: ScanRequest<'_>, config: AppConfig) -> Result<(
     let outcome = match consume_observed(&mut source, &statistics, &mut progress, &cancel).await {
         Ok(()) => source.finish().await.map_err(AppError::from),
         Err(error) => {
-            let _ = source.stop().await;
-            Err(error)
+            let stopped = source.stop().await.map_err(AppError::from);
+            Err(ScanProgress::stop_cause(error, progress.observed_failures(), stopped))
         }
     };
     if let Some(progress) = recovery_progress {
@@ -88,7 +88,7 @@ fn scan_result(
         TraversalOutcome::Completed(value) if value.totals.listing_failures == 0 => {
             Ok(TraversalOutcome::Completed(value))
         }
-        TraversalOutcome::Cancelled if requested => Err(AppError::ObservationScanCancelled),
+        TraversalOutcome::Cancelled if requested => Ok(TraversalOutcome::Cancelled),
         _ => Err(AppError::ScanError("Scan did not complete".into())),
     }
 }
@@ -130,10 +130,10 @@ async fn consume_observed(
                 }
             }
             Some(Ok(ResumableScanItem::Statistics(value))) => {
-                cancel.interrupt(progress.push(*value, statistics)).await??;
+                progress.push(*value, statistics, cancel).await?;
             }
             Some(Ok(ResumableScanItem::UnnamedChildFailure(failure))) => {
-                cancel.interrupt(statistics.record_unnamed_child(&failure)).await?;
+                progress.record_unnamed(&failure, statistics, cancel).await?;
             }
             Some(Ok(ResumableScanItem::Checkpoint(_))) => {}
             Some(Err(error)) => return Err(error.into()),
@@ -186,7 +186,7 @@ mod tests {
     fn traversal_cancellation_requires_a_user_request() {
         assert!(matches!(
             scan_result(Ok(TraversalOutcome::Cancelled), None, true),
-            Err(AppError::ObservationScanCancelled)
+            Ok(TraversalOutcome::Cancelled)
         ));
         assert!(matches!(
             scan_result(Ok(TraversalOutcome::Cancelled), None, false),

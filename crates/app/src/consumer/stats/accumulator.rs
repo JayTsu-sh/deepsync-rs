@@ -486,8 +486,11 @@ impl StatsKind {
         prefix.set_scan_entry_errors(counts.failed.total());
         prefix
     }
-    pub(crate) fn set_scan_entry_errors(&mut self, failed: u64) {
-        self.scan_error_stats().scan = usize::try_from(failed).unwrap_or(usize::MAX);
+    pub(crate) fn set_scan_entry_errors(&mut self, failed: u64) -> bool {
+        let errors = self.scan_error_stats();
+        let missing = (errors.scan as u64) < failed;
+        errors.scan = usize::try_from(failed).unwrap_or(usize::MAX);
+        missing
     }
     pub(crate) fn count_scan_entry_error(&mut self) {
         let errors = self.scan_error_stats();
