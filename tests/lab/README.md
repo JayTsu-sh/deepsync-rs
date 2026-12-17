@@ -62,7 +62,14 @@ python3 tests/lab/run-scan-generation-result.py --extensions
 ## 6000 万高基数扫描性能门禁
 
 [Scan performance](../../.github/workflows/scan-performance.yml) 仅从 main 手动触发。
-在同一台 Linux 实验机先后运行两个 release 版本的全量落库扫描。使用仓库的
+在同一台 Linux 实验机先后执行两次 release 全量落库扫描。按 `baseline` 选择一种对照。
+
+- 留空时，先扫描 `SCAN_PERF_FIXED_SOURCE`，再扫描 `SCAN_PERF_SOURCE`。两棵只读目录须相互独立，
+  目录结构、文件数和各文件大小一致，前者所有后缀均为 `x00000000`，后者为唯一后缀。
+  两轮共用候选二进制，检查 SHA-256、目录数、文件总量和各自排名。两侧数据集由实验机预置。
+- 指定支持有界报告的 main 祖先完整 SHA 时，对同一份唯一后缀输入比较该版本与当前版本。
+
+使用仓库的
 [历史基准](../../docs/perf/scan-performance-baseline.md)并发 16、批次 100000，
 保留 PR #135 与 #137 的差值作参照。受控数据集与历史 NFS 数据不同，判定使用同机 A/B。
 此项不覆盖增量、续扫、单副本或并发度扫描矩阵。
@@ -82,7 +89,7 @@ python3 tests/lab/run-scan-generation-result.py --extensions
   `system.server_settings`、`system.storage_policies` 和 `system.disks`，不修改服务器配置。
   约每秒采样各盘相对扫描前的已用空间增量，记录每个节点和同一轮采样总和的最大值。
   采样峰值可能漏掉短峰，不能视为精确瞬时峰值。有外部聚合写入但全程未观测到占用时判定证据不足。
-- 选择支持相同归档格式和有界扩展名统计的 main 祖先完整 SHA 作为基线。手动填写允许的吞吐下降百分比、
+- 手动填写允许的吞吐下降百分比、
   RSS 增长 MiB 和候选版本单轮拓扑判断查询上限。没有预设性能容差。候选版本必须记录拓扑查询，
   基线仅在其 Git 树中尚无 `crates/db/src/execution/quorum.rs` 时允许零次。
 - 归档包括两侧 Git 提交和二进制 SHA-256、实测文件数和目录数、完成状态、吞吐、RSS 测量方法和曲线、

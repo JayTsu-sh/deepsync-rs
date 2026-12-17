@@ -4,9 +4,9 @@ on:
   workflow_dispatch:
     inputs:
       baseline:
-        description: Full SHA of an earlier main commit supporting bounded extension reports
+        description: Earlier main SHA for a version comparison. Leave empty for fixed vs unique suffixes.
         type: string
-        required: true
+        required: false
       max_loss_percent:
         description: Maximum throughput loss against the same-host baseline (%)
         type: number
@@ -35,6 +35,7 @@ jobs:
     env:
       BASE: ${{ inputs.baseline }}
       SOURCE: ${{ vars.SCAN_PERF_SOURCE }}
+      FIXED_SOURCE: ${{ vars.SCAN_PERF_FIXED_SOURCE }}
       CLUSTER: ${{ vars.SCAN_PERF_CLUSTER }}
     steps:
       - uses: actions/checkout@v5
@@ -44,28 +45,38 @@ jobs:
       - name: Validate fixture and baseline
         run: |
           [[ "$SOURCE" == /* && -d "$SOURCE" && -n "$CLUSTER" ]]
-          [[ "$BASE" =~ ^[a-f0-9]{40}$ && "$BASE" != "$GITHUB_SHA" ]]
-          git merge-base --is-ancestor "$BASE" HEAD
+          if [[ -n "$BASE" ]]; then
+            [[ "$BASE" =~ ^[a-f0-9]{40}$ && "$BASE" != "$GITHUB_SHA" ]]
+            git merge-base --is-ancestor "$BASE" HEAD
+          else
+            [[ "$FIXED_SOURCE" == /* && -d "$FIXED_SOURCE" ]]
+          fi
           echo "OUTPUT=$RUNNER_TEMP/scan-perf-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" >> "$GITHUB_ENV"
           echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
           echo "CARGO_TARGET_DIR=$RUNNER_TEMP/scan-build-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" >> "$GITHUB_ENV"
-      - name: Build both release binaries
+      - name: Build the version baseline
+        if: inputs.baseline != ''
         run: |
           mkdir -p "$CARGO_TARGET_DIR"
           git worktree add --detach "$CARGO_TARGET_DIR/base" "$BASE"
           trap 'git worktree remove --force "$CARGO_TARGET_DIR/base"' EXIT
           cargo build --target-dir "$CARGO_TARGET_DIR/baseline-build" --manifest-path "$CARGO_TARGET_DIR/base/Cargo.toml" --locked --release --bin deepsync
           cp "$CARGO_TARGET_DIR/baseline-build/release/deepsync" "$CARGO_TARGET_DIR/baseline"
-          cargo build --locked --release --bin deepsync
+      - name: Build the candidate
+        run: cargo build --locked --release --bin deepsync
       - name: Compare full scans and enforce dispatch budgets
         env:
           LOSS: ${{ inputs.max_loss_percent }}
           RSS: ${{ inputs.max_rss_growth_mib }}
           QUERIES: ${{ inputs.max_topology_queries }}
         run: |
+          control=(--fixed-source "$FIXED_SOURCE")
+          if [[ -n "$BASE" ]]; then
+            control=(--base "$CARGO_TARGET_DIR/baseline" --base-commit "$BASE")
+          fi
           exec flock --no-fork --wait 10800 /tmp/terrasync-lab-tests.lock \
-            python3 tests/lab/scan_performance.py --base "$CARGO_TARGET_DIR/baseline" \
-              --base-commit "$BASE" --candidate-commit "$GITHUB_SHA" \
+            python3 tests/lab/scan_performance.py "${control[@]}" \
+              --candidate-commit "$GITHUB_SHA" \
               --candidate "$CARGO_TARGET_DIR/release/deepsync" --source "$SOURCE" \
               --cluster "$CLUSTER" --output "$OUTPUT" --max-loss-percent "$LOSS" \
               --max-rss-growth-mib "$RSS" --max-topology-queries "$QUERIES"

@@ -1,4 +1,4 @@
-"""Manual full-scan A/B on an isolated lab cluster and immutable high-cardinality tree."""
+"""Manual full-scan A/B on an isolated lab cluster and immutable source trees."""
 
 import argparse
 from contextlib import contextmanager
@@ -24,12 +24,16 @@ FILES = 60_000_000
 JOB = "scan_perf"
 
 
-def verify(report):
+def verify(report, *, fixed=False):
     check_report(report, "committed", failed=False)
     stats = report["final_stats"]
     assert report["scan"]["distributions_reconciled"]
     assert stats["regular_files"] == stats["regular_file_size"] == FILES
     top = stats["extension_stats"]
+    if fixed:
+        assert top == [dict(extension="x00000000", count=FILES, total_size=FILES,
+                            is_other=False, approximate=False)], top
+        return stats["dirs"]
     assert len(top) == 21 and top[-1]["is_other"]
     assert not any(item["approximate"] for item in top)
     assert [(item["extension"], item["count"], item["total_size"], item["is_other"])
@@ -116,7 +120,7 @@ def scan(command, work, monitor, record):
                     proc.kill()
 
 
-def run(binary, source, work, cluster, commit, nodes, disks, *, expects_topology=True):
+def run(binary, source, work, cluster, commit, nodes, disks, *, expects_topology=True, fixed=False):
     work.mkdir()
     database = "ts_perf_" + uuid.uuid4().hex
     config = work / "scan.toml"
@@ -140,7 +144,7 @@ read_timeout = 600
             digest.update(block)
     record = dict(sha256=digest.hexdigest(), commit=commit, mode="cluster", source=str(source),
                   rss_method="Linux wait4 ru_maxrss KiB / 1024, full process, VmRSS samples every ~100ms",
-                  expects_topology=expects_topology)
+                  expects_topology=expects_topology, suffixes="fixed" if fixed else "unique")
     with fixture(database, cluster, work, record, nodes):
         check_logs(cluster, database + "_start", nodes)
         monitor = DiskMonitor(cluster, disks)
@@ -155,7 +159,7 @@ read_timeout = 600
                       directories=stats.get("dirs"), file_bytes=stats.get("regular_file_size"))
         if record["exit_code"]:
             raise subprocess.CalledProcessError(record["exit_code"], command)
-        dirs = verify(report)
+        dirs = verify(report, fixed=fixed)
         record.update(files_per_second=record["files"] / record["seconds"],
                       entries_per_second=(record["files"] + dirs) / record["seconds"])
         record.update(metrics(database, cluster, nodes, JOB, work))
@@ -184,17 +188,26 @@ def compare(base, candidate, loss, rss, queries):
                         and 1 <= candidate["topology_queries"] <= queries))
 
 
-def main():
+def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    for name in ("base", "candidate", "source", "output"):
+    control = parser.add_mutually_exclusive_group(required=True)
+    control.add_argument("--base", type=Path)
+    control.add_argument("--fixed-source", type=Path)
+    for name in ("candidate", "source", "output"):
         parser.add_argument("--" + name, required=True, type=Path)
     parser.add_argument("--cluster", required=True)
-    parser.add_argument("--base-commit", required=True)
+    parser.add_argument("--base-commit")
     parser.add_argument("--candidate-commit", required=True)
     parser.add_argument("--max-loss-percent", required=True, type=float)
     parser.add_argument("--max-rss-growth-mib", required=True, type=float)
     parser.add_argument("--max-topology-queries", required=True, type=int)
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
+    fixed = args.fixed_source is not None
+    if (args.base is None) != (args.base_commit is None):
+        parser.error("--base and --base-commit must be supplied together")
+    if fixed:
+        args.base = args.candidate
+        args.base_commit = args.candidate_commit
     if not __debug__ or not re.fullmatch(r"[a-zA-Z_][a-zA-Z_0-9]*", args.cluster):
         parser.error("require assertions and a simple lab cluster name")
     if not (0 <= args.max_loss_percent < 100 and math.isfinite(args.max_rss_growth_mib)
@@ -204,24 +217,30 @@ def main():
         if not re.fullmatch("[a-f0-9]{40}", commit):
             parser.error("expected full commit hashes")
     # 写入确认修复前的基线不会发出这条查询。
-    quorum_file = subprocess.check_output(
-        ["git", "ls-tree", args.base_commit, "--", "crates/db/src/execution/quorum.rs"], cwd=ROOT)
+    expects_topology = fixed or bool(subprocess.check_output(
+        ["git", "ls-tree", args.base_commit, "--", "crates/db/src/execution/quorum.rs"], cwd=ROOT))
     source = args.source.resolve(strict=True)
     work = args.output.resolve()
-    if not source.is_dir() or work.is_relative_to(source):
+    base_source = args.fixed_source.resolve(strict=True) if fixed else source
+    if fixed and (base_source.is_relative_to(source) or source.is_relative_to(base_source)):
+        parser.error("fixed and unique source directories must be disjoint")
+    if any(not tree.is_dir() or work.is_relative_to(tree) for tree in (source, base_source)):
         parser.error("require a read-only source directory separate from results")
     work.mkdir(parents=True)
-    manifest = dict(base_commit=args.base_commit, candidate_commit=args.candidate_commit,
+    manifest = dict(comparison="cardinality" if fixed else "versions", base_source=str(base_source),
+                    base_commit=args.base_commit, candidate_commit=args.candidate_commit,
                     cluster=args.cluster, source=str(source), concurrency=16, batch_size=100000)
     (work / "manifest.json").write_text(json.dumps(manifest, indent=2))
     layout, nodes = discover(args.cluster)
     disks = temporary_disks(args.cluster, nodes)
     manifest.update(layout=layout, temporary_disks=disks)
     (work / "manifest.json").write_text(json.dumps(manifest, indent=2))
-    base = run(args.base.resolve(strict=True), source, work / "base", args.cluster, args.base_commit,
-               nodes, disks, expects_topology=bool(quorum_file))
+    base = run(args.base.resolve(strict=True), base_source, work / "base", args.cluster, args.base_commit,
+               nodes, disks, expects_topology=expects_topology, fixed=fixed)
     candidate = run(args.candidate.resolve(strict=True), source, work / "candidate", args.cluster,
                     args.candidate_commit, nodes, disks)
+    if fixed and (base["sha256"] != candidate["sha256"] or base["directories"] != candidate["directories"]):
+        raise ValueError("cardinality comparison requires the same binary and equal directory counts")
     result = compare(base, candidate, args.max_loss_percent, args.max_rss_growth_mib, args.max_topology_queries)
     budgets = dict(max_loss_percent=args.max_loss_percent, max_rss_growth_mib=args.max_rss_growth_mib,
                    max_topology_queries=args.max_topology_queries)

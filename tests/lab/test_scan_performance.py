@@ -38,6 +38,52 @@ class ScanGate(unittest.TestCase):
         with self.assertRaises(AssertionError):
             verify(report)
 
+    def test_fixed_suffix_control_requires_one_exact_category(self):
+        entry = dict(extension="x00000000", count=FILES, total_size=FILES, is_other=False, approximate=False)
+        report = dict(is_final=True, generation_commit_result="committed", detail=dict(error_count=0),
+                      task_error_count=0, scan=dict(distributions_reconciled=True),
+                      final_stats=dict(regular_files=FILES, regular_file_size=FILES, dirs=10, extension_stats=[entry]))
+        self.assertEqual(verify(report, fixed=True), 10)
+        with self.assertRaises(AssertionError):
+            verify(report)
+        for change in (dict(approximate=True), dict(count=FILES - 1), dict(is_other=True), dict(total_size=0)):
+            report["final_stats"]["extension_stats"] = [entry | change]
+            with self.subTest(change=change), self.assertRaises(AssertionError):
+                verify(report, fixed=True)
+
+    def test_cardinality_comparison_uses_same_binary_and_distinct_inputs(self):
+        with TemporaryDirectory() as directory, patch.object(gate, "discover", return_value=([], {})), \
+                patch.object(gate, "temporary_disks", return_value={}), patch.object(gate, "run") as run:
+            root = Path(directory)
+            fixed, unique = root / "fixed", root / "unique"
+            fixed.mkdir()
+            unique.mkdir()
+            binary = Path(__file__).resolve()
+            run.return_value = dict(sha256="same", directories=7, files_per_second=10,
+                                    peak_rss_mib=100, topology_queries=1)
+            args = ["--fixed-source", str(fixed), "--candidate", str(binary), "--candidate-commit", "a" * 40,
+                    "--cluster", "lab", "--source", str(unique), "--output", str(root / "out"),
+                    "--max-loss-percent", "5", "--max-rss-growth-mib", "20", "--max-topology-queries", "2"]
+            with patch("builtins.print"):
+                self.assertEqual(gate.main(args), 0)
+            control, treatment = run.call_args_list
+            self.assertEqual([call.args[:2] for call in (control, treatment)], [(binary, fixed), (binary, unique)])
+            self.assertTrue(control.kwargs["fixed"])
+            self.assertFalse(treatment.kwargs.get("fixed", False))
+            self.assertEqual(control.args[4], treatment.args[4])
+            args[1] = str(unique)
+            with self.assertRaises(SystemExit), patch("sys.stderr"):
+                gate.main(args)
+            self.assertEqual(run.call_count, 2)
+            # 版本对照仍使用同一棵树，且各自保留构建身份。
+            run.reset_mock()
+            args[0:2] = ["--base", str(binary), "--base-commit", "b" * 40]
+            args[args.index("--output") + 1] = str(root / "versions")
+            with patch("builtins.print"), patch.object(gate.subprocess, "check_output", return_value=b"quorum"):
+                self.assertEqual(gate.main(args), 0)
+            self.assertEqual([(call.args[1], call.args[4]) for call in run.call_args_list],
+                             [(unique, "b" * 40), (unique, "a" * 40)])
+
     def test_coordinator_or_other_query_cannot_hide_missing_shard(self):
         parent = dict(parent="q", initial=1, node=1, connections=1, memory=999,
                       spill_parts=0, compressed=0, uncompressed=0)
