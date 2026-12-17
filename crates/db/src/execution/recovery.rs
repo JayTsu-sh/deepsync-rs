@@ -173,6 +173,11 @@ impl ScanDatabaseExecution {
             None
         }
     }
+    #[cfg(test)]
+    pub(crate) async fn recovery_started(&self) -> Option<Instant> {
+        self.inner.recovery.lock().await.started
+    }
+
     pub fn recovery_window(&self) -> Duration {
         if self.inner.expired.load(Ordering::Acquire) {
             RECOVERY_WINDOW

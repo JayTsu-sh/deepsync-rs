@@ -40,6 +40,7 @@ class Fault:
         self.topology_queries = 0
         self.registration_queries = 0
         self.early_insert = False
+        self.quorum_probe = None
         self.restore_refused = False
         self.extension_queries = 0
         self.extension_started = None
@@ -78,21 +79,33 @@ class Relay(http.server.BaseHTTPRequestHandler):
             return
         query = urllib.parse.unquote_plus(self.path).upper() + body[:512].decode(errors="ignore").upper()
         fault = self.server.fault
+        topology = "FROM SYSTEM.CLUSTERS" in query and "GROUP BY SHARD_NUM" in query
+        registration = "SYSTEM.REPLICAS" in query and "TOTAL_REPLICAS != 1" in query
         if "INSERT INTO" in query:
             options = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
+            if fault.quorum_probe:
+                fault.quorum_probe.record_insert(options)
             fault.quorums.add(options.get("insert_quorum", [None])[0])
             if fault.mode == "registration-flash" and fault.registration_queries < 2:
                 fault.early_insert = True
-        if "FROM SYSTEM.CLUSTERS" in query and "GROUP BY SHARD_NUM" in query:
+        if topology:
             fault.topology_queries += 1
             if fault.mode == "topology-flash" and fault.topology_queries == 1:
                 self.disconnect()
                 return
-        if "SYSTEM.REPLICAS" in query and "TOTAL_REPLICAS != 1" in query:
+        if registration:
             fault.registration_queries += 1
             if fault.mode == "registration-flash" and fault.registration_queries == 1:
                 self.disconnect()
                 return
+        probe = fault.quorum_probe
+        if probe and (registration if probe.registration else topology):
+            owner = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)["log_comment"][0]
+            if probe.block(owner):
+                self.disconnect()
+                return
+        else:
+            probe = None
         extension_query = "GROUPARRAYSORTEDIF(" in query and "TOP_EXTENSIONS" in query
         if extension_query:
             fault.extension_queries += 1
@@ -220,6 +233,8 @@ class Relay(http.server.BaseHTTPRequestHandler):
             upstream.request("POST", self.path, body=body, headers=headers)
             response = upstream.getresponse()
             payload = response.read()
+            if probe and response.status == 200:
+                probe.resolved = owner
             if extension_query and response.status != 200:
                 fault.extension_error = response.getheader("X-ClickHouse-Exception-Code")
             if (fault.mode == "slow-archive" and not fault.archive_delayed and response.status == 200
@@ -909,6 +924,68 @@ def check_stream(binary, callback_driver, logs, relay):
     print("streaming CLI and HTTP report omit generation result", flush=True)
 
 
+class QuorumProbe:
+    """仅阻断第一次执行，重试必须在新执行中取得真实的探测响应。"""
+
+    def __init__(self, registration, fault):
+        self.registration = registration
+        self.fault = fault
+        self.blocked = None
+        self.resolved = None
+        self.started = threading.Event()
+        self.inserts = []
+        self.attempts = 0
+
+    def block(self, owner):
+        if self.blocked is None:
+            self.blocked = owner
+        if self.blocked != owner:
+            return False
+        self.attempts += 1
+        self.started.set()
+        if self.fault != "offline":
+            time.sleep(5 if self.fault == "cancel" else 1.5)
+        return True
+
+    def record_insert(self, options):
+        self.inserts.append((options.get("log_comment", [None])[0], self.resolved))
+
+
+def quorum_env(cluster):
+    env = {k: v for k, v in os.environ.items() if not k.startswith("LAB_CLICKHOUSE_")}
+    env["LAB_CLICKHOUSE_CLUSTER"] = cluster
+    return env
+
+
+def check_quorum_waiters(driver, relay):
+    relay.mode = "cluster"
+    case = binary_case(driver, "stalled_quorum_probe_releases_all_writers_before_retry")
+    for cluster, expected in (("solo", "1"), ("notification_cluster", "auto")):
+        for fault in ("offline", "timeout", "cancel"):
+            relay.fault = Fault()
+            probe = relay.fault.quorum_probe = QuorumProbe(cluster == "solo", fault)
+            env = quorum_env(cluster)
+            env.update(LAB_QUORUM_FAULT=fault,
+                       LAB_QUORUM_PROXY=f"http://127.0.0.1:{relay.server_port}")
+            with subprocess.Popen([driver, "--ignored", "--exact", case, "--nocapture"], env=env) as process:
+                try:
+                    if not probe.started.wait(30):
+                        raise TimeoutError((cluster, fault))
+                    if fault == "cancel":
+                        process.send_signal(signal.SIGINT)
+                    status = process.wait(timeout=30)
+                    assert status == 0, (cluster, fault, status)
+                finally:
+                    if process.poll() is None:
+                        process.kill()
+                        process.wait()
+            assert (probe.attempts == 1 if fault == "cancel" else probe.attempts >= 2), (cluster, fault)
+            assert probe.resolved and probe.resolved != probe.blocked
+            assert probe.inserts == [(probe.resolved, probe.resolved)], probe.inserts
+            assert relay.fault.quorums == {expected}, relay.fault.quorums
+            print(f"quorum {cluster} {fault} attempts={probe.attempts} retry={expected}", flush=True)
+
+
 def run_quorum_cases():
     driver = Path(os.environ["LAB_SCAN_DB_DRIVER"]).resolve(strict=True)
     cases = [
@@ -917,10 +994,8 @@ def run_quorum_cases():
         ("notification_cluster", "extension_ranking_uses_global_bytes_with_stable_ties_and_exact_totals"),
     ]
     for cluster, case in cases:
-        env = {k: v for k, v in os.environ.items() if not k.startswith("LAB_CLICKHOUSE_")}
-        env["LAB_CLICKHOUSE_CLUSTER"] = cluster
         subprocess.run([driver, "--ignored", "--exact", binary_case(driver, case)],
-                       env=env, check=True, timeout=180)
+                       env=quorum_env(cluster), check=True, timeout=180)
 
 
 def run(*, extensions_only=False):
@@ -941,6 +1016,8 @@ def run(*, extensions_only=False):
         relay.callbacks = []
         threading.Thread(target=relay.serve_forever, daemon=True).start()
         try:
+            if extensions_only:
+                check_quorum_waiters(Path(os.environ["LAB_SCAN_DB_DRIVER"]).resolve(strict=True), relay)
             for mode in ("single", "cluster"):
                 cluster = " ON CLUSTER notification_cluster" if mode == "cluster" else ""
                 for group, driver in groups:

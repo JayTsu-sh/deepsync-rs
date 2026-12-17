@@ -1,18 +1,21 @@
 //! 真正经过六个副本的读写，验证共享表不会跨 job 比较或删除。
 use super::*;
 use crate::scan::ObservationTarget;
+use crate::DatabaseExecutionMonitor;
+use crate::scan::{COMPLETED, RUNNING};
 use crate::scan::{ScanFinalEvent, extension_summary};
-use crate::scan::with_scan_cancellation;
-use crate::scan::{COMPLETED, RUNNING, ScanStore};
+use crate::scan::{ScanStore, with_scan_cancellation};
 use clickhouse::test::{Mock, handlers};
 use data_mover::model::{
     BackendIdentity, BackendKind, EntryKind, IdentityStrength, ObservedEntry, SourceIdentity, StoragePath,
     StorageTimestamp, SymlinkTarget, SymlinkTargetEncoding, TimePrecision,
 };
 use std::sync::atomic::AtomicUsize;
+use std::{env, error::Error, result::Result as TestResult};
 use task_model::ChangeKind;
 use task_model::observation::{ObservedItem, ObservedScanEvent};
 use tokio::{join, sync::Barrier, task::JoinSet};
+use tokio::{signal::ctrl_c, time::timeout};
 use tokio_util::sync::CancellationToken;
 use utils::app_config::ClickHouseMode;
 
@@ -2243,5 +2246,77 @@ async fn single_replica_manifest_is_visible_after_acknowledgement() -> Result<()
     let saved = state(epoch, false, 0);
     store.save_resume_state(&saved).await?;
     assert_eq!(store.load_resume_state().await?.map(|row| row.event_time), Some(epoch));
+    Ok(())
+}
+
+// 首次写入由真实 ClickHouse 代理暂停，后续执行仍需重新核对拓扑。
+#[tokio::test]
+#[ignore = "requires the scan quorum fault relay and isolated ClickHouse"]
+async fn stalled_quorum_probe_releases_all_writers_before_retry() -> TestResult<(), Box<dyn Error>> {
+    let (mut config, _, _guard, cluster, epoch) = fixture().await?;
+    let job = "quorum_probe";
+    let observer = ClusterScanStore::new(&config, &cluster, job)?;
+    observer.initialize().await?;
+    config.mode = ClickHouseMode::Cluster;
+    config.cluster = Some(cluster);
+    config.dsn = env::var("LAB_QUORUM_PROXY")?;
+    let fault = env::var("LAB_QUORUM_FAULT")?;
+    config.read_timeout = if fault == "cancel" { 10 } else { 1 };
+    let store = ScanStore::new(&config, job)?;
+    let writer = store.batch_writer().ok_or("missing cluster writer")?;
+    let saved = state(epoch, false, 0);
+    let cancel = CancellationToken::new();
+    let queries = store.query_cancellation();
+    let execution = queries.execution();
+    let monitor = DatabaseExecutionMonitor::start(queries, cancel.clone(), None)?;
+    let started = Instant::now();
+    let writes = with_scan_cancellation(cancel.clone(), Some(execution.clone()), async {
+        join!(store.save_resume_state(&saved), writer.save_resume_state(&saved))
+    });
+    tokio::pin!(writes);
+    let results = if fault == "cancel" {
+        // 代理收到探测后再发信号，确保取消时两个写入都在等同一决策。
+        tokio::select! {
+            biased;
+            signal = ctrl_c() => signal?,
+            _ = &mut writes => panic!("writers returned before cancellation"),
+        }
+        let stopping = Instant::now();
+        cancel.cancel();
+        let results = timeout(Duration::from_secs(2), &mut writes).await?;
+        println!("quorum cancellation elapsed={:?}", stopping.elapsed());
+        assert!(execution.failure().is_none());
+        results
+    } else {
+        let results = timeout(Duration::from_secs(6), &mut writes).await?;
+        let stopped = Instant::now();
+        let detected = execution.recovery_started().await.ok_or("no recovery")?.into_std();
+        let detection = detected.duration_since(started);
+        let recovery = stopped.duration_since(detected);
+        println!("quorum {fault} detection={detection:?} recovery={recovery:?}");
+        assert_eq!(execution.recovery_window(), Duration::from_secs(3));
+        let expected = if fault == "timeout" { 0.9..1.8 } else { 0.0..0.8 };
+        assert!(expected.contains(&detection.as_secs_f64()), "{detection:?}");
+        assert!((2.9..4.0).contains(&recovery.as_secs_f64()), "{recovery:?}");
+        let cause = execution.failure().ok_or("missing terminal network failure")?;
+        assert!(cause.is_transient_connectivity_failure(), "{cause:?}");
+        results
+    };
+    monitor.finish().await?;
+    for result in [results.0, results.1] {
+        let error = result.err().ok_or("a writer proceeded without a quorum")?;
+        let cancelled =
+            error.is_confirmed_scan_cancellation() || matches!(error, DatabaseError::ScanTerminationUnconfirmed { .. });
+        assert!(
+            cancelled || (fault != "cancel" && error.is_transient_connectivity_failure()),
+            "{error:?}"
+        );
+    }
+    let retry = ScanStore::new(&config, job)?;
+    retry.save_resume_state(&saved).await?;
+    assert_eq!(
+        observer.read_resume_state().await?.map(|row| row.event_time),
+        Some(epoch)
+    );
     Ok(())
 }
