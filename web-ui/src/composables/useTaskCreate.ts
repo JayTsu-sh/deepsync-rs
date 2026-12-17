@@ -8,12 +8,8 @@ import type { ConditionGroup } from '../shared/condition-serializer'
 import { serializeConditionGroups } from '../shared/condition-serializer'
 import { needsDest, needsAdvancedOptions, taskTypeLabelMap } from '../shared/task-rules'
 
-export class ValidationError extends Error {
-  constructor(message: string) {
-    super(message)
-    this.name = 'ValidationError'
-  }
-}
+import { ValidationError } from '../shared/validation-error'
+export { ValidationError }
 
 export function useTaskCreate() {
   const form = ref({
