@@ -209,3 +209,48 @@ test.describe('SystemSettings 保存按钮状态', () => {
     await expect(page.getByRole('button', { name: '保存' })).toBeVisible()
   })
 })
+
+test('配置加载失败后禁止保存和探测默认连接，重试成功后恢复', async ({ page }) => {
+  await setupApiMocks(page)
+  const writes: string[] = []
+  let failed = false
+  await page.route('**/api/v1/config', async (route) => {
+    if (route.request().method() === 'PUT') writes.push('PUT')
+    if (failed) return route.fallback()
+    failed = true
+    await route.fulfill({ status: 503, json: { error: '配置暂不可用' } })
+  })
+  page.on('request', (request) => {
+    if (request.url().endsWith('/config/test-clickhouse')) writes.push('POST')
+  })
+  await page.goto('/settings')
+  await expect(page.getByText('配置暂不可用')).toBeVisible()
+  const save = page.getByRole('button', { name: '保存' })
+  await expect(save).toBeDisabled({ timeout: 2000 })
+  await expect(page.getByRole('button', { name: '测试连接' })).toBeDisabled()
+  await page.getByText('日志设置').click()
+  await expect(save).toBeDisabled()
+  expect(writes).toEqual([])
+  await page.getByRole('button', { name: '重新加载' }).click()
+  await expect(save).toBeEnabled()
+})
+
+test('日志页仅提交日志等级，数据库页不覆盖日志', async ({ page }) => {
+  await setupApiMocks(page)
+  await page.goto('/settings')
+  const save = page.getByRole('button', { name: '保存' })
+  await expect(save).toBeEnabled()
+  await page.getByText('日志设置').click()
+  await page.locator('.n-select').click()
+  await page.getByText('Debug', { exact: true }).click()
+  async function submit() {
+    const pending = page.waitForRequest(r => r.method() === 'PUT' && r.url().endsWith('/config'))
+    await save.click()
+    return (await pending).postDataJSON().updates
+  }
+  expect(await submit()).toEqual([{ key: 'log.level', value: 'debug' }])
+  await page.getByText('数据库设置').click()
+  const updates = await submit()
+  expect(updates).toContainEqual(expect.objectContaining({ key: 'clickhouse_host' }))
+  expect(updates.every(({ key }: { key: string }) => key.startsWith('clickhouse_'))).toBe(true)
+})
