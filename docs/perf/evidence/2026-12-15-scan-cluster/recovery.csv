@@ -1,0 +1,9 @@
+mode,phase,committed,checkpoints,changes,deletes
+single,full_stop,0,1,,
+single,full_resume,1,5,,
+single,incremental_stop,0,1,0,0
+single,incremental_resume,1,6,2,4097
+cluster,full_stop,0,1,,
+cluster,full_resume,1,5,,
+cluster,incremental_stop,0,1,0,0
+cluster,incremental_resume,1,7,2,4097

@@ -142,23 +142,6 @@ impl EndpointService {
     }
 
     pub async fn delete_endpoint(&self, id: &str) -> Result<()> {
-        // 检查是否有正在运行的任务，有则拒绝删除
-        let related_tasks = self.task_repo.find_by_endpoint_id(id).await?;
-        let running_names: Vec<String> = related_tasks
-            .iter()
-            .filter(|t| t.status == TaskStatus::Running)
-            .map(|t| t.name.clone())
-            .collect();
-        if !running_names.is_empty() {
-            return Err(WebError::EndpointInUseByRunningTask(running_names.join(", ")));
-        }
-
-        // 先删除关联的任务（task_executions/task_progress/task_logs 有 ON DELETE CASCADE）
-        for task in &related_tasks {
-            self.task_repo.delete(&task.id).await?;
-        }
-
-        // 外键级联删除会自动清理关联的 paths
         self.endpoint_repo.delete(id).await
     }
 
@@ -180,5 +163,78 @@ impl EndpointService {
             .map_err(WebError::EndpointStorageConnectionFailed)?;
 
         Ok("Connection successful".to_string())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::api::state::AppState;
+    use crate::application::path_service::CreatePathRequest;
+    use crate::application::task_service::CreateTaskRequest;
+    use crate::domain::task::TaskType;
+    use axum::http::StatusCode;
+    use axum::response::IntoResponse;
+    use sqlx::sqlite::SqlitePoolOptions;
+
+    #[tokio::test]
+    async fn pending_task_protects_both_endpoints_and_paths() -> Result<()> {
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await?;
+        sqlx::raw_sql(include_str!("../migrations/001_init.sql"))
+            .execute(&pool)
+            .await?;
+        let app = AppState::new(pool);
+        let create = |name: &str| {
+            app.endpoint_service.create_endpoint(CreateEndpointRequest {
+                name: name.into(),
+                endpoint_type: EndpointType::Local,
+                config: EndpointConfig::Local {
+                    path: format!("/tmp/{name}"),
+                },
+            })
+        };
+        let source = create("source").await?;
+        let dest = create("dest").await?;
+        let path = app
+            .path_service
+            .add_path(
+                &dest.id,
+                CreatePathRequest {
+                    sub_path: "data".into(),
+                    description: None,
+                },
+            )
+            .await?;
+        let task = app
+            .task_service
+            .create_task(CreateTaskRequest {
+                name: "sync".into(),
+                task_type: TaskType::Sync,
+                source_endpoint_id: source.id.clone(),
+                source_path_id: None,
+                dest_endpoint_id: Some(dest.id.clone()),
+                dest_path_id: Some(path.id.clone()),
+                config: Default::default(),
+            })
+            .await?;
+        for id in [&source.id, &dest.id] {
+            let Err(error) = app.endpoint_service.delete_endpoint(id).await else {
+                panic!("删除了被任务引用的端点");
+            };
+            assert_eq!(error.into_response().status(), StatusCode::CONFLICT);
+            app.endpoint_service.get_endpoint(id).await?;
+        }
+        assert_eq!(app.task_service.get_task(&task.id).await?.status, TaskStatus::Pending);
+        assert_eq!(app.path_service.list_paths(&dest.id).await?[0].id, path.id);
+        let unused = create("unused").await?;
+        app.endpoint_service.delete_endpoint(&unused.id).await?;
+        assert!(matches!(
+            app.endpoint_service.delete_endpoint(&unused.id).await,
+            Err(WebError::EndpointNotFound(_))
+        ));
+        Ok(())
     }
 }

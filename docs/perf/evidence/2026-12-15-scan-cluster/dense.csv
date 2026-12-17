@@ -1,0 +1,11 @@
+mode,read,low,high
+single,initial,a0000,z0539
+single,confirmation,m0000,m5999
+cluster,initial,a0001,z0538
+cluster,initial,a0012,z0539
+cluster,confirmation,m0000,m5994
+cluster,confirmation,m0004,m5992
+cluster,initial,a0002,z0535
+cluster,initial,a0000,z0536
+cluster,confirmation,m0001,m5997
+cluster,confirmation,m0009,m5999
