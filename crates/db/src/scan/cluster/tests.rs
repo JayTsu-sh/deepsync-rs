@@ -2270,11 +2270,16 @@ async fn stalled_quorum_probe_releases_all_writers_before_retry() -> TestResult<
     let execution = queries.execution();
     let monitor = DatabaseExecutionMonitor::start(queries, cancel.clone(), None)?;
     let started = Instant::now();
+    // 分别记录两路完成时间。只测 join! 返回时刻会漏掉提前报错的等待者。
+    let save = async |target: &ScanStore| {
+        let result = target.save_resume_state(&saved).await;
+        (Instant::now(), result)
+    };
     let writes = with_scan_cancellation(cancel.clone(), Some(execution.clone()), async {
-        join!(store.save_resume_state(&saved), worker.save_resume_state(&saved))
+        join!(save(&store), save(&worker))
     });
     tokio::pin!(writes);
-    let results = if fault == "cancel" {
+    let (results, trigger) = if fault == "cancel" {
         // 代理收到探测后再发信号，确保取消时两个写入都在等同一决策。
         tokio::select! {
             biased;
@@ -2284,26 +2289,28 @@ async fn stalled_quorum_probe_releases_all_writers_before_retry() -> TestResult<
         let stopping = Instant::now();
         cancel.cancel();
         let results = timeout(Duration::from_secs(2), &mut writes).await?;
-        println!("quorum cancellation elapsed={:?}", stopping.elapsed());
         assert!(execution.failure().is_none());
-        results
+        (results, stopping)
     } else {
         let results = timeout(Duration::from_secs(6), &mut writes).await?;
-        let stopped = Instant::now();
         let detected = execution.recovery_started().await.ok_or("no recovery")?.into_std();
         let detection = detected.duration_since(started);
-        let recovery = stopped.duration_since(detected);
-        println!("quorum {fault} detection={detection:?} recovery={recovery:?}");
+        println!("quorum {fault} detection={detection:?}");
         assert_eq!(execution.recovery_window(), Duration::from_secs(3));
         let expected = if fault == "timeout" { 0.9..1.8 } else { 0.0..0.8 };
         assert!(expected.contains(&detection.as_secs_f64()), "{detection:?}");
-        assert!((2.9..4.0).contains(&recovery.as_secs_f64()), "{recovery:?}");
         let cause = execution.failure().ok_or("missing terminal network failure")?;
         assert!(cause.is_transient_connectivity_failure(), "{cause:?}");
-        results
+        (results, detected)
     };
     monitor.finish().await?;
-    for result in [results.0, results.1] {
+    for (index, (stopped, result)) in [results.0, results.1].into_iter().enumerate() {
+        let elapsed = stopped
+            .checked_duration_since(trigger)
+            .ok_or("writer exited before cancellation or detection")?;
+        println!("quorum {fault} writer={index} elapsed={elapsed:?}");
+        let expected = if fault == "cancel" { 0.0..2.0 } else { 2.9..4.0 };
+        assert!(expected.contains(&elapsed.as_secs_f64()), "writer {index}: {elapsed:?}");
         let error = result.err().ok_or("a writer proceeded without a quorum")?;
         let cancelled =
             error.is_confirmed_scan_cancellation() || matches!(error, DatabaseError::ScanTerminationUnconfirmed { .. });
