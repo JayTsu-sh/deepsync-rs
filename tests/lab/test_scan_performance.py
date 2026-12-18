@@ -30,6 +30,13 @@ class ScanGate(unittest.TestCase):
             with self.subTest(change=change):
                 self.assertFalse(compare(base, candidate | change, 5, 10, 2)["passed"])
 
+    def test_fixed_suffix_scan_obeys_same_lookup_cap(self):
+        base = dict(files_per_second=100, peak_rss_mib=200, topology_queries=100, suffixes="fixed")
+        candidate = dict(base, topology_queries=1, suffixes="unique")
+        self.assertFalse(compare(base, candidate, 5, 10, 2)["passed"])
+        self.assertTrue(compare(dict(base, topology_queries=2), candidate, 5, 10, 2)["passed"])
+        self.assertTrue(compare(dict(base, suffixes="unique"), candidate, 5, 10, 2)["passed"])
+
     def test_success_requires_exact_committed_distribution(self):
         top = [dict(extension=f"x{i:08d}", count=1, total_size=1, is_other=False, approximate=False)
                for i in range(20)]

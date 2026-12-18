@@ -185,6 +185,7 @@ def compare(base, candidate, loss, rss, queries):
                 pr137_delta_mib=peak - full("pr137", "peak_rss_mib"),
                 passed=(delta >= -loss - 1e-9 and growth <= rss
                         and (not base.get("expects_topology", True) or base["topology_queries"] > 0)
+                        and (base.get("suffixes") != "fixed" or 1 <= base["topology_queries"] <= queries)
                         and 1 <= candidate["topology_queries"] <= queries))
 
 
