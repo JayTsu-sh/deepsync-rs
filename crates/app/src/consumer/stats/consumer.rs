@@ -311,6 +311,10 @@ impl StatisticConsumer {
         Some(prepared.batch_id.is_some())
     }
 
+    pub(crate) fn mark_diagnostics_incomplete(&mut self) {
+        self.callback.diagnostics_incomplete = true;
+    }
+
     pub(crate) async fn diagnostic_failure(consumer: &Arc<Mutex<Self>>, error: AppError) {
         warn!(error = %safe_diagnostic_text(&error.to_string()), "Diagnostic persistence is incomplete");
         let mut state = consumer.lock().await;
@@ -321,7 +325,7 @@ impl StatisticConsumer {
                 .outbox
                 .enqueue("diagnostics", "journal_unavailable", &error.to_string(), None);
         }
-        state.callback.diagnostics_incomplete = true;
+        state.mark_diagnostics_incomplete();
         state.callback.journal.failed = true;
         state.callback.journal.terminal.get_or_insert_with(|| Arc::new(error));
     }

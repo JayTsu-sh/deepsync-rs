@@ -160,26 +160,7 @@ pub(crate) async fn read_only<T>(
     }
 }
 
-/// 只移除目录本身的零字节对象，保留同前缀下所有后代及历史对象。
-#[cfg(any(feature = "remote", test))]
-pub(crate) async fn remove_directory_marker(storage: &Storage, entry: &ObservedEntry) -> Result<()> {
-    if !storage.holds_directory_objects() {
-        return Ok(());
-    }
-    let marker = StoragePath::new(format!("{}/", entry.path().as_str())).map_err(StorageError::from)?;
-    let namespace = storage.namespace().map_err(StorageError::from)?;
-    let object = match namespace.stat(&marker, false).await.map_err(StorageError::from) {
-        Ok(object) => object,
-        Err(error) if error.is_not_found() => return Ok(()),
-        Err(error) => return Err(error),
-    };
-    if object.kind == EntryKind::File && object.size == Some(0) {
-        namespace.delete(&marker).await.map_err(StorageError::from)?;
-    }
-    Ok(())
-}
-
-#[cfg(any(feature = "remote", test))]
+#[cfg(test)]
 pub(crate) async fn delete_file(storage: &Storage, path: &StoragePath) -> Result<()> {
     Ok(storage.namespace()?.delete(path).await?)
 }

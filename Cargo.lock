@@ -2039,9 +2039,11 @@ dependencies = [
  "console-subscriber",
  "mimalloc",
  "predicates",
+ "rustls 0.23.40",
  "serial_test",
  "tempfile",
  "tokio",
+ "transport",
 ]
 
 [[package]]
@@ -6743,7 +6745,6 @@ dependencies = [
  "rcgen",
  "rustls 0.23.40",
  "serde",
- "serde_json",
  "task-model",
  "thiserror 2.0.20",
  "tokio",

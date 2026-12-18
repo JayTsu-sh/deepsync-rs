@@ -4,7 +4,7 @@
 
 mod progress;
 pub use data_mover::storage::DeleteTreeCompletion;
-#[cfg(any(feature = "remote", test))]
+#[cfg(test)]
 pub(crate) use progress::remove_tree;
 
 use std::time::Duration;

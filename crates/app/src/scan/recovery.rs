@@ -87,4 +87,4 @@ fn log_recovery(status: TraversalRecoveryStatus) {
 
 #[cfg(test)]
 #[path = "recovery_tests.rs"]
-mod tests;
+pub(super) mod tests;

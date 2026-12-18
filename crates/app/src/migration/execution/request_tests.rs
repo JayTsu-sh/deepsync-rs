@@ -10,6 +10,8 @@ use tokio::{
     time::timeout,
 };
 #[cfg(feature = "remote")]
+use tokio_util::sync::CancellationToken;
+#[cfg(feature = "remote")]
 use utils::app_config::ConfigScope;
 use utils::app_config::{AppConfig, ClickHouseMode};
 use uuid::Uuid;
@@ -106,14 +108,35 @@ async fn remote_rejection(retain: bool) -> Result<()> {
     AppConfig::override_with(|global| global.sync.is_source_reserved = !retain)?;
     if retain {
         let _owner = JobLease::acquire(None, &command.job_id, &command.job_dir)?;
-        let result = send(&command, "invalid-remote-address", None, Some("policy auth secret")).await;
+        let result = send(
+            &command,
+            "invalid-remote-address",
+            None,
+            Some("policy auth secret"),
+            CancellationToken::new(),
+        )
+        .await;
         assert!(matches!(result, Err(AppError::JobExecutionBusy { .. })));
         command.job_dir = directory.path().join("other").to_string_lossy().into_owned();
-        let result = send(&command, "invalid-remote-address", None, Some("policy auth secret")).await;
+        let result = send(
+            &command,
+            "invalid-remote-address",
+            None,
+            Some("policy auth secret"),
+            CancellationToken::new(),
+        )
+        .await;
         assert!(matches!(result, Err(AppError::CopyError(_))));
         return Ok(());
     }
-    let result = send(&command, "invalid-remote-address", None, Some("policy auth secret")).await;
+    let result = send(
+        &command,
+        "invalid-remote-address",
+        None,
+        Some("policy auth secret"),
+        CancellationToken::new(),
+    )
+    .await;
     assert!(matches!(result, Err(AppError::RemoteSourceCleanupUnavailable)));
     Ok(())
 }

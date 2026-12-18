@@ -81,6 +81,9 @@ impl<'a> DeltaMatcher<'a> {
         if self.pos < self.carry.len() {
             self.literal_buf.extend_from_slice(&self.carry[self.pos..]);
         }
+        // 限速时会在文件中间发出不足一个窗口的字面量，下一块仍按源文件绝对位置匹配。
+        self.consumed += self.carry.len() as u64;
+        self.window_init = false;
         self.carry.clear();
         self.pos = 0;
 
@@ -504,6 +507,15 @@ mod inplace_tests {
                 .map(|block_index| DeltaToken::Match { block_index })
                 .collect::<Vec<_>>()
         );
+    }
+
+    #[test]
+    fn paced_literals_preserve_position_for_duplicate_matches() {
+        let signatures = compute_block_signatures(&[0; 8192], 4096);
+        let mut matcher = DeltaMatcher::new(&signatures, 4096);
+        assert!(matcher.push(&[1; 4096]).is_empty());
+        assert_eq!(matcher.finish(), vec![DeltaToken::Data(Bytes::from(vec![1; 4096]))]);
+        assert_eq!(matcher.push(&[0; 4096]), vec![DeltaToken::Match { block_index: 1 }]);
     }
 
     #[test]

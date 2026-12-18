@@ -2,7 +2,7 @@
 use async_trait::async_trait;
 
 // 内部模块
-use crate::error::Result;
+use crate::error::{Result, TransportError};
 use crate::message::{ReceiverMsg, SenderMsg};
 
 /// Sender 侧的传输接口
@@ -11,6 +11,9 @@ use crate::message::{ReceiverMsg, SenderMsg};
 /// 双进程模式：由 `QuicSenderTransport` 实现（QUIC stream）
 #[async_trait]
 pub trait SenderTransport: Send + Sync {
+    /// 等待接收端断开，不消费已排队的请求或回执。
+    async fn closed(&self) -> TransportError;
+
     /// 发送消息给 Receiver（file list + file data）
     async fn send(&self, msg: SenderMsg) -> Result<()>;
 
@@ -27,6 +30,9 @@ pub trait SenderTransport: Send + Sync {
 /// 双进程模式：由 `QuicReceiverTransport` 实现（QUIC stream）
 #[async_trait]
 pub trait ReceiverTransport: Send + Sync {
+    /// 等待对端断开；不消费协议消息。
+    async fn closed(&self);
+
     /// 接收 Sender 的消息（file list + file data）
     async fn recv(&self) -> Option<SenderMsg>;
 

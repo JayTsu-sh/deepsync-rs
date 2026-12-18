@@ -4,32 +4,39 @@
 //! 从文件列表发布开始运行到 Receiver 返回 `AllDone`。后续迁移会逐步把会话状态与转换
 //! 收入此模块，调用者与测试始终只依赖这里的 interface。
 
-use crate::migration::file_copy::metadata as copy_metadata;
 use crate::migration::file_copy::namespace as copy_namespace;
 use blake3::Hash;
 use data_mover::transfer::{ExpertSourcePayload, ExpertSourceRequest, ExpertSourceSession};
-use std::collections::HashSet;
+use std::io;
 use std::num::NonZeroUsize;
 use std::path::Path;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, PoisonError};
 use task_model::ObservedEntryExt;
 use task_model::observation::ObservedItem;
-use transport::acl::encode_acl;
+use tokio::fs::{self, OpenOptions};
+use tokio::io::AsyncWriteExt;
 use transport::chunk::DataChunk;
 
+use super::super::MIRROR_CHECK_TIMEOUT;
 use super::super::file_diff::{DeltaMatcher, DeltaToken};
 use super::super::inventory::{DirectoryPages, NdxEvent, NdxTable};
+use super::super::receiver::validate_relative_path;
 use crate::error::StorageError;
 use crate::error::storage::Result as StorageResult;
 use crate::storage_factory::StorageContext;
-use data_mover::model::ObservedEntry;
-use data_mover::qos::QosManager;
-use task_model::{ChangeKind, ErrorEvent, StorageEntryMessage};
-use tokio::sync::Mutex as AsyncMutex;
+use crate::storage_factory::path as storage_path;
+use data_mover::model::StoragePath;
+use data_mover::qos::{QosManager, parse_bandwidth_string};
+use data_mover::storage::{NamespaceReadOutcome, NamespaceReadPolicy, read_namespace_entry};
+use task_model::{
+    ChangeKind, ErrorEvent, RetentionScope, SourcePresence, StorageEntryMessage, TargetRetention, TargetRetentionReason,
+};
+use tokio::sync::{Mutex as AsyncMutex, Notify};
+use tokio::time::{Duration, Instant, sleep_until, timeout};
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, error, info, warn};
-use transport::message::{BlockSignature, ProgressSnapshot, ReceiverMsg, SenderMsg, TransferDecision};
+use transport::message::{ProgressSnapshot, ReceiverMsg, SenderMsg, TransferDecision};
 use transport::traits::SenderTransport;
 
 use super::{AppError, Result, StatisticConsumer};
@@ -37,11 +44,12 @@ use crate::consumer::stats::format_bytes;
 
 /// 构造 negotiated session 所需的既有 adapter 与配置。
 pub(super) struct RemoteSenderSessionDeps<'a> {
+    pub(super) idle_timeout: Duration,
     pub(super) transport: &'a dyn SenderTransport,
     pub(super) src_storage: &'a Arc<StorageContext>,
+    pub(super) mirror: Option<(&'a str, NamespaceReadPolicy)>,
     pub(super) walkdir_iter: &'a DirectoryPages,
     pub(super) qos: Option<&'a QosManager>,
-    pub(super) enable_acl: bool,
     pub(super) checkpoint_path: &'a Path,
     pub(super) stats_consumer: &'a Arc<AsyncMutex<StatisticConsumer>>,
 }
@@ -62,10 +70,10 @@ pub(super) struct RemoteSenderSession<'a> {
 }
 
 /// source-transfer operation 的 typed terminal fact。
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Debug)]
 pub(super) enum SourceTransferOutcome {
     Sent,
-    SourceFailed,
+    SourceFailed(StorageError),
 }
 
 /// negotiated session 的 authoritative request/terminal ledger。
@@ -73,7 +81,7 @@ pub(super) struct SenderSessionLedger {
     transfer_count: u64,
     success_count: u64,
     error_count: u64,
-    errored_ndx: HashSet<i32>,
+    retention_closed: bool,
     lifecycle: RemoteSenderSessionLifecycle,
 }
 
@@ -83,18 +91,59 @@ pub(super) struct RequestAckSummary {
     pub(super) error_count: u64,
 }
 
+/// 每帧独立限制信用等待和实际写入，源读取、限速和整文件耗时不计入发送预算。
+#[derive(Clone, Copy)]
+pub(super) struct SessionSender<'a> {
+    pub(super) inner: &'a dyn SenderTransport,
+    pub(super) idle_timeout: Duration,
+}
+
+impl SessionSender<'_> {
+    // 不消费请求或回执。先中断当前 I/O，调用方仍持有源生产者并负责等待退出。
+    async fn transfer<T>(self, cancel: &CancellationToken, operation: impl Future<Output = Result<T>>) -> Result<T> {
+        tokio::select! {
+            biased;
+            () = cancel.cancelled() => Err(AppError::RemoteSenderInterrupted),
+            error = self.inner.closed() => Err(error.into()),
+            result = operation => result,
+        }
+    }
+
+    async fn read<T>(self, operation: impl Future<Output = T>) -> Result<T> {
+        timeout(self.idle_timeout, operation)
+            .await
+            .map_err(|_| AppError::RemoteSessionIdle { phase: "source read" })
+    }
+
+    async fn send(self, message: SenderMsg) -> Result<()> {
+        timeout(self.idle_timeout, self.inner.send(message))
+            .await
+            .map_err(|_| AppError::RemoteSessionIdle { phase: "send" })??;
+        Ok(())
+    }
+}
+
 struct SourceTransferContext<'a> {
-    transport: &'a dyn SenderTransport,
+    transport: SessionSender<'a>,
     src_storage: &'a Arc<StorageContext>,
     qos: Option<&'a QosManager>,
-    enable_acl: bool,
+}
+
+impl SourceTransferContext<'_> {
+    async fn send_full(
+        &self, cancel: &CancellationToken, entry: &ObservedItem, ndx: i32,
+    ) -> Result<SourceTransferOutcome> {
+        send_full_transfer(self.transport, self.src_storage, entry, ndx, self.qos, cancel).await
+    }
 }
 
 struct RequestLoopContext<'a> {
+    advertised: &'a Notify,
+    cancel: &'a CancellationToken,
+    mirror: Option<(&'a str, NamespaceReadPolicy)>,
     source: SourceTransferContext<'a>,
     ndx_table: &'a Mutex<NdxTable>,
-    completed_paths: &'a mut HashSet<String>,
-    checkpoint_path: &'a Path,
+    checkpoint: &'a mut SenderCheckpoint,
     stats_consumer: &'a Arc<AsyncMutex<StatisticConsumer>>,
     ledger: &'a mut SenderSessionLedger,
 }
@@ -105,9 +154,67 @@ impl SenderSessionLedger {
             transfer_count: 0,
             success_count: 0,
             error_count: 0,
-            errored_ndx: HashSet::new(),
+            retention_closed: false,
             lifecycle: RemoteSenderSessionLifecycle::Advertising,
         }
+    }
+
+    /// 正常传输与失败收尾共用编号去重和诊断记账。只有新明细可以延长等待。
+    async fn record_diagnostic(
+        &mut self, stats: &Arc<AsyncMutex<StatisticConsumer>>, table: &Mutex<NdxTable>, frame: ReceiverMsg,
+    ) -> Result<bool> {
+        let (path, reason) = match frame {
+            ReceiverMsg::TargetPreserved { retention, reason } => {
+                if retention.scope == RetentionScope::SourceRange {
+                    // 范围帧标志已知项结束，连接收尾统一报告一次未核验范围。
+                    self.retention_closed = true;
+                } else {
+                    StatisticConsumer::record_message(
+                        stats,
+                        &StorageEntryMessage::TargetPreserved {
+                            retention: Box::new(retention),
+                            reason,
+                        },
+                    )
+                    .await?;
+                }
+                return Ok(true);
+            }
+            ReceiverMsg::EntryError { entry, reason } => (entry.get_relative_path().to_path_buf(), reason),
+            ReceiverMsg::Error { ndx, reason } if ndx < 0 => return Err(AppError::CopyError(reason)),
+            ReceiverMsg::Error { ndx, reason } => {
+                let Some(entry) = table.lock().unwrap_or_else(PoisonError::into_inner).release(ndx) else {
+                    return Ok(false);
+                };
+                (entry.get_relative_path().to_path_buf(), reason)
+            }
+            _ => return Ok(false),
+        };
+        error!("[Sender Remote] Entry failed {path:?}: {reason}");
+        self.record_entry_error();
+        record_copy_error(stats, path, reason).await?;
+        Ok(true)
+    }
+
+    // 清单失败后不再处理传输请求，收齐已排队的独立错误和保留决定。
+    async fn drain_retention(
+        &mut self, transport: SessionSender<'_>, stats: &Arc<AsyncMutex<StatisticConsumer>>, table: &Mutex<NdxTable>,
+        cancel: &CancellationToken,
+    ) -> Result<()> {
+        let mut deadline = Instant::now() + transport.idle_timeout;
+        while !self.retention_closed {
+            let frame = tokio::select! {
+                biased;
+                () = cancel.cancelled() => break,
+                () = sleep_until(deadline) => break,
+                frame = transport.inner.recv() => frame,
+            };
+            let Some(frame) = frame else { break };
+            if self.record_diagnostic(stats, table, frame).await? {
+                deadline = Instant::now() + transport.idle_timeout;
+            }
+        }
+        Ok(())
     }
 
     pub(super) fn record_transfer(&mut self) {
@@ -125,14 +232,6 @@ impl SenderSessionLedger {
 
     pub(super) fn record_entry_error(&mut self) {
         self.error_count += 1;
-    }
-
-    pub(super) fn record_indexed_error(&mut self, ndx: i32) -> bool {
-        if !self.errored_ndx.insert(ndx) {
-            return false;
-        }
-        self.error_count += 1;
-        true
     }
 
     fn transition(&mut self, next: RemoteSenderSessionLifecycle) {
@@ -179,61 +278,109 @@ impl<'a> RemoteSenderSession<'a> {
         Self { deps }
     }
 
-    pub(super) async fn run(self) -> Result<RemoteSenderSessionSummary> {
+    pub(super) async fn run(self, cancel: &CancellationToken) -> Result<RemoteSenderSessionSummary> {
         let ndx_table = Mutex::new(NdxTable::default());
         let mut ledger = SenderSessionLedger::new();
-        let mut completed_paths = load_checkpoint(self.deps.checkpoint_path).await;
-        if !completed_paths.is_empty() {
-            info!(
-                "[Sender Remote] Loaded checkpoint: {} entries already completed",
-                completed_paths.len()
-            );
-        }
+        let mut checkpoint = SenderCheckpoint {
+            path: self.deps.checkpoint_path.to_path_buf(),
+            batch: Vec::new(),
+            started: false,
+        };
         ledger.transition(RemoteSenderSessionLifecycle::RequestsOpen);
+        let advertised = Notify::new();
+        let transport = SessionSender {
+            inner: self.deps.transport,
+            idle_timeout: self.deps.idle_timeout,
+        };
+        let mut failure_sent = false;
         let advertise = async {
-            advertise_file_list(
-                self.deps.transport,
+            let pages = advertise_file_list(
+                transport,
                 self.deps.walkdir_iter,
+                self.deps.mirror.is_some(),
+                &mut failure_sent,
                 &ndx_table,
                 self.deps.stats_consumer,
             )
             .await
-            .map_err(|source| stage_error("advertising", source))
+            .map_err(|source| stage_error("advertising", source))?;
+            advertised.notify_one();
+            Ok(pages)
         };
+        let stop_requests = cancel.child_token();
         let requests = async {
             process_requests_and_acks(RequestLoopContext {
+                advertised: &advertised,
+                cancel: &stop_requests,
+                mirror: self.deps.mirror,
                 source: SourceTransferContext {
-                    transport: self.deps.transport,
+                    transport,
                     src_storage: self.deps.src_storage,
                     qos: self.deps.qos,
-                    enable_acl: self.deps.enable_acl,
                 },
                 ndx_table: &ndx_table,
-                completed_paths: &mut completed_paths,
-                checkpoint_path: self.deps.checkpoint_path,
+                checkpoint: &mut checkpoint,
                 stats_consumer: self.deps.stats_consumer,
                 ledger: &mut ledger,
             })
             .await
             .map_err(|source| stage_error("requests/acks", source))
         };
-        let joined = tokio::try_join!(advertise, requests);
-        let (page_count, ()) = match joined {
+        let joined = {
+            tokio::pin!(advertise, requests);
+            tokio::select! {
+                result = &mut advertise => match result {
+                    Ok(pages) => requests.await.map(|()| pages),
+                    Err(error) => {
+                        // 停止接收新请求和传输，等已开始的诊断记录或 checkpoint 写完。
+                        stop_requests.cancel();
+                        let _ = requests.await;
+                        Err(error)
+                    }
+                },
+                result = &mut requests => match result {
+                    Ok(()) => advertise.await,
+                    Err(error) => Err(error),
+                },
+            }
+        };
+        if joined.is_err() {
+            self.deps.walkdir_iter.close();
+            if self.deps.mirror.is_some() {
+                if failure_sent
+                    && let Err(error) = ledger
+                        .drain_retention(transport, self.deps.stats_consumer, &ndx_table, cancel)
+                        .await
+                {
+                    warn!(%error, "镜像保留明细收尾失败");
+                }
+                if !ledger.retention_closed {
+                    self.deps.stats_consumer.lock().await.mark_diagnostics_incomplete();
+                }
+            }
+        }
+        self.deps.walkdir_iter.wait_for_producer().await;
+        let page_count = match joined {
             Ok(result) => result,
             Err(error) => {
                 ledger.transition(RemoteSenderSessionLifecycle::Failed);
+                checkpoint.finish_partial().await;
                 return Err(error);
             }
         };
         let request_summary = ledger.finish();
-        save_or_clear_checkpoint(self.deps.checkpoint_path, &completed_paths, request_summary.error_count).await;
+        if request_summary.error_count == 0 {
+            let _ = fs::remove_file(checkpoint.path).await;
+        } else {
+            checkpoint.finish_partial().await;
+        }
 
         Ok(RemoteSenderSessionSummary {
             page_count,
             advertised_entries: ndx_table
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .len(),
+                .advertised(),
             transfer_count: request_summary.transfer_count,
             success_count: request_summary.success_count,
             error_count: request_summary.error_count,
@@ -246,14 +393,22 @@ impl<'a> RemoteSenderSession<'a> {
 /// 这是 session implementation 的内部操作；生产调用者只使用
 /// [`RemoteSenderSession::run`]。
 pub(super) async fn advertise_file_list(
-    transport: &dyn SenderTransport, walkdir_iter: &DirectoryPages, ndx_table: &Mutex<NdxTable>,
-    stats_consumer: &Arc<AsyncMutex<StatisticConsumer>>,
+    transport: SessionSender<'_>, walkdir_iter: &DirectoryPages, mirror: bool, failure_sent: &mut bool,
+    ndx_table: &Mutex<NdxTable>, stats_consumer: &Arc<AsyncMutex<StatisticConsumer>>,
 ) -> Result<u64> {
     info!("[Sender Remote] Sending file list");
     let mut page_count = 0u64;
-    while let Some(event) = walkdir_iter.recv().await.ok() {
+    let (path, error) = loop {
+        let Some(event) = walkdir_iter.next().await else {
+            break (
+                String::new(),
+                AppError::RemoteAdvertisementProtocol {
+                    reason: "Inventory closed without a terminal event".into(),
+                },
+            );
+        };
         match event {
-            NdxEvent::Page(page) => {
+            NdxEvent::Page(page, charges) => {
                 {
                     let mut consumer = stats_consumer.lock().await;
                     for file in &page.files {
@@ -263,70 +418,144 @@ pub(super) async fn advertise_file_list(
                         consumer.update_scanned_view(directory.entry.view());
                     }
                 }
-                ndx_table
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .ingest_page(&page);
+                {
+                    let mut table = ndx_table.lock().unwrap_or_else(PoisonError::into_inner);
+                    if let Err(error) = table.ingest_measured(&page, charges) {
+                        break (page.dir_path, error);
+                    }
+                    // 普通目录只在接收端建目录和回写属性，只有目录标记对象会请求传输。
+                    for directory in &page.subdirs {
+                        if directory.entry.entry.directory_marker_object().is_none() {
+                            table.release(directory.ndx);
+                        }
+                    }
+                }
                 page_count += 1;
                 transport.send(SenderMsg::FilePage(page)).await?;
             }
-            NdxEvent::Error { path, reason } => {
-                transport.send(SenderMsg::FileListError { path, reason }).await?;
+            NdxEvent::Error { path, reason } => break (path, *reason),
+            NdxEvent::Done { full_scope } => {
+                if mirror && !full_scope {
+                    break (
+                        String::new(),
+                        AppError::RemoteAdvertisementProtocol {
+                            reason: "Mirror requires a complete, unfiltered source inventory".into(),
+                        },
+                    );
+                }
+                let entries = ndx_table.lock().unwrap_or_else(PoisonError::into_inner).advertised() as u64;
+                let terminal = if mirror {
+                    SenderMsg::MirrorInventoryDone {
+                        pages: page_count,
+                        entries,
+                    }
+                } else {
+                    SenderMsg::FileListDone {
+                        pages: page_count,
+                        entries,
+                    }
+                };
+                transport.send(terminal).await?;
+                return Ok(page_count);
             }
-            NdxEvent::Done => break,
         }
-    }
-    transport.send(SenderMsg::FileListDone).await?;
-    Ok(page_count)
+    };
+    // 对端可能同时断开，仍保留最先观察到的源端故障。
+    *failure_sent = transport
+        .send(SenderMsg::FileListError {
+            path,
+            reason: error.to_string(),
+        })
+        .await
+        .is_ok();
+    Err(error)
 }
 
 /// 发送一个 full entry；目录、符号链接和 bounded file stream 共用一个 typed outcome。
 pub(super) async fn send_full_transfer(
-    transport: &dyn SenderTransport, src_storage: &Arc<StorageContext>, entry: &ObservedItem, ndx: i32,
-    qos: Option<&QosManager>, enable_acl: bool,
+    transport: SessionSender<'_>, src_storage: &Arc<StorageContext>, entry: &ObservedItem, ndx: i32,
+    qos: Option<&QosManager>, cancel: &CancellationToken,
 ) -> Result<SourceTransferOutcome> {
-    let outcome = if entry.view().version().is_some_and(|version| version.is_delete_marker()) {
-        transport.send(SenderMsg::WriteDeleteMarker { ndx }).await?;
-        SourceTransferOutcome::Sent
-    } else if entry.entry.history().is_none() && entry.get_is_dir() && entry.entry.directory_marker_object().is_none() {
-        transport
-            .send(SenderMsg::CreateDir {
-                entry: Arc::clone(&entry.entry),
-            })
-            .await?;
-        SourceTransferOutcome::Sent
-    } else if entry.get_is_symlink() {
-        match copy_namespace::read_symlink(src_storage.storage(), &entry.entry, None).await {
-            Ok(target) => {
+    let marker = entry.view().version().is_some_and(|version| version.is_delete_marker());
+    let directory =
+        entry.entry.history().is_none() && entry.get_is_dir() && entry.entry.directory_marker_object().is_none();
+    if !marker && !directory && !entry.get_is_symlink() {
+        return send_payload(transport, src_storage, entry, ndx, qos, None, cancel).await;
+    }
+    transport
+        .transfer(cancel, async {
+            let outcome = if marker {
+                transport.send(SenderMsg::WriteDeleteMarker { ndx }).await?;
+                SourceTransferOutcome::Sent
+            } else if directory {
                 transport
-                    .send(SenderMsg::CreateSymlink {
+                    .send(SenderMsg::CreateDir {
                         entry: Arc::clone(&entry.entry),
-                        target,
                     })
                     .await?;
                 SourceTransferOutcome::Sent
-            }
-            Err(error) => {
-                error!("[Sender Remote] read_symlink {:?}: {error}", entry.get_relative_path());
-                transport
-                    .send(SenderMsg::EntryError {
-                        path: entry.get_relative_path().to_path_buf(),
-                        reason: error.to_string(),
-                        ndx: Some(ndx),
-                    })
-                    .await?;
-                SourceTransferOutcome::SourceFailed
-            }
+            } else {
+                match transport
+                    .read(copy_namespace::read_symlink(
+                        src_storage.storage(),
+                        &entry.entry,
+                        Some(cancel),
+                    ))
+                    .await?
+                {
+                    Ok(target) => {
+                        transport.send(SenderMsg::CreateSymlink { ndx, target }).await?;
+                        SourceTransferOutcome::Sent
+                    }
+                    Err(error) => return report_source_failure(transport, entry, ndx, error).await,
+                }
+            };
+            Ok(outcome)
+        })
+        .await
+}
+
+/// 全量和差分共用源会话与完整性证据，仅编码和分块方式不同。
+async fn send_payload(
+    transport: SessionSender<'_>, storage: &StorageContext, entry: &ObservedItem, ndx: i32, qos: Option<&QosManager>,
+    mut delta: Option<DeltaMatcher<'_>>, cancel: &CancellationToken,
+) -> Result<SourceTransferOutcome> {
+    let reader = cancel.child_token();
+    let open = open_source_payload(storage, entry, qos, transport.idle_timeout, reader.clone());
+    let mut payload = match transport.transfer(cancel, transport.read(open)).await? {
+        Ok(payload) => payload,
+        Err(error) => {
+            return transport
+                .transfer(cancel, report_source_failure(transport, entry, ndx, error))
+                .await;
         }
-    } else {
-        let Some(mut payload) = open_source_payload(transport, src_storage, entry, ndx, qos).await? else {
-            return Ok(SourceTransferOutcome::SourceFailed);
-        };
-        transport.send(SenderMsg::FileBegin { ndx }).await?;
-        let mut offset = 0;
-        loop {
-            match payload.next_chunk().await {
-                Ok(Some(data)) => {
+    };
+    let mut token_count = 0;
+    let result = transport
+        .transfer(cancel, async {
+            if delta.is_none() {
+                transport.send(SenderMsg::FileBegin { ndx }).await?;
+            }
+            let mut last_token = Instant::now();
+            let mut offset = 0;
+            loop {
+                let data = match transport.read(payload.next_chunk()).await? {
+                    Ok(Some(data)) => data,
+                    Ok(None) => break,
+                    Err(error) => return Ok(Err(StorageError::from(error))),
+                };
+                if let Some(matcher) = &mut delta {
+                    let mut tokens = matcher.push(&data);
+                    // 限速读取可能远慢于累积整段字面量。及时发送已读数据，短于窗口的尾部也可直接按字面量重建。
+                    if qos.is_some() && tokens.is_empty() && last_token.elapsed() >= transport.idle_timeout / 3 {
+                        tokens = matcher.finish();
+                    }
+                    if !tokens.is_empty() {
+                        last_token = Instant::now();
+                    }
+                    token_count += tokens.len();
+                    send_delta_tokens(transport, ndx, tokens).await?;
+                } else {
                     let length = data.len() as u64;
                     transport
                         .send(SenderMsg::FileData {
@@ -336,135 +565,80 @@ pub(super) async fn send_full_transfer(
                         .await?;
                     offset += length;
                 }
-                Ok(None) => break,
-                Err(error) => return report_source_failure(transport, entry, ndx, error.to_string()).await,
             }
-        }
-        match payload.finish().await {
-            Ok(evidence) => {
-                transport
-                    .send(SenderMsg::EndOfFile {
-                        ndx,
-                        source_hash: Some(Hash::from_bytes(evidence.blake3).to_hex().to_string()),
-                    })
-                    .await?;
-                SourceTransferOutcome::Sent
-            }
-            Err(error) => return report_source_failure(transport, entry, ndx, error.to_string()).await,
-        }
-    };
-    if outcome == SourceTransferOutcome::Sent && entry.entry.history().is_none() {
-        send_acl_if_enabled(transport, src_storage, &entry.entry, enable_acl).await;
-    }
-    Ok(outcome)
-}
-
-/// ACL 跨进程传输：仅在启用且 entry 不是符号链接时发送。
-pub(super) async fn send_acl_if_enabled(
-    transport: &dyn SenderTransport, src_storage: &Arc<StorageContext>, entry: &Arc<ObservedEntry>, enable_acl: bool,
-) {
-    if enable_acl
-        && !entry.get_is_symlink()
-        && let Ok(Some(acl)) = copy_metadata::observe_acl(src_storage.storage(), entry.get_relative_path()).await
-        && let Ok(acl_data) = encode_acl(&acl)
-    {
-        let _ = transport
-            .send(SenderMsg::SetAcl {
-                entry: entry.clone(),
-                acl_data: bytes::Bytes::from(acl_data),
-            })
-            .await;
-    }
-}
-
-/// Delta source stream：matcher 与 token emission 都由 session implementation 持有。
-async fn send_delta_transfer(
-    context: &SourceTransferContext<'_>, entry: &ObservedItem, ndx: i32, block_size: u32,
-    signatures: Vec<BlockSignature>,
-) -> Result<SourceTransferOutcome> {
-    let SourceTransferContext {
-        transport,
-        src_storage,
-        qos,
-        enable_acl,
-    } = context;
-    let mut matcher = DeltaMatcher::new(&signatures, block_size);
-    let mut token_count = 0usize;
-    let Some(mut payload) = open_source_payload(*transport, src_storage, entry, ndx, *qos).await? else {
-        return Ok(SourceTransferOutcome::SourceFailed);
-    };
-    loop {
-        match payload.next_chunk().await {
-            Ok(Some(data)) => {
-                let tokens = matcher.push(&data);
-                token_count += tokens.len();
-                send_delta_tokens(*transport, ndx, tokens, *qos).await?;
-            }
-            Ok(None) => break,
-            Err(error) => return report_source_failure(*transport, entry, ndx, error.to_string()).await,
-        }
-    }
-    let evidence = match payload.finish().await {
-        Ok(evidence) => evidence,
-        Err(error) => return report_source_failure(*transport, entry, ndx, error.to_string()).await,
-    };
-    let tokens = matcher.finish();
-    token_count += tokens.len();
-    send_delta_tokens(*transport, ndx, tokens, *qos).await?;
-    transport
-        .send(SenderMsg::EndOfFile {
-            ndx,
-            source_hash: Some(Hash::from_bytes(evidence.blake3).to_hex().to_string()),
+            Ok(Ok(()))
         })
-        .await?;
-    info!(
-        "[Sender Remote] Delta transfer {:?}: {} tokens",
-        entry.get_relative_path(),
-        token_count
-    );
-    send_acl_if_enabled(*transport, src_storage, &entry.entry, *enable_acl).await;
-    Ok(SourceTransferOutcome::Sent)
+        .await;
+    if !matches!(result, Ok(Ok(()))) {
+        reader.cancel();
+    }
+    // 未消费完时 finish 中止并等待生产者，返回的放弃错误不覆盖原始失败。
+    let finished = payload.finish().await;
+    let source_result = result?;
+    transport
+        .transfer(cancel, async {
+            if let Err(error) = source_result {
+                return report_source_failure(transport, entry, ndx, error).await;
+            }
+            let evidence = match finished {
+                Ok(evidence) => evidence,
+                Err(error) => return report_source_failure(transport, entry, ndx, error.into()).await,
+            };
+            if let Some(matcher) = &mut delta {
+                let tokens = matcher.finish();
+                token_count += tokens.len();
+                send_delta_tokens(transport, ndx, tokens).await?;
+            }
+            transport
+                .send(SenderMsg::EndOfFile {
+                    ndx,
+                    source_hash: Some(Hash::from_bytes(evidence.blake3).to_hex().to_string()),
+                })
+                .await?;
+            if delta.is_some() {
+                info!(
+                    "[Sender Remote] Delta transfer {:?}: {} tokens",
+                    entry.get_relative_path(),
+                    token_count
+                );
+            }
+            Ok(SourceTransferOutcome::Sent)
+        })
+        .await
 }
 
 /// 准入成功后才允许目标准备或消费源数据；完整性证据由原生 producer 给出。
 async fn open_source_payload(
-    transport: &dyn SenderTransport, storage: &StorageContext, entry: &ObservedItem, ndx: i32, qos: Option<&QosManager>,
-) -> Result<Option<ExpertSourcePayload>> {
-    match open_observed_source(storage, entry, qos).await {
-        Ok(session) => Ok(Some(session.stream_from(0).map_err(StorageError::from)?)),
-        Err(error) => {
-            report_source_failure(transport, entry, ndx, error.to_string()).await?;
-            Ok(None)
-        }
-    }
+    storage: &StorageContext, entry: &ObservedItem, qos: Option<&QosManager>, idle: Duration, cancel: CancellationToken,
+) -> StorageResult<ExpertSourcePayload> {
+    open_observed_source(storage, entry, qos, idle, cancel)
+        .await?
+        .stream_from(0)
+        .map_err(StorageError::from)
 }
 
 async fn report_source_failure(
-    transport: &dyn SenderTransport, entry: &ObservedItem, ndx: i32, reason: String,
+    transport: SessionSender<'_>, entry: &ObservedItem, ndx: i32, reason: StorageError,
 ) -> Result<SourceTransferOutcome> {
     error!("[Sender Remote] source {:?}: {reason}", entry.get_relative_path());
     transport
         .send(SenderMsg::EntryError {
             path: entry.get_relative_path().to_path_buf(),
-            reason,
+            reason: reason.to_string(),
             ndx: Some(ndx),
         })
         .await?;
-    Ok(SourceTransferOutcome::SourceFailed)
+    Ok(SourceTransferOutcome::SourceFailed(reason))
 }
 
-async fn send_delta_tokens(
-    transport: &dyn SenderTransport, ndx: i32, tokens: Vec<DeltaToken>, qos: Option<&QosManager>,
-) -> Result<()> {
+async fn send_delta_tokens(transport: SessionSender<'_>, ndx: i32, tokens: Vec<DeltaToken>) -> Result<()> {
     for token in tokens {
         match token {
             DeltaToken::Match { block_index } => {
                 transport.send(SenderMsg::DeltaMatch { ndx, block_index }).await?;
             }
             DeltaToken::Data(data) => {
-                if let Some(qos) = qos {
-                    qos.acquire(data.len() as u64).await;
-                }
+                // 源读取已按共享预算限速，不能对字面量再次扣费。
                 transport.send(SenderMsg::DeltaData { ndx, data }).await?;
             }
         }
@@ -472,48 +646,87 @@ async fn send_delta_tokens(
     Ok(())
 }
 
+/// 只中断传输和网络等待。已开始的诊断记录和 checkpoint 写入必须收尾。
+/// 会话中断后无法从本端证明目标是否已发布，不能报告为已确认取消。
+async fn session_io<T>(cancel: &CancellationToken, operation: impl Future<Output = T>) -> Result<T> {
+    cancel
+        .run_until_cancelled(operation)
+        .await
+        .ok_or(AppError::RemoteSenderInterrupted)
+}
+
 /// 唯一的 Receiver-message consumer；完成协议与所有 terminal transitions 在此收口。
 async fn process_requests_and_acks(context: RequestLoopContext<'_>) -> Result<()> {
     let RequestLoopContext {
+        advertised,
+        cancel,
+        mirror,
         source,
         ndx_table,
-        completed_paths,
-        checkpoint_path,
+        checkpoint,
         stats_consumer,
         ledger,
     } = context;
     let SourceTransferContext {
-        transport,
-        src_storage,
-        qos,
-        enable_acl,
+        transport, src_storage, ..
     } = &source;
+    let idle_timeout = transport.idle_timeout;
+    // 所有分支都在等待传输或统计前释放索引锁。
+    let table = || ndx_table.lock().unwrap_or_else(PoisonError::into_inner);
+    let lookup = |ndx| table().get(ndx).cloned();
+    let release = |ndx| table().release(ndx);
+    let source_failure = |ledger: &mut SenderSessionLedger, ndx, entry: &ObservedItem, reason: StorageError| {
+        ledger.record_entry_error();
+        release(ndx);
+        record_copy_error(
+            stats_consumer,
+            entry.get_relative_path().to_path_buf(),
+            reason.to_string(),
+        )
+    };
+    let mut last_skipped_start = None;
     info!("[Sender Remote] Processing transfer requests + collecting acks");
+    // 清单仍在生成时不能要求对端结束请求。传输、通知和 checkpoint 期间不消耗等待预算。
+    let mut inventory_sent = false;
+    let mut deadline = Instant::now() + idle_timeout;
+    let mut published = 0;
+    let mut finalized = 0;
+    let mut basis = None;
+    let mut listing = 0;
     loop {
-        match transport.recv().await {
-            Some(ReceiverMsg::TransferRequest { ndx, decision }) => {
-                let entry = ndx_table
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .get(ndx)
-                    .cloned();
+        let message = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return Err(AppError::RemoteSenderInterrupted),
+            _ = advertised.notified(), if !inventory_sent => {
+                inventory_sent = true;
+                deadline = Instant::now() + idle_timeout;
+                continue;
+            }
+            _ = sleep_until(deadline), if inventory_sent => {
+                return Err(AppError::RemoteSessionIdle {
+                    phase: if ledger.transfer_done_sent() { "AllDone" } else { "RequestsDone" },
+                });
+            }
+            message = transport.inner.recv() => message,
+        };
+        match message {
+            Some(request @ (ReceiverMsg::TransferRequest { ndx, .. } | ReceiverMsg::Redo { ndx })) => {
+                let entry = lookup(ndx);
                 if let Some(entry) = entry {
-                    record_classification(stats_consumer, decision, entry.clone()).await?;
-                    if matches!(
-                        send_full_transfer(*transport, src_storage, &entry, ndx, *qos, *enable_acl).await?,
-                        SourceTransferOutcome::SourceFailed
-                    ) && ledger.record_indexed_error(ndx)
+                    // 复用链接的分类由目标核验成功后的 VerifiedLink 确认。
+                    if let ReceiverMsg::TransferRequest { decision, .. } = request
+                        && !(entry.get_is_symlink()
+                            && matches!(decision, TransferDecision::Skip | TransferDecision::MetadataOnly))
                     {
-                        record_copy_error(
-                            stats_consumer,
-                            entry.get_relative_path().to_path_buf(),
-                            format!("source read failed for ndx {ndx}"),
-                        )
-                        .await?;
+                        record_classification(stats_consumer, decision, entry.clone()).await?;
+                        ledger.record_transfer();
                     }
-                    ledger.record_transfer();
+                    if let SourceTransferOutcome::SourceFailed(reason) = source.send_full(cancel, &entry, ndx).await? {
+                        source_failure(ledger, ndx, &entry, reason).await?;
+                    }
                 } else {
                     error!("[Sender Remote] Unknown NDX {ndx}");
+                    continue;
                 }
             }
             Some(ReceiverMsg::DeltaTransferRequest {
@@ -521,38 +734,45 @@ async fn process_requests_and_acks(context: RequestLoopContext<'_>) -> Result<()
                 block_size,
                 signatures,
             }) => {
-                let entry = ndx_table
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .get(ndx)
-                    .cloned();
+                let entry = lookup(ndx);
                 if let Some(entry) = entry {
                     record_classification(stats_consumer, TransferDecision::DeltaTransfer, entry.clone()).await?;
-                    if matches!(
-                        send_delta_transfer(&source, &entry, ndx, block_size, signatures).await?,
-                        SourceTransferOutcome::Sent
-                    ) {
-                        ledger.record_transfer();
-                    } else if ledger.record_indexed_error(ndx) {
-                        record_copy_error(
-                            stats_consumer,
-                            entry.get_relative_path().to_path_buf(),
-                            format!("delta source read failed for ndx {ndx}"),
-                        )
-                        .await?;
+                    match send_payload(
+                        *transport,
+                        src_storage,
+                        &entry,
+                        ndx,
+                        source.qos,
+                        Some(DeltaMatcher::new(&signatures, block_size)),
+                        cancel,
+                    )
+                    .await?
+                    {
+                        SourceTransferOutcome::Sent => ledger.record_transfer(),
+                        SourceTransferOutcome::SourceFailed(reason) => {
+                            source_failure(ledger, ndx, &entry, reason).await?;
+                        }
                     }
                 } else {
                     error!("[Sender Remote] Unknown NDX {ndx} for delta");
+                    continue;
                 }
             }
             Some(ReceiverMsg::CopySkipped { ndx, reason }) => {
-                let item = ndx_table
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .get(ndx)
-                    .cloned();
+                let item = release(ndx);
                 let item =
                     item.ok_or_else(|| AppError::CopyError(format!("Receiver skipped unknown observation {ndx}")))?;
+                // QUIC 把每个版本解码为独立观察。跳过回执在清单流上有序，
+                // 用原始版本下标恢复这组连续编号的起点，首个实际跳过才计数。
+                let start = usize::try_from(ndx)
+                    .ok()
+                    .and_then(|index| index.checked_sub(item.version_index.unwrap_or(0)))
+                    .ok_or_else(|| AppError::RemoteAdvertisementProtocol {
+                        reason: "Invalid skipped version index".into(),
+                    })?;
+                if last_skipped_start.replace(start) == Some(start) {
+                    continue;
+                }
                 StatisticConsumer::record_message(
                     stats_consumer,
                     &StorageEntryMessage::CopySkipped {
@@ -562,35 +782,23 @@ async fn process_requests_and_acks(context: RequestLoopContext<'_>) -> Result<()
                 )
                 .await?;
             }
-            Some(ReceiverMsg::ClassifiedObservation { ndx, decision }) => {
-                let item = ndx_table
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .get(ndx)
-                    .cloned();
+            Some(
+                ReceiverMsg::ClassifiedObservation { ndx, decision } | ReceiverMsg::VerifiedLink { ndx, decision },
+            ) => {
+                // 目录版本本地创建后还会通过 Success 确认路径。
+                let item = if decision == TransferDecision::FullTransfer {
+                    lookup(ndx)
+                } else {
+                    release(ndx)
+                };
                 if let Some(item) = item {
                     record_classification(stats_consumer, decision, item).await?;
+                } else {
+                    continue;
                 }
             }
             Some(ReceiverMsg::Classified { entry, decision }) => {
                 record_classification(stats_consumer, decision, entry.into()).await?;
-            }
-            Some(ReceiverMsg::Redo { ndx }) => {
-                let entry = ndx_table
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .get(ndx)
-                    .cloned();
-                if let Some(entry) = entry {
-                    if matches!(
-                        send_full_transfer(*transport, src_storage, &entry, ndx, *qos, *enable_acl).await?,
-                        SourceTransferOutcome::SourceFailed
-                    ) {
-                        ledger.record_indexed_error(ndx);
-                    }
-                } else {
-                    error!("[Sender Remote] Unknown NDX {ndx} for redo");
-                }
             }
             Some(ReceiverMsg::RequestsDone) => {
                 if !ledger.transfer_done_sent() {
@@ -598,49 +806,132 @@ async fn process_requests_and_acks(context: RequestLoopContext<'_>) -> Result<()
                         "[Sender Remote] All requests received, {} files to transfer",
                         ledger.transfer_count()
                     );
-                    transport.send(SenderMsg::TransferDone).await?;
+                    let terminal = if mirror.is_some() {
+                        SenderMsg::MirrorTransferDone
+                    } else {
+                        SenderMsg::TransferDone
+                    };
+                    session_io(cancel, transport.send(terminal)).await??;
                     ledger.transition(RemoteSenderSessionLifecycle::TransferDoneSent);
+                } else {
+                    continue;
                 }
             }
             Some(ReceiverMsg::Success { ndx }) => {
-                let relative_path = ndx_table
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .get(ndx)
-                    .map(|entry| entry.get_relative_path().to_string_lossy().to_string());
-                record_success_and_checkpoint(relative_path, ledger, completed_paths, checkpoint_path).await;
+                // 编号只发布一次，首次终态取走观察，迟到的成功和错误均不再计数。
+                if let Some(entry) = release(ndx) {
+                    let path = entry.get_relative_path().to_string_lossy().into_owned();
+                    checkpoint.record(path, ledger).await;
+                } else {
+                    continue;
+                }
             }
             Some(ReceiverMsg::EntrySuccess { ref entry }) => {
-                record_success_and_checkpoint(
-                    Some(entry.get_relative_path().to_string_lossy().to_string()),
-                    ledger,
-                    completed_paths,
-                    checkpoint_path,
-                )
-                .await;
+                // 仅普通目录使用无编号成功回执。文件和链接必须通过编号取走观察。
+                if !entry.get_is_dir() || entry.get_is_symlink() {
+                    continue;
+                }
+                checkpoint
+                    .record(entry.get_relative_path().to_string_lossy().into_owned(), ledger)
+                    .await;
             }
-            Some(ReceiverMsg::Progress(snapshot)) => apply_progress(stats_consumer, snapshot).await,
-            Some(ReceiverMsg::EntryError { entry, reason }) => {
-                let path = entry.get_relative_path().to_path_buf();
-                error!("[Sender Remote] Entry failed {path:?}: {reason}");
-                ledger.record_entry_error();
-                record_copy_error(stats_consumer, path, reason).await?;
+            Some(ReceiverMsg::ListingProgress { steps }) => {
+                if ledger.transfer_done_sent() || steps <= listing {
+                    continue;
+                }
+                listing = steps;
             }
-            Some(ReceiverMsg::Error { ndx, reason }) if ndx < 0 => {
-                return Err(AppError::CopyError(reason));
+            Some(ReceiverMsg::BasisProgress { ndx, bytes }) => {
+                // 分类按清单编号顺序进行，进度和请求同流。只需保留一个高水位。
+                if ledger.transfer_done_sent()
+                    || bytes == 0
+                    || basis >= Some((ndx, bytes))
+                    || table().get(ndx).is_none()
+                {
+                    continue;
+                }
+                basis = Some((ndx, bytes));
             }
-            Some(ReceiverMsg::Error { ndx, reason }) => {
-                error!("[Sender Remote] NDX {ndx} failed: {reason}");
-                if ledger.record_indexed_error(ndx) {
-                    let path = ndx_table
-                        .lock()
-                        .unwrap_or_else(PoisonError::into_inner)
-                        .get(ndx)
-                        .map_or_else(
-                            || PathBuf::from(format!("<ndx-{ndx}>")),
-                            |entry| entry.get_relative_path().to_path_buf(),
-                        );
-                    record_copy_error(stats_consumer, path, reason).await?;
+            Some(ReceiverMsg::DirectoriesFinalized { count }) => {
+                if !ledger.transfer_done_sent() || count <= finalized {
+                    continue;
+                }
+                finalized = count;
+            }
+            Some(ReceiverMsg::Progress(snapshot)) => {
+                let bytes = snapshot.bytes_transferred;
+                apply_progress(stats_consumer, snapshot).await;
+                if bytes <= published {
+                    continue;
+                }
+                published = bytes;
+            }
+            Some(
+                frame @ (ReceiverMsg::EntryError { .. }
+                | ReceiverMsg::Error { .. }
+                | ReceiverMsg::TargetPreserved { .. }),
+            ) => {
+                if !ledger.record_diagnostic(stats_consumer, ndx_table, frame).await? {
+                    continue;
+                }
+                if ledger.retention_closed {
+                    return Err(AppError::RemoteAdvertisementPeerFailed {
+                        diagnostic: "镜像清理未启动，接收端已报告保留范围".into(),
+                    });
+                }
+            }
+            Some(ReceiverMsg::CheckSource { path }) => {
+                let Some((configured, policy)) = mirror.filter(|_| ledger.transfer_done_sent()) else {
+                    return Err(AppError::RemoteAdvertisementProtocol {
+                        reason: "Unexpected source check".into(),
+                    });
+                };
+                validate_relative_path(Path::new(&path))?;
+                let key = storage_path(Path::new(&path))?;
+                // 子项、根绑定复核和回执共用一次预算，背压不能重新计时。
+                let limit = policy.operation_timeout.min(idle_timeout).min(MIRROR_CHECK_TIMEOUT);
+                let check_cancel = cancel.child_token();
+                let mut presence = SourcePresence::Unknown;
+                let exchange = async {
+                    let _guard = check_cancel.clone().drop_guard();
+                    let absent = mirror_source_absent(src_storage, configured, &key, policy, &check_cancel).await?;
+                    presence = if absent {
+                        SourcePresence::Absent
+                    } else {
+                        SourcePresence::Present
+                    };
+                    transport.inner.send(SenderMsg::SourceStatus { path, absent }).await?;
+                    Ok::<_, AppError>(())
+                };
+                let result = tokio::select! {
+                    biased;
+                    () = cancel.cancelled() => Err(AppError::RemoteSenderInterrupted),
+                    () = sleep_until(Instant::now() + limit) => Err(AppError::MirrorCheckTimeout { path: key.as_str().into() }),
+                    result = exchange => result,
+                };
+                if let Err(error) = result {
+                    let (reason, detail) = match presence {
+                        SourcePresence::Unknown => (TargetRetentionReason::SourceQueryFailed, "源端复核未完成"),
+                        SourcePresence::Present => (
+                            TargetRetentionReason::SourceDeletionUnconfirmed,
+                            "源路径仍存在，回执交付未确认",
+                        ),
+                        SourcePresence::Absent => (
+                            TargetRetentionReason::StaleEvidence,
+                            "源路径已缺失，回执交付未确认，目标删除结果未知",
+                        ),
+                    };
+                    let mut retention = TargetRetention::entry(&key, reason);
+                    retention.source_presence = presence;
+                    StatisticConsumer::record_message(
+                        stats_consumer,
+                        &StorageEntryMessage::TargetPreserved {
+                            retention: Box::new(retention),
+                            reason: format!("{detail}，停止清理。{error}"),
+                        },
+                    )
+                    .await?;
+                    return Err(error);
                 }
             }
             Some(ReceiverMsg::AllDone) => {
@@ -649,16 +940,35 @@ async fn process_requests_and_acks(context: RequestLoopContext<'_>) -> Result<()
                         "Received AllDone before RequestsDone/TransferDone".into(),
                     ));
                 }
+                let pending = table().pending();
+                if pending > 0 {
+                    return Err(AppError::RemoteAdvertisementProtocol {
+                        reason: format!("AllDone with {pending} missing indexed outcomes"),
+                    });
+                }
                 ledger.transition(RemoteSenderSessionLifecycle::Completed);
                 break;
             }
             Some(other) => {
                 debug!("[Sender Remote] Ignoring message: {:?}", std::mem::discriminant(&other));
+                continue;
             }
             None => return Err(AppError::CopyError("Transport closed during request/ack phase".into())),
         }
+        deadline = Instant::now() + idle_timeout;
     }
     Ok(())
+}
+
+async fn mirror_source_absent(
+    src: &StorageContext, configured: &str, key: &StoragePath, policy: NamespaceReadPolicy, cancel: &CancellationToken,
+) -> StorageResult<bool> {
+    let status = read_namespace_entry(src.storage(), key, None, policy, cancel).await?;
+    if !matches!(status, NamespaceReadOutcome::Descriptor { descriptor: None, .. }) {
+        return Ok(false);
+    }
+    src.confirm_visible_root(configured, key, None, policy, cancel).await?;
+    Ok(true)
 }
 
 pub(super) async fn record_classification(
@@ -724,46 +1034,50 @@ pub(super) fn classification_to_stats_message(
     }
 }
 
-pub(super) async fn record_success_and_checkpoint(
-    relative_path: Option<String>, ledger: &mut SenderSessionLedger, completed_paths: &mut HashSet<String>,
-    checkpoint_path: &Path,
-) {
-    let success_count = ledger.record_success();
-    if let Some(path) = relative_path {
-        completed_paths.insert(path);
-    }
-    if success_count.is_multiple_of(100)
-        && let Ok(data) = serde_json::to_string(&completed_paths)
-    {
-        let _ = tokio::fs::write(checkpoint_path, data).await;
-    }
+// 已完成路径只用于本轮诊断，不作为下轮跳过文件的依据。每行保存一批，避免重读历史。
+struct SenderCheckpoint {
+    path: PathBuf,
+    batch: Vec<String>,
+    started: bool,
 }
 
-async fn load_checkpoint(path: &Path) -> HashSet<String> {
-    match tokio::fs::read_to_string(path).await {
-        Ok(data) if !data.is_empty() => serde_json::from_str(&data).unwrap_or_else(|error| {
-            warn!("[Sender Remote] Checkpoint 解析失败: {error}, 将从头开始");
-            HashSet::new()
-        }),
-        Ok(_) => HashSet::new(),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => HashSet::new(),
-        Err(error) => {
-            warn!("[Sender Remote] 读取 checkpoint 失败: {error}, 将从头开始");
-            HashSet::new()
+impl SenderCheckpoint {
+    // 收尾时只保留本轮的已确认路径；本轮没有成功项时也覆盖上次的明细。
+    async fn finish_partial(&mut self) {
+        if !self.started || !self.batch.is_empty() {
+            self.flush().await;
         }
     }
-}
 
-async fn save_or_clear_checkpoint(path: &Path, completed_paths: &HashSet<String>, error_count: u64) {
-    if error_count == 0 {
-        let _ = tokio::fs::remove_file(path).await;
-        info!("[Sender Remote] Checkpoint cleared (all entries succeeded)");
-    } else if let Ok(data) = serde_json::to_string(completed_paths) {
-        let _ = tokio::fs::write(path, data).await;
-        info!(
-            "[Sender Remote] Checkpoint saved: {} entries completed",
-            completed_paths.len()
-        );
+    async fn record(&mut self, path: String, ledger: &mut SenderSessionLedger) {
+        ledger.record_success();
+        self.batch.push(path);
+        if self.batch.len() == 100 {
+            self.flush().await;
+        }
+    }
+
+    async fn flush(&mut self) {
+        if let Err(error) = self.write_batch().await {
+            warn!("[Sender Remote] 保存已完成路径失败: {error}");
+        }
+        self.batch.clear();
+    }
+
+    async fn write_batch(&mut self) -> io::Result<()> {
+        let mut line = serde_json::to_vec(&self.batch)?;
+        line.push(b'\n');
+        let mut file = OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(!self.started)
+            .append(self.started)
+            .open(&self.path)
+            .await?;
+        file.write_all(&line).await?;
+        file.flush().await?;
+        self.started = true;
+        Ok(())
     }
 }
 
@@ -776,14 +1090,22 @@ fn stage_error(stage: &'static str, source: AppError) -> AppError {
 
 /// 在发送 FileBegin 前由原生 source session 校验观察，并钉住所选源版本。
 async fn open_observed_source(
-    storage: &StorageContext, item: &ObservedItem, qos: Option<&QosManager>,
+    storage: &StorageContext, item: &ObservedItem, qos: Option<&QosManager>, idle: Duration, cancel: CancellationToken,
 ) -> StorageResult<ExpertSourceSession> {
-    let maximum = NonZeroUsize::new(storage.block_size as usize).unwrap_or(NonZeroUsize::MIN);
+    // 按请求限速的后端在读取前等待整个块的额度，给读取及网络传输留出预算。
+    let mut chunk = storage.block_size;
+    if let Some(qos) = qos
+        && let Some(rate) = &qos.config().bandwidth
+    {
+        let bytes = u128::from(parse_bandwidth_string(rate)?).saturating_mul(idle.as_nanos()) / 3_000_000_000;
+        chunk = chunk.min(u64::try_from(bytes).unwrap_or(u64::MAX).max(1));
+    }
+    let maximum = NonZeroUsize::new(chunk as usize).unwrap_or(NonZeroUsize::MIN);
     let mut request = ExpertSourceRequest::from_shared_observation(
         storage.roles.clone(),
         Arc::clone(&item.entry),
         item.version_index,
-        CancellationToken::new(),
+        cancel,
     )?
     .with_maximum_chunk_bytes(maximum);
     if let Some(qos) = qos {

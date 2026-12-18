@@ -53,7 +53,7 @@ impl Metadata for StalledNamespace {
     }
 }
 
-fn storage() -> StorageContext {
+pub(crate) fn storage() -> StorageContext {
     let unavailable = CapabilityAvailability::Unsupported(UnsupportedReason::new("unused in traversal test").unwrap());
     let roles = StorageBuilder::new(
         BackendIdentity::new(BackendKind::S3, "recovery-options").unwrap(),
@@ -154,4 +154,20 @@ async fn ordinary_walk_cannot_enable_replay_without_a_resume_consumer() {
         ..WalkOptions::default()
     };
     assert!(storage.walkdir(None, options).await.is_err());
+}
+
+#[tokio::test]
+async fn numbered_inventory_preserves_the_native_timeout() {
+    use crate::error::StorageError;
+    let options = WalkOptions {
+        operation_timeout: Some(Duration::from_millis(20)),
+        ..WalkOptions::default()
+    };
+    let mut pages = storage().directory_inventory(&options).unwrap();
+    let item = timeout(Duration::from_secs(1), pages.next()).await.unwrap();
+    assert!(
+        matches!(item, Some(Err(StorageError::RemoteScan(ref error)))
+        if error.kind == RemoteScanFailureKind::OperationTimedOut),
+        "{item:?}"
+    );
 }

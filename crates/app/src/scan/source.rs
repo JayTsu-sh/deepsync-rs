@@ -72,11 +72,6 @@ impl StorageContext {
         Ok((execution.session, execution.failure))
     }
 
-    fn traversal(&self, sub: Option<&Path>, options: &WalkOptions, blocks: bool) -> Result<TraversalSession> {
-        let request = self.traversal_request(sub, options, blocks)?;
-        Ok(self.start_traversal(request, options)?.session)
-    }
-
     /// 产品显式选择扫描顺序及恢复语义；不由 backend 或数据库开关推断。
     pub fn scan_source(
         &self, options: &WalkOptions, mode: ScanSourceMode, cancel: CancellationToken,
@@ -114,17 +109,19 @@ impl StorageContext {
     }
 
     /// 枚举已由父页处理其自身对象的目录；只返回直接子条目。
-    pub async fn read_directory(&self, directory: &Path, include_tags: bool) -> Result<WalkDirAsyncIterator> {
-        self.walkdir_with_root_policy(
-            Some(directory),
-            WalkOptions {
-                depth: Some(1),
-                include_tags,
-                ..Default::default()
-            },
-            false,
-        )
-        .await
+    pub async fn read_directory(
+        &self, directory: &Path, include_tags: bool, include_acl: bool, operation_timeout: std::time::Duration,
+    ) -> Result<WalkDirAsyncIterator> {
+        let mut options = WalkOptions {
+            depth: Some(1),
+            operation_timeout: Some(operation_timeout),
+            include_tags,
+            ..Default::default()
+        };
+        if include_acl {
+            options.capture_acl(&self.roles)?;
+        }
+        self.walkdir_with_root_policy(Some(directory), options, false).await
     }
 
     async fn walkdir_with_root_policy(
@@ -297,9 +294,15 @@ impl StorageContext {
     }
     /// 交付原生目录块；历史顺序和必需事实在编号／传输前完成准入。
     pub fn directory_inventory(&self, options: &WalkOptions) -> Result<DirectoryInventory> {
+        let validation = validation_for(&self.roles, options)?;
+        let request = self.traversal_request(None, options, true)?;
+        let cancel = request.cancel.clone();
+        let execution = self.start_traversal(request, options)?;
         Ok(DirectoryInventory {
-            validation: validation_for(&self.roles, options)?,
-            session: self.traversal(None, options, true)?,
+            validation,
+            cancel,
+            guard: execution.failure,
+            session: execution.session,
             histories: HistorySequence::default(),
             ended: false,
         })
@@ -322,6 +325,8 @@ pub(crate) async fn deliver(
 }
 /// 有界原生目录流，不持有 NDX、wire 页或整棵目录的观察。
 pub struct DirectoryInventory {
+    cancel: CancellationToken,
+    guard: ScanFailureSignal,
     validation: ObservationValidation,
     session: TraversalSession,
     histories: HistorySequence,
@@ -333,14 +338,16 @@ impl DirectoryInventory {
         if self.ended {
             return None;
         }
-        match self.session.next_item(&mut Vec::new()).await {
-            Some(TraversalItem::Resumed(event)) => {
-                self.histories = HistorySequence::default();
-                Some(Ok(TraversalItem::Resumed(event)))
-            }
+        let item = self.session.next_item(&mut Vec::new()).await;
+        if let Some(failure) = self.guard.failure() {
+            self.ended = true;
+            return Some(Err(failure.into()));
+        }
+        match item {
             Some(TraversalItem::Entry(entry)) => match self.histories.check(&entry, self.validation) {
                 Ok(()) => Some(Ok(TraversalItem::Entry(entry))),
                 Err(error) => {
+                    self.cancel.cancel();
                     self.ended = true;
                     Some(Err(error))
                 }
@@ -357,7 +364,12 @@ impl DirectoryInventory {
         }
     }
 
-    pub async fn finish(self) -> std::result::Result<TraversalOutcome, TraversalTerminalFailure> {
+    pub async fn finish(mut self) -> std::result::Result<TraversalOutcome, TraversalTerminalFailure> {
+        // 编号或投递中止后先取消原生生产者，再读到 EOF 并等它收尾。
+        if !self.ended || self.guard.failure().is_some() || !self.histories.is_complete() {
+            self.cancel.cancel();
+        }
+        while self.session.next_item(&mut Vec::new()).await.is_some() {}
         self.session.finish().await
     }
 }
@@ -584,6 +596,15 @@ impl Default for WalkOptions {
 }
 
 impl WalkOptions {
+    pub(crate) fn capture_acl(&mut self, storage: &Storage) -> Result<()> {
+        let plan = match self.observation_plan {
+            Some(plan) => plan,
+            None => observation_plan(tags_required(storage, self.include_tags)?),
+        };
+        self.observation_plan = Some(plan.with_acl(ObservationMode::BestEffort));
+        Ok(())
+    }
+
     pub(crate) fn dsl_filter(&self) -> DslTraversalFilter {
         let filter = DslTraversalFilter::new(self.match_expressions.clone(), self.exclude_expressions.clone());
         match self.filter_time_anchor {

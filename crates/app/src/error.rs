@@ -9,7 +9,7 @@ use std::time::SystemTimeError;
 
 // 外部crate
 use data_mover::error::StorageError as DataMoverStorageError;
-use data_mover::model::{BackendKind, ModelValueError, SnapshotDecodeError};
+use data_mover::model::{BackendKind, ModelValueError, SnapshotDecodeError, StoragePath};
 use data_mover::storage::endpoint::EndpointError;
 use data_mover::transfer::{TransferFailure, TransferValueError};
 use data_mover::traversal::TraversalTerminalFailure;
@@ -50,6 +50,20 @@ impl Display for CopyStep {
             Self::SourceCleanup => "clean up source entry",
         })
     }
+}
+
+#[derive(Debug, Clone, Error)]
+pub enum MirrorPlanFailure {
+    #[error("镜像候选条数超出上限 {limit}，整轮保留旧目标")]
+    CountLimit { limit: usize, path: StoragePath },
+    #[error("镜像候选快照总字节数超出上限 {limit}，整轮保留旧目标")]
+    ByteLimit { limit: usize, path: StoragePath },
+    #[error("镜像候选 {path} 快照编码失败，整轮保留旧目标：{source}")]
+    Encode {
+        path: StoragePath,
+        #[source]
+        source: ModelValueError,
+    },
 }
 
 /// 应用程序的专用错误枚举
@@ -293,6 +307,12 @@ pub enum AppError {
         reported_failures: u64,
     },
 
+    #[error(transparent)]
+    MirrorPlanUnavailable(#[from] MirrorPlanFailure),
+
+    #[error("镜像源端复核超时，停止清理。路径 {path:?}")]
+    MirrorCheckTimeout { path: PathBuf },
+
     /// remote advertisement wire 违反分页、NDX、snapshot 或 terminal 合同。
     #[error("Remote advertisement protocol error: {reason}")]
     RemoteAdvertisementProtocol { reason: String },
@@ -381,7 +401,12 @@ pub enum AppError {
         source: Box<AppError>,
     },
 
+    #[error("Remote session idle while waiting for {phase}")]
+    RemoteSessionIdle { phase: &'static str },
+
     /// Remote Sender negotiated session 的阶段化失败，保留原始 typed error chain。
+    #[error("Remote sender interrupted by caller. Receiver outcome unconfirmed")]
+    RemoteSenderInterrupted,
     #[error("Remote Sender session {stage}: {source}")]
     SenderSessionStage {
         stage: &'static str,

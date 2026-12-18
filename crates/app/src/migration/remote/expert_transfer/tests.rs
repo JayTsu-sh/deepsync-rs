@@ -54,6 +54,10 @@ struct ScriptedReceiver {
 
 #[async_trait::async_trait]
 impl ReceiverTransport for ScriptedReceiver {
+    async fn closed(&self) {
+        std::future::pending::<()>().await;
+    }
+
     async fn recv(&self) -> Option<SenderMsg> {
         self.incoming.lock().await.pop_front()
     }
@@ -391,7 +395,7 @@ async fn real_quic_runs_the_same_local_expert_state_machine() -> TestResult {
 
     let (endpoint, cert) = quic::bind("[::1]:0".parse()?)?;
     let address = local_addr(&endpoint)?;
-    let accept = tokio::spawn(async move { quic::accept_connection(&endpoint).await });
+    let accept = tokio::spawn(async move { quic::accept_connection(&endpoint, Duration::from_secs(5)).await });
     let sender = quic::connect(address, "localhost", Some(CertificateDer::from(cert))).await?;
     sender.send(SenderMsg::Handshake(ProtocolHandshake::current())).await?;
     let receiver = accept.await??;

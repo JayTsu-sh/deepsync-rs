@@ -332,12 +332,13 @@ pub async fn cli_match() -> error::Result<()> {
         }
         #[cfg(feature = "remote")]
         Commands::Serve {
+            exclusive_target,
             listen,
             dest_path,
             tls_cert_out,
             token,
         } => {
-            commands::serve_cmd(listen, dest_path, tls_cert_out, token).await?;
+            commands::serve_cmd(listen, dest_path, tls_cert_out, token, *exclusive_target).await?;
         }
         Commands::CopyChanges {
             job_id,

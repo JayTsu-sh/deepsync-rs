@@ -17,6 +17,9 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 #![allow(clippy::pedantic)]
 
+#[path = "remote_process_e2e/mirror_faults.rs"]
+mod mirror_faults;
+
 use std::collections::HashSet;
 use std::fs;
 use std::io::Read;
@@ -791,12 +794,20 @@ fn test_remote_process_e2e_without_delete_target_keeps_orphan() {
     assert!(orphan_path.exists(), "未传 --delete-target 时，目标端孤儿文件应保留");
 }
 
-/// `--delete-target`（issue #23）传入后：目标端存在但源端已不存在的文件应被清理，
-/// 主路径覆盖 CLI flag → `SyncJobConfig.delete_target` → `SessionConfig` →
-/// Receiver orphan-delete → `Classified{Deleted}` 全链路。
+/// 发送端请求清理后，只有声明独占的接收端才能移除已核验的孤儿文件。
 #[test]
 #[serial]
 fn test_remote_process_e2e_delete_target_removes_orphan() {
+    check_orphan_cleanup(true);
+}
+
+#[test]
+#[serial]
+fn test_remote_process_e2e_delete_target_without_exclusive_keeps_orphan() {
+    check_orphan_cleanup(false);
+}
+
+fn check_orphan_cleanup(exclusive: bool) {
     let tmp = tempfile::tempdir().expect("create tempdir");
     let tmp_path = tmp.path();
 
@@ -806,7 +817,7 @@ fn test_remote_process_e2e_delete_target_removes_orphan() {
     fs::create_dir_all(&dest_dir).expect("create dest dir");
     let rel_paths = populate_src_dir(&src_dir);
     let orphan_path = dest_dir.join("orphan.txt");
-    fs::write(&orphan_path, b"stale file, should be removed with --delete-target").expect("write orphan file");
+    fs::write(&orphan_path, b"prior").expect("write orphan file");
 
     let cert_path = tmp_path.join("server.crt");
     let config_path = tmp_path.join("config.toml");
@@ -823,6 +834,13 @@ fn test_remote_process_e2e_delete_target_removes_orphan() {
         .arg("-c")
         .arg(&config_path)
         .arg("serve")
+        .args(exclusive.then_some("--exclusive-target"))
+        .args(
+            exclusive
+                .then_some(["--token", "mirror-test-only"])
+                .into_iter()
+                .flatten(),
+        )
         .arg("--listen")
         .arg(&listen_addr)
         .arg("--tls-cert-out")
@@ -848,6 +866,12 @@ fn test_remote_process_e2e_delete_target_removes_orphan() {
         .arg("--tls-server-cert")
         .arg(&cert_path)
         .arg("--delete-target")
+        .args(
+            exclusive
+                .then_some(["--token", "mirror-test-only"])
+                .into_iter()
+                .flatten(),
+        )
         .arg(&src_dir)
         .arg(&dest_dir);
     sender_cmd.assert().success();
@@ -860,7 +884,11 @@ fn test_remote_process_e2e_delete_target_removes_orphan() {
     );
 
     assert_dest_matches_src(&src_dir, &dest_dir, &rel_paths);
-    assert!(!orphan_path.exists(), "传入 --delete-target 后，目标端孤儿文件应被清理");
+    if exclusive {
+        assert!(!orphan_path.exists(), "双端授权后，已核验的孤儿文件应被清理");
+    } else {
+        assert_eq!(fs::read(&orphan_path).expect("read preserved target"), b"prior");
+    }
 }
 
 /// `--delete-target` 回归：目标端**已存在的未变更子目录**不是孤儿，不得被整树删除后
@@ -952,6 +980,8 @@ fn test_remote_process_e2e_delete_target_preserves_existing_subdir() {
         .arg("-c")
         .arg(&config_path)
         .arg("serve")
+        .arg("--exclusive-target")
+        .args(["--token", "mirror-test-only"])
         .arg("--listen")
         .arg(&listen_addr)
         .arg("--tls-cert-out")
@@ -977,6 +1007,7 @@ fn test_remote_process_e2e_delete_target_preserves_existing_subdir() {
         .arg("--tls-server-cert")
         .arg(&cert_path)
         .arg("--delete-target")
+        .args(["--token", "mirror-test-only"])
         .arg(&src_dir)
         .arg(&dest_dir);
     sender_cmd.assert().success();
@@ -1791,11 +1822,7 @@ fn parse_error_stats_total(stdout: &str) -> u64 {
     stdout
         .lines()
         .find(|l| l.contains('│') && l.contains("total"))
-        .and_then(|l| {
-            l.split_whitespace()
-                .filter(|s| s.chars().all(|c| c.is_ascii_digit()))
-                .next_back()
-        })
+        .and_then(|l| l.split_whitespace().rfind(|s| s.chars().all(|c| c.is_ascii_digit())))
         .and_then(|s| s.parse().ok())
         .unwrap_or(0)
 }
@@ -1820,6 +1847,8 @@ fn test_remote_process_e2e_partial_failure_exit_zero_with_nonzero_report() {
     fs::create_dir_all(&dest_dir).expect("create dest dir");
     let rel_paths = populate_src_dir(&src_dir);
 
+    let prior = dest_dir.join("old.txt");
+    fs::write(&prior, b"prior").expect("write old target");
     let unreadable_path = src_dir.join("unreadable.bin");
     fs::write(&unreadable_path, b"content Sender will fail to read").expect("write unreadable file");
     fs::set_permissions(&unreadable_path, fs::Permissions::from_mode(0o000)).expect("chmod 0o000");
@@ -1839,6 +1868,8 @@ fn test_remote_process_e2e_partial_failure_exit_zero_with_nonzero_report() {
         .arg("-c")
         .arg(&config_path)
         .arg("serve")
+        .arg("--exclusive-target")
+        .args(["--token", "mirror-test-only"])
         .arg("--listen")
         .arg(&listen_addr)
         .arg("--tls-cert-out")
@@ -1869,6 +1900,8 @@ fn test_remote_process_e2e_partial_failure_exit_zero_with_nonzero_report() {
         .arg("sync")
         .arg("--id")
         .arg("remote_partial_failure_e2e")
+        .arg("--delete-target")
+        .args(["--token", "mirror-test-only"])
         .arg("--remote")
         .arg(&listen_addr)
         .arg("--tls-server-cert")
@@ -1895,6 +1928,11 @@ fn test_remote_process_e2e_partial_failure_exit_zero_with_nonzero_report() {
         "读取失败的文件不应出现在 dest"
     );
 
+    assert_eq!(
+        fs::read(&prior).expect("incomplete mirror must preserve old target"),
+        b"prior"
+    );
+
     // 关键断言 3：终态报表如实反映该失败（此前 Sender 从不构造 StorageEntryMessage::Error，
     // ERROR STATISTICS 与 HTTP 回调 error_count 恒为 0，唯一可见出口只有退出码；
     // 本次改动后报表才是失败的机器可见来源）
@@ -1903,4 +1941,68 @@ fn test_remote_process_e2e_partial_failure_exit_zero_with_nonzero_report() {
         error_total, 1,
         "Sender 报表 ERROR STATISTICS total 应为 1（1 个文件读取失败），实际 stdout:\n{stdout}"
     );
+}
+
+#[test]
+fn remote_rejects_ambiguous_selection_before_connecting() {
+    for (scan, flags, expected) in [
+        ("", vec!["--delete-target", "--match", "type==file"], "--delete-target"),
+        (
+            "exclude = 'name==\"keep.txt\"'",
+            vec!["--delete-target"],
+            "--delete-target",
+        ),
+        ("", vec!["--file-list", "selection.txt"], "--file-list"),
+    ] {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        fs::write(
+            dir.join("config.toml"),
+            format!("[database]\nenabled=false\n[scan]\n{scan}\n"),
+        )
+        .unwrap();
+        fs::write(dir.join("selection.txt"), "keep.txt\n").unwrap();
+        let output = AssertCommand::new(cargo_bin("deepsync"))
+            .env("CARGO_MANIFEST_DIR", dir.join("fake_manifest"))
+            .current_dir(dir)
+            .args(["-c", "config.toml", "sync", "--remote", "invalid-address"])
+            .args(flags)
+            .args(["src", "dest"])
+            .assert()
+            .failure();
+        let error = String::from_utf8_lossy(&output.get_output().stderr);
+        assert!(error.contains(expected), "{error}");
+    }
+}
+
+#[test]
+#[serial]
+fn exclusive_receiver_requires_nonblank_token_before_startup() {
+    for token in [None, Some(""), Some("  ")] {
+        let tmp = tempfile::tempdir().unwrap();
+        fs::write(tmp.path().join("config.toml"), "[database]\nenabled = false\n").unwrap();
+        let mut cmd = AssertCommand::new(cargo_bin("deepsync"));
+        cmd.current_dir(tmp.path()).timeout(Duration::from_secs(4)).args([
+            "-c",
+            "config.toml",
+            "serve",
+            "--exclusive-target",
+            "--listen",
+            "127.0.0.1:0",
+            "--tls-cert-out",
+            "receiver.crt",
+        ]);
+        if let Some(value) = token {
+            cmd.args(["--token", value]);
+        }
+        let assertion = cmd.arg("dest").assert().failure();
+        let output = assertion.get_output();
+        assert!(output.status.code().is_some());
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains("--token"),
+            "{output:?}"
+        );
+        assert!(!tmp.path().join("receiver.crt").exists());
+        assert!(!tmp.path().join("dest").exists());
+    }
 }
