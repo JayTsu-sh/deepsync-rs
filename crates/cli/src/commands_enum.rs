@@ -230,7 +230,7 @@ pub enum Commands {
         #[arg(long, default_value = "server.crt")]
         tls_cert_out: String,
 
-        /// Auth token required from connecting Senders. Unset means no auth check (open access).
+        /// Auth token required from connecting Senders. Only nonexclusive sessions can omit this to allow open access.
         #[arg(long)]
         token: Option<String>,
     },

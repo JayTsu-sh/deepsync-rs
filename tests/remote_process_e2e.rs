@@ -835,7 +835,12 @@ fn check_orphan_cleanup(exclusive: bool) {
         .arg(&config_path)
         .arg("serve")
         .args(exclusive.then_some("--exclusive-target"))
-        .args(["--token", "mirror-test-only"])
+        .args(
+            exclusive
+                .then_some(["--token", "mirror-test-only"])
+                .into_iter()
+                .flatten(),
+        )
         .arg("--listen")
         .arg(&listen_addr)
         .arg("--tls-cert-out")
@@ -861,7 +866,12 @@ fn check_orphan_cleanup(exclusive: bool) {
         .arg("--tls-server-cert")
         .arg(&cert_path)
         .arg("--delete-target")
-        .args(["--token", "mirror-test-only"])
+        .args(
+            exclusive
+                .then_some(["--token", "mirror-test-only"])
+                .into_iter()
+                .flatten(),
+        )
         .arg(&src_dir)
         .arg(&dest_dir);
     sender_cmd.assert().success();
