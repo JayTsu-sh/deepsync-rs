@@ -12,7 +12,7 @@ from scan_performance import FILES, compare, verify
 
 def committed_report(top):
     return dict(is_final=True, generation_commit_result="committed", detail=dict(error_count=0),
-                task_error_count=0, scan=dict(distributions_reconciled=True),
+                task_error_count=0, scan=dict(complete=True, distributions_reconciled=True),
                 final_stats=dict(regular_files=FILES, regular_file_size=FILES, dirs=10, extension_stats=top))
 
 
@@ -44,6 +44,8 @@ class ScanGate(unittest.TestCase):
         report = committed_report(top)
         self.assertEqual(verify(report), 10)
         with self.assertRaises(AssertionError):
+            verify(report | dict(scan=dict(report["scan"], complete=False)))
+        with self.assertRaises(AssertionError):
             verify(report | dict(generation_commit_result="not_committed"))
         top[-1]["count"] -= 1
         with self.assertRaises(AssertionError):
@@ -53,6 +55,8 @@ class ScanGate(unittest.TestCase):
         entry = dict(extension="x00000000", count=FILES, total_size=FILES, is_other=False, approximate=False)
         report = committed_report([entry])
         self.assertEqual(verify(report, fixed=True), 10)
+        with self.assertRaises(AssertionError):
+            verify(report | dict(scan=dict(report["scan"], complete=False)), fixed=True)
         with self.assertRaises(AssertionError):
             verify(report)
         for change in (dict(approximate=True), dict(count=FILES - 1), dict(is_other=True), dict(total_size=0)):

@@ -27,6 +27,7 @@ JOB = "scan_perf"
 def verify(report, *, fixed=False):
     check_report(report, "committed", failed=False)
     stats = report["final_stats"]
+    assert report["scan"]["complete"] is True
     assert report["scan"]["distributions_reconciled"]
     assert stats["regular_files"] == stats["regular_file_size"] == FILES
     top = stats["extension_stats"]
