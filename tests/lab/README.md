@@ -339,6 +339,30 @@ SIGKILL, whole-job callback, or throughput/RSS validation. Local execution tests
 separately recover an already-moved but unrecorded target by copying current source
 bytes, including explicit full verification; recovered missing-path errors stay in logs.
 
+## 双进程准入和终态回调
+
+`python3 tests/lab/run-notification-archive-local.py --remote-request-policy`
+仅使用本机 HTTP 接收端，无需 Docker 或数据库。验证删源策略拒绝、同一检查点目录互斥和
+换目录后地址无效三项准入失败。前两次执行都在首次投递时断开连接，要求重试内容一致，
+HTTP 204 后收到更新序号的汇总。第三次执行持续返回 503，要求同一批最多发送四次。
+每次执行均检查任务错误计数和凭据脱敏。
+
+## 双进程中断和终态回调
+
+`--remote-terminal` 只启动隔离的 RustFS，双进程完全无库。需要本地缓存 `rustfs/rustfs:latest` 镜像并安装 Python 的 boto3。构建 CLI 和启用 remote 的 [回调驱动](../../crates/app/tests/copy_generation_result.rs)，从 Cargo 的 Executable 输出取得驱动路径。
+
+```sh
+cargo build --locked --bin deepsync
+cargo test --locked -p app --features remote --test copy_generation_result --no-run
+LAB_DEEPSYNC_BIN=/path/to/deepsync \
+LAB_COPY_RESULT_CALLBACK_DRIVER=/path/to/copy_generation_result-HASH \
+python3 tests/lab/run-notification-archive-local.py --remote-terminal
+```
+
+[实验](remote_terminal.py)在源端打开、子目录列举和文件读取期间向真实 CLI 发送 SIGINT。另由驱动在子目录列举阶段验证 HTTP 收到明细后断连、重投成功和持续拒绝。逐轮比对源与目标、两端进程退出、终态回调原文、事件身份和 HTTP 回执。日志中的 `signal_to_exit_ms` 从发出 SIGINT 计到两端均退出，包含终态收尾时间。
+
+## 通知归档与确认
+
 `python3 tests/lab/run-notification-archive-local.py` validates the database notification archive
 in isolated ClickHouse single-server and one-shard/two-replica deployments, with an embedded Keeper.
 It requires `docker`, `nsenter`, cached Rust dependencies, and
@@ -809,11 +833,3 @@ The fixture uses a 1 s detection limit and a 3 s recovery budget. The
 migration default is 30 s for detection. Validate NFS and ClickHouse failures
 separately. See the [file-list measurements](../../docs/archive/validation/lab-2026-11.md#nfs-file-list-recovery)
 for the original timing and cleanup results.
-
-## 双进程准入和终态回调
-
-`python3 tests/lab/run-notification-archive-local.py --remote-request-policy`
-仅使用本机 HTTP 接收端，无需 Docker 或数据库。验证删源策略拒绝、同一检查点目录互斥和
-换目录后地址无效三项准入失败。前两次执行都在首次投递时断开连接，要求重试内容一致，
-HTTP 204 后收到更新序号的汇总。第三次执行持续返回 503，要求同一批最多发送四次。
-每次执行均检查任务错误计数和凭据脱敏。

@@ -127,6 +127,12 @@ class Relay(http.server.BaseHTTPRequestHandler):
             if fault.mode == "summary-refused":
                 self.send_error(403, "owned fixture rejects the event summary")
                 return
+        if fault.published and fault.mode == "batch-cleanup" and "SCAN_RESUME_BATCH" in query and (
+            "DROP TABLE IF EXISTS " in query or "SELECT DISTINCT TOUINT8(0) AS STAGE" in query
+        ):
+            fault.cleanups += 1
+            self.send_error(403, "owned fixture denies post-commit batch cleanup")
+            return
         if fault.published and "DROP TABLE IF EXISTS " in query and "SCAN_CUT_" in query:
             if fault.mode == "cleanup":
                 fault.cleanups += 1
@@ -555,6 +561,12 @@ read_timeout = 1
     scan("cleanup", fault="cleanup", failed=True)
     committed, baseline, phase = evidence(database, mode)
     assert committed == baseline and phase == 2 and committed > active
+    assert relay.fault.writes == relay.fault.published == 1 and relay.fault.cleanups > 0
+
+    scan("batch-cleanup", fault="batch-cleanup", failed=True)
+    previous = committed
+    committed, baseline, phase = evidence(database, mode)
+    assert committed == baseline and phase == 2 and committed > previous
     assert relay.fault.writes == relay.fault.published == 1 and relay.fault.cleanups > 0
 
     scan("verified", fault="verified")
