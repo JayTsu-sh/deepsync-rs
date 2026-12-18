@@ -1,7 +1,7 @@
 //! 真正经过六个副本的读写，验证共享表不会跨 job 比较或删除。
 use super::*;
-use crate::scan::ObservationTarget;
 use crate::DatabaseExecutionMonitor;
+use crate::scan::ObservationTarget;
 use crate::scan::{COMPLETED, RUNNING};
 use crate::scan::{ScanFinalEvent, extension_summary};
 use crate::scan::{ScanStore, with_scan_cancellation};
@@ -2253,6 +2253,13 @@ async fn single_replica_manifest_is_visible_after_acknowledgement() -> Result<()
 #[tokio::test]
 #[ignore = "requires the scan quorum fault relay and isolated ClickHouse"]
 async fn stalled_quorum_probe_releases_all_writers_before_retry() -> TestResult<(), Box<dyn Error>> {
+    let fault = env::var("LAB_QUORUM_FAULT")?;
+    let (read_timeout, detection_window, writer_window) = match fault.as_str() {
+        "offline" => (1, Some(0.0..0.8), 2.9..4.0),
+        "timeout" => (1, Some(0.9..1.8), 2.9..4.0),
+        "cancel" => (10, None, 0.0..2.0),
+        _ => return Err(format!("invalid LAB_QUORUM_FAULT={fault}, expected offline, timeout or cancel").into()),
+    };
     let (mut config, _, _guard, cluster, epoch) = fixture().await?;
     let job = "quorum_probe";
     let observer = ClusterScanStore::new(&config, &cluster, job)?;
@@ -2260,8 +2267,7 @@ async fn stalled_quorum_probe_releases_all_writers_before_retry() -> TestResult<
     config.mode = ClickHouseMode::Cluster;
     config.cluster = Some(cluster);
     config.dsn = env::var("LAB_QUORUM_PROXY")?;
-    let fault = env::var("LAB_QUORUM_FAULT")?;
-    config.read_timeout = if fault == "cancel" { 10 } else { 1 };
+    config.read_timeout = read_timeout;
     let store = ScanStore::new(&config, job)?;
     let worker = store.batch_writer().ok_or("missing cluster writer")?;
     let saved = state(epoch, false, 0);
@@ -2279,7 +2285,7 @@ async fn stalled_quorum_probe_releases_all_writers_before_retry() -> TestResult<
         join!(save(&store), save(&worker))
     });
     tokio::pin!(writes);
-    let (results, trigger) = if fault == "cancel" {
+    let (results, trigger) = if detection_window.is_none() {
         // 代理收到探测后再发信号，确保取消时两个写入都在等同一决策。
         tokio::select! {
             biased;
@@ -2297,7 +2303,7 @@ async fn stalled_quorum_probe_releases_all_writers_before_retry() -> TestResult<
         let detection = detected.duration_since(started);
         println!("quorum {fault} detection={detection:?}");
         assert_eq!(execution.recovery_window(), Duration::from_secs(3));
-        let expected = if fault == "timeout" { 0.9..1.8 } else { 0.0..0.8 };
+        let expected = detection_window.ok_or("missing detection window")?;
         assert!(expected.contains(&detection.as_secs_f64()), "{detection:?}");
         let cause = execution.failure().ok_or("missing terminal network failure")?;
         assert!(cause.is_transient_connectivity_failure(), "{cause:?}");
@@ -2309,8 +2315,10 @@ async fn stalled_quorum_probe_releases_all_writers_before_retry() -> TestResult<
             .checked_duration_since(trigger)
             .ok_or("writer exited before cancellation or detection")?;
         println!("quorum {fault} writer={index} elapsed={elapsed:?}");
-        let expected = if fault == "cancel" { 0.0..2.0 } else { 2.9..4.0 };
-        assert!(expected.contains(&elapsed.as_secs_f64()), "writer {index}: {elapsed:?}");
+        assert!(
+            writer_window.contains(&elapsed.as_secs_f64()),
+            "writer {index}: {elapsed:?}"
+        );
         let error = result.err().ok_or("a writer proceeded without a quorum")?;
         let cancelled =
             error.is_confirmed_scan_cancellation() || matches!(error, DatabaseError::ScanTerminationUnconfirmed { .. });
