@@ -12,6 +12,7 @@ use tokio::sync::mpsc;
 fn mocked_database(mock: &Mock, job: &str) -> ClickHouseDatabase {
     let mut database = ClickHouseDatabase::new(
         &ClickHouseConfig {
+            path_shard_dsns: None,
             mode: Default::default(),
             cluster: None,
             dsn: mock.url().into(),
@@ -130,6 +131,7 @@ async fn isolated_database() -> Result<(ClickHouseConfig, IsolatedDatabase)> {
         .map_err(|error| DatabaseError::ConfigError(error.to_string()))?
         .as_nanos();
     let mut config = ClickHouseConfig {
+        path_shard_dsns: None,
         mode: Default::default(),
         cluster: None,
         dsn,

@@ -91,6 +91,7 @@ async fn respond(mut socket: TcpStream, gates: Arc<Gates>) {
 
 fn single_config(address: SocketAddr) -> ClickHouseConfig {
     ClickHouseConfig {
+        path_shard_dsns: None,
         mode: ClickHouseMode::Single,
         cluster: None,
         dsn: format!("http://{address}"),
@@ -429,6 +430,7 @@ async fn recovered_preflight_read_does_not_charge_healthy_capture_to_its_recover
         }
     }));
     let config = ClickHouseConfig {
+        path_shard_dsns: None,
         mode: ClickHouseMode::Single,
         cluster: None,
         dsn: format!("http://{address}"),

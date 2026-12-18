@@ -178,11 +178,7 @@ fn bind_input_order(
     let mut consumed = vec![usize::MAX; differences.len()];
     let mut changes: Vec<CatalogueChange> = Vec::with_capacity(differences.len());
     for entry in entries {
-        let view = ObservedView {
-            entry,
-            version_index: entry.history().map(|_| 0),
-        };
-        let path = view.path_key();
+        let path = ObservedView::entry_path_key(entry);
         for view in ObservedView::all(entry).filter(|view| versions.includes(*view)) {
             let version = versions.key(view);
             if let Ok(index) = differences.binary_search_by(|row| {

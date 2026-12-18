@@ -10,6 +10,7 @@ export function useSystemSettings() {
   const clickhouseDatabase = ref('default')
   const clickhouseMode = ref<'single' | 'cluster'>('single')
   const clickhouseCluster = ref('')
+  const pathShardDsns = ref('')
   const clickhouseUser = ref('default')
   const clickhousePassword = ref('')
   const clickhouseBatchSize = ref(100000)
@@ -46,6 +47,8 @@ export function useSystemSettings() {
       clickhouseDatabase.value = (configMap.get('clickhouse_database') as string) || 'default'
       clickhouseMode.value = configMap.get('clickhouse_mode') === 'cluster' ? 'cluster' : 'single'
       clickhouseCluster.value = (configMap.get('clickhouse_cluster') as string) || ''
+      const origins = configMap.get('clickhouse_path_shard_dsns')
+      pathShardDsns.value = Array.isArray(origins) ? origins.join('\n') : ''
       clickhouseBatchSize.value = (configMap.get('clickhouse_batch_size') as number) || 100000
       logLevel.value = (configMap.get('log.level') as string) || 'info'
       loadState.value = 'ready'
@@ -56,6 +59,10 @@ export function useSystemSettings() {
   }
 
   function databaseUpdates() {
+    const origins = clickhouseMode.value === 'cluster' ? pathShardDsns.value.trim().split(/\s+/).filter(Boolean) : []
+    if (origins.length && (origins.length !== 3 || new Set(origins).size !== 3)) {
+      throw new ValidationError('请按分片顺序填写三个不同的入口，或全部留空')
+    }
     const { host, port } = parseDsn(dsn.value)
     return [
       { key: 'clickhouse_host', value: host },
@@ -65,6 +72,7 @@ export function useSystemSettings() {
       { key: 'clickhouse_database', value: clickhouseDatabase.value },
       { key: 'clickhouse_mode', value: clickhouseMode.value },
       { key: 'clickhouse_cluster', value: clickhouseMode.value === 'cluster' ? clickhouseCluster.value.trim() : '' },
+      { key: 'clickhouse_path_shard_dsns', value: origins.length ? origins : '' },
       { key: 'clickhouse_batch_size', value: clickhouseBatchSize.value },
     ]
   }
@@ -113,7 +121,7 @@ export function useSystemSettings() {
 
   return {
     loadState, saving, testing, dsn, clickhouseDatabase, clickhouseMode, clickhouseCluster,
-    clickhouseUser, clickhousePassword, clickhouseBatchSize, connStatus,
+    pathShardDsns, clickhouseUser, clickhousePassword, clickhouseBatchSize, connStatus,
     logLevel, fetchSettings, saveSettings, checkConnection,
   }
 }

@@ -16,6 +16,7 @@ type TestResult<T = ()> = std::result::Result<T, Box<dyn std::error::Error>>;
 
 fn execution(cancel: CancellationToken) -> Result<(ClickHouseDatabase, CopyDatabaseExecution)> {
     let config = ClickHouseConfig {
+        path_shard_dsns: None,
         mode: ClickHouseMode::Single,
         cluster: None,
         dsn: "http://127.0.0.1:9".into(),

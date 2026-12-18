@@ -10,7 +10,7 @@ use crate::{
     error::{AppError, Result},
 };
 use data_mover::model::ObservedEntry;
-use db::{scan::ScanResumeState, scan::ScanStore};
+use db::scan::{FullScanPlan, ScanResumeState, ScanStore};
 use rustc_hash::FxHasher;
 use std::{hash::Hasher, sync::Arc};
 use task_model::observation::ObservedView;
@@ -25,13 +25,14 @@ pub(super) const WORKERS: usize = 4;
 
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn consume(
-    database: &mut ScanStore, template: ScanStore, state: ScanResumeState, statistics: TaskStatistics,
-    receiver: mpsc::Receiver<Delivery<Entries>>, control: mpsc::Receiver<SaveState>, batch_size: usize,
-    cancel: ScanCancellation,
+    database: &mut ScanStore, template: ScanStore, plan: Option<FullScanPlan>, state: ScanResumeState,
+    statistics: TaskStatistics, receiver: mpsc::Receiver<Delivery<Entries>>, control: mpsc::Receiver<SaveState>,
+    batch_size: usize, cancel: ScanCancellation,
 ) -> Result<()> {
     let mut tasks = JoinSet::new();
-    let mut senders = Vec::with_capacity(WORKERS);
-    for _ in 0..WORKERS {
+    let workers = if plan.is_some() { FullScanPlan::WRITERS } else { WORKERS };
+    let mut senders = Vec::with_capacity(workers);
+    for _ in 0..workers {
         let mut writer = template.batch_writer().ok_or_else(worker_stopped)?;
         let (tx, rx) = mpsc::channel(batch_size.div_ceil(DISPATCH_BATCH).max(1));
         senders.push(tx);
@@ -59,9 +60,9 @@ pub(super) async fn consume(
             result
         });
     }
-    info!(workers = WORKERS, batch_size, "Using parallel database scan workers");
+    info!(workers, batch_size, "Using parallel database scan workers");
     let mut result = cancel
-        .operation(route(database, receiver, control, &senders, &mut tasks, &cancel))
+        .operation(route(database, plan, receiver, control, &senders, &mut tasks, &cancel))
         .await;
     if result.is_err() {
         cancel.cancel();
@@ -87,8 +88,9 @@ pub(super) async fn consume(
 }
 
 async fn route(
-    database: &ScanStore, mut receiver: mpsc::Receiver<Delivery<Entries>>, mut control: mpsc::Receiver<SaveState>,
-    senders: &[mpsc::Sender<Delivery<Entries>>], tasks: &mut JoinSet<Result<()>>, cancel: &ScanCancellation,
+    database: &ScanStore, plan: Option<FullScanPlan>, mut receiver: mpsc::Receiver<Delivery<Entries>>,
+    mut control: mpsc::Receiver<SaveState>, senders: &[mpsc::Sender<Delivery<Entries>>],
+    tasks: &mut JoinSet<Result<()>>, cancel: &ScanCancellation,
 ) -> Result<()> {
     let mut control_open = true;
     let mut pending: Vec<_> = (0..senders.len()).map(|_| Vec::with_capacity(DISPATCH_BATCH)).collect();
@@ -109,7 +111,7 @@ async fn route(
             },
             delivery=receiver.recv()=>match delivery {
                 Some(Delivery::Data(entries))=>{
-                    dispatch(senders, entries, &mut pending).await?;
+                    dispatch(senders, plan, entries, &mut pending).await?;
                 }
                 Some(Delivery::Barrier(ack))=>{
                     flush_pending(senders, &mut pending).await?;
@@ -126,17 +128,18 @@ async fn route(
 }
 
 async fn dispatch(
-    senders: &[mpsc::Sender<Delivery<Entries>>], entries: Entries, pending: &mut [Vec<Arc<ObservedEntry>>],
+    senders: &[mpsc::Sender<Delivery<Entries>>], plan: Option<FullScanPlan>, entries: Entries,
+    pending: &mut [Vec<Arc<ObservedEntry>>],
 ) -> Result<()> {
     for entry in entries.iter() {
         // 同一路径的版本段、重放条目固定进入一个 worker，保留源端交付顺序。
-        let view = ObservedView {
-            entry,
-            version_index: entry.history().map(|_| 0),
+        let worker = if let Some(plan) = plan {
+            plan.writer(entry)
+        } else {
+            let mut hash = FxHasher::default();
+            hash.write(ObservedView::entry_path_key(entry).as_bytes());
+            hash.finish() as usize % senders.len()
         };
-        let mut hash = FxHasher::default();
-        hash.write(view.path_key().as_bytes());
-        let worker = hash.finish() as usize % senders.len();
         pending[worker].push(Arc::clone(entry));
         if pending[worker].len() >= DISPATCH_BATCH {
             deliver(&senders[worker], &mut pending[worker]).await?;
@@ -208,6 +211,7 @@ mod tests {
                 enabled: false,
                 batch_size: 1,
                 clickhouse: ClickHouseConfig {
+                    path_shard_dsns: None,
                     mode: Default::default(),
                     cluster: None,
                     dsn: "http://127.0.0.1:8123".into(),
@@ -226,6 +230,7 @@ mod tests {
         let manager = ConsumerManager::new(&config).await.unwrap();
         let mut database = ScanStore::new(
             &ClickHouseConfig {
+                path_shard_dsns: None,
                 mode: ClickHouseMode::Cluster,
                 cluster: Some("clickhouse".into()),
                 dsn: "http://127.0.0.1:1".into(),
@@ -263,6 +268,7 @@ mod tests {
             consume(
                 &mut database,
                 template,
+                None,
                 state,
                 manager.task_statistics(),
                 receiver,
@@ -294,11 +300,16 @@ mod tests {
         )
     }
 
-    fn offline_store() -> ScanStore {
+    fn offline_store(path_shards: bool) -> ScanStore {
         ScanStore::new(
             &ClickHouseConfig {
-                mode: Default::default(),
-                cluster: None,
+                path_shard_dsns: path_shards.then(|| [1, 2, 3].map(|index| format!("http://shard{index}:8123"))),
+                mode: if path_shards {
+                    ClickHouseMode::Cluster
+                } else {
+                    ClickHouseMode::Single
+                },
+                cluster: path_shards.then(|| "test_cluster".into()),
                 dsn: "http://127.0.0.1:1".into(),
                 database: "routing_fixture".into(),
                 username: "default".into(),
@@ -309,6 +320,34 @@ mod tests {
             "routing_fixture",
         )
         .unwrap()
+    }
+
+    #[tokio::test]
+    async fn path_shard_writers_keep_replays_ordered_across_all_six_queues() {
+        assert!(offline_store(false).begin_full_scan().is_none());
+        let (plan, _guard) = offline_store(true).batch_writer().unwrap().begin_full_scan().unwrap();
+        let mut pending = vec![Vec::new(); FullScanPlan::WRITERS];
+        let (tx, _rx) = mpsc::channel(1);
+        let senders = vec![tx; FullScanPlan::WRITERS];
+        for seq in [1, 2] {
+            let entries = (0..96)
+                .map(|i| entry(&format!("dir/{i}"), b"id", seq))
+                .collect::<Vec<_>>();
+            dispatch(&senders, Some(plan), entries.into(), &mut pending)
+                .await
+                .unwrap();
+        }
+        assert_eq!(pending.iter().map(Vec::len).sum::<usize>(), 192);
+        for (writer, queue) in pending.iter().enumerate() {
+            assert!(!queue.is_empty());
+            let (first, replay) = queue.split_at(queue.len() / 2);
+            assert_eq!(first.len(), replay.len());
+            for (a, b) in first.iter().zip(replay) {
+                assert_eq!(plan.writer(a), writer);
+                assert_eq!(a.path(), b.path());
+                assert_eq!((a.size(), b.size()), (Some(1), Some(2)));
+            }
+        }
     }
 
     #[tokio::test]
@@ -336,7 +375,8 @@ mod tests {
         let (control, commands) = mpsc::channel(1);
         drop(control);
         route(
-            &offline_store(),
+            &offline_store(false),
+            None,
             receiver,
             commands,
             &senders,
@@ -399,14 +439,14 @@ mod tests {
         drop(input);
         let (control, commands) = mpsc::channel(1);
         drop(control);
-        let database = offline_store();
+        let database = offline_store(false);
         let cancel = ScanCancellation::new(CancellationToken::new());
         let verify = async {
             confirmed.await.unwrap();
             assert_eq!(count.load(Ordering::SeqCst), 1);
         };
         let (result, ()) = tokio::join!(
-            route(&database, receiver, commands, &senders, &mut tasks, &cancel),
+            route(&database, None, receiver, commands, &senders, &mut tasks, &cancel),
             verify
         );
         result.unwrap();

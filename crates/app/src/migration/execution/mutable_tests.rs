@@ -154,6 +154,7 @@ async fn real_mutable_object_identities_are_compared_even_with_equal_size_time_a
     let admin = Client::default().with_url(&dsn).with_user("default");
     for cluster in [false, true] {
         let config = ClickHouseConfig {
+            path_shard_dsns: None,
             mode: if cluster {
                 ClickHouseMode::Cluster
             } else {

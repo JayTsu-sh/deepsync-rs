@@ -18,6 +18,7 @@ use utils::app_config::ClickHouseMode;
 
 fn mock_config(mock: &Mock) -> ClickHouseConfig {
     ClickHouseConfig {
+        path_shard_dsns: None,
         mode: ClickHouseMode::Cluster,
         cluster: Some("clickhouse".into()),
         dsn: mock.url().into(),
@@ -31,6 +32,37 @@ fn mock_config(mock: &Mock) -> ClickHouseConfig {
 
 fn mock_schema_store(mock: &Mock) -> Result<ClusterScanStore> {
     ClusterScanStore::new(&mock_config(mock), "clickhouse", "job")
+}
+
+fn provide_scan_layout(mock: &Mock) {
+    mock.add(handlers::provide([(
+        "state".to_owned(),
+        "Distributed(clickhouse, schema_once, state_local, cityHash64(job_id))".to_owned(),
+        String::new(),
+        String::new(),
+    )]));
+    mock.add(handlers::provide([layout::TableColumns {
+        table: "state".to_owned(),
+        columns: ["job_id String", "generation UInt8", "epoch UInt64", "ver DateTime64(9)"]
+            .map(String::from)
+            .to_vec(),
+    }]));
+}
+
+#[tokio::test]
+async fn layout_rejects_a_manifest_routed_to_another_database() -> Result<()> {
+    let mock = Mock::new();
+    mock.add(handlers::provide([(
+        "scan_resume".to_owned(),
+        "Distributed(clickhouse, other, scan_resume_local, cityHash64(job_id))".to_owned(),
+        String::new(),
+        String::new(),
+    )]));
+    assert!(matches!(
+        mock_schema_store(&mock)?.initialize().await,
+        Err(DatabaseError::ConfigError(_))
+    ));
+    Ok(())
 }
 
 #[tokio::test]
@@ -81,9 +113,7 @@ async fn generation_start_reads_latest_manifest_once_after_startup_cleanup() -> 
     for _ in 0..3 {
         mock.add(handlers::provide([0u64]));
     }
-    mock.add(handlers::provide(
-        ["job_id", "epoch", "batch_id", "current_state", "is_deleted"].map(String::from),
-    ));
+    provide_scan_layout(&mock);
     mock.add(handlers::provide([(72u64, 6u64)]));
     mock.add(handlers::provide::<(u8, u64)>([]));
     mock.add(handlers::provide([state(31, false, 1)]));
@@ -111,9 +141,7 @@ async fn generation_start_reads_latest_manifest_once_after_startup_cleanup() -> 
 async fn initialized_scan_discovers_both_staging_partitions_in_one_read() -> Result<()> {
     let mock = Mock::new();
     let store = mock_schema_store(&mock)?;
-    mock.add(handlers::provide(
-        ["job_id", "epoch", "batch_id", "current_state", "is_deleted"].map(String::from),
-    ));
+    provide_scan_layout(&mock);
     mock.add(handlers::provide([(72u64, 6u64)]));
     mock.add(handlers::provide([(0u8, 41u64), (1u8, 42u64)]));
     let batch = mock.add(handlers::record_ddl());
@@ -135,12 +163,28 @@ async fn initialized_scan_discovers_both_staging_partitions_in_one_read() -> Res
 async fn cleanup_before_initialization_accepts_missing_staging_tables() -> Result<()> {
     let mock = Mock::new();
     let store = mock_schema_store(&mock)?;
-    mock.add(handlers::provide::<String>([]));
-    store.cleanup_abandoned_batches().await?;
-    mock.add(handlers::provide(["scan_resume_keys".to_string()]));
+    mock.add(handlers::provide::<(String, String, String, String)>([]));
+    store.cleanup_resume_batch().await?;
+    mock.add(handlers::provide([(
+        "scan_resume_keys_local".to_string(),
+        "ReplicatedMergeTree('/clickhouse/deepsync/schema_once/scan_resume_keys_local/{shard}', '{replica}') PARTITION BY (job_id, batch_id) ORDER BY (job_id, relative_path, version_id)".to_string(),
+        "(job_id, batch_id)".to_string(),
+        "job_id, relative_path, version_id".to_string(),
+    )]));
+    mock.add(handlers::provide([layout::TableColumns {
+        table: "scan_resume_keys_local".to_string(),
+        columns: [
+            "job_id String",
+            "batch_id UInt64",
+            "relative_path String",
+            "version_id String",
+        ]
+        .map(String::from)
+        .to_vec(),
+    }]));
     mock.add(handlers::provide([(1u8, 43u64)]));
     let keys = mock.add(handlers::record_ddl());
-    store.cleanup_abandoned_batches().await?;
+    store.cleanup_resume_batch().await?;
     let query = keys.query().await;
     assert!(query.contains("scan_resume_keys_local") && query.contains("'job'") && query.contains("43"));
     Ok(())
@@ -320,13 +364,14 @@ async fn cancelled_empty_events_still_report_cancellation() -> Result<()> {
 async fn existing_cluster_schema_skips_ddl_only_when_every_replica_is_ready() -> Result<()> {
     for ready in [true, false] {
         let mock = Mock::new();
-        mock.add(handlers::provide(
-            ["job_id", "epoch", "batch_id", "current_state", "is_deleted"].map(String::from),
-        ));
+        provide_scan_layout(&mock);
         mock.add(handlers::provide([(if ready { 72u64 } else { 71 }, 6u64)]));
         let ddl: Vec<_> = (0..if ready { 0 } else { 12 })
             .map(|_| mock.add(handlers::record_ddl()))
             .collect();
+        if !ready {
+            provide_scan_layout(&mock);
+        }
         mock_schema_store(&mock)?.initialize().await?;
         for statement in ddl {
             assert!(statement.query().await.contains("ON CLUSTER"));
@@ -338,8 +383,10 @@ async fn existing_cluster_schema_skips_ddl_only_when_every_replica_is_ready() ->
 #[tokio::test]
 async fn schema_initialization_is_shared_by_concurrent_store_and_writer_calls() -> Result<()> {
     let mock = Mock::new();
-    mock.add(handlers::provide::<String>([]));
+    mock.add(handlers::provide::<(String, String, String, String)>([]));
+    mock.add(handlers::provide([(0u64, 6u64)]));
     let statements: Vec<_> = (0..12).map(|_| mock.add(handlers::record_ddl())).collect();
+    provide_scan_layout(&mock);
     let store = mock_schema_store(&mock)?;
     let writer = store.batch_writer();
     let (first, concurrent) = join!(store.initialize(), writer.initialize());
@@ -356,14 +403,17 @@ async fn schema_initialization_is_shared_by_concurrent_store_and_writer_calls() 
 #[tokio::test]
 async fn schema_initialization_failure_can_retry_before_becoming_ready() -> Result<()> {
     let mock = Mock::new();
-    mock.add(handlers::provide::<String>([]));
+    mock.add(handlers::provide::<(String, String, String, String)>([]));
+    mock.add(handlers::provide([(0u64, 6u64)]));
     mock.add(handlers::exception(42));
     let store = mock_schema_store(&mock)?;
     assert!(store.initialize().await.is_err());
-    mock.add(handlers::provide::<String>([]));
+    mock.add(handlers::provide::<(String, String, String, String)>([]));
+    mock.add(handlers::provide([(0u64, 6u64)]));
     for _ in 0..12 {
         mock.add(handlers::record_ddl());
     }
+    provide_scan_layout(&mock);
     store.initialize().await?;
     store.batch_writer().initialize().await?;
     Ok(())
@@ -460,6 +510,7 @@ async fn fixture() -> Result<(ClickHouseConfig, Client, DatabaseGuard, String, i
     .map_err(|e| DatabaseError::ConfigError(e.to_string()))?;
     let name = format!("ts_cluster_scan_{epoch}");
     let config = ClickHouseConfig {
+        path_shard_dsns: None,
         mode: Default::default(),
         cluster: None,
         dsn: std::env::var("LAB_CLICKHOUSE_DSN").unwrap_or_else(|_| "http://127.0.0.1:8123".into()),
@@ -979,7 +1030,9 @@ async fn cluster_native_key_stage_replays_events_before_direct_base_write() -> R
     let replayed = resumed.compare_native(&entries).await?;
     assert_eq!(replayed.len(), events.len());
     resumed.events_native(&replayed, incremental.event_time).await?;
-    resumed.write_native(&entries, ObservationTarget::Full).await?;
+    resumed
+        .write_native(&entries, ObservationTarget::Incremental(&replayed))
+        .await?;
     assert!(resumed.compare_native(&entries).await?.is_empty());
     let final_events = resumed.collect_final_events(incremental.event_time).await?;
     assert_eq!(final_events.len(), 1);
@@ -1006,7 +1059,9 @@ async fn apply_native_key_batch(store: &mut ClusterScanStore, entries: &[Arc<Obs
     store.begin_resume_batch(entries).await?;
     let events = store.compare_native(entries).await?;
     store.events_native(&events, time).await?;
-    store.write_native(entries, ObservationTarget::Full).await
+    store
+        .write_native(entries, ObservationTarget::Incremental(&events))
+        .await
 }
 
 #[tokio::test]
@@ -1052,7 +1107,9 @@ async fn cluster_native_parallel_unchanged_batches_never_create_candidates() -> 
                     "unchanged batch produced {} events in worker {worker}, round {round}",
                     events.len()
                 );
-                writer.write_native(&entries, ObservationTarget::Full).await?;
+                writer
+                    .write_native(&entries, ObservationTarget::Incremental(&events))
+                    .await?;
             }
             Ok(())
         });
@@ -1183,7 +1240,9 @@ async fn cluster_native_replayed_path_restoring_original_identity_is_not_deleted
     store.begin_resume_batch(&entries).await?;
     let events = store.compare_native(&entries).await?;
     store.events_native(&events, incremental.event_time).await?;
-    store.write_native(&entries, ObservationTarget::Full).await?;
+    store
+        .write_native(&entries, ObservationTarget::Incremental(&events))
+        .await?;
     let final_events = store.collect_final_events(incremental.event_time).await?;
     assert!(
         final_events.is_empty(),
@@ -1560,7 +1619,9 @@ async fn aggregate_statistics_keep_unique_rows_histograms_and_job_scope() -> Res
 
     // 新轮次只汇总当前 epoch，未被再次观察的旧路径不能混入实时校准。
     store.save_resume_state(&state(epoch + 10, true, 1)).await?;
-    store.write_native(&entries[..1], ObservationTarget::Full).await?;
+    store
+        .write_native(&entries[..1], ObservationTarget::Checkpointed)
+        .await?;
     let next = store.resume_statistics(0, None).await?;
     assert_eq!(
         (next.summary.files, next.summary.file_bytes, next.summary.dirs),
@@ -1665,7 +1726,9 @@ async fn cluster_native_path_scoped_unchanged_batches_never_create_events() -> R
                     "unchanged batch produced {} events in worker {worker}, round {round}",
                     events.len()
                 );
-                writer.write_native(&entries, ObservationTarget::Full).await?;
+                writer
+                    .write_native(&entries, ObservationTarget::Incremental(&events))
+                    .await?;
             }
             Ok(())
         });
@@ -1705,7 +1768,9 @@ async fn cluster_native_key_prefilter_never_revives_a_tombstoned_identity() -> R
     let events = store.compare_native(&current).await?;
     assert!(matches!(events.as_slice(), [ObservedScanEvent::Candidate(_)]));
     store.events_native(&events, round).await?;
-    store.write_native(&current, ObservationTarget::Full).await?;
+    store
+        .write_native(&current, ObservationTarget::Incremental(&events))
+        .await?;
     let final_events = store.collect_final_events(round).await?;
     assert!(
         matches!(final_events.as_slice(),[ScanFinalEvent::Added(item)] if item.relative_path=="reused" && item.size==29),
@@ -1740,7 +1805,9 @@ async fn cluster_native_partial_candidate_cleanup_does_not_invent_a_deleted_rena
     store.begin_resume_batch(&current).await?;
     let events = store.compare_native(&current).await?;
     store.events_native(&events, round).await?;
-    store.write_native(&current, ObservationTarget::Full).await?;
+    store
+        .write_native(&current, ObservationTarget::Incremental(&events))
+        .await?;
     let final_events = store.collect_final_events(round).await?;
     assert_eq!(final_events.len(), 2);
     store.write_final_events_native(&final_events, round).await?;
@@ -1765,7 +1832,7 @@ impl ClusterScanStore {
         self.resolve_final_events_native(time).await?.collect_all().await
     }
     async fn write_resume_base_records(&self, entries: &[Arc<ObservedEntry>]) -> Result<()> {
-        self.write_native(entries, ObservationTarget::Full).await
+        self.write_native(entries, ObservationTarget::Checkpointed).await
     }
     async fn write_resume_temp_records(&self, entries: &[Arc<ObservedEntry>]) -> Result<()> {
         self.write_native(entries, ObservationTarget::Temporary).await
@@ -1787,4 +1854,249 @@ impl ClusterScanStore {
                 .into_iter(),
         ))
     }
+}
+
+#[tokio::test]
+#[ignore = "requires LAB_CLICKHOUSE_PATH_SHARD_DSNS for three shards with two replicas each"]
+async fn path_layout_replays_cross_shard_rename_and_streams_deletions() -> Result<()> {
+    let (mut config, _admin, _guard, cluster, epoch) = fixture().await?;
+    let endpoints = std::env::var("LAB_CLICKHOUSE_PATH_SHARD_DSNS")
+        .map_err(|_| DatabaseError::ConfigError("missing shard endpoints".into()))?;
+    config.mode = ClickHouseMode::Cluster;
+    config.cluster = Some(cluster.clone());
+    let mut dsns: [String; 3] = endpoints
+        .split(',')
+        .map(String::from)
+        .collect::<Vec<_>>()
+        .try_into()
+        .map_err(|_| DatabaseError::ConfigError("expected three shard endpoints".into()))?;
+    config.path_shard_dsns = Some(dsns.clone());
+    let (mut legacy, _legacy_admin, _legacy_guard, _, _) = fixture().await?;
+    legacy.mode = ClickHouseMode::Cluster;
+    legacy.cluster = Some(cluster.clone());
+    ClusterScanStore::new(&legacy, &cluster, "legacy")?.initialize().await?;
+    legacy.path_shard_dsns = Some(dsns.clone());
+    let incompatible = ClusterScanStore::new(&legacy, &cluster, "legacy")?;
+    assert!(matches!(
+        incompatible.initialize().await,
+        Err(DatabaseError::ConfigError(_))
+    ));
+    assert!(matches!(
+        incompatible.clear_job().await,
+        Err(DatabaseError::ConfigError(_))
+    ));
+    reject_rebinding_without_distributed_tables(&incompatible).await?;
+    let mut reversed = config.clone();
+    dsns.swap(0, 2);
+    reversed.path_shard_dsns = Some(dsns);
+    let invalid = ClusterScanStore::new(&reversed, &cluster, "path_layout")?;
+    assert!(matches!(invalid.initialize().await, Err(DatabaseError::ConfigError(_))));
+    let mut store = ClusterScanStore::new(&config, &cluster, "path_layout")?;
+    store.load_resume_state().await?;
+    let plan = store
+        .full_scan_plan()
+        .ok_or_else(|| DatabaseError::ConfigError("missing routing plan".into()))?;
+    let source = native_entry("old", 7, Some(b"moved"))?;
+    let dest = (0..64)
+        .map(|i| native_entry(&format!("dest/{i}"), 7, Some(b"moved")))
+        .collect::<Result<Vec<_>>>()?
+        .into_iter()
+        .find(|e| plan.writer(e) % 3 != plan.writer(&source) % 3)
+        .ok_or_else(|| DatabaseError::ConfigError("no cross-shard pair".into()))?;
+    let mut entries = (0..4097)
+        .map(|i| native_entry(&format!("gone/{i:06}"), 1, None))
+        .collect::<Result<Vec<_>>>()?;
+    entries.push(source);
+    let mut full = state(epoch, false, 1);
+    store.save_resume_state(&full).await?;
+    store.write_native(&entries, ObservationTarget::Full).await?;
+    let (count, shards): (u64, u64) = store
+        .client
+        .query("SELECT count(),uniqExact(_shard_num) FROM base WHERE job_id='path_layout'")
+        .fetch_one()
+        .await?;
+    assert_eq!((count, shards), (4098, 3));
+    full.phase = FINALIZING;
+    full.advance()?;
+    store.save_resume_state(&full).await?;
+    store
+        .persisted_scan_commit_query(&full)
+        .execute_idempotent_scan()
+        .await?;
+    let next = state(epoch + 10, true, 0);
+    store.save_resume_state(&next).await?;
+    let current = [dest];
+    apply_native_key_batch(&mut store, &current, next.event_time).await?;
+    let resumed = ClusterScanStore::new(&config, &cluster, "path_layout")?;
+    resumed.load_resume_state().await?;
+    let events = resumed.collect_final_events(next.event_time).await?;
+    assert_eq!(events.len(), 4098);
+    assert_eq!(
+        events
+            .iter()
+            .filter(|e| matches!(e, ScanFinalEvent::Deleted(_)))
+            .count(),
+        4097
+    );
+    assert!(events.iter().any(|e| matches!(
+        e, ScanFinalEvent::Renamed { from_path, to, .. }
+        if from_path == "old" && to.relative_path == current[0].path().as_str()
+    )));
+    resumed.write_final_events_native(&events, next.event_time).await?;
+    let keys: Vec<_> = events.iter().filter_map(ScanFinalEvent::deletion_key).collect();
+    resumed.delete_resume_entries(&keys).await?;
+    let live: Vec<String> = resumed
+        .client
+        .query("SELECT relative_path FROM base FINAL WHERE job_id='path_layout' AND is_deleted=0")
+        .fetch_all()
+        .await?;
+    assert_eq!(live, [current[0].path().as_str()]);
+    // system.clusters 不变，但实际 Keeper 组多出第三个副本。
+    resumed.client.query(&format!(
+        "CREATE TABLE extra_replica AS scan_resume_keys_local ENGINE=ReplicatedMergeTree('{}','unexpected') PARTITION BY (job_id,batch_id) ORDER BY (job_id,relative_path,version_id)",
+        resumed.keeper_path("scan_resume_keys")
+    )).execute().await?;
+    assert!(matches!(
+        resumed.validate_layout().await,
+        Err(DatabaseError::ConfigError(_))
+    ));
+    resumed.client.query("DROP TABLE extra_replica SYNC").execute().await?;
+    resumed.validate_layout().await?;
+    let quorum: String = resumed
+        .client
+        .query("SELECT toString(getSetting('insert_quorum'))")
+        .fetch_one()
+        .await?;
+    assert_eq!(quorum, "2");
+    config.path_shard_dsns = None;
+    let wrong = ClusterScanStore::new(&config, &cluster, "path_layout")?;
+    assert!(matches!(wrong.initialize().await, Err(DatabaseError::ConfigError(_))));
+    assert!(matches!(wrong.clear_job().await, Err(DatabaseError::ConfigError(_))));
+    reject_rebinding_without_distributed_tables(&wrong).await?;
+    Ok(())
+}
+
+async fn reject_rebinding_without_distributed_tables(wrong: &ClusterScanStore) -> Result<()> {
+    for table in TABLES.into_iter().filter(|name| !name.ends_with("_local")) {
+        wrong
+            .client
+            .query(&format!("DROP TABLE {table} ON CLUSTER {} SYNC", wrong.cluster))
+            .execute()
+            .await?;
+    }
+    assert!(matches!(wrong.clear_job().await, Err(DatabaseError::ConfigError(_))));
+    assert!(matches!(wrong.initialize().await, Err(DatabaseError::ConfigError(_))));
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires a real multi-shard ClickHouse cluster"]
+async fn cluster_rejects_unrelated_physical_table_before_binding_and_cleanup() -> Result<()> {
+    let (config, _, _guard, cluster, _) = fixture().await?;
+    let store = ClusterScanStore::new(&config, &cluster, "victim")?;
+    store.client.query(&format!(
+        "CREATE TABLE base_local ON CLUSTER {cluster} (owner String,val UInt64) ENGINE=MergeTree PARTITION BY owner ORDER BY owner"
+    )).execute().await?;
+    store
+        .client
+        .query("INSERT INTO base_local VALUES ('victim',42)")
+        .execute()
+        .await?;
+    let admission = store.validate_layout().await;
+    let cleanup = store.clear_job().await;
+    let rows: u64 = store
+        .client
+        .query("SELECT count() FROM base_local WHERE owner='victim' AND val=42")
+        .fetch_one()
+        .await?;
+    assert_eq!(rows, 1);
+    assert!(matches!(admission, Err(DatabaseError::ConfigError(_))));
+    assert!(matches!(cleanup, Err(DatabaseError::ConfigError(_))));
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires a real multi-shard ClickHouse cluster"]
+async fn clear_job_removes_only_owned_staging_partitions_without_distributed_tables() -> Result<()> {
+    let (config, _, _guard, cluster, _) = fixture().await?;
+    let store = ClusterScanStore::new(&config, &cluster, "abandoned")?;
+    store.initialize().await?;
+    let tables = ["scan_resume_batch", "scan_resume_keys"];
+    for table in tables {
+        store
+            .client
+            .query(&format!(
+                "INSERT INTO {table} (job_id,batch_id) VALUES ('abandoned',42),('other',42)"
+            ))
+            .execute()
+            .await?;
+        store
+            .client
+            .query(&format!("DROP TABLE {table} ON CLUSTER {cluster} SYNC"))
+            .execute()
+            .await?;
+    }
+    ClusterScanStore::new(&config, &cluster, "abandoned")?
+        .clear_job()
+        .await?;
+    for table in tables {
+        let owners = store
+            .client
+            .query(&format!(
+                "SELECT DISTINCT job_id FROM clusterAllReplicas(?, ?, '{table}_local')"
+            ))
+            .bind(&cluster)
+            .bind(&config.database)
+            .fetch_all::<String>()
+            .await?;
+        assert_eq!(owners, ["other"]);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn path_shard_topology_mismatch_stops_before_schema_access() -> Result<()> {
+    // 第二个入口分别模拟拓扑不符、同名异地集群、同集群其他分片。
+    for (valid, server) in [(0u8, "c"), (1, "foreign"), (1, "e")] {
+        let primary = Mock::new();
+        let shards = [Mock::new(), Mock::new(), Mock::new()];
+        let mut config = mock_config(&primary);
+        config.path_shard_dsns = Some(shards.each_ref().map(|mock| mock.url().into()));
+        primary.add(handlers::provide([(19u64, "a".to_owned())]));
+        primary.add(handlers::provide(
+            ["a", "b", "c", "d", "e", "f"]
+                .into_iter()
+                .enumerate()
+                .map(|(i, id)| (i as u64 + 1, id.to_owned()))
+                .collect::<Vec<_>>(),
+        ));
+        shards[0].add(handlers::provide([(1u8, "b".to_owned())]));
+        shards[1].add(handlers::provide([(valid, server.to_owned())]));
+        let store = ClusterScanStore::new(&config, "clickhouse", "job")?;
+        assert!(
+            matches!(store.initialize().await, Err(DatabaseError::ConfigError(message)) if message.contains("入口 2"))
+        );
+        assert!(store.schema_ready.get().is_none());
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn path_layout_rejects_external_coordinator_before_admission() -> Result<()> {
+    let primary = Mock::new();
+    let mut config = mock_config(&primary);
+    config.path_shard_dsns = Some(std::array::from_fn(|_| primary.url().into()));
+    primary.add(handlers::provide([(19u64, "outside".to_owned())]));
+    primary.add(handlers::provide(
+        ["a", "b", "c", "d", "e", "f"]
+            .into_iter()
+            .enumerate()
+            .map(|(i, id)| (i as u64 + 1, id.to_owned()))
+            .collect::<Vec<_>>(),
+    ));
+    let store = ClusterScanStore::new(&config, "clickhouse", "job")?;
+    assert!(
+        matches!(store.validate_layout().await, Err(DatabaseError::ConfigError(message)) if message.contains("主连接"))
+    );
+    Ok(())
 }

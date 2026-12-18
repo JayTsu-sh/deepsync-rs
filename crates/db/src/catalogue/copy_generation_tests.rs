@@ -27,6 +27,7 @@ use crate::{ClickHouseConfig, ClickHouseDatabase, DatabaseError, Result};
 
 fn database(mock: &Mock) -> Result<ClickHouseDatabase> {
     let config = ClickHouseConfig {
+        path_shard_dsns: None,
         mode: Default::default(),
         cluster: None,
         dsn: mock.url().into(),

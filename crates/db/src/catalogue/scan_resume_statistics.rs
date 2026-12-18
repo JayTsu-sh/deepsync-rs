@@ -65,6 +65,7 @@ mod tests {
         ])
         .await;
         let config = ClickHouseConfig {
+            path_shard_dsns: None,
             mode: Default::default(),
             cluster: None,
             dsn: url.clone(),

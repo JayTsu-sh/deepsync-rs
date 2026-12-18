@@ -64,6 +64,7 @@ mod clickhouse_integration_tests {
 
     fn setup_test_db_with_job_id(job_id: &str) -> ClickHouseDatabase {
         let config = ClickHouseConfig {
+            path_shard_dsns: None,
             mode: Default::default(),
             cluster: None,
             dsn: std::env::var("LAB_CLICKHOUSE_DSN").unwrap_or_else(|_| "http://10.131.9.11:8123".to_string()),
@@ -81,6 +82,7 @@ mod clickhouse_integration_tests {
 
     fn lab_clickhouse_config(database: String) -> ClickHouseConfig {
         ClickHouseConfig {
+            path_shard_dsns: None,
             mode: Default::default(),
             cluster: None,
             dsn: std::env::var("LAB_CLICKHOUSE_DSN").unwrap_or_else(|_| "http://10.131.9.11:8123".to_string()),
@@ -1036,6 +1038,7 @@ mod clickhouse_integration_tests {
     #[tokio::test]
     async fn failed_begin_does_not_enable_commit() {
         let config = ClickHouseConfig {
+            path_shard_dsns: None,
             mode: Default::default(),
             cluster: None,
             dsn: "http://127.0.0.1:1".to_string(),
@@ -1093,6 +1096,7 @@ mod clickhouse_integration_tests {
     #[tokio::test]
     async fn query_scan_state_preserves_connection_error() {
         let config = ClickHouseConfig {
+            path_shard_dsns: None,
             mode: Default::default(),
             cluster: None,
             dsn: "http://127.0.0.1:1".to_string(),

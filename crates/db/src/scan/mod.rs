@@ -14,6 +14,7 @@ pub mod analysis;
 mod checkpoint;
 mod commit;
 pub(crate) mod model;
+pub use cluster::layout::FullScanPlan;
 pub use model::*;
 pub(crate) mod candidate_cache;
 pub(crate) mod cluster;
@@ -122,6 +123,15 @@ impl ScanStore {
     pub(crate) async fn ensure_metadata_available(config: &ClickHouseConfig, job: &str) -> Result<()> {
         ScanCuts::ensure_metadata_available(config, job).await
     }
+    /// 仅在普通全量使用分片入口期间探测它们，守卫随流水线收尾释放。
+    pub fn begin_full_scan(&self) -> Option<(FullScanPlan, impl Drop + use<>)> {
+        let Store::Cluster(store) = &self.inner else {
+            return None;
+        };
+        let plan = store.full_scan_plan()?;
+        Some((plan, self.queries.execution().monitor_path_shards()))
+    }
+
     /// 集群批次独享临时分区，连接池与扫描轮次共享；单机串行写入。
     pub fn batch_writer(&self) -> Option<Self> {
         match &self.inner {

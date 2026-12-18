@@ -8,7 +8,7 @@ import PageHeader from '../components/PageHeader.vue'
 const message = useMessage()
 const {
   loadState, saving, testing, dsn, clickhouseDatabase, clickhouseMode, clickhouseCluster,
-  clickhouseUser, clickhousePassword, clickhouseBatchSize, connStatus,
+  pathShardDsns, clickhouseUser, clickhousePassword, clickhouseBatchSize, connStatus,
   logLevel, fetchSettings, saveSettings, checkConnection,
 } = useSystemSettings()
 const activeTab = ref<'db' | 'log'>('db')
@@ -90,7 +90,7 @@ onMounted(loadSettings)
 
       <div v-if="activeTab === 'db'" class="px-6 py-5">
         <NForm :disabled="loadState !== 'ready'" label-placement="left" label-width="100">
-          <NFormItem label="连接状态">
+          <NFormItem label="主入口状态">
             <NTag v-if="connStatus === 'ok'" type="success" size="small">连接成功</NTag>
             <NTag v-else-if="connStatus === 'fail'" type="error" size="small">连接失败</NTag>
             <NTag v-else type="default" size="small">未检测</NTag>
@@ -99,6 +99,12 @@ onMounted(loadSettings)
           <NFormItem label="数据库名"><NInput v-model:value="clickhouseDatabase" placeholder="default" /></NFormItem>
           <NFormItem label="部署模式"><NSelect v-model:value="clickhouseMode" :options="clickhouseModeOptions" /></NFormItem>
           <NFormItem v-if="clickhouseMode === 'cluster'" label="集群名称"><NInput v-model:value="clickhouseCluster" placeholder="必填，例如 clickhouse" /></NFormItem>
+          <NFormItem v-if="clickhouseMode === 'cluster'" label="路径分片">
+            <div class="w-full">
+              <NInput v-model:value="pathShardDsns" type="textarea" :rows="3" placeholder="每行一个 HTTP 入口，按分片 1、2、3 排列" />
+              <p class="text-sm">请使用独立新库和三分片双副本集群，每片两路写入。留空按任务分片。切换布局时须同时切换数据库。</p>
+            </div>
+          </NFormItem>
           <NFormItem label="用户名"><NInput v-model:value="clickhouseUser" placeholder="default" /></NFormItem>
           <NFormItem label="密码"
             ><NInput

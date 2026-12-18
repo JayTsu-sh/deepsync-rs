@@ -301,6 +301,7 @@ async fn real_versioned_copy_catalogues_follow_destination_history() -> Result<(
     let admin = Client::default().with_url(&dsn).with_user("default");
     for cluster in [false, true] {
         let config = ClickHouseConfig {
+            path_shard_dsns: None,
             mode: if cluster {
                 ClickHouseMode::Cluster
             } else {

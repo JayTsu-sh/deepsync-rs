@@ -210,6 +210,38 @@ test.describe('SystemSettings 保存按钮状态', () => {
   })
 })
 
+test('路径分片入口按顺序回显和保存，清空后使用按任务分片', async ({ page }) => {
+  await setupApiMocks(page)
+  const origins = ['http://one:8123', 'http://two:8123', 'http://three:8123']
+  const changes: unknown[] = []
+  await page.route('**/api/v1/config', async (route) => {
+    if (route.request().method() === 'PUT') {
+      const { updates } = route.request().postDataJSON()
+      changes.push(updates.find((item: { key: string }) => item.key === 'clickhouse_path_shard_dsns').value)
+      return route.fulfill({ status: 204 })
+    }
+    await route.fulfill({ json: { items: [
+      { key: 'clickhouse_mode', value: 'cluster' },
+      { key: 'clickhouse_cluster', value: 'measure' },
+      { key: 'clickhouse_path_shard_dsns', value: origins },
+    ] } })
+  })
+  await page.goto('/settings')
+  const endpoints = page.getByPlaceholder('每行一个 HTTP 入口，按分片 1、2、3 排列')
+  await expect(endpoints).toHaveValue(origins.join('\n'), { timeout: 3000 })
+  const save = page.getByRole('button', { name: '保存' })
+  await endpoints.fill([origins[0], origins[0], origins[2]].join('\n'))
+  await save.click()
+  await expect(page.getByText('请按分片顺序填写三个不同的入口，或全部留空')).toBeVisible()
+  expect(changes).toEqual([])
+  await endpoints.fill(origins.join('\n'))
+  await save.click()
+  await expect.poll(() => changes.length).toBe(1)
+  await endpoints.fill('')
+  await save.click()
+  await expect.poll(() => changes).toEqual([origins, ''])
+})
+
 test('配置加载失败后禁止保存和探测默认连接，重试成功后恢复', async ({ page }) => {
   await setupApiMocks(page)
   const writes: string[] = []

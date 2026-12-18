@@ -171,6 +171,7 @@ async fn isolated_generation_case(mode: ClickHouseMode) -> Result<()> {
         None
     };
     let config = ClickHouseConfig {
+        path_shard_dsns: None,
         mode,
         cluster: cluster.clone(),
         dsn: std::env::var("LAB_CLICKHOUSE_DSN")
@@ -276,6 +277,7 @@ fn statistics_manager(job_type: JobType) -> Result<ConsumerManager> {
             enabled: false,
             batch_size: 256,
             clickhouse: ClickHouseConfig {
+                path_shard_dsns: None,
                 mode: ClickHouseMode::Single,
                 cluster: None,
                 dsn: "http://127.0.0.1:1".into(),

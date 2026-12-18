@@ -19,7 +19,7 @@ use crate::{
 };
 use data_mover::traversal::RemoteScanFailure;
 use data_mover::{model::ObservedEntry, traversal::TraversalOrder};
-use db::scan::{ScanResumeState, ScanStore};
+use db::scan::{FullScanPlan, ScanResumeState, ScanStore};
 use std::{
     sync::Arc,
     time::{Duration, Instant},
@@ -35,6 +35,21 @@ use tokio_util::task::AbortOnDropHandle;
 use tracing::info;
 
 pub(super) const DISPATCH_BATCH: usize = 256;
+
+struct ScanWindow {
+    prefetch: usize,
+    path_limit: usize,
+}
+
+impl ScanWindow {
+    fn new(batch_size: usize, resume: bool, partitioned: bool) -> Self {
+        Self {
+            prefetch: prefetch_budget(batch_size, resume),
+            // 六路独立写入时避免每个批次都排空所有队列。续扫和普通写入维持原边界。
+            path_limit: if partitioned { 128 * 1024 * 1024 } else { MAX_PATH_BYTES },
+        }
+    }
+}
 pub(super) type Entries = Arc<[Arc<ObservedEntry>]>;
 fn prefetch_budget(batch_size: usize, resume: bool) -> usize {
     // 写入队列已按 worker 分配。入口共享一个批次，续扫只留两个分发块，
@@ -66,14 +81,26 @@ pub(super) async fn consume(
     );
     // 独立于数据库/输出背压停止查询；只监听防抖耗尽后的最终故障，闪断不会取消扫描。
     let _failure_watch = cancel.watch_storage_failure(failure.clone());
+    let active = (!resume && !state.incremental)
+        .then(|| database.begin_full_scan())
+        .flatten();
+    let plan = active.as_ref().map(|(plan, _)| *plan);
+    let partitioned = plan.is_some();
+    let batch_size = if partitioned {
+        batch_size.min(FullScanPlan::MAX_BATCH)
+    } else {
+        batch_size
+    };
     let mut forwarder = ObservedForwarder::<Entries>::new();
     let db_rx = forwarder.subscribe("clickhouse", batch_size.div_ceil(DISPATCH_BATCH));
     let stat_rx = forwarder.subscribe("statistics", 8);
     let (control_tx, control_rx) = mpsc::channel(1);
     // 结构化并发：任一分支失败都等待消费者退出，不遗留后台写入任务。
     let writer_state = state.clone();
-    let template = writer_state.incremental.then(|| database.batch_writer()).flatten();
-    let prefetch_capacity = Some(prefetch_budget(batch_size, resume));
+    let template = (writer_state.incremental || partitioned)
+        .then(|| database.batch_writer())
+        .flatten();
+    let window = ScanWindow::new(batch_size, resume, partitioned);
     let mut producer_state = state.clone();
     let producer_statistics = statistics.clone();
     let recovery_progress = producer_statistics.watch_recovery(source.recovery_status()).await;
@@ -88,7 +115,7 @@ pub(super) async fn consume(
             forwarder,
             control_tx,
             producer_cancel,
-            prefetch_capacity,
+            window,
             progress,
         )
         .await;
@@ -104,6 +131,7 @@ pub(super) async fn consume(
             workers::consume(
                 database,
                 template,
+                plan,
                 writer_state,
                 writer_statistics,
                 db_rx,
@@ -276,9 +304,9 @@ async fn deliver(forwarder: &ObservedForwarder<Entries>, pending: &mut Vec<Arc<O
 async fn produce(
     source: ResumableScan, state: &mut ScanResumeState, statistics: &TaskStatistics,
     forwarder: ObservedForwarder<Entries>, control: mpsc::Sender<SaveState>, cancel: ScanCancellation,
-    prefetch_capacity: Option<usize>, mut progress: ScanProgress,
+    window: ScanWindow, mut progress: ScanProgress,
 ) -> Result<()> {
-    let mut input = ScanInput::new(source, prefetch_capacity, progress.observed_failures());
+    let mut input = ScanInput::new(source, Some(window.prefetch), progress.observed_failures());
     let result = produce_items(
         &mut input,
         state,
@@ -286,6 +314,7 @@ async fn produce(
         forwarder,
         control,
         cancel.clone(),
+        window.path_limit,
         &mut progress,
     )
     .await;
@@ -301,7 +330,7 @@ async fn produce(
 async fn produce_items(
     source: &mut ScanInput, state: &mut ScanResumeState, statistics: &TaskStatistics,
     forwarder: ObservedForwarder<Entries>, control: mpsc::Sender<SaveState>, cancel: ScanCancellation,
-    progress: &mut ScanProgress,
+    path_limit: usize, progress: &mut ScanProgress,
 ) -> Result<()> {
     let mut pending = Vec::with_capacity(DISPATCH_BATCH);
     let mut path_bytes = 0usize;
@@ -334,10 +363,10 @@ async fn produce_items(
                     checkpoints.observed_entry();
                     path_bytes = path_bytes.saturating_add(observation_path_bytes(&entry));
                     pending.push(Arc::from(entry));
-                    if pending.len() >= DISPATCH_BATCH || path_bytes >= MAX_PATH_BYTES {
+                    if pending.len() >= DISPATCH_BATCH || path_bytes >= path_limit {
                         cancel.interrupt(deliver(&forwarder, &mut pending)).await??;
                     }
-                    if path_bytes >= MAX_PATH_BYTES {
+                    if path_bytes >= path_limit {
                         // 跨分发队列和并行写入者共用预算。仅冲刷，不推进目录检查点。
                         cancel.interrupt(forwarder.barrier()).await??;
                         path_bytes = 0;

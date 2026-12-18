@@ -31,6 +31,7 @@ impl Fixture {
     async fn new() -> Result<Self> {
         let cluster = std::env::var("LAB_CLICKHOUSE_CLUSTER").ok();
         let config = ClickHouseConfig {
+            path_shard_dsns: None,
             mode: if cluster.is_some() {
                 ClickHouseMode::Cluster
             } else {

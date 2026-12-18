@@ -416,6 +416,7 @@ async fn real_unversioned_object_source_cleanup_and_failures() -> Result<()> {
     let admin = Client::default().with_url(&dsn).with_user("default");
     for cluster in [false, true] {
         let config = ClickHouseConfig {
+            path_shard_dsns: None,
             mode: if cluster {
                 ClickHouseMode::Cluster
             } else {

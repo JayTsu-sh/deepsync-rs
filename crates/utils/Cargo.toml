@@ -11,6 +11,7 @@ syslog = []
 journald = []
 
 [dependencies]
+url = { workspace = true }
 config = "0.15.22"
 hex = { workspace = true }
 log = "0.4.29"

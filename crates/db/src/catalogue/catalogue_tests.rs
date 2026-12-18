@@ -49,6 +49,7 @@ impl Fixture {
         };
         let database = format!("ts_catalogue_{}", Uuid::new_v4().simple());
         let mut config = ClickHouseConfig {
+            path_shard_dsns: None,
             mode: if cluster.is_some() {
                 ClickHouseMode::Cluster
             } else {
@@ -630,6 +631,7 @@ async fn cluster_catalogue_rejects_existing_single_table_without_modifying_it() 
 #[test]
 fn invalid_catalogue_mode_is_rejected_before_a_connection() {
     let config = ClickHouseConfig {
+        path_shard_dsns: None,
         mode: ClickHouseMode::Single,
         cluster: Some("six_nodes".into()),
         dsn: "http://127.0.0.1:1".into(),
@@ -648,6 +650,7 @@ fn invalid_catalogue_mode_is_rejected_before_a_connection() {
 #[tokio::test]
 async fn catalogue_stream_does_not_hide_a_terminal_query_error() -> Result<()> {
     let config = ClickHouseConfig {
+        path_shard_dsns: None,
         mode: ClickHouseMode::Single,
         cluster: None,
         dsn: "http://127.0.0.1:1".into(),

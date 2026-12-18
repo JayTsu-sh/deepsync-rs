@@ -232,6 +232,15 @@ impl<'a> ObservedView<'a> {
         self.version()
             .map_or("", |record| record.version_id().unwrap_or("null"))
     }
+    /// 同一观察的各版本共用任务路径键。历史段借首条记录保留目录对象的尾斜线，无需查找最新版本。
+    pub fn entry_path_key(entry: &'a ObservedEntry) -> Cow<'a, str> {
+        Self {
+            entry,
+            version_index: entry.history().map(|_| 0),
+        }
+        .path_key()
+    }
+
     /// 普通路径借用原生观察；历史目录对象的任务键保留尾部斜线。
     pub fn path_key(&self) -> Cow<'a, str> {
         if self.version().is_some() && self.entry.kind() == EntryKind::Directory {
@@ -394,6 +403,7 @@ mod path_tests {
         let payload = logical.payload();
         assert!(logical.get_is_dir());
         assert_eq!(logical.path_key(), "folder");
+        assert_eq!(ObservedView::entry_path_key(&item.entry), "folder");
         assert_eq!(payload.source_path().unwrap().as_str(), "folder/");
         assert!(std::ptr::eq(
             payload.entry,
@@ -444,6 +454,7 @@ mod path_tests {
         };
         assert_eq!(current.path_key(), "folder");
         assert_eq!(historical.path_key(), "folder/");
+        assert_eq!(ObservedView::entry_path_key(&directory), "folder/");
         assert_eq!(historical.version_id(), "v1");
     }
 }

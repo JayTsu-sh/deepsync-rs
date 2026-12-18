@@ -4,6 +4,7 @@ version = "0.2.0"
 edition = "2024"
 
 [dependencies]
+siphasher = "1.0.3"
 task-model = { workspace = true }
 blake3      = { workspace = true }
 bytes       = { workspace = true }

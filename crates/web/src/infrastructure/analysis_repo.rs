@@ -143,6 +143,7 @@ mod tests {
     fn config() -> ChConfig {
         ChConfig {
             connection: ClickhouseConfig {
+                path_shard_dsns: None,
                 mode: Default::default(),
                 cluster: None,
                 dial_timeout: 10,

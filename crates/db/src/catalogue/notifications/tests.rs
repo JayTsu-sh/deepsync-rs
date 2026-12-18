@@ -28,6 +28,7 @@ fn record(sequence: u64) -> Result<NotificationRecord> {
 
 fn mocked_database(mock: &Mock) -> Result<ClickHouseDatabase> {
     let config = ClickHouseConfig {
+        path_shard_dsns: None,
         mode: ClickHouseMode::Single,
         cluster: None,
         dsn: mock.url().into(),
@@ -235,6 +236,7 @@ async fn isolated_database() -> Result<(ClickHouseConfig, DatabaseGuard)> {
     })?;
     let cluster = env::var("LAB_NOTIFICATION_CLICKHOUSE_CLUSTER").ok();
     let mut config = ClickHouseConfig {
+        path_shard_dsns: None,
         mode: if cluster.is_some() {
             ClickHouseMode::Cluster
         } else {

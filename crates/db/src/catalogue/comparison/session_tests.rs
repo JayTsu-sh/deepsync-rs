@@ -15,6 +15,7 @@ use crate::{ClickHouseConfig, DatabaseError, Result};
 
 async fn catalogue(mock: &Mock) -> Result<ClickHouseDatabase> {
     let config = ClickHouseConfig {
+        path_shard_dsns: None,
         mode: Default::default(),
         cluster: None,
         dsn: mock.url().into(),

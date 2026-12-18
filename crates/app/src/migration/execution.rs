@@ -187,6 +187,7 @@ mod tests {
 
     fn connection() -> ClickhouseConfig {
         ClickhouseConfig {
+            path_shard_dsns: None,
             mode: Default::default(),
             cluster: None,
             dsn: "http://lease-fixture".into(),

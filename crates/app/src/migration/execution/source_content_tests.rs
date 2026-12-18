@@ -327,6 +327,7 @@ async fn real_incremental_move_checks_existing_data_before_source_removal() -> R
     let admin = Client::default().with_url(&dsn).with_user("default");
     for cluster in [false, true] {
         let config = ClickHouseConfig {
+            path_shard_dsns: None,
             mode: if cluster {
                 ClickHouseMode::Cluster
             } else {

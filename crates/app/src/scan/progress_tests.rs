@@ -23,6 +23,7 @@ async fn manager() -> Result<ConsumerManager> {
             enabled: false,
             batch_size: 256,
             clickhouse: ClickHouseConfig {
+                path_shard_dsns: None,
                 mode: Default::default(),
                 cluster: None,
                 dsn: "http://127.0.0.1:8123".into(),

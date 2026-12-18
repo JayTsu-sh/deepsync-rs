@@ -266,6 +266,7 @@ mod tests {
             }
         });
         let config = ClickHouseConfig {
+            path_shard_dsns: None,
             mode: Default::default(),
             cluster: None,
             dsn: url.clone(),
@@ -323,6 +324,7 @@ mod tests {
             std::future::pending::<()>().await;
         });
         let config = ClickHouseConfig {
+            path_shard_dsns: None,
             mode: Default::default(),
             cluster: None,
             dsn: url,
