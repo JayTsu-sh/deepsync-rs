@@ -155,6 +155,24 @@ pub(crate) fn copied_metadata_plan(
     )?)
 }
 
+fn aligned_mtime(nanos: i128, precision: TimePrecision) -> Result<StorageTimestamp> {
+    let value = nanos
+        .checked_sub(nanos.rem_euclid(precision.quantum_nanos()))
+        .ok_or_else(|| operation("timestamp out of range at destination precision"))?;
+    StorageTimestamp::new(value, precision).map_err(|error| operation(error.to_string()))
+}
+
+#[test]
+fn link_mtime_matches_destination_ticks() -> Result<()> {
+    let precision = TimePrecision::HundredNanoseconds;
+    assert_eq!(aligned_mtime(123_456_789, precision)?.unix_nanos(), 123_456_700);
+    assert_eq!(aligned_mtime(-1, precision)?.unix_nanos(), -100);
+    assert_eq!(aligned_mtime(100, precision)?.unix_nanos(), 100);
+    assert_eq!(aligned_mtime(101, TimePrecision::Nanoseconds)?.unix_nanos(), 101);
+    assert!(aligned_mtime(i128::MIN, precision).is_err());
+    Ok(())
+}
+
 pub(crate) async fn set_metadata(
     storage: &Storage, value: &Path, mtime: Option<i64>, uid: Option<u32>, gid: Option<u32>, mode: Option<u32>,
     cancel: CancellationToken,
@@ -183,19 +201,14 @@ pub(crate) async fn set_metadata(
         metadata.apply(&p, MetadataMutation::Mode(mode), cancel.clone()).await?;
     }
     if let CopiedTimestampTarget::Stored(precision) = capabilities.timestamps
-        && mtime.is_some()
+        && let Some(value) = mtime
     {
-        let aligned = |value: i64| {
-            let quantum = precision.quantum_nanos();
-            StorageTimestamp::new(i128::from(value).div_euclid(quantum) * quantum, precision)
-                .unwrap_or_else(|_| unreachable!("quantized timestamp is aligned"))
-        };
         metadata
             .apply(
                 &p,
                 MetadataMutation::Timestamps(TimestampMetadata {
                     accessed: None,
-                    modified: mtime.map(aligned),
+                    modified: Some(aligned_mtime(i128::from(value), precision)?),
                     created: None,
                 }),
                 cancel,
@@ -267,7 +280,19 @@ pub(super) async fn update_link(
     let owner_change = owner.filter(|&(uid, gid)| {
         !matches!(target.inline_ownership, Some(InlineOwnership::Known(value)) if (value.uid, value.gid) == (uid, gid))
     });
-    let modified = entry.modified().filter(|time| !has_mtime(target, *time));
+    // 更新与回读必须使用同一个目标可表示的值，尤其是负时间和跨协议精度损失。
+    let expected = match entry.modified() {
+        Some(time) => match storage
+            .staged_destination()?
+            .copied_metadata_target()
+            .map(|target| target.timestamps)
+        {
+            Some(CopiedTimestampTarget::Stored(precision)) => Some(aligned_mtime(time.unix_nanos(), precision)?),
+            _ => Some(time),
+        },
+        None => None,
+    };
+    let modified = expected.filter(|time| !has_mtime(target, *time));
     let identity = target.source_identity.identity_key();
     apply_link_metadata(storage, path, identity, owner_change, modified, cancel).await?;
     if cancel.is_cancelled() {
@@ -277,7 +302,7 @@ pub(super) async fn update_link(
     if current.kind != EntryKind::Symlink
         || current.source_identity.identity_key() != identity
         || Some(&read_only(Some(cancel), ns.read_link(path)).await?) != entry.symlink_target()
-        || entry.modified().is_some_and(|time| !has_mtime(&current, time))
+        || expected.is_some_and(|time| !has_mtime(&current, time))
     {
         return Err(changed());
     }
