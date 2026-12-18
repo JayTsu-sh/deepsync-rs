@@ -446,7 +446,8 @@ impl fmt::Display for ExtensionTable<'_> {
             let label = if ext.is_empty() {
                 "(无扩展名)".to_owned()
             } else {
-                format!(".{ext}")
+                // 仅转义终端标签，保留原始统计键和报告内容。
+                format!(".{}", ext.escape_debug())
             };
             writeln!(
                 f,

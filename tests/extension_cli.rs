@@ -53,3 +53,27 @@ fn scan_marks_approximate_ranking_and_preserves_a_dominant_suffix() -> io::Resul
     );
     Ok(())
 }
+
+#[test]
+fn scan_escapes_control_characters_in_extension_rows() -> io::Result<()> {
+    let output = scan(&[
+        ("a.txt\nline".into(), 3),
+        ("b.x\r\ty".into(), 2),
+        ("c.\x1b[2j".into(), 1),
+        (r"d.txt\nline".into(), 1),
+    ])?;
+    let table = output
+        .split_once("TOP 5 FILE EXTENSIONS:")
+        .unwrap_or_else(|| panic!("{output}"))
+        .1;
+    for label in [r".txt\nline", r".x\r\ty", r".\u{1b}[2j", r".txt\\nline"] {
+        assert!(
+            table
+                .lines()
+                .any(|line| line.contains(label) && line.matches('│').count() == 7),
+            "{table:?}"
+        );
+    }
+    assert!(!table.contains(['\r', '\t', '\x1b']));
+    Ok(())
+}
