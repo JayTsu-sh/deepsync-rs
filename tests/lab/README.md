@@ -554,6 +554,7 @@ The pinned upstream HDFS client cannot verify namespace identity on each
 connection. The current driver refuses `--delete-verified-hdfs-run` before
 connecting. Keep guarded scopes for independent operator verification.
 Never retry a guarded cleanup with the unverified command.
+See the [acceptance criteria for future cross-gateway cleanup](../../docs/specs/2026-12-13-hdfs-cross-gateway-cleanup.md).
 
 The systemd stop hook records the actual worker exit before cleanup. The
 workflow publishes a diagnostic artifact for failures and cancellations,
