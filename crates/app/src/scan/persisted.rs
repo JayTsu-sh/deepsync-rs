@@ -1,6 +1,6 @@
 //! 检查点扫描：先确认结果与事件持久化，再将 opaque 游标写入 ClickHouse。
 use super::statistics::scan_capabilities;
-use crate::consumer::batch::{PathBatch, observation_path_bytes};
+use crate::consumer::batch::PathBatch;
 use crate::consumer::stats::callback_state::SavedStatistics;
 use crate::job_execution::JobLease;
 use std::time::{Duration, Instant};

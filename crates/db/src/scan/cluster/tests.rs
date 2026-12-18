@@ -1711,7 +1711,7 @@ async fn extension_ranking_uses_global_bytes_with_stable_ties_and_exact_totals()
     entries.push(native_entry(&format!("item.{}", "z".repeat(1025)), 2000, None)?);
     entries.push(native_entry(&format!("small.{}", "K".repeat(342)), 3000, None)?);
     entries.push(native_entry(&format!("large.{}", "İ".repeat(342)), 4000, None)?);
-    store.write_native(&entries, false).await?;
+    store.write_native(&entries, ObservationTarget::Full).await?;
     let stats = store.resume_statistics(0, None).await?;
     assert_eq!(
         (stats.extensions.total_bytes, stats.extensions.total_files),
@@ -2008,6 +2008,7 @@ async fn path_layout_replays_cross_shard_rename_and_streams_deletions() -> Resul
     store.save_resume_state(&full).await?;
     store
         .persisted_scan_commit_query(&full)
+        .await?
         .execute_idempotent_scan()
         .await?;
     let next = state(epoch + 10, true, 0);
