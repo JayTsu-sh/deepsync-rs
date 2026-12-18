@@ -1,7 +1,9 @@
 <script setup lang="ts">
+import { TASK_ACTIONS } from '../shared/task-rules'
 import { computed, defineAsyncComponent, onMounted } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { NButton, NTag, useMessage } from 'naive-ui'
+import TaskRefreshError from '../components/TaskRefreshError.vue'
 import BackLink from '../components/BackLink.vue'
 import ScanAnalysis from '../components/ScanAnalysis.vue'
 import EditEndpointModal from '../components/EditEndpointModal.vue'
@@ -22,6 +24,11 @@ const {
   typeInfo,
   latestScanTask,
   isScanning,
+  canCancelScan,
+  canStartScan,
+  scanReady,
+  scanState,
+  fetchScanInfo,
   scanning,
   cancelling,
   liveProgress,
@@ -117,8 +124,7 @@ async function onTest() {
 
 async function onScan() {
   try {
-    await handleScan()
-    message.success('扫描任务已启动')
+    if (await handleScan()) message.success('扫描任务已启动')
   } catch (e: any) {
     message.error(e.message || '启动扫描失败')
   }
@@ -126,8 +132,7 @@ async function onScan() {
 
 async function onCancelScan() {
   try {
-    await handleCancelScan()
-    message.success('已发送取消请求，扫描进度会保留')
+    if (await handleCancelScan()) message.success('已完成取消请求')
   } catch (e: any) {
     message.error(e.message || '取消扫描失败')
   }
@@ -159,21 +164,23 @@ onMounted(loadData)
         </div>
         <div class="flex items-center gap-2">
           <NButton
-            v-if="latestScanTask && !['pending', 'running'].includes(latestScanTask.status)"
+            v-if="latestScanTask && !isScanning && TASK_ACTIONS.canAnalyze(latestScanTask.status)"
             size="small"
             @click="router.push({ path: '/analysis', query: { task: latestScanTask.id } })"
             >数据分析</NButton
           >
-          <NButton v-if="isScanning" type="error" size="small" :loading="cancelling" @click="onCancelScan"
+          <NButton v-if="canCancelScan" type="error" size="small" :loading="cancelling" @click="onCancelScan"
             >取消扫描</NButton
           >
-          <NButton v-else type="primary" size="small" :loading="scanning" @click="onScan">{{
+          <NButton v-else-if="canStartScan" :disabled="!scanReady" type="primary" size="small" :loading="scanning" @click="onScan">{{
             latestScanTask && ['cancelled', 'failed'].includes(latestScanTask.status) ? (latestScanTask.config.scan_resume ? '继续扫描' : '重新扫描') : '启动扫描'
           }}</NButton>
           <NButton size="small" @click="showEditModal = true">编辑</NButton>
           <NButton size="small" @click="onTest">测试连接</NButton>
         </div>
       </div>
+
+      <TaskRefreshError v-if="scanState === 'failed'" class="px-6 pb-4" @retry="fetchScanInfo" />
 
       <!-- Config grid (read-only) -->
       <div class="px-6 py-5 bg-gray-50">

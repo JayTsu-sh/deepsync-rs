@@ -398,7 +398,7 @@ impl ScanDatabaseExecution {
         DatabaseError::ScanRequestFailed { source }
     }
 
-    async fn wait_for_end(&self) {
+    pub(crate) async fn wait_for_end(&self) {
         loop {
             let changed = self.inner.changed.notified();
             let deadline = self.expire_if_due().await;

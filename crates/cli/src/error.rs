@@ -10,8 +10,9 @@
 // 无
 
 // 外部crate
-use app::error::StorageError;
+use app::error::{AppError, StorageError};
 use thiserror::Error;
+use utils::error::UtilsError;
 
 // 内部模块
 // 无
@@ -25,13 +26,16 @@ pub enum CliError {
     ///
     /// 当应用核心逻辑产生错误时触发，从 `app::error::AppError` 自动转换。
     #[error("{0}")]
-    AppError(#[from] app::error::AppError),
+    AppError(#[from] AppError),
+
+    #[error("Task cancelled: {0}")]
+    Cancelled(#[source] AppError),
 
     /// 工具错误
     ///
     /// 当工具库产生错误时触发，从 `utils::error::UtilsError` 自动转换。
     #[error("{0}")]
-    UtilsError(#[from] utils::error::UtilsError),
+    UtilsError(#[from] UtilsError),
 
     /// Clap命令行解析错误
     ///

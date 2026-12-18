@@ -3,7 +3,7 @@ use super::*;
 use crate::scan::ObservationTarget;
 use crate::scan::ScanFinalEvent;
 use crate::scan::with_scan_cancellation;
-use crate::scan::{COMPLETED, RUNNING};
+use crate::scan::{COMPLETED, RUNNING, ScanStore};
 use clickhouse::test::{Mock, handlers};
 use data_mover::model::{
     BackendIdentity, BackendKind, EntryKind, IdentityStrength, ObservedEntry, SourceIdentity, StoragePath,
@@ -63,6 +63,31 @@ async fn layout_rejects_a_manifest_routed_to_another_database() -> Result<()> {
         Err(DatabaseError::ConfigError(_))
     ));
     Ok(())
+}
+
+#[tokio::test]
+async fn binding_requires_database_and_configured_cluster_even_without_scan_layout() -> Result<()> {
+    let mock = Mock::new();
+    let mut config = mock_config(&mock);
+    mock.add(handlers::provide([1u64]));
+    mock.add(handlers::provide([0u64]));
+    assert!(matches!(
+        ScanStore::preflight_binding(&config, "job", false)?.await,
+        Err(DatabaseError::ConfigError(_))
+    ));
+    mock.add(handlers::provide([1u64]));
+    mock.add(handlers::provide([6u64]));
+    ScanStore::preflight_binding(&config, "job", false)?.await?;
+
+    config.mode = ClickHouseMode::Single;
+    config.cluster = None;
+    mock.add(handlers::provide([0u64]));
+    assert!(matches!(
+        ScanStore::preflight_binding(&config, "job", true)?.await,
+        Err(DatabaseError::ConfigError(_))
+    ));
+    mock.add(handlers::provide([1u64]));
+    ScanStore::preflight_binding(&config, "job", true)?.await
 }
 
 #[tokio::test]
@@ -2099,5 +2124,47 @@ async fn path_layout_rejects_external_coordinator_before_admission() -> Result<(
     assert!(
         matches!(store.validate_layout().await, Err(DatabaseError::ConfigError(message)) if message.contains("主连接"))
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn first_binding_does_not_wait_for_a_silent_or_late_retry() -> Result<()> {
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt},
+        net::TcpListener,
+        time::{Duration, Instant, sleep, timeout},
+    };
+    for late in [false, true] {
+        let server = TcpListener::bind("127.0.0.1:0").await?;
+        let mut config = mock_config(&Mock::new());
+        config.mode = ClickHouseMode::Single;
+        config.cluster = None;
+        config.dsn = format!("http://{}", server.local_addr()?);
+        config.read_timeout = 10;
+        let reply = async {
+            let (mut first, _) = server.accept().await?;
+            first.read_exact(&mut [0; 8]).await?;
+            drop(first);
+            let (mut retry, _) = server.accept().await?;
+            retry.read_exact(&mut [0; 8]).await?;
+            if late {
+                sleep(Duration::from_millis(4100)).await;
+                retry
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 8\r\n\r\n\x01\0\0\0\0\0\0\0")
+                    .await?;
+            }
+            std::future::pending::<std::io::Result<()>>().await
+        };
+        let start = Instant::now();
+        let result = tokio::select! {
+            result=timeout(Duration::from_secs(5),ScanStore::preflight_binding(&config,"bind_retry",true)?)=>result.expect("retry exceeded recovery window"),
+            result=reply=>panic!("unexpected server exit {result:?}"),
+        };
+        assert!(
+            matches!(result, Err(DatabaseError::ScanRequestFailed { .. })),
+            "{result:?}"
+        );
+        assert!((Duration::from_millis(2700)..Duration::from_millis(4000)).contains(&start.elapsed()));
+    }
     Ok(())
 }

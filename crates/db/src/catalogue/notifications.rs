@@ -243,7 +243,7 @@ impl ClickHouseDatabase {
         Ok(records.pop())
     }
 
-    fn notification_table(&self) -> String {
+    pub(super) fn notification_table(&self) -> String {
         format!("notifications_{}", sanitize_job_id(&self.job_id))
     }
 

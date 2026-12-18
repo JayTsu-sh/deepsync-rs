@@ -1105,6 +1105,7 @@ async fn scan_generation_callback_entrypoint() -> Result {
     )?;
     let result = scan(
         ScanRequest {
+            startup: None,
             resume: std::env::var_os("LAB_SCAN_CALLBACK_RESUME").is_some(),
             job_id: "scan_result",
             job_dir: &job_dir,

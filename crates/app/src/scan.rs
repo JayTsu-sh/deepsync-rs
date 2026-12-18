@@ -24,14 +24,15 @@ pub(crate) use observation::observe_path_with_plan;
 pub(crate) use observation::observe_path_with_read_policy;
 mod packaging;
 mod persisted;
-pub use persisted::{clear_scan, scan_execution_is_incremental};
 mod recovery;
 pub mod source;
 
 pub(crate) mod cancellation;
 pub(crate) mod progress;
+mod startup;
 pub(crate) mod statistics;
 mod stream;
+pub use startup::{ScanStartup, ScanStep, ScanUpdate};
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum ScanType {
@@ -50,6 +51,7 @@ impl std::fmt::Display for ScanType {
 
 /// CLI 与 GUI 共用的扫描请求；持久化及全量／增量选择由扫描模块负责。
 pub struct ScanRequest<'a> {
+    pub startup: Option<ScanStartup>,
     pub resume: bool,
     pub job_id: &'a str,
     pub job_dir: &'a str,
@@ -67,6 +69,9 @@ pub async fn scan(request: ScanRequest<'_>, mut config: AppConfig) -> Result<()>
     #[cfg(feature = "license")]
     if let Ok(license) = get_global_license() {
         quick_verify(license)?;
+    }
+    if !config.database.enabled && request.startup.as_ref().is_some_and(|s| s.reset) {
+        return Err(AppError::ConfigError("扫描重置需要启用 ClickHouse".into()));
     }
     if request.resume && !config.database.enabled {
         return Err(AppError::ConfigError("扫描 --resume 需要启用 ClickHouse".into()));
@@ -160,6 +165,7 @@ mod tests {
         let callback = server(vec![Reply::NoContent; 3]).await;
         let result = scan(
             ScanRequest {
+                startup: None,
                 resume: false,
                 job_id: "unnamedchildren",
                 job_dir: &job.path().to_string_lossy(),
@@ -238,6 +244,7 @@ mod tests {
         for _ in 0..2 {
             scan(
                 ScanRequest {
+                    startup: None,
                     resume: false,
                     job_id: "gateway",
                     job_dir: &job,
@@ -265,6 +272,7 @@ mod tests {
             Duration::from_secs(5),
             scan(
                 ScanRequest {
+                    startup: None,
                     resume: false,
                     job_id: "gateway",
                     job_dir: &job,
@@ -286,3 +294,6 @@ mod tests {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod startup_tests;

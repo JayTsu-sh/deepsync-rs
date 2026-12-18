@@ -1,14 +1,17 @@
 //! 扫描持久化接口：单机按作业分表；集群使用按 job_id 隔离的共享表。
 use crate::execution::queries::check_scan_cancellation;
+use crate::execution::read::QuorumRead;
 use crate::scan::cluster::ClusterScanStore;
 use crate::schema::entry::EntrySummary as StorageEntryRecord;
 use crate::{
     ClickHouseConfig, ClickHouseDatabase, DatabaseError, INCREMENTAL_SCAN_TABLE_BASE_NAME, Result,
     get_scan_base_table_name,
 };
+use clickhouse::Client;
 use data_mover::model::ObservedEntry;
 use std::{future::Future, sync::Arc, time::Instant};
 use task_model::observation::ObservedScanEvent;
+use tokio_util::sync::CancellationToken;
 
 pub mod analysis;
 mod checkpoint;
@@ -146,6 +149,10 @@ impl ScanStore {
     }
 
     pub fn new(config: &ClickHouseConfig, job_id: &str) -> Result<Self> {
+        Self::build(config, job_id).map(|(store, _)| store)
+    }
+
+    fn build(config: &ClickHouseConfig, job_id: &str) -> Result<(Self, Client)> {
         let cluster = config.cluster_name()?;
         let queries = ScanQueryCancellation::new(config, cluster, job_id)?;
         let client = queries.data_client(config)?;
@@ -153,13 +160,54 @@ impl ScanStore {
             Some(cluster) => Store::Cluster(ClusterScanStore::with_client(config, cluster, job_id, client.clone())?),
             None => Store::Single(ClickHouseDatabase::with_client(config, job_id, client.clone())?),
         };
-        Ok(Self {
-            cuts: ScanCuts::with_client(config, job_id, queries.comment(), client)?,
+        let store = Self {
+            cuts: ScanCuts::with_client(config, job_id, queries.comment(), client.clone())?,
             inner,
             job_id: job_id.into(),
             queries,
+        };
+        Ok((store, client))
+    }
+
+    /// 绑定前先构造清理所需的存储，再只读验证数据库、集群和可选的扫描布局。
+    pub fn preflight_binding(
+        config: &ClickHouseConfig, job_id: &str, check_scan_layout: bool,
+    ) -> Result<impl Future<Output = Result<()>>> {
+        let (store, client) = Self::build(config, job_id)?;
+        let database = client
+            .query("SELECT count() FROM system.databases WHERE name=currentDatabase() AND name=?")
+            .bind(&config.database);
+        let execution = check_scan_layout.then(|| store.queries.execution());
+        let check = with_scan_cancellation(CancellationToken::new(), execution.clone(), async move {
+            if database.fetch_quorum_one::<u64>().await? != 1 {
+                return Err(DatabaseError::ConfigError(
+                    "Configured ClickHouse database does not exist".into(),
+                ));
+            }
+            if let Store::Cluster(cluster) = &store.inner {
+                cluster.ping().await?;
+                if check_scan_layout {
+                    cluster.validate_layout().await?;
+                }
+            }
+            Ok(())
+        });
+        Ok(async move {
+            let Some(execution) = execution else {
+                return check.await;
+            };
+            // 首次绑定只读，不启动周期探测。重试静默时从首次失败起执行同一恢复截止时间。
+            tokio::select! {
+                biased;
+                () = execution.wait_for_end() => match execution.failure() {
+                    Some(source) => Err(DatabaseError::ScanRequestFailed { source }),
+                    None => Err(DatabaseError::ScanCancelled),
+                },
+                result = check => result,
+            }
         })
     }
+
     pub fn query_cancellation(&self) -> ScanQueryCancellation {
         self.queries.clone()
     }
@@ -239,11 +287,15 @@ impl ScanStore {
         }
     }
     /// 表布局及清理 SQL 由具体数据库实现负责，上层只指定作业。
-    pub async fn clear_job(&self) -> Result<()> {
-        self.cuts.await_prior_operations().await?;
+    pub(crate) async fn await_prior_operations(&self) -> Result<()> {
+        self.cuts.await_prior_operations().await
+    }
+
+    pub async fn reset_scan(&self) -> Result<()> {
+        self.await_prior_operations().await?;
         match &self.inner {
             Store::Cluster(store) => store.clear_job().await,
-            Store::Single(store) => {
+            Store::Single(_) => {
                 let job = utils::sanitize_job_id(&self.job_id);
                 for prefix in [
                     "base",
@@ -255,7 +307,7 @@ impl ScanStore {
                     "scan_resume_event_keys",
                     "scan_resume_delete_keys",
                 ] {
-                    store.drop_table_by_name(&format!("{prefix}_{job}")).await?;
+                    self.cuts.drop_single_scan_table(&format!("{prefix}_{job}")).await?;
                 }
                 Ok(())
             }
@@ -343,7 +395,6 @@ impl ScanStore {
         }
     }
     delegate! {
-        resume_execution_is_incremental()->Result<bool>;
         save_resume_state(state:&ScanResumeState)->Result<()>;
         cleanup_resume_batch()->Result<()>;
 

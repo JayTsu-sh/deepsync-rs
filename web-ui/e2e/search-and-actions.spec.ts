@@ -216,8 +216,14 @@ test.describe('任务创建流程', () => {
     await page.locator('.n-base-select-option:visible', { hasText: 'NAS-01' }).click()
     await page.waitForTimeout(300)
 
-    // 点击创建
+    const pathSelect = modal.locator('.n-form-item', { hasText: '目标子路径' }).locator('.n-select')
+    await expect(pathSelect).toContainText('使用目标端点根目录')
+    await pathSelect.click()
+    await page.locator('.n-base-select-option:visible', { hasText: '/' }).click()
+
+    const pending = page.waitForRequest((request) => request.method() === 'POST' && request.url().endsWith('/tasks'))
     await modal.getByRole('button', { name: '创建' }).click()
+    expect((await pending).postDataJSON()).toMatchObject({ dest_endpoint_id: 'ep-nfs-1', dest_path_id: 'path-2' })
 
     // 弹窗关闭 + 成功消息
     await expect(modal).toBeHidden()

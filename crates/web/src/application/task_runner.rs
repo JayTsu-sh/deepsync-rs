@@ -1,10 +1,12 @@
 //! Web 任务执行用例。负责准入、执行记录、取消、工作线程和终态收尾。
+use app::clear_task;
 use app::error::{AppError, StorageError};
-use app::scan::{clear_scan, scan_execution_is_incremental};
+use app::scan::{ScanStartup, ScanStep, ScanType, ScanUpdate};
 use dashmap::{DashMap, mapref::entry::Entry};
-use std::{fs::remove_dir_all, io::ErrorKind, sync::Arc, time::Duration};
+use db::cleanup::Cleanup;
+use std::{sync::Arc, time::Duration};
 use tokio::runtime::Builder;
-use tokio::sync::{OwnedSemaphorePermit, Semaphore, oneshot};
+use tokio::sync::{Semaphore, mpsc, oneshot};
 use tokio::task::spawn_blocking;
 use tokio::time::{sleep, timeout};
 use tokio_util::sync::CancellationToken;
@@ -12,17 +14,15 @@ use tracing::{error, info};
 
 use crate::domain::endpoint::Endpoint;
 use crate::domain::execution::{ExecutionType, TaskExecution};
-use crate::domain::path::MigrationPath;
 use crate::domain::repository::{
     ConfigRepository, EndpointRepository, ExecutionRepository, PathRepository, TaskRepository,
 };
 use crate::domain::storage_failure::StorageFailureDetail;
 use crate::domain::task::{MigrationTask, TaskStatus, TaskType};
 use crate::error::{Result, WebError};
-use crate::infrastructure::clickhouse_config::execution_config;
+use crate::infrastructure::clickhouse_config::{database_location, execution_config, preflight_binding};
 use crate::infrastructure::db::sanitize_job_id;
 use crate::infrastructure::task_adapter::TaskRun;
-use utils::app_config::DatabaseConfig;
 
 /// 最大并发任务数。`app::scan`/`sync` 内部使用了非 `Send` 的 `dyn Consumer`，
 /// 每个任务需要独立线程+独立 runtime，因此必须限制并发数以控制资源消耗。
@@ -35,37 +35,59 @@ pub struct TaskRunner {
     path_repo: Arc<dyn PathRepository>,
     execution_repo: Arc<dyn ExecutionRepository>,
     config_repo: Arc<dyn ConfigRepository>,
-    running_tasks: Arc<DashMap<String, CancellationToken>>,
+    active_tasks: Arc<DashMap<String, Option<CancellationToken>>>,
     concurrency_limit: Arc<Semaphore>,
 }
 
-struct RunningTaskGuard {
-    task_id: String,
-    tasks: Arc<DashMap<String, CancellationToken>>,
+pub(super) struct TaskStorage {
+    source: ResolvedEndpoint,
+    destination: Option<ResolvedEndpoint>,
 }
-impl Drop for RunningTaskGuard {
+
+struct ResolvedEndpoint {
+    endpoint: Endpoint,
+    sub_path: Option<String>,
+}
+
+impl ResolvedEndpoint {
+    fn storage_url(&self) -> String {
+        self.endpoint.to_storage_url(self.sub_path.as_deref())
+    }
+}
+
+pub(super) struct TaskGuard {
+    task_id: String,
+    tasks: Arc<DashMap<String, Option<CancellationToken>>>,
+}
+impl Drop for TaskGuard {
     fn drop(&mut self) {
         self.tasks.remove(&self.task_id);
     }
 }
 
+/// `SQLite` 留在 Web runtime。工作线程持有作业租约，等待写回后才进入下一阶段。
+async fn confirm_scan_update(repo: &dyn ExecutionRepository, task_id: &str, execution_id: &str, update: ScanUpdate) {
+    let result = match update.step {
+        ScanStep::ResetCleared => repo.confirm_scan_reset(task_id, execution_id).await,
+        ScanStep::Plan(mode) => {
+            let mode = match mode {
+                ScanType::Full => ExecutionType::Full,
+                ScanType::Incremental => ExecutionType::Incremental,
+            };
+            repo.record_plan(execution_id, mode).await
+        }
+    };
+    let _ = update
+        .confirm
+        .send(result.map_err(|error| AppError::ScanStartupWrite(Box::new(error))));
+}
+
 fn task_outcome(result: &Result<()>, cancel: &CancellationToken) -> (TaskStatus, Option<String>) {
-    if cancel.is_cancelled()
-        && let Err(WebError::AppError(error)) = result
-    {
-        if error.is_confirmed_cancellation() {
-            return (TaskStatus::Cancelled, None);
-        }
-        if matches!(
-            error,
-            AppError::DatabaseError(_) | AppError::ScanStorageAndDatabaseFailure { .. }
-        ) {
-            // 取消时仍保留在途数据库请求的未知结果。
-            return (TaskStatus::Cancelled, Some(error.to_string()));
-        }
-    }
     match result {
         Ok(()) => (TaskStatus::Completed, None),
+        Err(WebError::AppError(error)) if error.is_user_cancellation(cancel.is_cancelled()) => {
+            (TaskStatus::Cancelled, None)
+        }
         Err(error) => (TaskStatus::Failed, Some(error.to_string())),
     }
 }
@@ -117,30 +139,46 @@ impl TaskRunner {
             path_repo,
             execution_repo,
             config_repo,
-            running_tasks: Arc::new(DashMap::new()),
+            active_tasks: Arc::new(DashMap::new()),
             concurrency_limit: Arc::new(Semaphore::new(MAX_CONCURRENT_TASKS)),
         }
     }
 
-    fn reserve_slot(
-        &self, task: &MigrationTask,
-    ) -> Result<(CancellationToken, RunningTaskGuard, OwnedSemaphorePermit)> {
-        let cancel_token = CancellationToken::new();
-        match self.running_tasks.entry(task.id.clone()) {
+    /// 在读取任务配置之前占用，避免编辑、启动和删除使用不同版本的重置意图。
+    pub(super) fn reserve_task(
+        &self, id: &str, operation: &str, cancel: Option<CancellationToken>,
+    ) -> Result<TaskGuard> {
+        match self.active_tasks.entry(id.to_owned()) {
             Entry::Vacant(slot) => {
-                slot.insert(cancel_token.clone());
+                slot.insert(cancel);
             }
             Entry::Occupied(_) => {
                 return Err(WebError::InvalidTaskState {
-                    status: "running or saving checkpoint".into(),
-                    operation: "start".into(),
+                    status: "task is busy".into(),
+                    operation: operation.into(),
                 });
             }
         }
-        let task_guard = RunningTaskGuard {
-            task_id: task.id.clone(),
-            tasks: self.running_tasks.clone(),
-        };
+        Ok(TaskGuard {
+            task_id: id.to_owned(),
+            tasks: self.active_tasks.clone(),
+        })
+    }
+
+    pub async fn start_task(&self, id: &str) -> Result<String> {
+        let cancel_token = CancellationToken::new();
+        let task_guard = self.reserve_task(id, "start", Some(cancel_token.clone()))?;
+        let task = self
+            .task_repo
+            .find_by_id(id)
+            .await?
+            .ok_or_else(|| WebError::TaskNotFound(id.to_owned()))?;
+        if !task.status.can_start() {
+            return Err(WebError::InvalidTaskState {
+                status: task.status.to_string(),
+                operation: "start".to_string(),
+            });
+        }
 
         // 检查并发限制：在创建执行记录前获取许可
         let permit = self.concurrency_limit.clone().try_acquire_owned().map_err(|_| {
@@ -149,112 +187,117 @@ impl TaskRunner {
             ))
         })?;
 
-        Ok((cancel_token, task_guard, permit))
-    }
-
-    /// 扫描读取持久化轮次，迁移等待应用实际选定计划，独立校验始终完整遍历。
-    async fn execution_type(
-        task: &MigrationTask, job_id: &str, database: &DatabaseConfig,
-    ) -> Result<Option<ExecutionType>> {
-        match task.task_type {
-            TaskType::Sync => Ok(None),
-            TaskType::Scan if !task.needs_scan_reset() && scan_execution_is_incremental(job_id, database).await? => {
-                Ok(Some(ExecutionType::Incremental))
-            }
-            TaskType::Scan | TaskType::IntegrityCheck => Ok(Some(ExecutionType::Full)),
-        }
-    }
-
-    /// 启动任务执行
-    pub async fn start_task(&self, task: &MigrationTask) -> Result<String> {
-        if !task.status.can_start() {
-            return Err(WebError::InvalidTaskState {
-                status: task.status.to_string(),
-                operation: "start".to_string(),
-            });
-        }
-
-        let (cancel_token, task_guard, permit) = self.reserve_slot(task)?;
-
-        // 查找端点和路径信息
-        let source_endpoint = self.get_endpoint(&task.source_endpoint_id).await?;
-        let source_path = match &task.source_path_id {
-            Some(id) => Some(self.get_path(id).await?),
-            None => None,
-        };
-
-        let dest_info = if let (Some(dep_id), Some(dp_id)) = (&task.dest_endpoint_id, &task.dest_path_id) {
-            let ep = self.get_endpoint(dep_id).await?;
-            let path = self.get_path(dp_id).await?;
-            Some((ep, path))
-        } else {
-            None
-        };
+        let TaskStorage { source, destination } = self.resolve_storage(&task).await?;
 
         let job_id = sanitize_job_id(&task.id);
         let job_dir = format!("jobs/{job_id}");
         let config = execution_config(self.config_repo.as_ref()).await?;
-        let execution_type = Self::execution_type(task, &job_id, &config.database).await?;
-        let execution = TaskExecution::start(task, execution_type);
-        self.execution_repo.start(&execution).await?;
-
-        // 在后台 spawn 任务执行
+        if task.started_at.is_none() {
+            preflight_binding(
+                &config.database.clickhouse,
+                &job_id,
+                task.task_type == TaskType::Scan,
+                &cancel_token,
+            )
+            .await?;
+        }
+        if cancel_token.is_cancelled() {
+            return Err(AppError::ObservationScanCancelled.into());
+        }
+        let execution_type = (task.task_type == TaskType::IntegrityCheck).then_some(ExecutionType::Full);
+        let execution = TaskExecution::start(&task, execution_type);
+        let location = database_location(&config.database.clickhouse)?;
+        let (receipt, started) = oneshot::channel();
         let task_id = task.id.clone();
         let execution_id = execution.id.clone();
-        let mut task_for_run = task.clone();
+        let task_for_run = task;
 
-        let source_url = source_endpoint.to_storage_url(source_path.as_ref().map(|p| p.sub_path.as_str()));
-        let dest_url = dest_info.as_ref().map(|(ep, p)| ep.to_storage_url(Some(&p.sub_path)));
+        let source_url = source.storage_url();
+        let dest_url = destination.as_ref().map(ResolvedEndpoint::storage_url);
 
-        let task_repo = self.task_repo.clone();
         let execution_repo = self.execution_repo.clone();
 
         // 外层持有运行槽并负责写回，独立 runtime 创建失败或执行线程 panic 也会收尾。
         tokio::spawn(async move {
             let _permit = permit;
             let _task_guard = task_guard;
+            // COMMIT 交给 SQLite 后，HTTP 断开不能让已提交的执行丢失运行槽和取消令牌。
+            let reset = match execution_repo
+                .start(
+                    &execution,
+                    &location,
+                    source.endpoint.updated_at,
+                    destination.as_ref().map(|dest| dest.endpoint.updated_at),
+                )
+                .await
+            {
+                Ok(reset) => reset,
+                Err(error) => {
+                    let _ = receipt.send(Err(error));
+                    return;
+                }
+            };
+            let _ = receipt.send(Ok(execution.id));
             let worker_id = execution_id.clone();
             let worker_cancel = cancel_token.child_token();
             let (plan, chosen) = oneshot::channel();
-            let worker = spawn_blocking(move || -> Result<()> {
-                let rt = Builder::new_multi_thread().enable_all().build()?;
-                rt.block_on(async move {
-                    if worker_cancel.is_cancelled() {
-                        return Err(AppError::ObservationScanCancelled.into());
-                    }
-                    if task_for_run.needs_scan_reset() {
-                        clear_scan(&job_id, &config.database).await?;
-                        task_for_run.config.reset_scan_on_start = false;
-                        task_repo.update(&task_for_run).await?;
-                    }
-                    TaskRun {
-                        plan,
-                        task: &task_for_run,
-                        execution_id: &worker_id,
-                        job_id: &job_id,
-                        job_dir: &job_dir,
-                        source_url: &source_url,
-                        dest_url: dest_url.as_deref(),
-                    }
-                    .execute(worker_cancel, config)
-                    .await
-                })
-            });
+            let (updates, mut receipts) = mpsc::channel(1);
+            let scan_startup = (task_for_run.task_type == TaskType::Scan).then_some(ScanStartup { reset, updates });
+            // block_on 在调用线程轮询非 Send 的任务。扫描批次和取消作用域在调试构建中
+            // 可超过 Tokio 阻塞池的默认栈，只为持有运行槽的任务分配独立执行栈。
+            let worker = std::thread::Builder::new()
+                .name("web-task".into())
+                .stack_size(8 * 1024 * 1024)
+                .spawn(move || -> Result<()> {
+                    let rt = Builder::new_multi_thread().enable_all().build()?;
+                    rt.block_on(async move {
+                        if worker_cancel.is_cancelled() {
+                            return Err(AppError::ObservationScanCancelled.into());
+                        }
+                        Box::pin(
+                            TaskRun {
+                                scan_startup,
+                                plan,
+                                task: &task_for_run,
+                                execution_id: &worker_id,
+                                job_id: &job_id,
+                                job_dir: &job_dir,
+                                source_url: &source_url,
+                                dest_url: dest_url.as_deref(),
+                            }
+                            .execute(worker_cancel, config),
+                        )
+                        .await
+                    })
+                });
+            while let Some(update) = receipts.recv().await {
+                confirm_scan_update(execution_repo.as_ref(), &task_id, &execution_id, update).await;
+            }
             if let Ok(mode) = chosen.await
                 && let Err(error) = execution_repo.record_plan(&execution_id, mode.into()).await
             {
                 error!(%error, %execution_id, "Failed to record migration plan");
             }
-            let result = worker.await.unwrap_or_else(|error| Err(AppError::from(error).into()));
+            let result = match worker {
+                Ok(handle) => spawn_blocking(move || match handle.join() {
+                    Ok(result) => result,
+                    Err(panic) => std::panic::resume_unwind(panic),
+                })
+                .await
+                .unwrap_or_else(|error| Err(AppError::from(error).into())),
+                Err(error) => Err(error.into()),
+            };
             finish_task(execution_repo.as_ref(), &task_id, &execution_id, &result, &cancel_token).await;
         });
 
-        Ok(execution.id)
+        started.await.map_err(std::io::Error::other)?
     }
 
     /// 取消正在运行的任务
     pub fn cancel_task(&self, task_id: &str) -> Result<()> {
-        if let Some(token) = self.running_tasks.get(task_id) {
+        if let Some(entry) = self.active_tasks.get(task_id)
+            && let Some(token) = entry.value()
+        {
             token.cancel();
             info!("Task {task_id} cancellation requested");
             Ok(())
@@ -266,33 +309,37 @@ impl TaskRunner {
         }
     }
 
-    /// 清理任务关联的数据（ClickHouse 表 + job 目录）
-    pub async fn cleanup_task_data(&self, task_id: &str) {
-        let job_id = sanitize_job_id(task_id);
+    /// 运行槽与数据库租约覆盖清表、本地清理和历史删除。任一阶段失败保留任务以便重试。
+    pub(super) async fn delete_task(&self, task: &MigrationTask) -> Result<()> {
+        // 尚未启动的任务没有外部状态，即使未配置 ClickHouse 也可以删除。
+        if task.started_at.is_none() {
+            return self.task_repo.delete(&task.id).await;
+        }
+        let job_id = sanitize_job_id(&task.id);
         let job_dir = format!("jobs/{job_id}");
-
-        match remove_dir_all(&job_dir) {
-            Ok(()) => info!("[TaskRunner] Removed job dir for deleted task: {}", job_dir),
-            Err(e) if e.kind() == ErrorKind::NotFound => {}
-            Err(e) => error!("[TaskRunner] Failed to remove job dir {}: {e}", job_dir),
-        }
-
-        let result: Result<()> = async {
-            let config = execution_config(self.config_repo.as_ref()).await?;
-            Ok(clear_scan(&job_id, &config.database).await?)
-        }
-        .await;
-        if let Err(error) = result {
-            error!(%error, "Failed to remove scan data");
-        }
+        let config = execution_config(self.config_repo.as_ref()).await?;
+        self.execution_repo
+            .begin_delete(&task.id, &database_location(&config.database.clickhouse)?)
+            .await?;
+        let scope = match task.task_type {
+            TaskType::Scan => Cleanup::Scan,
+            TaskType::Sync => Cleanup::Sync,
+            TaskType::IntegrityCheck => Cleanup::IntegrityCheck,
+        };
+        let cleanup = clear_task(&job_id, &job_dir, &config.database, scope).await?;
+        cleanup.clear_local_files().await?;
+        // 通过外键在同一条 SQLite 语句中级联删除历史和日志。
+        self.task_repo.delete(&task.id).await
     }
 
     pub async fn pause_all_and_wait(&self) {
-        for token in self.running_tasks.iter() {
-            token.value().cancel();
+        for token in self.active_tasks.iter() {
+            if let Some(token) = token.value() {
+                token.cancel();
+            }
         }
         if timeout(Duration::from_secs(60), async {
-            while !self.running_tasks.is_empty() {
+            while !self.active_tasks.is_empty() {
                 sleep(Duration::from_millis(100)).await;
             }
         })
@@ -305,21 +352,42 @@ impl TaskRunner {
 
     /// 检查任务是否正在运行
     pub fn is_running(&self, task_id: &str) -> bool {
-        self.running_tasks.contains_key(task_id)
+        self.active_tasks.get(task_id).is_some_and(|entry| entry.is_some())
     }
 
-    async fn get_endpoint(&self, id: &str) -> Result<Endpoint> {
-        self.endpoint_repo
-            .find_by_id(id)
-            .await?
-            .ok_or_else(|| WebError::EndpointNotFound(id.to_string()))
+    /// 保存时校验完整配置，启动时重新解析并直接使用已校验的端点和路径。
+    pub(super) async fn resolve_storage(&self, task: &MigrationTask) -> Result<TaskStorage> {
+        let source = self
+            .resolve_endpoint(&task.source_endpoint_id, task.source_path_id.as_deref())
+            .await?;
+        let destination = match (&task.dest_endpoint_id, &task.dest_path_id) {
+            (None, None) if task.task_type == TaskType::Scan => None,
+            (None, _) => return Err(WebError::ValidationError("Destination endpoint is required".into())),
+            (Some(endpoint_id), path_id) => Some(self.resolve_endpoint(endpoint_id, path_id.as_deref()).await?),
+        };
+        Ok(TaskStorage { source, destination })
     }
 
-    async fn get_path(&self, id: &str) -> Result<MigrationPath> {
-        self.path_repo
+    async fn resolve_endpoint(&self, id: &str, path_id: Option<&str>) -> Result<ResolvedEndpoint> {
+        let endpoint = self
+            .endpoint_repo
             .find_by_id(id)
             .await?
-            .ok_or_else(|| WebError::PathNotFound(id.to_string()))
+            .ok_or_else(|| WebError::EndpointNotFound(id.to_string()))?;
+        let sub_path = if let Some(path_id) = path_id {
+            let path = self
+                .path_repo
+                .find_by_id(path_id)
+                .await?
+                .ok_or_else(|| WebError::PathNotFound(path_id.to_string()))?;
+            if !path.belongs_to(&endpoint) {
+                return Err(WebError::ValidationError("子路径不属于所选端点，请检查任务配置".into()));
+            }
+            Some(path.sub_path)
+        } else {
+            None
+        };
+        Ok(ResolvedEndpoint { endpoint, sub_path })
     }
 }
 
@@ -343,7 +411,7 @@ mod resume_tests {
     }
 
     #[test]
-    fn user_cancel_preserves_unconfirmed_database_results_in_execution_history() {
+    fn cancellation_request_does_not_mask_a_database_outage() {
         let token = CancellationToken::new();
         token.cancel();
         let error = DatabaseError::ScanDatabaseUnavailable {
@@ -353,7 +421,7 @@ mod resume_tests {
         };
         let result = Err(WebError::from(AppError::from(error)));
         let (status, detail) = task_outcome(&result, &token);
-        assert_eq!(status, TaskStatus::Cancelled);
+        assert_eq!(status, TaskStatus::Failed);
         assert!(detail.is_some_and(|value| value.contains("ClickHouse unavailable")));
     }
 
@@ -361,8 +429,8 @@ mod resume_tests {
     fn active_slot_is_shared_until_the_worker_finishes_draining() {
         let tasks = Arc::new(DashMap::new());
         let token = CancellationToken::new();
-        tasks.insert("scan".into(), token.clone());
-        let guard = RunningTaskGuard {
+        tasks.insert("scan".into(), Some(token.clone()));
+        let guard = TaskGuard {
             task_id: "scan".into(),
             tasks: tasks.clone(),
         };
@@ -372,3 +440,6 @@ mod resume_tests {
         assert!(!tasks.contains_key("scan"));
     }
 }
+
+#[cfg(test)]
+mod scan_startup_tests;

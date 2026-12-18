@@ -8,7 +8,7 @@ use app::config::SyncJobConfig;
 use app::error::AppError;
 use app::integrity_check::integrity_check;
 use app::migration::sync;
-use app::scan::{ScanRequest, scan};
+use app::scan::{ScanRequest, ScanStartup, scan};
 use task_model::{SourceCleanupPolicy, TransferMode};
 use tokio::select;
 use tokio_util::sync::CancellationToken;
@@ -48,6 +48,7 @@ fn progress_callback_url_for(task_id: &str, execution_id: &str) -> Result<Option
 /// 本轮执行的身份、端点及作业目录在启动时确定。
 pub(crate) struct TaskRun<'a> {
     pub plan: oneshot::Sender<MigrationMode>,
+    pub scan_startup: Option<ScanStartup>,
     pub task: &'a MigrationTask,
     pub execution_id: &'a str,
     pub job_id: &'a str,
@@ -60,6 +61,7 @@ impl TaskRun<'_> {
     pub(crate) async fn execute(self, cancel_token: CancellationToken, app_config: AppConfig) -> Result<()> {
         let Self {
             plan,
+            scan_startup,
             task,
             execution_id,
             job_id,
@@ -70,20 +72,25 @@ impl TaskRun<'_> {
         let task_id = &task.id;
         let task_config = &task.config;
         let task_type = &task.task_type;
-        let ch_cfg = &app_config.database.clickhouse;
-        select! {
-            biased;
-            _=cancel_token.cancelled()=>return Err(AppError::ObservationScanCancelled.into()),
-            result=clickhouse_client::test_connectivity(&ch_cfg.dsn, &ch_cfg.username, ch_cfg.password.as_deref().unwrap_or(""), &ch_cfg.database)=>
-                result.map_err(|_| WebError::ConnectionTestFailed("请先在设置中检查 ClickHouse 数据库配置".to_string()))?,
+        // 扫描由 app 在租约和取消作用域内探测连接，保留原始数据库错误。
+        // 首次绑定前已经检查数据库，已绑定的非扫描任务仅在重试时探测。
+        if *task_type != TaskType::Scan && task.started_at.is_some() {
+            let ch_cfg = &app_config.database.clickhouse;
+            select! {
+                biased;
+                () = cancel_token.cancelled() => return Err(AppError::ObservationScanCancelled.into()),
+                result = clickhouse_client::test_connectivity(
+                    &ch_cfg.dsn, &ch_cfg.username, ch_cfg.password.as_deref().unwrap_or(""), &ch_cfg.database,
+                ) => result?,
+            }
         }
-
         let callback_url = progress_callback_url_for(task_id, execution_id)?;
 
         match task_type {
             TaskType::Scan => {
-                scan(
+                Box::pin(scan(
                     ScanRequest {
+                        startup: scan_startup,
                         resume: task_config.scan_resume,
                         job_id,
                         job_dir,
@@ -97,7 +104,7 @@ impl TaskRun<'_> {
                         concurrency: task_config.concurrency,
                     },
                     app_config,
-                )
+                ))
                 .await?;
                 Ok(())
             }

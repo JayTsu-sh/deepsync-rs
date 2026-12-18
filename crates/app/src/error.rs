@@ -208,6 +208,10 @@ pub enum AppError {
         source: Box<StorageError>,
         database: Box<DatabaseError>,
     },
+    #[error("扫描启动回执通道已关闭")]
+    ScanStartupClosed,
+    #[error("扫描启动记录写回失败: {0}")]
+    ScanStartupWrite(#[source] Box<dyn std::error::Error + Send + Sync>),
     #[error("同一作业 {job_id} 已有执行")]
     JobExecutionBusy { job_id: String },
     #[error("无法获取作业 {job_id} 的执行锁: {source}")]
@@ -468,19 +472,21 @@ impl AppError {
             _ => false,
         }
     }
+
     /// 任务终态同时要求用户请求和执行层确认。内部停止信号不代表用户取消。
     pub fn is_user_cancellation(&self, requested: bool) -> bool {
         requested && self.is_confirmed_cancellation()
     }
 
-    /// 仅识别执行层确认的取消。调用方还需核实取消来自用户请求。
-    pub fn is_confirmed_cancellation(&self) -> bool {
+    pub(crate) fn is_confirmed_cancellation(&self) -> bool {
         match self {
             Self::ObservationScanCancelled => true,
             Self::StorageError(error) => error.is_cancelled(),
             Self::DatabaseError(error) => error.is_confirmed_scan_cancellation(),
             Self::CopyExecutionStopped { source, .. } => source.is_confirmed_cancellation(),
-            Self::CopyPhaseFailure { source, .. } => source.is_confirmed_cancellation(),
+            Self::CopyPhaseFailure { source, .. }
+            | Self::ReportedCopyFailure { source, .. }
+            | Self::CopyEntryFailed { source, .. } => source.is_confirmed_cancellation(),
             // 只有所有阶段都明确取消时，才允许用户请求将整次执行标成取消。
             Self::CopyPhaseFailures { source, additional } => {
                 source.is_confirmed_cancellation() && additional.iter().all(Self::is_confirmed_cancellation)

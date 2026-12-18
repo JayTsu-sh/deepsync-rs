@@ -28,6 +28,7 @@ impl From<&RemoteScanFailure> for StorageFailureDetail {
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+    use crate::domain::repository::DatabaseLocation;
     use crate::error::Result;
     use crate::{
         domain::{
@@ -48,7 +49,7 @@ mod tests {
         sqlx::raw_sql(include_str!("../migrations/001_init.sql"))
             .execute(&pool)
             .await?;
-        sqlx::raw_sql("INSERT INTO endpoints(id,name,endpoint_type,config_json) VALUES('e','nfs','nfs_v3','{}');
+        sqlx::raw_sql("INSERT INTO endpoints(id,name,endpoint_type,config_json,updated_at) VALUES('e','nfs','nfs_v3','{}','2026-11-02T00:00:00+00:00');
           INSERT INTO migration_tasks(id,name,task_type,source_endpoint_id,config_json,created_at) VALUES('t','scan','scan','e','{}','2026-11-02T00:00:00Z'); UPDATE migration_tasks SET status='running';
           INSERT INTO task_executions(id,task_id,execution_type,started_at) VALUES('x','t','full','2026-11-02T00:00:00Z');").execute(&pool).await?;
         let detail = StorageFailureDetail {
@@ -76,7 +77,12 @@ mod tests {
         );
         let task = tasks.find_by_id("t").await?.unwrap();
         executions
-            .start(&TaskExecution::start(&task, Some(ExecutionType::Full)))
+            .start(
+                &TaskExecution::start(&task, Some(ExecutionType::Full)),
+                &DatabaseLocation("fixture".into()),
+                task.created_at,
+                None,
+            )
             .await?;
         assert!(tasks.find_by_id("t").await?.unwrap().storage_error.is_none());
         Ok(())

@@ -242,6 +242,16 @@ test('路径分片入口按顺序回显和保存，清空后使用按任务分�
   await expect.poll(() => changes).toEqual([origins, ''])
 })
 
+test('清理中的任务保留报告并隐藏单条历史删除入口', async ({ page }) => {
+  const task = { ...mockTasksByStatus.completed[0]!, status: 'deleting' as const }
+  await setupApiMocks(page, { tasks: [task], executions: [{ ...mockExecutions[0]!, task_id: task.id }] })
+  await page.goto(`/tasks/${task.id}`)
+  await page.getByText('运行记录').click()
+  const row = page.getByRole('row').filter({ hasText: '查看报告' })
+  await expect(row).toBeVisible()
+  await expect(row.getByText('删除', { exact: true })).toHaveCount(0)
+})
+
 test('配置加载失败后禁止保存和探测默认连接，重试成功后恢复', async ({ page }) => {
   await setupApiMocks(page)
   const writes: string[] = []
@@ -286,3 +296,36 @@ test('日志页仅提交日志等级，数据库页不覆盖日志', async ({ pa
   expect(updates).toContainEqual(expect.objectContaining({ key: 'clickhouse_host' }))
   expect(updates.every(({ key }: { key: string }) => key.startsWith('clickhouse_'))).toBe(true)
 })
+
+for (const view of ['列表', '详情']) {
+  test(`${view}删除清理中断后更新状态并允许重试`, async ({ page }) => {
+    const task = { ...mockTasksByStatus.completed[0]! }
+    await setupApiMocks(page, { tasks: [task] })
+    let deleted = false
+    await page.route(/\/api\/v1\/tasks(\?|$)/, route => route.fulfill({ json: deleted ? [] : [task] }))
+    await page.route(`**/api/v1/tasks/${task.id}`, async route => {
+      if (route.request().method() === 'GET') return route.fulfill({ json: task })
+      if (route.request().method() !== 'DELETE') return route.fallback()
+      if (task.status !== 'deleting') {
+        task.status = 'deleting'
+        return route.fulfill({ status: 500, json: { error: '清理中断' } })
+      }
+      deleted = true
+      await route.fulfill({ status: 204 })
+    })
+    await page.goto(view === '列表' ? '/tasks' : `/tasks/${task.id}`)
+    async function confirmDelete() {
+      await page.getByText('删除', { exact: true }).first().click()
+      await page.locator('.n-dialog').getByText('删除', { exact: true }).click()
+    }
+    await confirmDelete()
+    await expect(page.getByText('清理中断')).toBeVisible()
+    await expect(page.getByText('删除中', { exact: true })).toBeVisible()
+    await expect(page.getByText('启动', { exact: true })).toHaveCount(0)
+    await expect(page.getByText('编辑', { exact: true })).toHaveCount(0)
+    await confirmDelete()
+    await expect(page.getByText('任务已删除')).toBeVisible()
+    await expect(page).toHaveURL(/\/tasks$/)
+    await expect(page.getByText(task.name, { exact: true })).toHaveCount(0)
+  })
+}

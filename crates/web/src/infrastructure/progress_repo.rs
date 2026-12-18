@@ -71,12 +71,4 @@ impl ProgressRepository for SqliteProgressRepo {
         })
         .transpose()
     }
-
-    async fn delete_by_task_id(&self, task_id: &str) -> Result<()> {
-        sqlx::query("DELETE FROM task_progress WHERE task_id = ?")
-            .bind(task_id)
-            .execute(&self.pool)
-            .await?;
-        Ok(())
-    }
 }

@@ -23,7 +23,7 @@ pub(super) struct CopyRunRow {
 }
 
 impl ClickHouseDatabase {
-    fn copy_runs_table(&self) -> String {
+    pub(super) fn copy_runs_table(&self) -> String {
         format!("generations_{}", sanitize_job_id(&self.job_id))
     }
 

@@ -19,6 +19,22 @@ use crate::{
 };
 
 impl ClickHouseDatabase {
+    /// 只清理作业独占的正式目录表；共享扫描分区和快照由扫描存储负责。
+    pub(crate) async fn clear_task_catalogue(&self, copy: bool) -> Result<()> {
+        if copy {
+            for table in [
+                get_incremental_scan_base_table_name(&self.job_id),
+                get_tar_manifest_table_name(&self.job_id),
+                get_scan_base_table_name(&self.job_id),
+                get_scan_state_table_name(&self.job_id),
+                self.copy_runs_table(),
+            ] {
+                self.drop_catalogue_table(&table).await?;
+            }
+        }
+        self.drop_catalogue_table(&self.notification_table()).await
+    }
+
     /// 复制事实按代次选择同键最新版本，旧执行的延迟 ACK 不得恢复已撤销的就绪证明。
     /// 普通扫描的 copy_sequence 为零，同代内仍沿用最后写入的状态。
     pub async fn create_scan_base_table(&self) -> Result<()> {

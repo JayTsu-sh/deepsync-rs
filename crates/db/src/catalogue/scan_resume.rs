@@ -345,25 +345,3 @@ mod tests {
         Ok(())
     }
 }
-
-impl ClickHouseDatabase {
-    /// 未完成全量即使已有 job 目录或 base 表也仍是全量续扫。
-    pub async fn resume_execution_is_incremental(&self) -> Result<bool> {
-        if self.table_exists(&self.resume_table()).await? {
-            match self
-                .sync_client
-                .query(&format!(
-                    "SELECT incremental,phase FROM {} FINAL WHERE id=1",
-                    self.resume_table()
-                ))
-                .fetch_quorum_one::<(bool, u8)>()
-                .await
-            {
-                Ok((incremental, phase)) if ScanResumeState::is_active_phase(phase) => return Ok(incremental),
-                Ok(_) | Err(DatabaseError::ClickHouseError(ClickHouseError::RowNotFound)) => {}
-                Err(error) => return Err(error.into()),
-            }
-        }
-        self.has_committed_baseline().await
-    }
-}

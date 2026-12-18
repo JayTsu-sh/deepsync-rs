@@ -6,7 +6,10 @@ use crate::{
     config::{JobType, initialize_consumer_config},
     consumer::{ConsumerManager, TaskStatistics},
     error::{AppError, Result},
-    scan::{ScanRequest, cancellation::ScanCancellation, progress::ScanProgress, scan_time, walk_options},
+    scan::{
+        ScanRequest, ScanStep, ScanType, cancellation::ScanCancellation, progress::ScanProgress, scan_time,
+        walk_options,
+    },
     storage_factory::{StorageRole, open_existing},
 };
 use data_mover::{
@@ -35,6 +38,9 @@ pub(super) async fn run(request: ScanRequest<'_>, config: AppConfig) -> Result<(
         &config.scan,
     )?;
     options.filter_time_anchor = Some(i64::try_from(scan_time()?.as_secs())?);
+    if let Some(startup) = request.startup {
+        startup.publish(ScanStep::Plan(ScanType::Full), &cancel).await?;
+    }
     let order = streaming_order();
     let mut source = storage.scan_source(&options, ScanSourceMode::Streaming { order }, cancel.token().clone())?;
     let failure = source.failure_signal();
@@ -71,7 +77,9 @@ pub(super) async fn run(request: ScanRequest<'_>, config: AppConfig) -> Result<(
         Ok(outcome) => progress.finish_scan(outcome, &statistics).await,
         Err(error) => Err(error),
     };
-    let cancelled = requested && result.as_ref().is_err_and(AppError::is_confirmed_cancellation);
+    let cancelled = result
+        .as_ref()
+        .is_err_and(|error| error.is_user_cancellation(requested));
     match &result {
         Ok(()) => {}
         Err(AppError::ObservationScanIncomplete { entry_failures }) => {

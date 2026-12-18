@@ -7,7 +7,7 @@ use app::callback::DiagnosticOutbox;
 use axum::Router;
 use axum::http::StatusCode;
 use axum::routing::post;
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use sqlx::SqlitePool;
 use sqlx::sqlite::SqlitePoolOptions;
 use task_model::diagnostics::{CallbackAck, CallbackIdentity, DiagnosticBatch};
@@ -17,9 +17,13 @@ use tokio_util::task::AbortOnDropHandle;
 use super::progress_repo::SqliteProgressRepo;
 use crate::api::state::AppState;
 use crate::api::task_handler;
+use crate::domain::execution::TaskExecution;
 use crate::domain::progress::{ProgressSubmission, TaskProgress};
-use crate::domain::repository::ProgressRepository;
+use crate::domain::repository::{DatabaseLocation, ExecutionRepository, ProgressRepository};
+use crate::domain::task::TaskStatus;
 use crate::error::Result;
+use crate::infrastructure::execution_repo::SqliteExecutionRepo;
+use task_model::report::ProgressReport;
 
 async fn fixture() -> Result<(SqlitePool, SqliteProgressRepo)> {
     let pool = SqlitePoolOptions::new()
@@ -447,6 +451,146 @@ async fn a_conflicting_event_id_inside_one_batch_rolls_back_all_details() -> Res
             .fetch_one(&pool)
             .await?,
         0
+    );
+    Ok(())
+}
+
+async fn restart_fixture() -> Result<(AppState, SqliteProgressRepo, SqliteExecutionRepo, DateTime<Utc>)> {
+    let (pool, repo) = fixture().await?;
+    let app = AppState::new(pool.clone());
+    let version = Utc::now();
+    sqlx::query("UPDATE endpoints SET updated_at=?")
+        .bind(version.to_rfc3339())
+        .execute(&pool)
+        .await?;
+    sqlx::query("UPDATE migration_tasks SET created_at=?")
+        .bind(version.to_rfc3339())
+        .execute(&pool)
+        .await?;
+    Ok((app, repo, SqliteExecutionRepo::new(pool), version))
+}
+
+#[tokio::test]
+async fn restart_clears_progress_analytics_and_cursor_but_keeps_diagnostics() -> Result<()> {
+    let (app, repo, executions, version) = restart_fixture().await?;
+    let old = identity("first", "old", 1, 2, 1);
+    let details = batch(&old);
+    let report = progress("old report", true);
+    let submission = ProgressSubmission {
+        progress: &report,
+        identity: Some(&old),
+        diagnostics: Some(&details),
+        execution_id: Some("execution"),
+        final_stats: None,
+    };
+    assert!(repo.receive(submission).await?.accepted);
+    executions
+        .finish("task", "execution", TaskStatus::Completed, None, None)
+        .await?;
+    let task = app.task_service.get_task("task").await?;
+    let next = TaskExecution::start(&task, None);
+    let location = DatabaseLocation("fixture".into());
+    assert!(
+        executions
+            .start(&next, &location, version, Some(version))
+            .await
+            .is_err()
+    );
+    assert!(app.task_service.get_progress("task").await?.is_some());
+    executions.start(&next, &location, version, None).await?;
+    assert!(app.task_service.get_progress("task").await?.is_none());
+    assert_eq!(
+        app.analytics_service.get_analytics("task").await?.db_error.as_deref(),
+        Some("任务尚未产生统计数据")
+    );
+    let late = identity("late", "late", 100, 101, 1);
+    for execution_id in [None, Some("execution")] {
+        let receipt = repo
+            .receive(ProgressSubmission {
+                progress: &report,
+                identity: Some(&late),
+                diagnostics: None,
+                execution_id,
+                final_stats: None,
+            })
+            .await?;
+        assert!(!receipt.accepted);
+    }
+    assert!(app.task_service.get_progress("task").await?.is_none());
+    assert_eq!(repo.diagnostics("task", 0, 10).await?.events.len(), 1);
+    let current = identity("second", "new", 3, 4, 1);
+    for (execution_id, identity, accepted) in [
+        ("execution", &old, false),
+        (next.id.as_str(), &current, true),
+        (next.id.as_str(), &current, false),
+    ] {
+        let receipt = repo
+            .receive(ProgressSubmission {
+                progress: &progress("new report", false),
+                identity: Some(identity),
+                diagnostics: None,
+                execution_id: Some(execution_id),
+                final_stats: None,
+            })
+            .await?;
+        assert_eq!(receipt.accepted, accepted);
+    }
+    assert_eq!(repo.find_by_task_id("task").await?.unwrap().report_json, "new report");
+    Ok(())
+}
+
+#[tokio::test]
+async fn resumed_scan_after_an_early_failure_accepts_the_older_round_and_deduplicates_details() -> Result<()> {
+    let (app, repo, executions, version) = restart_fixture().await?;
+    let location = DatabaseLocation("fixture".into());
+    let a = identity("checkpoint", "a", 10, 10, 1);
+    let details = batch(&a);
+    let report = |identity, diagnostics| -> Result<ProgressReport> {
+        Ok(serde_json::from_value(serde_json::json!({
+            "target_preserved_count":0,"job_id":"task","job_type":"FullScan","elapsed_secs":1.0,
+            "speed_bytes_per_sec":0.0,"is_final":true,"callback_identity":identity,"diagnostics":diagnostics,
+            "detail":{"kind":"Full","scanned_files":17,"scanned_dirs":0,"total_bytes":0,"transferred_bytes":0,"error_count":1}
+        }))?)
+    };
+    app.task_service
+        .update_progress("task", report(a, Some(&details))?, Some("execution"))
+        .await?;
+    executions
+        .finish("task", "execution", TaskStatus::Cancelled, None, None)
+        .await?;
+    let task = app.task_service.get_task("task").await?;
+    // B 在打开源时失败，尚未读到 A 的断点，以自己的较晚时间报告。
+    let b = TaskExecution::start(&task, None);
+    executions.start(&b, &location, version, None).await?;
+    let failure = identity("startup", "b", 20, 20, 1);
+    app.task_service
+        .update_progress("task", report(failure, None)?, Some(&b.id))
+        .await?;
+    executions.finish("task", &b.id, TaskStatus::Failed, None, None).await?;
+    assert!(app.task_service.get_execution(&b.id).await?.stats.is_some());
+
+    let c = TaskExecution::start(&task, None);
+    executions.start(&c, &location, version, None).await?;
+    let resumed = identity("checkpoint", "c", 10, 30, 1);
+    let ack = app
+        .task_service
+        .update_progress("task", report(resumed.clone(), Some(&details))?, Some(&c.id))
+        .await?;
+    assert_eq!(ack.batch_id, Some(details.batch_id));
+    assert_eq!(repo.diagnostics("task", 0, 10).await?.events.len(), 1);
+    let final_report = app.task_service.get_progress("task").await?.unwrap();
+    assert_eq!(
+        serde_json::from_str::<ProgressReport>(&final_report.report_json)?.callback_identity,
+        Some(resumed)
+    );
+    assert_eq!(
+        app.task_service
+            .get_execution(&c.id)
+            .await?
+            .stats
+            .unwrap()
+            .scanned_files,
+        17
     );
     Ok(())
 }
