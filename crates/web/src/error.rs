@@ -1,4 +1,4 @@
-use std::str::Utf8Error;
+use std::str::{FromStr, Utf8Error};
 
 use app::error::AppError;
 use app::error::StorageError;
@@ -9,6 +9,7 @@ use axum::response::{IntoResponse, Response};
 use data_mover::model::FailureClass;
 use data_mover::probes::ProbeError;
 use data_mover::storage::StorageRoleFailure;
+use reqwest::Url;
 use serde::Serialize;
 use thiserror::Error;
 use tracing::error;
@@ -27,6 +28,9 @@ pub enum WebError {
     /// ClickHouse 部署配置无效；保留类型化原因，并向设置界面返回可修正的提示。
     #[error("{0}")]
     ClickHouseConfigInvalid(#[source] utils::error::UtilsError),
+
+    #[error("Validation error: 请填写有效的 ClickHouse 主机，端口应单独设置")]
+    InvalidClickHouseHost(#[source] <Url as FromStr>::Err),
 
     /// `SQLite` 数据库错误
     #[error("Database error: {0}")]
@@ -179,6 +183,7 @@ impl IntoResponse for WebError {
 
             WebError::ValidationError(_)
             | WebError::ClickHouseConfigInvalid(_)
+            | WebError::InvalidClickHouseHost(_)
             | WebError::InvalidTaskState { .. }
             | WebError::JsonRejectionError(_) => StatusCode::BAD_REQUEST,
 
