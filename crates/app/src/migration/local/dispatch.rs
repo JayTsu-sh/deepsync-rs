@@ -1,12 +1,18 @@
 //! 复制流水线按对象路径分派：同一对象的历史分段和操作保持源顺序，队列总量有界。
 use std::hash::{DefaultHasher, Hash, Hasher};
 
-use crate::task_stream::AsyncReceiver;
+use super::sender::copy_queue::CopyCommandSink;
+use crate::{
+    broadcast::{BroadcastForwarder, DEFAULT_CHANNEL_CAPACITY},
+    scan::source::WalkDirAsyncIterator,
+    task_stream::{AsyncReceiver, combine_copy_results, finish_copy_phase},
+};
 use async_channel::Sender;
+use std::sync::Arc;
 use task_model::StorageEntryMessage;
 use tokio::task::JoinHandle;
 
-use crate::error::{AppError, Result};
+use crate::error::{AppError, Result, StorageError};
 
 pub(crate) struct CopyQueues {
     senders: Vec<Sender<StorageEntryMessage>>,
@@ -61,17 +67,88 @@ impl CopyQueues {
     }
 }
 
-pub(crate) fn partition_scan(
-    source: AsyncReceiver<StorageEntryMessage>, workers: usize, capacity: usize,
-) -> (Vec<AsyncReceiver<StorageEntryMessage>>, JoinHandle<Result<()>>) {
-    let (queues, receivers) = CopyQueues::new(workers, capacity);
-    let task = tokio::spawn(async move {
-        while let Some(message) = source.next().await {
-            queues.send(message).await?;
+/// 生产者及按路径分派的任务一起移交，避免调用方持有多余的接收端。
+pub(super) struct PartitionedScan {
+    source: WalkDirAsyncIterator,
+    dispatch: JoinHandle<Result<()>>,
+}
+
+/// 全量直接关闭命令队列，增量还要排空比较结果到各路径的执行队列。
+pub(super) enum CopyOutput {
+    Full(Arc<dyn CopyCommandSink>),
+    Incremental {
+        changes: BroadcastForwarder<StorageEntryMessage>,
+        dispatch: JoinHandle<Result<()>>,
+    },
+}
+
+impl PartitionedScan {
+    pub(super) fn start(source: WalkDirAsyncIterator, workers: usize) -> (Vec<WalkDirAsyncIterator>, Self) {
+        let (queues, receivers) = CopyQueues::new(workers, DEFAULT_CHANNEL_CAPACITY / workers.max(1));
+        let input = source.clone();
+        let dispatch = tokio::spawn(async move {
+            while let Some(message) = input.next().await {
+                queues.send(message).await?;
+            }
+            Ok(())
+        });
+        (receivers, Self { source, dispatch })
+    }
+
+    /// 分区生产任务及增量尾批结束后调用。任一失败都须等到执行者释放广播副本。
+    pub(super) async fn finish(
+        self, produced: Result<()>, output: CopyOutput, executors: Vec<JoinHandle<Result<()>>>,
+    ) -> Result<()> {
+        self.source.close();
+        let scan_dispatch = finish_copy_phase(vec![self.dispatch]).await;
+        self.source.wait_for_producer().await;
+        let changes = match output {
+            CopyOutput::Full(commands) => {
+                drop(commands);
+                None
+            }
+            CopyOutput::Incremental { changes, dispatch } => {
+                drop(changes);
+                Some(match dispatch.await {
+                    Ok(result) => result,
+                    Err(error) => Err(error.into()),
+                })
+            }
+        };
+        let executed = finish_copy_phase(executors).await;
+        let mut enumeration = self.source.take_error().map_or(Ok(()), |error| Err(error.into()));
+        if let Some(changes) = changes {
+            tracing::info!("All handler workers completed");
+            // 同一元数据错误随观察交付后已由增量执行者计数，不能再记作任务错误。
+            if matches!(
+                &enumeration,
+                Err(AppError::StorageError(StorageError::TraversalObservation(_)))
+            ) && executed.as_ref().is_err_and(AppError::is_reported_copy_failure)
+            {
+                enumeration = Ok(());
+            }
+            combine_copy_results(
+                [
+                    ("incremental_compare", produced),
+                    ("incremental_enumerate", enumeration),
+                    ("incremental_copy", executed),
+                    ("incremental_dispatch", changes),
+                    ("incremental_scan_dispatch", scan_dispatch),
+                ]
+                .map(|(phase, result)| result.map_err(|error| error.in_copy_phase(phase))),
+            )
+        } else {
+            combine_copy_results(
+                [
+                    ("full_copy_send", produced),
+                    ("full_copy_receive", executed),
+                    ("full_copy_dispatch", scan_dispatch),
+                    ("full_copy_enumerate", enumeration),
+                ]
+                .map(|(phase, result)| result.map_err(|error| error.in_copy_phase(phase))),
+            )
         }
-        Ok(())
-    });
-    (receivers, task)
+    }
 }
 
 #[cfg(test)]

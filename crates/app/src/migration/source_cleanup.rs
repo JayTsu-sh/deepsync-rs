@@ -23,7 +23,7 @@ mod verification;
 
 use history::HistoryCleanup;
 pub(crate) use ready_files::{ReadyFileCleanup, can_stream_files};
-pub(super) use ready_window::{CleanupConnections, ReadyCleanupStage, finish_with_ready_cleanup};
+pub(super) use ready_window::{CleanupConnections, EarlyCleanup, ReadyCleanupStage, finish_with_ready_cleanup};
 use removal::remove_entry;
 
 type CompletedChecks = HashMap<StoragePath, EntryIdentityKey>;
