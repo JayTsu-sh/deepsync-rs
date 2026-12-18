@@ -437,6 +437,23 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn empty_and_filtered_persisted_prefixes_have_no_reconciled_distribution() -> Result<()> {
+        let task = scan();
+        task.initialize_scan_statistics(capabilities(), Some(123)).await?;
+        let mut filtered = ScanCounts::default();
+        filtered.scanned.regular_files = 1;
+        filtered.filtered.regular_files = 1;
+        for counts in [ScanCounts::default(), filtered] {
+            let saved: StatisticsCheckpoint = serde_json::from_str(&task.checkpoint_for_scan_prefix(&counts).await?)?;
+            let scan = saved.report.scan.unwrap();
+            assert_eq!(scan.retained_entries, 0);
+            assert!(!scan.distributions_complete);
+            assert!(!scan.distributions_reconciled);
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn committed_extension_summary_survives_resume_without_rescanning() -> Result<()> {
         let task = scan();
         task.initialize_scan_statistics(capabilities(), Some(123)).await?;

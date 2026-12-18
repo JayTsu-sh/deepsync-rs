@@ -109,6 +109,9 @@ impl StatisticConsumer {
         let mut snapshot = self.scan_snapshot.clone();
         if let Some(scan) = &mut snapshot {
             scan.set_prefix(counts.clone());
+            // 持久化前缀尚未经过最终对账，空前缀和全过滤前缀也一样。
+            scan.distributions_complete = false;
+            scan.distributions_reconciled = false;
         }
         self.report_for_scan(false, snapshot.as_ref(), stats)
     }
