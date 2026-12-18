@@ -6,7 +6,7 @@ use app::{
     callback::CallbackEndpoint,
     scan::{ScanRequest, scan},
 };
-use clickhouse::{Client, query::Query};
+use clickhouse::{Client, query::Query, sql::Identifier};
 use std::{
     collections::BTreeSet,
     fs,
@@ -40,6 +40,31 @@ fn client(database: &str) -> TestDatabase {
 
 struct TestDatabase(Client);
 impl TestDatabase {
+    async fn sealed_base_rows(&self, database: &str, token: &str) -> Result<u64> {
+        let cluster = std::env::var("LAB_CLICKHOUSE_CLUSTER").ok();
+        let suffix = if cluster.is_some() { "base_local" } else { "base" };
+        let names = self
+            .0
+            .query("SELECT name FROM system.tables WHERE database=? AND endsWith(name,?)")
+            .bind(database)
+            .bind(format!("_{token}_{suffix}"))
+            .fetch_all::<String>()
+            .await?;
+        assert_eq!(names.len(), 1, "expected a single physical snapshot table");
+        let table = &names[0];
+        // 集群快照只有物理表。每个分片读取一个副本，避免漏算其他分片或重复计入副本。
+        let query = match cluster {
+            Some(name) => self
+                .0
+                .query("SELECT count() FROM cluster(?,?,?) FINAL")
+                .bind(name)
+                .bind(database)
+                .bind(table),
+            None => self.0.query("SELECT count() FROM ? FINAL").bind(Identifier(table)),
+        };
+        Ok(query.fetch_one().await?)
+    }
+
     fn query(&self, sql: &str) -> Query {
         let Ok(cluster) = std::env::var("LAB_CLICKHOUSE_CLUSTER") else {
             return self.0.query(sql);
@@ -719,23 +744,7 @@ async fn observations_after_an_acknowledged_checkpoint_require_a_new_metadata_cu
         .await?;
     assert_eq!((phase, observed), (1, total));
     assert_ne!(token, previous_cut, "later observations require a new metadata cut");
-    let names = database
-        .query("SELECT name FROM system.tables WHERE database=? AND endsWith(name,?)")
-        .bind(&name)
-        .bind(format!("_{token}_base"))
-        .fetch_all::<String>()
-        .await?;
-    assert_eq!(names.len(), 1);
-    let table = &names[0];
-    assert!(table.bytes().all(|byte| byte.is_ascii_alphanumeric() || byte == b'_'));
-    assert_eq!(
-        database
-            .0
-            .query(&format!("SELECT count() FROM {table} FINAL"))
-            .fetch_one::<u64>()
-            .await?,
-        observed
-    );
+    assert_eq!(database.sealed_base_rows(&name, &token).await?, observed);
     discard_pod_local_state(work.path(), "all-directory-checkpoints")?;
     complete(command(
         work.path(),
