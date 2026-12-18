@@ -1,5 +1,6 @@
 """Hold only owned base fact writes; inspect source deletion before allowing a receipt."""
 
+from contextlib import ExitStack
 import http.client
 import http.server
 import json
@@ -13,6 +14,63 @@ import urllib.parse
 
 
 BODY = b"ready data"
+RESTART_POLICY = {
+    "success": "retain",
+    "reject": "delete_selected_ready",
+    "incremental_reject": "retain",
+    "incremental_disconnect": "delete_selected_ready",
+    "incremental_stall": "retain",
+}
+
+
+def moved_targets(case, handles=None):
+    # 新一轮即使重写了相同内容，也要能发现旧目标被替换或属性被改动。
+    result = {}
+    for name in ("a", "b"):
+        path = case / "target" / name
+        # 保持旧文件打开，防止同一时间戳内删后重建时 inode 被立即复用。
+        if handles is not None:
+            handles.enter_context(path.open("rb"))
+        metadata = path.stat()
+        result[name] = (metadata.st_ino, metadata.st_ctime_ns, path.read_bytes())
+    return result
+
+
+def check_restart(case, state, summaries, deployment, name):
+    job = f"ready_{deployment}_{name}"
+    preceding = 2 if name.startswith("incremental_") else 1
+    by_generation = {}
+    for report in summaries:
+        if report["job_id"] == job:
+            number = report["migration"]["generation"]
+            assert number not in by_generation, (job, number)
+            by_generation[number] = report
+    assert set(by_generation) == set(range(1, preceding + 2)), (job, by_generation.keys())
+    previous = by_generation[preceding]
+    final = by_generation[preceding + 1]
+    migration = final["migration"]
+    assert previous["migration"]["phase"] == ("completed" if name == "success" else "failed"), previous
+    assert previous["migration"]["source_cleanup"] == "delete_selected_ready", previous
+    assert previous["detail"]["transferred_bytes"] == 2 * len(BODY), previous
+    assert previous["task_error_count"] == int(name != "success"), previous
+    assert previous["detail"]["error_count"] == 0, previous
+    assert migration["execution_id"] != previous["migration"]["execution_id"], final
+    assert migration["source_cleanup"] == RESTART_POLICY[name], final
+    assert migration["phase"] == "completed" and final["generation_commit_result"] == "committed", final
+    assert migration["plan"]["mode"] == "full" and migration["plan"]["target_cleanup"] == "preserve", final
+    assert "previous_source_deleted" in migration["plan"]["reasons"], final
+    assert final["task_error_count"] == final["detail"]["error_count"] == 0, final
+    expected = {} if name == "success" else {"fresh": b"next generation"}
+    if preceding == 2:
+        expected["previous"] = b"unchanged"
+    assert final["detail"]["transferred_bytes"] == sum(map(len, expected.values())), final
+    assert moved_targets(case) == state["moved"], job
+    for folder, files in (("target", {**expected, "a": BODY, "b": BODY}),
+                          ("source", expected if RESTART_POLICY[name] == "retain" else {})):
+        actual = {path.name: path.read_bytes() for path in (case / folder).iterdir()}
+        assert actual == files, (job, folder, actual)
+    print(f"move restart job={job} policy={RESTART_POLICY[name]} generation={preceding + 1} "
+          f"transferred={final['detail']['transferred_bytes']} old_targets_unchanged=true", flush=True)
 
 
 def run(repository, environment):
@@ -21,7 +79,7 @@ def run(repository, environment):
     guard = threading.Lock()
     cases = {}
     active = [None]
-    with tempfile.TemporaryDirectory(prefix="ts-ready-cleanup-") as directory:
+    with tempfile.TemporaryDirectory(prefix="ts-ready-cleanup-") as directory, ExitStack() as handles:
         root = Path(directory)
         root.chmod(0o777)
 
@@ -55,6 +113,9 @@ def run(repository, environment):
                             print(f"incremental fact fault deployment={deployment} case={name} "
                                   f"fault_to_first_retry_ms={state['first_retry_ms']} fault_to_final_ms={elapsed_ms}", flush=True)
                         state["stop_stalls"].set()
+                        if name in RESTART_POLICY:
+                            state["moved"] = moved_targets(root / f"{deployment}-{name}", handles)
+                        active[0] = None
                 self.send_response(204)
                 self.send_header("Content-Length", "0")
                 self.end_headers()
@@ -185,6 +246,10 @@ def run(repository, environment):
                 cwd=repository, env=environment, timeout=240,
             )
             assert len(cases) == 22 and all(state["error"] is None for state in cases.values()), cases
+            summaries = [report for report in reports if report["is_final"] and not report.get("diagnostics")]
+            for deployment in ("single", "cluster"):
+                for name in RESTART_POLICY:
+                    check_restart(root / f"{deployment}-{name}", cases[deployment, name], summaries, deployment, name)
             for (deployment, name), state in cases.items():
                 case = root / f"{deployment}-{name}"
                 paths = ["tree/a", "b"] if name == "directory" else (["a", "b", "c", "d"] if name == "fallback" else ["a", "b"])
@@ -198,9 +263,10 @@ def run(repository, environment):
                         assert not target.exists()
                     else:
                         assert target.read_bytes() == BODY
-            summaries = [report for report in reports if report["is_final"] and not report.get("diagnostics")]
-            assert len(summaries) == 32 and all(report["diagnostics_complete"] for report in summaries), summaries
-            full = [report for report in summaries if "_incremental_" not in report["job_id"]]
+            assert len(summaries) == 32 + 2 * len(RESTART_POLICY), len(summaries)
+            assert all(report["diagnostics_complete"] for report in summaries), summaries
+            full = [report for report in summaries if "_incremental_" not in report["job_id"]
+                    and report["migration"]["generation"] == 1]
             assert len(full) == 12, full
             failed = [report for report in full if report["migration"]["phase"] == "failed"]
             assert len(failed) == 6, failed

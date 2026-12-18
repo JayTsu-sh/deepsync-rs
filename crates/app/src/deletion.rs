@@ -16,7 +16,7 @@ use indicatif::{ProgressBar, ProgressStyle};
 use tracing::info;
 use utils::prelude::AppConfig;
 
-use crate::scan::read_policy;
+use crate::storage_factory::read_policy;
 use crate::storage_factory::{StorageRole, open_existing};
 
 // 内部模块

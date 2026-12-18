@@ -1,8 +1,8 @@
 //! 集群行封装：业务条目保持原有类型，写入时统一附加任务和轮次，禁止漏写 job_id。
 use crate::scan::ScanResumeState;
-use crate::scan::rows::{NativeScanRecord, serialize_snapshot};
+use crate::scan::rows::{NativeScanRecord, serialize_identity_key, serialize_snapshot};
 use crate::schema::records::IncrementalStorageEntryRecord;
-use data_mover::model::EntrySnapshot;
+use data_mover::model::{EntryIdentityKey, EntrySnapshot};
 use serde::Serialize;
 
 #[derive(Serialize, clickhouse::Row)]
@@ -147,7 +147,8 @@ pub(super) struct ClusterNativeScanRecord<'a> {
     pub tags: Option<&'a str>,
     pub marker_state: Option<&'a str>,
     pub metadata_digests: &'a [String],
-    pub identity_key: &'a str,
+    #[serde(serialize_with = "serialize_identity_key")]
+    pub identity_key: &'a EntryIdentityKey,
     pub source_version_id: &'a str,
     pub backend_kind: &'static str,
     pub backend_id: &'a str,

@@ -17,9 +17,17 @@ use std::{
 use tokio::fs::canonicalize;
 use tokio::{fs::create_dir_all, time::timeout};
 use tokio_util::sync::CancellationToken;
-use utils::app_config::{AppConfig, HdfsClientConfig, StorageConfig};
+use utils::app_config::{AppConfig, HdfsClientConfig, ScanConfig, StorageConfig};
 
 use crate::error::{AppError, Result};
+
+pub(crate) fn read_policy(config: &ScanConfig) -> NamespaceReadPolicy {
+    NamespaceReadPolicy {
+        operation_timeout: Duration::from_secs(config.operation_timeout_secs),
+        recovery_window: Duration::from_secs(config.recovery_window_secs),
+        retry_interval: Duration::from_millis(100),
+    }
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum StorageRole {
@@ -63,17 +71,26 @@ fn create_storage_options(
 pub async fn create_storage_for_role(
     path: &str, block_size: Option<u64>, ensure_dir: bool, role: StorageRole,
 ) -> Result<StorageContext> {
+    // 浏览等没有任务令牌的入口也要限制只读远端挂载。任务入口直接传入本轮策略和令牌。
+    if !ensure_dir && backend_kind_from_location(path) != BackendKind::Local {
+        let limit = read_policy(&AppConfig::fetch()?.scan).operation_timeout;
+        return open_existing(path, block_size, role, limit, &CancellationToken::new()).await;
+    }
+    connect_for_role(path, block_size, ensure_dir, role).await
+}
+
+async fn connect_for_role(
+    path: &str, block_size: Option<u64>, ensure_dir: bool, role: StorageRole,
+) -> Result<StorageContext> {
     let storage_type = backend_kind_from_location(path);
     let storage = if matches!(storage_type, BackendKind::Hdfs) {
         AppConfig::fetch_storage()?
     } else {
         StorageConfig::default()
     };
-    Ok(create_storage(
-        path,
-        create_storage_options(storage_type, block_size, ensure_dir, role, &storage)?,
-    )
-    .await?)
+    let options = create_storage_options(storage_type, block_size, ensure_dir, role, &storage)?;
+    // 避免把各后端初始化的完整状态机嵌入任务和取消分支。
+    Ok(Box::pin(create_storage(path, options)).await?)
 }
 
 /// 仅限打开已有端点。创建目录等带副作用的初始化不能在这里超时丢弃。
@@ -81,7 +98,7 @@ pub(crate) async fn open_existing(
     path: &str, block_size: Option<u64>, role: StorageRole, limit: Duration, cancel: &CancellationToken,
 ) -> Result<StorageContext> {
     let backend = backend_kind_from_location(path);
-    let open = create_storage_for_role(path, block_size, false, role);
+    let open = connect_for_role(path, block_size, false, role);
     tokio::select! {
         biased;
         () = cancel.cancelled() => Err(StorageError::Cancelled.into()),
@@ -288,7 +305,6 @@ pub fn canonicalize_path(value: &str) -> std::io::Result<String> {
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
-    use crate::error::Result;
     use data_mover::model::BackendKind;
     use std::collections::HashMap;
     use std::path::PathBuf;
@@ -299,7 +315,8 @@ mod tests {
     use super::{StorageRole, create_storage_options};
 
     #[tokio::test]
-    async fn open_existing_limits_silent_remote_initialization() -> Result<()> {
+    async fn open_existing_limits_silent_remote_initialization() -> std::result::Result<(), Box<dyn std::error::Error>>
+    {
         use crate::error::{AppError, StorageError};
         use std::time::Duration;
         use tokio::net::TcpListener;

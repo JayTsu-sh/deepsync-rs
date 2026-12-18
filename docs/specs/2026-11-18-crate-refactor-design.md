@@ -42,24 +42,24 @@
 | `execution` | `job_execution`、`copy_execution` 中已有的租约、故障监控与取消控制 | 执行身份、首个有类型故障、在途操作收束。扫描游标归 scan，复制代次提交归迁移流程 |
 | `reporting` | `consumer/stats`、callback 及交付逻辑 | 进度投影、累计统计、批次身份、诊断发件箱及终态归档。Web 只依赖报告值和接收契约 |
 
-本轮将远端入口收至 `app::remote_sync`，发送与接收会话分别由 `remote_sender_session` 和 `remote_receiver_session` 负责。Sender 使用本项目的源端观察、过滤和统计，Receiver 使用目标端元数据、校验、发布及错误类型。将来出现独立发布 Receiver 或第二个真实调用方，且会话可以通过少量输入、事件和结果独立运行时，再评估拆 crate。
+远端入口归 `app::migration::remote`。Sender 使用本项目的源端观察、过滤和统计，Receiver 使用目标端元数据、校验、发布及错误类型。将来出现独立发布 Receiver 或第二个真实调用方，且会话可以通过少量输入、事件和结果独立运行时，再评估拆 crate。
 
 后续实现已将目录聚合的表选择和任务范围移至 [db 的分析查询](../../crates/db/src/scan/analysis.rs)。[Web 分析仓储](../../crates/web/src/infrastructure/analysis_repo.rs) 负责请求与结果解析。
 
 ## 双进程与 NDX 的处理决定
 
-当前生产调用链是 `sync --remote → migration::remote::send → directory_pages → RemoteSenderSession`。对端通过 `serve → migration::remote::serve → RemoteReceiverSession::run` 进入消息循环。Sender 在发页前登记可请求条目，一边发清单一边处理请求和确认。Receiver 用自己的目标存储比较条目，选择跳过、全量或差分，等待写入结果并通知 Sender。可选的目标多余项删除由 Receiver 执行。远端 checkpoint 保存已完成路径，扫描 checkpoint 保存遍历恢复位置，两者分别验证。[Sender 入口](../../crates/app/src/migration/remote/connection.rs) · [Sender 会话](../../crates/app/src/migration/remote/connection/sender.rs) · [Receiver 入口](../../crates/app/src/migration/remote/connection.rs) · [Receiver 会话](../../crates/app/src/migration/remote/receiver.rs)
+当前生产调用链是 `sync --remote → migration::remote::send → directory_pages → RemoteSenderSession`。对端通过 `serve → migration::remote::serve → RemoteReceiverSession::run` 进入消息循环。Sender 在发页前登记可请求条目，一边发清单一边处理请求和确认。Receiver 用自己的目标存储比较条目，选择跳过、全量或差分，等待写入结果并通知 Sender。可选的目标多余项删除由 Receiver 执行。远端 checkpoint 在首次写入时覆盖本轮之前的记录，按每批 100 个已完成路径写入 `remote_checkpoint.jsonl`，部分失败时补写尾批，全部成功时尝试删除。记录仅作诊断，不作为跳过文件的依据，扫描 checkpoint 保存遍历恢复位置，两者分别验证。[Sender 入口](../../crates/app/src/migration/remote/connection.rs) · [Sender 会话](../../crates/app/src/migration/remote/connection/sender.rs) · [Receiver 入口](../../crates/app/src/migration/remote/connection.rs) · [Receiver 会话](../../crates/app/src/migration/remote/receiver.rs)
 
 | 机制 | 回答的问题 | 处置 |
 | --- | --- | --- |
 | data-mover `TraversalOrder::Blocks` 与 `DirectoryListed` | 哪些直接子项属于本次列举的目录，何时收到该目录的列举结果 | 远端 `directory_inventory` 已启用 Blocks。`directory_pages` 暂存并排序文件和子目录，然后编号发页。块边界可用于组页，不能证明目标已写入 |
-| 每项 `ndx` | Receiver 的请求、payload、redo 和 ACK 对应本次会话的哪个已发布条目 | 保留关联 ID。重新遍历不能保证复现同一编号，跨会话恢复不能依赖它。把 `NdxTable` 的所有权移至 Sender 会话 |
-| `ndx_start`、`gap_ndx` | 现有目录页携带的编号范围和预留位置 | 当前生产路径有写入，未发现业务读取。结构迁移期间保留 v14 编码；日后修改协议时一并核实所有读写点、调整版本与两端测试 |
-| 在途条目窗口 | Sender 和 Receiver 何时能释放一项的明细 | 独立性能项目。先定义“对端不再请求或重试，迟到消息可判定，终态已记账”的条件，再设计释放。覆盖无需传输的条目、重传、重复 ACK、慢 Receiver、单个超大目录和断连重跑，测两端峰值 RSS 与随条目数增长的曲线 |
+| 每项 `ndx` | Receiver 的请求、payload、redo 和 ACK 对应本次会话的哪个已发布条目 | 保留关联 ID。重新遍历不能保证复现同一编号，跨会话恢复不能依赖它。会话独立维护 `NdxTable` |
+| `ndx_start`、`gap_ndx` | 现有目录页携带的编号范围和预留位置 | 入表前验证起始值和连续编号，避免请求引用错误条目 |
+| 在途条目窗口 | Sender 和 Receiver 何时能释放一项的明细 | 按分类与最终确认释放，重传沿用原观察。覆盖无需传输的条目、重传、重复 ACK、慢 Receiver、单个超大目录和断连重跑，测两端峰值 RSS 与随条目数增长的曲线 |
 
-**Blocks 已经解决目录枚举分组；逐项 NDX 仍是双进程会话的关联依据。** 当前一页可含整个目录，页队列有界也限制不了单页大小。Sender 的 NDX 表、已完成路径集合和 Receiver 的终态记录要分别量测。`TransferDone` 在控制流上可能先于数据到达，不能用它或 `DirectoryListed` 驱逐仍可被引用的项。[清单生成](../../crates/app/src/migration/remote/inventory.rs) · [Blocks 入口](../../crates/app/src/scan/source.rs) · [现行协议与索引](../../crates/transport/src/message.rs)
+**Blocks 已经解决目录枚举分组；逐项 NDX 仍是双进程会话的关联依据。** 一页可含整个目录，页队列与快照字节数分别限额。不能用 `TransferDone` 或 `DirectoryListed` 驱逐仍可被引用的项。[清单生成](../../crates/app/src/migration/remote/inventory.rs) · [Blocks 入口](../../crates/app/src/scan/source.rs) · [现行协议与索引](../../crates/transport/src/message.rs)
 
-仓库另有 opaque advertisement 和 expert transfer 实现及测试。对应设计记录的是当时的 v6、v8。候选提交的协议版本和最低版本均为 v14，入口仍走上述目录页链路。合入审查时 GitHub `main` 的 `60775af` 使用 v12。切换清单格式、启用新的传输流程或调整 NDX 生命周期都应作为独立行为变更，分别给出两端失败和恢复证据。[候选协议](../../crates/transport/src/message.rs) · [Advertisement 设计](2026-09-01-remote-advertisement-design.md) · [Expert transfer 设计](2026-09-02-remote-expert-transfer-design.md)
+仓库另有 opaque advertisement 和 expert transfer 实现及测试。对应设计记录的是当时的 v6、v8。当前协议版本和最低版本均为 v20，入口仍走上述目录页链路。切换清单格式、启用新的传输流程或调整 NDX 生命周期都应作为独立行为变更，分别给出两端失败和恢复证据。[当前协议](../../crates/transport/src/message.rs) · [Advertisement 设计](2026-09-01-remote-advertisement-design.md) · [Expert transfer 设计](2026-09-02-remote-expert-transfer-design.md)
 
 ## 实施顺序
 
@@ -77,7 +77,7 @@
 2. **移动会话状态。** 将 `NdxTable` 移入 app 远端 Sender，将 `DestIndex` 及目标分类移入 Receiver；`DirPageResult`、`NdxEntry`、`TransferDecision` 等实际在线上传输的类型留在 transport。同步移动索引测试。验收同一页的差分选择、源端失败、重试和 ACK 去重结果。[消息与索引实现](../../crates/transport/src/message.rs)
 3. **移动落盘任务消息。** 将 `DiskCommitMsg`、`DcAck`、`FileOutcome` 移至 app 的远端落盘模块，保留向 wire ACK 的现有映射。`dual_process_streaming` 里直接驱动内部消息的用例可随模块迁入，保留断言；根包的真实双进程测试套件继续走公开命令。验收偏移、哈希错误、空文件、abort、重复 commit、清理及唯一完成结果。[落盘实现](../../crates/app/src/migration/remote/disk_commit.rs) · [流式落盘测试](../../crates/app/src/migration/remote/disk_commit/tests.rs)
 
-B 批次先从改动前的 v14 编码记录代表性固定字节样本，包含 `CopyEntry`、`TarPacked` 之后仍在线上使用的枚举变体。序列化枚举顺序变化会改变 bincode 字节。迁移后应能解出原样本，并为同一消息编码出相同字节。该对照用于发现本轮结构变更引入的线协议变化。[QUIC 帧实现](../../crates/transport/src/quic/framing.rs) · [QUIC 往返测试](../../crates/transport/tests/quic_roundtrip.rs)
+B 批次先从改动前的编码记录代表性固定字节样本，包含 `CopyEntry`、`TarPacked` 之后仍在线上使用的枚举变体。序列化枚举顺序变化会改变 bincode 字节。迁移后应能解出原样本，并为同一消息编码出相同字节。该对照用于发现本轮结构变更引入的线协议变化。[QUIC 帧实现](../../crates/transport/src/quic/framing.rs) · [QUIC 往返测试](../../crates/transport/tests/quic_roundtrip.rs)
 
 ### C　收拢双进程会话并隔离本地队列
 

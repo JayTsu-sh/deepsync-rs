@@ -6,6 +6,8 @@ use crate::{
     scan::cancellation::ScanCancellation,
 };
 use data_mover::model::ObservedEntry;
+#[cfg(feature = "lab-fault-injection")]
+use db::DatabaseError;
 use db::scan::{ObservationTarget, ScanResumeState, ScanStore};
 use std::{mem::take, sync::Arc, time::Instant};
 use tokio::{select, sync::mpsc, task::spawn_blocking};
@@ -123,9 +125,7 @@ async fn flush_batch(
         cancel.check()?;
         #[cfg(feature = "lab-fault-injection")]
         if !events.is_empty() && std::env::var_os("DEEPSYNC_LAB_SCAN_FAIL_AFTER_EVENTS").is_some() {
-            return Err(AppError::ScanError(
-                "Lab failure after durable events, before base update".into(),
-            ));
+            return Err(DatabaseError::LabScanAfterEvents.into());
         }
         database
             .write_observations(batch, ObservationTarget::Incremental(&events))

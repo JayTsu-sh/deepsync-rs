@@ -120,7 +120,8 @@ def configuration(replica, shards=1):
 
 def run_isolated():
     image = os.environ.get("NOTIFICATION_CLICKHOUSE_IMAGE", "clickhouse/clickhouse-server:26.3-alpine")
-    shards = 3 if "--multi-shard" in sys.argv else 1
+    remote = "--remote-terminal" in sys.argv
+    shards = 0 if remote else (3 if "--multi-shard" in sys.argv else 1)
     containers = []
     with tempfile.TemporaryDirectory(prefix="ts-notification-archive-") as directory:
         try:
@@ -137,20 +138,21 @@ def run_isolated():
                     "--mount", f"type=bind,src={config},dst=/etc/clickhouse-server/config.d/notifications.xml,readonly",
                     image,
                 )
-            if any(flag in sys.argv for flag in ("--version-catalogue", "--mutable-catalogue", "--version-metadata", "--metadata-cancel", "--copy-object-cleanup", "--copy-versioned-source-cleanup")):
+            if any(flag in sys.argv for flag in ("--remote-terminal", "--version-catalogue", "--mutable-catalogue", "--version-metadata", "--metadata-cancel", "--copy-object-cleanup", "--copy-versioned-source-cleanup")):
                 start_isolated_container(
                     containers, f"ts-version-catalogue-{uuid.uuid4().hex[:12]}", "-d",
-                    "--network", f"container:{containers[0]}", "--memory=768m", "--cpus=1",
+                    "--network", "none" if remote else f"container:{containers[0]}", "--memory=768m", "--cpus=1",
                     "--tmpfs", "/data:rw,size=128m,mode=1777", "--label", "codex.task=version-catalogue",
                     "-e", "RUSTFS_ADDRESS=0.0.0.0:19000", "-e", "RUSTFS_CONSOLE_ADDRESS=0.0.0.0:19001",
                     "-e", "RUSTFS_ACCESS_KEY=migration-test", "-e", "RUSTFS_SECRET_KEY=migration-test-isolated-only",
                     os.environ.get("MIGRATION_S3_IMAGE", "rustfs/rustfs:latest"), "/data",
                 )
                 print(f"isolated S3 image={docker('inspect', containers[-1], '--format', '{{.Image}}')}", flush=True)
-            print(f"isolated notification image={docker('inspect', containers[0], '--format', '{{.Image}}')}", flush=True)
+            if not remote:
+                print(f"isolated notification image={docker('inspect', containers[0], '--format', '{{.Image}}')}", flush=True)
             pid = docker("inspect", containers[0], "--format", "{{.State.Pid}}")
             suite = [flag for flag in ("--copy-generations", "--copy-content", "--copy-ready-cleanup", "--directory-completion", "--copy-object-cleanup", "--copy-versioned-source-cleanup", "--catalogue-recovery", "--consumer-recovery", "--copy-execution", "--copy-data-cancel", "--copy-file-list-cancel", "--rename-generations", "--retention-events", "--source-absence", "--request-policy", "--copy-contracts", "--version-catalogue", "--mutable-catalogue", "--version-metadata", "--metadata-cancel", "--scan-wire") if flag in sys.argv]
-            suite.extend(flag for flag in ("--multi-shard", "--copy-takeover", "--scan-generation-result", "--copy-generation-result", "--copy-independent-failures") if flag in sys.argv)
+            suite.extend(flag for flag in ("--remote-terminal", "--multi-shard", "--copy-takeover", "--scan-generation-result", "--copy-generation-result", "--copy-independent-failures") if flag in sys.argv)
             run_in_network_namespace(pid, suite)
         except BaseException:
             for container in containers:
@@ -289,8 +291,10 @@ def run_copy_generations():
                         state = "normal"
                 # 接受记录已入库后，仅拒绝本次基线准备，不阻塞后续终态归档。
                 if fault == "reject_prepare":
-                    query = urllib.parse.unquote(self.path).encode() + body
-                    if b"ALTER TABLE" in query and b"copy_sequence <" in query:
+                    # 按作业和状态更新识别准备操作，避免依赖代次范围谓词的写法。
+                    statement = query.upper()
+                    if (b"ALTER TABLE" in statement and b"BASE_PLAN_EDGE_PREPARE" in statement
+                            and b"UPDATE CURRENT_STATE" in statement):
                         state = "normal"
                     else:
                         fault = "normal"
@@ -495,22 +499,37 @@ def run_copy_content(environment):
                 cwd=ROOT, env=environment,
             )
             summaries = [report for report in reports if report["is_final"] and not report.get("diagnostics")]
-            assert len(summaries) == 20 and all(report["diagnostics_complete"] for report in summaries), summaries
+            assert len(summaries) == 36 and all(report["diagnostics_complete"] for report in summaries), summaries
             byte_rounds = [report for report in summaries if report["job_id"] == "content_bytes"]
             assert sorted(report["detail"]["transferred_bytes"] for report in byte_rounds) == [15, 15, 16, 16], byte_rounds
             failed = [report for report in summaries if report["migration"]["phase"] == "failed"
                       and report["job_id"] != "content_failed_changes"]
-            assert len(failed) == 4 and all(report["task_error_count"] == report["target_preserved_count"] == 1 for report in failed), failed
+            assert len(failed) == 6 and all(report["task_error_count"] == report["target_preserved_count"] == 1 for report in failed), failed
             events = {event["event_id"]: event for report in reports
                       for event in (report.get("diagnostics") or {}).get("events", [])}
             retained = [event for event in events.values()
                         if event["code"] == "target_preserved" and event.get("retention", {}).get("scope") == "entry"]
-            assert len(retained) == 4, retained
-            for event in retained:
+            assert len(retained) == 10, retained
+            for moving in ("false", "true"):
+                rounds = [report for report in summaries if report["job_id"] == f"restored_{moving}"]
+                assert sorted(report["detail"]["transferred_bytes"] for report in rounds) == [0, 0, 8, 8, 14, 14], rounds
+                attempts = {report["callback_identity"]["attempt_id"] for report in rounds
+                            if report["detail"]["transferred_bytes"] == 0}
+                preserved = [event for event in retained if event["attempt_id"] in attempts]
+                assert len(preserved) == 2 and {event["attempt_id"] for event in preserved} == attempts, preserved
+                assert all(event["retention"]["reason"] == "target_not_exclusive" for event in preserved), preserved
+            mismatches = [event for event in retained if event["retention"]["reason"] == "stale_evidence"]
+            assert len(mismatches) == 6, mismatches
+            for event in mismatches:
                 assert event["retention"]["source_path"] == event["retention"]["target_path"] == "payload", event
                 assert "Data mismatch" in event["message"], event
             for deployment in ("single", "cluster"):
-                for case in ("unchanged", "corrupt", "metadata"):
+                for moving in ("false", "true"):
+                    root = Path(directory) / f"{deployment}-restored_{moving}"
+                    source = root / "source" / "payload"
+                    assert (root / "target" / "payload").read_bytes() == b"original"
+                    assert not source.exists() if moving == "true" else source.read_bytes() == b"original"
+                for case in ("unchanged", "corrupt", "metadata", "replaced"):
                     root = Path(directory) / f"{deployment}-{case}"
                     source = root / "source" / "payload"
                     assert (root / "target" / "payload").read_bytes() == (b"source!" if case == "unchanged" else b"damaged")
@@ -524,7 +543,7 @@ def run_copy_content(environment):
                 paths = {event["path"] for event in events.values()
                          if event["attempt_id"] == attempt and event["code"] == "Copy"}
                 assert paths == {"added", "changed"}, paths
-            print("independent content migration inspection deployments=2 rounds=20 published_bytes_checked=true failed_change_paths_checked=true corrupted_sources_retained=4 confirmed_sources_removed=2 callback_causes=4 HTTP_204=accepted final_reports_saved=true", flush=True)
+            print("independent content migration inspection deployments=2 rounds=36 published_bytes_checked=true failed_change_paths_checked=true corrupted_sources_retained=6 restored_payloads=4 moved_payloads=4 callback_causes=10 HTTP_204=accepted final_reports_saved=true", flush=True)
     finally:
         callback.shutdown()
         callback.server_close()
@@ -984,12 +1003,14 @@ def run_request_policy(environment, *, remote=False):
             attempt = report["callback_identity"]["attempt_id"]
             causes = [event for delivered in reports if delivered["callback_identity"]["attempt_id"] == attempt
                       for event in (delivered.get("diagnostics") or {}).get("events", [])]
-            assert any("base 清理失败" in event["message"] for event in causes), causes
+            # 迁移回调通过阶段和根因码标识清理失败，外层错误文案只出现在任务结果中。
+            retirement = [event for event in causes if event["origin"] == "catalogue_retirement"]
+            assert len(retirement) == 1 and retirement[0]["code"] == "clickhouse_request_unconfirmed", causes
         assert all(report["migration"]["phase"] == "completed" and report["migration"]["plan"]["mode"] == "full" for report in successes), successes
         print("independent retirement HTTP inspection failed_runs=6 recovered_full_runs=6 base_cleanup_cause_delivered=true final_reports_archived=true HTTP_204=accepted", flush=True)
         serialized = json.dumps(reports)
         assert "policy-secret" not in serialized and "policy-access" not in serialized and "policy auth secret" not in serialized, serialized
-        print("independent request-policy HTTP inspection deployments=2 rejections=14 local_preflight=14 task_errors_each=1 HTTP_204=accepted credentials=redacted", flush=True)
+        print("independent request-policy HTTP inspection deployments=2 local_preflight=14 task_errors_each=1 HTTP_204=accepted credentials=redacted", flush=True)
     finally:
         callback.shutdown()
         callback.server_close()
@@ -1030,6 +1051,10 @@ def run_retention_events(environment):
 
 
 def run_inside():
+    if "--remote-terminal" in sys.argv:
+        from remote_terminal import run
+        run()
+        return
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
     shards = 3 if "--multi-shard" in sys.argv else 1
     for port in range(8123, 8123 + 2 * shards):

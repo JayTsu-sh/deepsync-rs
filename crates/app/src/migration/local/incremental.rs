@@ -3,7 +3,7 @@
 use std::{mem, sync::Arc, time::Instant};
 
 use super::pipeline::{CopyConsumers, CopyQos, PipelineConfig, cleanup_check};
-use crate::scan::read_policy;
+use crate::storage_factory::read_policy;
 use db::{ClickHouseDatabase, INCREMENTAL_SCAN_TABLE_BASE_NAME};
 use task_model::StorageEntryMessage;
 use task_model::migration::{MigrationMode, TargetCleanupPolicy};

@@ -93,7 +93,7 @@ async fn ordinary_traversal_deadline_applies_without_recovery_configuration() {
             ..WalkOptions::default()
         };
         let mut execution = storage
-            .start_traversal(TraversalRequest::new(StoragePath::root()), &options)
+            .start_traversal(TraversalRequest::new(StoragePath::root()), &options, None)
             .unwrap();
         assert!(
             execution.recovery.is_none(),
@@ -125,10 +125,10 @@ async fn a_caller_can_select_a_recovery_window_without_inheriting_the_scan_budge
         ..WalkOptions::default()
     };
     let mut execution = storage
-        .start_traversal_with_resume(
+        .start_traversal(
             TraversalRequest::new(StoragePath::root()),
             &options,
-            TraversalRecoveryResume::RestartRoot,
+            Some(TraversalRecoveryResume::RestartRoot),
         )
         .unwrap();
     assert!(execution.recovery.is_some());

@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use crate::scan::read_policy;
+use crate::storage_factory::read_policy;
 use db::ClickHouseDatabase;
 use futures::FutureExt;
 use task_model::TransferMode;

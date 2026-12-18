@@ -7,14 +7,16 @@ use crate::schema::identity::encoded_file_handle;
 use crate::{
     error::Result, schema::entry::EntrySummary as StorageEntryRecord, schema::records::IncrementalStorageEntryRecord,
 };
-use blake3::Hasher;
+use blake3::{Hash, Hasher};
 use data_mover::model::ObjectTag;
 #[cfg(test)]
 use data_mover::model::{
     BackendIdentity, HistoryOrder, IdentityStrength, ObjectHistory, RecordKind, SourceIdentity, SpecialFileKind,
-    StoragePath, SymlinkTarget, SymlinkTargetEncoding, VersionRecord,
+    StoragePath, SymlinkTarget, SymlinkTargetEncoding,
 };
-use data_mover::model::{BackendKind, EntryKind, EntrySnapshot, ObservedEntry, StorageTimestamp};
+use data_mover::model::{
+    BackendKind, EntryIdentityKey, EntryKind, EntrySnapshot, ObservedEntry, StorageTimestamp, VersionRecord,
+};
 use serde::ser::SerializeSeq;
 use serde::{Serialize, Serializer};
 use std::borrow::Cow;
@@ -211,7 +213,8 @@ pub(crate) struct NativeScanRecord<'a> {
     pub tags: Option<String>,
     pub marker_state: Option<String>,
     pub metadata_digests: Vec<String>,
-    pub identity_key: String,
+    #[serde(serialize_with = "serialize_identity_key")]
+    pub identity_key: EntryIdentityKey,
     pub backend_kind: &'static str,
     pub backend_id: &'a str,
     pub entry_kind: &'static str,
@@ -289,10 +292,17 @@ pub(crate) fn native_request_with_limits<'a>(
                 .saturating_add(row.entry_snapshot.as_bytes().len())
                 .saturating_add(row.tags.as_ref().map_or(0, String::len))
                 .saturating_add(row.metadata_digests.iter().map(String::len).sum::<usize>())
-                .saturating_add(row.identity_key.len())
+                .saturating_add(row.identity_key.as_bytes().len() * 2)
                 .saturating_add(row.file_handle.as_ref().map_or(0, String::len));
         }))
     })
+}
+
+/// 直接将已有的 32 字节身份键编码为小写十六进制，保持两种部署的 String 列一致。
+pub(crate) fn serialize_identity_key<S: Serializer>(
+    key: &EntryIdentityKey, serializer: S,
+) -> std::result::Result<S::Ok, S::Error> {
+    serializer.serialize_str(&Hash::from_bytes(*key.as_bytes()).to_hex())
 }
 
 pub(crate) fn serialize_snapshot<S: Serializer>(
@@ -316,13 +326,12 @@ impl<'a> NativeScanRecord<'a> {
             Some(index) => entry.try_encode_version_snapshot(index)?,
             None => entry.try_encode_snapshot()?,
         };
-        let identity = view
-            .version()
-            .map_or(entry.source_identity(), |version| version.identity());
-        let size = view.version().map_or(entry.size(), |version| version.size());
-        let modified = view
-            .version()
-            .map_or(entry.modified(), |version| version.modified())
+        // 普通条目已缓存身份键。历史行必须使用当前版本的身份，不能复用所属对象的键。
+        let version = view.version();
+        let identity_key = version.map_or_else(|| entry.identity_key(), |v| v.identity().identity_key());
+        let size = version.map_or(entry.size(), VersionRecord::size);
+        let modified = version
+            .map_or(entry.modified(), VersionRecord::modified)
             .map(StorageTimestamp::unix_nanos);
         Ok(Self {
             name: fields.name,
@@ -348,7 +357,7 @@ impl<'a> NativeScanRecord<'a> {
             tags: fields.tags,
             marker_state: fields.marker_state,
             metadata_digests: fields.metadata_digests,
-            identity_key: hex::encode(identity.identity_key().as_bytes()),
+            identity_key,
             backend_kind: entry.backend_kind().as_str().into(),
             backend_id: entry.source_identity().backend().stable_id(),
             entry_kind: kind.into(),
@@ -375,7 +384,7 @@ impl<'a> NativeScanRecord<'a> {
             entry: &entry,
             version_index,
         };
-        if hex::encode(entry.identity_key().as_bytes()) != self.identity_key
+        if entry.identity_key() != self.identity_key
             || view.path_key().as_ref() != self.relative_path
             || view.version_id() != self.version_id
             || view.get_size() != self.size
@@ -527,6 +536,10 @@ mod tests {
             },
             1,
         )?;
+        assert_eq!(
+            serde_json::to_value(&record)?["identity_key"],
+            hex::encode(entry.identity_key().as_bytes())
+        );
         assert_eq!(record.mode, Some(0o640));
         assert_eq!(record.uid, Some(100));
         assert!(
@@ -643,6 +656,7 @@ mod tests {
     fn native_history_preserves_each_version_null_and_delete_marker() -> Result<()> {
         let backend = BackendIdentity::new(BackendKind::S3, "native-history")?;
         let identity = SourceIdentity::new(backend.clone(), IdentityStrength::PathScoped, b"key")?;
+        let deleted = SourceIdentity::new(backend.clone(), IdentityStrength::PathScoped, b"key-deleted")?;
         let records = vec![
             VersionRecord::from_listing(
                 "null",
@@ -658,7 +672,7 @@ mod tests {
                 "deleted",
                 true,
                 RecordKind::DeleteMarker { modified: None },
-                identity.clone(),
+                deleted.clone(),
             )?,
         ];
         let entry = ObservedEntry::new(StoragePath::new("key")?, EntryKind::File, None, None, identity)?
@@ -677,6 +691,11 @@ mod tests {
         assert_eq!(rows[0].version_id, "null");
         assert_eq!(rows[0].size, 17);
         assert_eq!(rows[1].version_id, "deleted");
+        assert_eq!(
+            serde_json::to_value(&rows[1])?["identity_key"],
+            hex::encode(deleted.identity_key().as_bytes())
+        );
+        assert_ne!(rows[0].identity_key, rows[1].identity_key);
         let final_rows: Vec<_> = final_event_records(&[ScanFinalEvent::Added(rows[0].clone().legacy())], 1).collect();
         assert_eq!(final_rows.len(), 1);
         assert_eq!(final_rows[0].version_id, "null");

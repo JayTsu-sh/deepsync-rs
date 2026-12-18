@@ -56,9 +56,10 @@ use crate::config::{JobType, ScanConfig, initialize_consumer_config};
 use crate::consumer::ConsumerManager;
 use crate::dir_walker::DirectoryWalker;
 use crate::error::{AppError, Result};
-use crate::scan::{ScanType, read_policy};
+use crate::scan::ScanType;
 #[cfg(test)]
 use crate::storage_factory::create_storage_for_role;
+use crate::storage_factory::read_policy;
 use crate::storage_factory::{StorageRole, open_existing};
 use crate::task_stream::{drain_phase, finish_phase, primary_failure};
 use tokio_util::sync::CancellationToken;

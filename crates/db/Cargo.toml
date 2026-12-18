@@ -3,6 +3,9 @@ name = "db"
 version = "0.2.0"
 edition = "2024"
 
+[features]
+lab-fault-injection = []
+
 [dependencies]
 tempfile = "3"
 siphasher = "1.0.3"

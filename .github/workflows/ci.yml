@@ -22,7 +22,7 @@ jobs:
       - run: cargo clippy --workspace --all-targets --locked
       - run: cargo test --workspace --exclude deepsync-rs --locked --no-fail-fast
       - name: CLI and remote process E2E (serial)
-        run: cargo test --locked --test deletion_cli --test remote_process_e2e -- --test-threads=1
+        run: cargo test --locked --test selection_cli --test deletion_cli --test remote_process_e2e -- --test-threads=1
 
   web:
     runs-on: ubuntu-latest

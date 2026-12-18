@@ -8,7 +8,7 @@ edition = "2024"
 [features]
 remote = ["transport/quic", "dep:rustls"]
 license = ["dep:licensing"]
-lab-fault-injection = []
+lab-fault-injection = ["db/lab-fault-injection"]
 
 [dependencies]
 soft-canonicalize = "0.5"

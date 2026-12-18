@@ -8,8 +8,9 @@ use super::source::{ScanSourceMode, WalkOptions};
 use super::{
     ScanRequest, ScanStep, ScanType,
     cancellation::{self, ScanCancellation},
-    read_policy, scan_time, walk_options,
+    scan_time, walk_options,
 };
+use crate::storage_factory::read_policy;
 use crate::storage_factory::{StorageContext, canonicalize_path};
 use data_mover::traversal::{Resumable, TraversalOrder};
 use db::scan::{
@@ -18,6 +19,8 @@ use db::scan::{
 };
 use task_model::GenerationCommitResult;
 use tokio::{join, select};
+#[cfg(test)]
+use tokio_util::sync::CancellationToken;
 use tracing::info;
 use utils::app_config::AppConfig;
 
@@ -67,95 +70,100 @@ pub(super) async fn run_persisted(request: ScanRequest<'_>, config: AppConfig) -
     let mut report_generation = !resume;
     // 此 future 包含编排与批处理，堆上 pin 避免 CLI 与 Web 调用方嵌套大栈帧。
     let work = Box::pin(async {
-        let source = canonicalize_path(path)?;
-        let storage = select! {
-            biased;
-            _=cancel.cancelled()=>return Err(AppError::ObservationScanCancelled),
-            storage = open_existing(&source, None, StorageRole::Source, read_policy(&config.scan).operation_timeout, cancellation.token()) => storage?,
-        };
-        let mut options = walk_options(depth, include.as_deref(), exclude.as_deref(), &config.scan)?;
-        // 只持久化源身份和有效扫描选项的摘要，不保存凭据。
-        let identity = storage.storage().identity();
-        let request_key = request_key(
-            identity.kind().as_str(),
-            identity.stable_id(),
-            depth,
-            include,
-            exclude,
-            options.include_tags,
-            resume,
-        )?;
-        let initializing = Instant::now();
-        cancellation.operation(database.ping()).await?;
-        if let Some(startup) = startup.as_ref().filter(|s| s.reset) {
-            cancellation.operation(database.reset_scan()).await?;
-            startup.publish(ScanStep::ResetCleared, &cancellation).await?;
-        }
-        let mut old = cancellation.operation(database.load_resume_state()).await?;
-        let loaded = Instant::now();
-        let resuming = resume && old.as_ref().is_some_and(ScanResumeState::active);
-        let incremental = if let Some(state) = old.as_ref().filter(|_| resuming) {
-            state.validate(&request_key)?;
-            report_generation = true;
-            if state.needs_commit_reconciliation() {
-                outcome = GenerationCommitResult::PendingConfirmation;
-            }
-            state.incremental
-        } else {
-            report_generation = true;
-            settle_previous_generation(&database, old.as_mut(), &cancellation).await?;
-            cancellation.operation(database.has_baseline()).await?
-        };
-        if let Some(startup) = startup {
-            let plan = if incremental {
-                ScanType::Incremental
-            } else {
-                ScanType::Full
+        // 单独轮询初始化，避免调试构建中初始化与扫描管道的临时变量叠加占用线程栈。
+        let (storage, options, mut state, consumers) = Box::pin(async {
+            let source = canonicalize_path(path)?;
+            let storage = select! {
+                biased;
+                _=cancel.cancelled()=>return Err(AppError::ObservationScanCancelled),
+                storage = open_existing(&source, None, StorageRole::Source, read_policy(&config.scan).operation_timeout, cancellation.token()) => storage?,
             };
-            startup.publish(ScanStep::Plan(plan), &cancellation).await?;
-        }
-        consumer_config.job_type = if incremental {
-            JobType::IncrementalScan
-        } else {
-            JobType::Scan
-        };
-        // 扫描管道确认事实，manager 负责统计与终态交付。
-        let consumers = consumers.insert(ConsumerManager::statistics_only(&consumer_config)?);
+            let mut options = walk_options(depth, include.as_deref(), exclude.as_deref(), &config.scan)?;
+            // 只持久化源身份和有效扫描选项的摘要，不保存凭据。
+            let identity = storage.storage().identity();
+            let request_key = request_key(
+                identity.kind().as_str(),
+                identity.stable_id(),
+                depth,
+                include,
+                exclude,
+                options.include_tags,
+                resume,
+            )?;
+            let initializing = Instant::now();
+            cancellation.operation(database.ping()).await?;
+            if let Some(startup) = startup.as_ref().filter(|s| s.reset) {
+                cancellation.operation(database.reset_scan()).await?;
+                startup.publish(ScanStep::ResetCleared, &cancellation).await?;
+            }
+            let mut old = cancellation.operation(database.load_resume_state()).await?;
+            let loaded = Instant::now();
+            let resuming = resume && old.as_ref().is_some_and(ScanResumeState::active);
+            let incremental = if let Some(state) = old.as_ref().filter(|_| resuming) {
+                state.validate(&request_key)?;
+                report_generation = true;
+                if state.needs_commit_reconciliation() {
+                    outcome = GenerationCommitResult::PendingConfirmation;
+                }
+                state.incremental
+            } else {
+                report_generation = true;
+                settle_previous_generation(&database, old.as_mut(), &cancellation).await?;
+                cancellation.operation(database.has_baseline()).await?
+            };
+            if let Some(startup) = startup {
+                let plan = if incremental {
+                    ScanType::Incremental
+                } else {
+                    ScanType::Full
+                };
+                startup.publish(ScanStep::Plan(plan), &cancellation).await?;
+            }
+            consumer_config.job_type = if incremental {
+                JobType::IncrementalScan
+            } else {
+                JobType::Scan
+            };
+            // 扫描管道确认事实，manager 负责统计与终态交付。
+            let consumers = consumers.insert(ConsumerManager::statistics_only(&consumer_config)?);
 
-        let mut state = if let Some(state) = old.as_mut().filter(|_| resuming) {
-            initialize_report(consumers, state, &storage, options.include_tags).await?;
-            if !cancellation.operation(database.results_exist()).await? {
-                return Err(AppError::ScanError(
-                    "Saved scan results are missing; refusing to resume".into(),
-                ));
-            }
-            cancellation
-                .operation(database.recover_scan_generation(state, ScanRecovery::Resume, &mut outcome))
-                .await?;
-            if state.incremental && outcome == GenerationCommitResult::NotCommitted {
-                cancellation.operation(database.prepare_incremental()).await?;
-            }
+            let state = if let Some(state) = old.as_mut().filter(|_| resuming) {
+                initialize_report(consumers, state, &storage, options.include_tags).await?;
+                if !cancellation.operation(database.results_exist()).await? {
+                    return Err(AppError::ScanError(
+                        "Saved scan results are missing; refusing to resume".into(),
+                    ));
+                }
+                cancellation
+                    .operation(database.recover_scan_generation(state, ScanRecovery::Resume, &mut outcome))
+                    .await?;
+                if state.incremental && outcome == GenerationCommitResult::NotCommitted {
+                    cancellation.operation(database.prepare_incremental()).await?;
+                }
+                info!(
+                    entries = state.observed_entries,
+                    checkpoint = !state.checkpoint.is_empty(),
+                    "Resuming scan from acknowledged ClickHouse progress"
+                );
+                state.clone()
+            } else {
+                let state = begin_generation(&database, request_key, incremental, &cancellation).await?;
+                initialize_report(consumers, &state, &storage, options.include_tags).await?;
+                state
+            };
+            // 选择条件已校验。用同一基准构建遍历过滤器和断点指纹，根重启复用该请求。
+            options.filter_time_anchor = Some(state.filter_time_anchor);
             info!(
-                entries = state.observed_entries,
-                checkpoint = !state.checkpoint.is_empty(),
-                "Resuming scan from acknowledged ClickHouse progress"
+                load_ms = (loaded - initializing).as_millis(),
+                prepare_ms = loaded.elapsed().as_millis(),
+                incremental,
+                resuming,
+                "Scan generation ready"
             );
-            state.clone()
-        } else {
-            let state = begin_generation(&database, request_key, incremental, &cancellation).await?;
-            initialize_report(consumers, &state, &storage, options.include_tags).await?;
-            state
-        };
-        // 选择条件已校验。用同一基准构建遍历过滤器和断点指纹，根重启复用该请求。
-        options.filter_time_anchor = Some(state.filter_time_anchor);
-        info!(
-            load_ms = (loaded - initializing).as_millis(),
-            prepare_ms = loaded.elapsed().as_millis(),
-            incremental,
-            resuming,
-            "Scan generation ready"
-        );
-        consumers.begin_lifecycle().await;
+            consumers.begin_lifecycle().await;
+            Ok::<_, AppError>((storage, options, state, consumers))
+        })
+        .await?;
         if outcome == GenerationCommitResult::Committed {
             info!("Recovered the previous scan's completed generation commit");
             finish_generation(&database, &mut state, &cancellation).await
@@ -454,7 +462,6 @@ mod tests {
     use super::*;
     use clickhouse::test::{Mock, handlers};
     use reqwest::StatusCode;
-    use tokio_util::sync::CancellationToken;
 
     fn cleanup_fixture() -> Result<(Mock, ScanStore, ScanResumeState)> {
         let mock = Mock::new();
