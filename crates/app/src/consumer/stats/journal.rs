@@ -13,6 +13,9 @@ use tokio_util::sync::CancellationToken;
 use tracing::warn;
 
 use super::consumer::StatisticConsumer;
+use super::diagnostics::DiagnosticOutbox;
+use super::direct_spool::IO_BUDGET;
+use crate::callback::CallbackEndpoint;
 use crate::error::{AppError, Result};
 
 type Consumer = Arc<Mutex<StatisticConsumer>>;
@@ -35,6 +38,8 @@ enum Operation {
 
 #[derive(Clone, Default)]
 pub(crate) struct DiagnosticJournal {
+    pub(super) remote_direct: bool,
+    pub(super) direct_record_pending: bool,
     pub(crate) database: Option<ClickHouseDatabase>,
     pub(crate) producer: Arc<Mutex<()>>,
     pub(crate) delivery: Arc<Mutex<()>>,
@@ -221,6 +226,34 @@ pub(crate) async fn record_diagnostic(
         },
         None => gate.lock().await,
     };
+    // 双进程发送端在队列溢出时转存最早批次。先入队再等待网络，取消或超时都保留未确认前缀。
+    if deadline.is_none() {
+        let mut state = consumer.lock().await;
+        if let Some(url) = state.remote_callback().cloned() {
+            // 生产锁保证同一时间只有一个入队者。上次等待空位被取消时，遗漏状态不能被新事件覆盖。
+            if state.callback.journal.direct_record_pending {
+                state.callback.diagnostics_incomplete = true;
+            }
+            // 仅当额外槽位已被上次中断的转存占用时先重试，否则先收下当前事件。
+            let retry = state.callback.outbox.begin_direct_record();
+            if retry {
+                state.callback.journal.direct_record_pending = true;
+                drop(state);
+                DiagnosticOutbox::spill_direct_overflow(consumer).await;
+                state = consumer.lock().await;
+            }
+            state.callback.journal.direct_record_pending = false;
+            update(&mut state);
+            drop(state);
+            if !retry {
+                DiagnosticOutbox::spill_direct_overflow(consumer).await;
+            }
+            if consumer.lock().await.callback.outbox.batch_due() {
+                try_direct(consumer, &url, REQUEST).await;
+            }
+            return Ok(());
+        }
+    }
     // 迁移收尾的批次共享一次提交明细的预算，终止归档后也可用现有回调排空前缀。
     if consumer.lock().await.callback.outbox.pending_len() >= MAX_DIAGNOSTIC_BATCH_EVENTS {
         let flushed = match deadline {
@@ -243,6 +276,36 @@ pub(crate) async fn record_diagnostic(
     match state.callback.journal.terminal.clone() {
         Some(source) => Err(AppError::DiagnosticJournalStopped { source }),
         None => Ok(()),
+    }
+}
+
+pub(super) async fn retain_direct_tail(consumer: &Consumer) {
+    let state = consumer.lock().await;
+    if state.remote_callback().is_none() {
+        return;
+    }
+    let job_id = state.stats.job_id().to_owned();
+    let gate = state.callback.journal.producer.clone();
+    drop(state);
+    let retain = async {
+        let _guard = gate.lock().await;
+        DiagnosticOutbox::retain_direct_tail(consumer, job_id).await;
+    };
+    if timeout(IO_BUDGET, retain).await.is_err() {
+        warn!("Diagnostic spool timed out; files or manifest may be incomplete");
+    }
+}
+
+pub(super) async fn try_direct(consumer: &Consumer, url: &CallbackEndpoint, budget: Duration) -> bool {
+    let Ok(client) = StatisticConsumer::build_callback_client(url) else {
+        warn!("Cannot initialize progress callback client; batch retained");
+        return false;
+    };
+    if let Ok(result) = timeout(budget, StatisticConsumer::post_callback(consumer, &client, url, false)).await {
+        result.is_some()
+    } else {
+        warn!("Progress callback timed out; batch retained");
+        false
     }
 }
 
@@ -315,6 +378,10 @@ pub(crate) async fn persist_prefix(consumer: &Consumer) -> Result<()> {
 }
 
 pub(crate) async fn flush_all(consumer: &Consumer) -> Result<()> {
+    // 双进程发送端由周期和终态回调排空，接收端不可用不改变任务结果。
+    if consumer.lock().await.remote_callback().is_some() {
+        return Ok(());
+    }
     // 尾部收尾与周期发送共用生产锁，避免并行归档清除另一批的未知写结果。
     let gate = consumer.lock().await.callback.journal.producer.clone();
     let _guard = gate.lock().await;

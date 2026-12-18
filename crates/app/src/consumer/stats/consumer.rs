@@ -58,6 +58,13 @@ pub struct StatisticConsumer {
 }
 
 impl StatisticConsumer {
+    pub(super) fn remote_callback(&self) -> Option<&CallbackEndpoint> {
+        let journal = &self.callback.journal;
+        self.callback_url
+            .as_ref()
+            .filter(|_| journal.remote_direct && journal.database.is_none())
+    }
+
     pub(crate) async fn record_message(consumer: &Arc<Mutex<Self>>, message: &StorageEntryMessage) -> Result<()> {
         match journal::record(consumer, message).await {
             Ok(()) => Ok(()),
@@ -400,6 +407,9 @@ impl StatisticConsumer {
             archive_budget,
         )
         .await;
+        if database.is_none() && url.is_some() {
+            journal::retain_direct_tail(consumer).await;
+        }
     }
 
     // ─── 生命周期拆分 ───
@@ -430,13 +440,8 @@ impl StatisticConsumer {
                         let mut delivered = false;
                         if !remaining.is_zero()
                             && let Some(url) = url
-                            && let Ok(client) = Self::build_callback_client(&url)
                         {
-                            delivered = timeout(remaining, Self::post_callback(&consumer, &client, &url, false))
-                                .await
-                                .ok()
-                                .flatten()
-                                .is_some();
+                            delivered = journal::try_direct(&consumer, &url, remaining).await;
                         }
                         if !delivered {
                             journal::log_unrouted(&consumer).await;
