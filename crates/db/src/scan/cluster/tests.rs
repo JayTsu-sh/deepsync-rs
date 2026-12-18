@@ -1,5 +1,6 @@
 //! 真正经过六个副本的读写，验证共享表不会跨 job 比较或删除。
 use super::*;
+use crate::scan::ObservationTarget;
 use crate::scan::ScanFinalEvent;
 use crate::scan::with_scan_cancellation;
 use crate::scan::{COMPLETED, RUNNING};
@@ -726,7 +727,7 @@ async fn cluster_shared_batch_prunes_base_and_supports_concurrent_jobs() -> Resu
     let events = nfs.detect_resume_batch_events(&entries).await?;
     assert!(matches!(events.as_slice(), [ObservedScanEvent::Candidate(_)]));
     nfs.write_resume_events(&events, epoch + 22).await?;
-    nfs.write_native(&entries, false).await?;
+    nfs.write_native(&entries, ObservationTarget::Full).await?;
     let final_events = nfs.collect_final_events(epoch + 22).await?;
     assert!(
         final_events
@@ -811,7 +812,9 @@ async fn cluster_native_candidate_cache_rechecks_content_state_and_tombstones() 
     };
     let candidates = [candidate(added.clone())];
     store.events_native(&candidates, epoch).await?;
-    store.write_native_candidates(&[added], false, &candidates).await?;
+    store
+        .write_native(&[added], ObservationTarget::Incremental(&candidates))
+        .await?;
     let hash = store
         .client
         .query("SELECT metadata_hash FROM base FINAL WHERE job_id='candidate_cache' AND relative_path='added'")
@@ -823,12 +826,18 @@ async fn cluster_native_candidate_cache_rechecks_content_state_and_tombstones() 
 
     // 同一轮再次观察到不同内容，缓存必须让位于当前基线。
     store
-        .write_native_candidates(&[native_entry("added", 99, Some(b"cache-id"))?], false, &candidates)
+        .write_native(
+            &[native_entry("added", 99, Some(b"cache-id"))?],
+            ObservationTarget::Incremental(&candidates),
+        )
         .await?;
     let events = store.collect_final_events(epoch).await?;
     assert!(matches!(events.as_slice(), [ScanFinalEvent::Added(row)] if row.size==99));
     store
-        .write_native(&[native_entry("added", 99, Some(b"cache-id"))?], false)
+        .write_native(
+            &[native_entry("added", 99, Some(b"cache-id"))?],
+            ObservationTarget::Full,
+        )
         .await?;
     let hash = store
         .client
@@ -852,7 +861,9 @@ async fn cluster_native_candidate_cache_rechecks_content_state_and_tombstones() 
     let doomed = native_entry("doomed", 7, Some(b"doomed-id"))?;
     let candidates = [candidate(doomed.clone())];
     store.events_native(&candidates, epoch).await?;
-    store.write_native_candidates(&[doomed], false, &candidates).await?;
+    store
+        .write_native(&[doomed], ObservationTarget::Incremental(&candidates))
+        .await?;
     let columns = FILE_SCAN_COLUMNS_LIST;
     store.client.query(&format!("INSERT INTO base (job_id,epoch,ver,is_deleted,{columns}) SELECT job_id,epoch,fromUnixTimestamp64Nano(?),1,{columns} FROM base FINAL WHERE job_id='candidate_cache' AND relative_path='doomed'"))
         .bind(epoch+1).execute_scan().await?;
@@ -912,7 +923,7 @@ async fn cluster_native_key_stage_replays_events_before_direct_base_write() -> R
                 native_entry("changed", 20, None)?,
                 native_entry("old", 30, Some(b"rename"))?,
             ],
-            false,
+            ObservationTarget::Full,
         )
         .await?;
     full.phase = FINALIZING;
@@ -968,7 +979,7 @@ async fn cluster_native_key_stage_replays_events_before_direct_base_write() -> R
     let replayed = resumed.compare_native(&entries).await?;
     assert_eq!(replayed.len(), events.len());
     resumed.events_native(&replayed, incremental.event_time).await?;
-    resumed.write_native(&entries, false).await?;
+    resumed.write_native(&entries, ObservationTarget::Full).await?;
     assert!(resumed.compare_native(&entries).await?.is_empty());
     let final_events = resumed.collect_final_events(incremental.event_time).await?;
     assert_eq!(final_events.len(), 1);
@@ -995,7 +1006,7 @@ async fn apply_native_key_batch(store: &mut ClusterScanStore, entries: &[Arc<Obs
     store.begin_resume_batch(entries).await?;
     let events = store.compare_native(entries).await?;
     store.events_native(&events, time).await?;
-    store.write_native(entries, false).await
+    store.write_native(entries, ObservationTarget::Full).await
 }
 
 #[tokio::test]
@@ -1011,7 +1022,7 @@ async fn cluster_native_parallel_unchanged_batches_never_create_candidates() -> 
             native_entry(&key, 17, Some(key.as_bytes()))
         })
         .collect::<Result<Vec<_>>>()?;
-    store.write_native(&entries, false).await?;
+    store.write_native(&entries, ObservationTarget::Full).await?;
     let mut full = state(epoch, false, 1);
     full.phase = FINALIZING;
     full.advance()?;
@@ -1041,7 +1052,7 @@ async fn cluster_native_parallel_unchanged_batches_never_create_candidates() -> 
                     "unchanged batch produced {} events in worker {worker}, round {round}",
                     events.len()
                 );
-                writer.write_native(&entries, false).await?;
+                writer.write_native(&entries, ObservationTarget::Full).await?;
             }
             Ok(())
         });
@@ -1069,7 +1080,7 @@ async fn cluster_native_parallel_batches_preserve_reused_paths_and_hardlinks() -
                 native_entry("keep_link", 40, Some(b"hardlink"))?,
                 native_entry("remove_link", 40, Some(b"hardlink"))?,
             ],
-            false,
+            ObservationTarget::Full,
         )
         .await?;
     full.phase = FINALIZING;
@@ -1154,7 +1165,7 @@ async fn cluster_native_replayed_path_restoring_original_identity_is_not_deleted
     let mut full = state(epoch, false, 1);
     store.save_resume_state(&full).await?;
     store
-        .write_native(&[native_entry("p", 10, Some(b"original"))?], false)
+        .write_native(&[native_entry("p", 10, Some(b"original"))?], ObservationTarget::Full)
         .await?;
     full.phase = FINALIZING;
     full.version += 1;
@@ -1172,7 +1183,7 @@ async fn cluster_native_replayed_path_restoring_original_identity_is_not_deleted
     store.begin_resume_batch(&entries).await?;
     let events = store.compare_native(&entries).await?;
     store.events_native(&events, incremental.event_time).await?;
-    store.write_native(&entries, false).await?;
+    store.write_native(&entries, ObservationTarget::Full).await?;
     let final_events = store.collect_final_events(incremental.event_time).await?;
     assert!(
         final_events.is_empty(),
@@ -1202,9 +1213,11 @@ async fn cluster_shared_native_observations_roundtrip_merge_replay_and_deletions
         native_entry("missing", 3, None)?,
     ];
 
-    store.write_native(&initial, false).await?;
+    store.write_native(&initial, ObservationTarget::Full).await?;
     other.save_resume_state(&state(epoch + 1, false, 1)).await?;
-    other.write_native(&[native_entry("same", 999, None)?], false).await?;
+    other
+        .write_native(&[native_entry("same", 999, None)?], ObservationTarget::Full)
+        .await?;
     full.phase = FINALIZING;
     full.version += 1;
     store.save_resume_state(&full).await?;
@@ -1221,7 +1234,7 @@ async fn cluster_shared_native_observations_roundtrip_merge_replay_and_deletions
         native_entry("added", 1, None)?,
         native_entry("z/new", 5, Some(b"rename"))?,
     ];
-    store.write_native(&entries, true).await?;
+    store.write_native(&entries, ObservationTarget::Temporary).await?;
     let events = store.compare_native(&entries).await?;
     assert_eq!(
         events
@@ -1303,7 +1316,7 @@ async fn cluster_shared_native_hardlinks_survive_finalization_replay() -> Result
                 native_entry("b", 1, Some(b"shared"))?,
                 native_entry("c", 1, Some(b"shared"))?,
             ],
-            false,
+            ObservationTarget::Full,
         )
         .await?;
     let round = epoch + 10;
@@ -1313,7 +1326,7 @@ async fn cluster_shared_native_hardlinks_survive_finalization_replay() -> Result
         native_entry("a", 1, Some(b"shared"))?,
         native_entry("new", 1, Some(b"shared"))?,
     ];
-    store.write_native(&entries, true).await?;
+    store.write_native(&entries, ObservationTarget::Temporary).await?;
     let events = store.compare_native(&entries).await?;
     assert!(matches!(events.as_slice(), [ObservedScanEvent::Candidate(_)]));
     store.events_native(&events, round).await?;
@@ -1368,13 +1381,13 @@ async fn cluster_shared_native_large_identity_lookup_keeps_sql_bounded() -> Resu
             .map(|n| native_entry(&format!("old/{n:04}"), 1, Some(format!("identity-{n}").as_bytes())))
             .collect::<Result<Vec<_>>>()?,
     );
-    store.write_native(&initial, false).await?;
+    store.write_native(&initial, ObservationTarget::Full).await?;
     store.save_resume_state(&state(epoch + 10, true, 0)).await?;
     store.begin_resume_batch(&[]).await?;
     let entries = (0..1_000)
         .map(|n| native_entry(&format!("new/{n:04}"), 1, Some(format!("new-identity-{n}").as_bytes())))
         .collect::<Result<Vec<_>>>()?;
-    store.write_native(&entries, true).await?;
+    store.write_native(&entries, ObservationTarget::Temporary).await?;
     store.client = store.client.clone().with_option("max_query_size", "50000");
     let events = store.compare_native(&entries).await?;
     assert_eq!(events.len(), 1_000);
@@ -1387,7 +1400,7 @@ async fn cluster_shared_native_large_identity_lookup_keeps_sql_bounded() -> Resu
     let renamed = (0..1_000)
         .map(|n| native_entry(&format!("renamed/{n:04}"), 1, Some(format!("identity-{n}").as_bytes())))
         .collect::<Result<Vec<_>>>()?;
-    store.write_native(&renamed, true).await?;
+    store.write_native(&renamed, ObservationTarget::Temporary).await?;
     let candidates = store.compare_native(&renamed).await?;
     assert_eq!(candidates.len(), 1_000);
     assert!(
@@ -1424,7 +1437,7 @@ async fn cluster_shared_native_rename_keeps_recreated_source_path() -> Result<()
     store.load_resume_state().await?;
     store.save_resume_state(&state(epoch, false, 1)).await?;
     store
-        .write_native(&[native_entry("a", 17, Some(b"original"))?], false)
+        .write_native(&[native_entry("a", 17, Some(b"original"))?], ObservationTarget::Full)
         .await?;
     let round = epoch + 10;
     store.save_resume_state(&state(round, true, 0)).await?;
@@ -1438,7 +1451,7 @@ async fn cluster_shared_native_rename_keeps_recreated_source_path() -> Result<()
     for entry in entries {
         store.begin_resume_batch(&[]).await?;
         let batch = vec![entry];
-        store.write_native(&batch, true).await?;
+        store.write_native(&batch, ObservationTarget::Temporary).await?;
         let batch_events = store.compare_native(&batch).await?;
         store.events_native(&batch_events, round).await?;
         store.merge_native().await?;
@@ -1524,12 +1537,12 @@ async fn aggregate_statistics_keep_unique_rows_histograms_and_job_scope() -> Res
         };
         entries.push(Arc::new(entry));
     }
-    store.write_native(&entries, false).await?;
-    store.write_native(&entries, false).await?;
+    store.write_native(&entries, ObservationTarget::Full).await?;
+    store.write_native(&entries, ObservationTarget::Full).await?;
     let other = ClusterScanStore::new(&config, &cluster, "other_stats")?;
     other.save_resume_state(&state(epoch, false, 0)).await?;
     other
-        .write_native(&[native_entry("other.txt", 999999, None)?], false)
+        .write_native(&[native_entry("other.txt", 999999, None)?], ObservationTarget::Full)
         .await?;
     let statistics = store.resume_statistics(0, None).await?;
     assert_eq!((statistics.summary.files, statistics.summary.file_bytes), (3, 69633));
@@ -1547,7 +1560,7 @@ async fn aggregate_statistics_keep_unique_rows_histograms_and_job_scope() -> Res
 
     // 新轮次只汇总当前 epoch，未被再次观察的旧路径不能混入实时校准。
     store.save_resume_state(&state(epoch + 10, true, 1)).await?;
-    store.write_native(&entries[..1], false).await?;
+    store.write_native(&entries[..1], ObservationTarget::Full).await?;
     let next = store.resume_statistics(0, None).await?;
     assert_eq!(
         (next.summary.files, next.summary.file_bytes, next.summary.dirs),
@@ -1593,7 +1606,7 @@ async fn aggregate_statistics_cover_every_size_and_age_bucket() -> Result<()> {
             identity,
         )?));
     }
-    store.write_native(&entries, false).await?;
+    store.write_native(&entries, ObservationTarget::Full).await?;
     let statistics = store.resume_statistics(0, None).await?;
     let expected_sizes: Vec<_> = sizes
         .into_iter()
@@ -1625,7 +1638,7 @@ async fn cluster_native_path_scoped_unchanged_batches_never_create_events() -> R
             native_entry(&key, 17, None)
         })
         .collect::<Result<Vec<_>>>()?;
-    store.write_native(&entries, false).await?;
+    store.write_native(&entries, ObservationTarget::Full).await?;
     let mut full = state(epoch, false, 1);
     full.phase = FINALIZING;
     full.advance()?;
@@ -1652,7 +1665,7 @@ async fn cluster_native_path_scoped_unchanged_batches_never_create_events() -> R
                     "unchanged batch produced {} events in worker {worker}, round {round}",
                     events.len()
                 );
-                writer.write_native(&entries, false).await?;
+                writer.write_native(&entries, ObservationTarget::Full).await?;
             }
             Ok(())
         });
@@ -1672,7 +1685,10 @@ async fn cluster_native_key_prefilter_never_revives_a_tombstoned_identity() -> R
     store.load_resume_state().await?;
     store.save_resume_state(&state(epoch, false, 1)).await?;
     store
-        .write_native(&[native_entry("reused", 17, Some(b"old-object"))?], false)
+        .write_native(
+            &[native_entry("reused", 17, Some(b"old-object"))?],
+            ObservationTarget::Full,
+        )
         .await?;
     let removed_round = epoch + 10;
     store.save_resume_state(&state(removed_round, true, 0)).await?;
@@ -1689,7 +1705,7 @@ async fn cluster_native_key_prefilter_never_revives_a_tombstoned_identity() -> R
     let events = store.compare_native(&current).await?;
     assert!(matches!(events.as_slice(), [ObservedScanEvent::Candidate(_)]));
     store.events_native(&events, round).await?;
-    store.write_native(&current, false).await?;
+    store.write_native(&current, ObservationTarget::Full).await?;
     let final_events = store.collect_final_events(round).await?;
     assert!(
         matches!(final_events.as_slice(),[ScanFinalEvent::Added(item)] if item.relative_path=="reused" && item.size==29),
@@ -1713,7 +1729,7 @@ async fn cluster_native_partial_candidate_cleanup_does_not_invent_a_deleted_rena
     store.load_resume_state().await?;
     store.save_resume_state(&state(epoch, false, 1)).await?;
     store
-        .write_native(&[native_entry("a", 1, Some(b"original"))?], false)
+        .write_native(&[native_entry("a", 1, Some(b"original"))?], ObservationTarget::Full)
         .await?;
     let round = epoch + 10;
     store.save_resume_state(&state(round, true, 0)).await?;
@@ -1724,7 +1740,7 @@ async fn cluster_native_partial_candidate_cleanup_does_not_invent_a_deleted_rena
     store.begin_resume_batch(&current).await?;
     let events = store.compare_native(&current).await?;
     store.events_native(&events, round).await?;
-    store.write_native(&current, false).await?;
+    store.write_native(&current, ObservationTarget::Full).await?;
     let final_events = store.collect_final_events(round).await?;
     assert_eq!(final_events.len(), 2);
     store.write_final_events_native(&final_events, round).await?;
@@ -1749,10 +1765,10 @@ impl ClusterScanStore {
         self.resolve_final_events_native(time).await?.collect_all().await
     }
     async fn write_resume_base_records(&self, entries: &[Arc<ObservedEntry>]) -> Result<()> {
-        self.write_native(entries, false).await
+        self.write_native(entries, ObservationTarget::Full).await
     }
     async fn write_resume_temp_records(&self, entries: &[Arc<ObservedEntry>]) -> Result<()> {
-        self.write_native(entries, true).await
+        self.write_native(entries, ObservationTarget::Temporary).await
     }
     async fn insert_temp_to_base_table(&self, excluded: &[(String, String)]) -> Result<()> {
         assert!(excluded.is_empty());

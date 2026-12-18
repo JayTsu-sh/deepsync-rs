@@ -1,5 +1,6 @@
 use super::record::ClusterNativeScanRecord;
 use super::*;
+use crate::scan::ObservationTarget;
 use crate::scan::candidate_cache::CandidateMetadataCache;
 use crate::scan::compare::NativeScanAccess;
 use crate::scan::rows::{NativeScanKey, OBSERVED_COLUMNS, event_records, native_request, native_views};
@@ -95,14 +96,11 @@ impl ClusterScanStore {
             typed_handles: true,
         })
     }
-    pub(crate) async fn write_native(&self, entries: &[Arc<ObservedEntry>], temporary: bool) -> Result<()> {
-        self.write_native_candidates(entries, temporary, &[]).await
-    }
-
-    pub(crate) async fn write_native_candidates(
-        &self, entries: &[Arc<ObservedEntry>], temporary: bool, candidates: &[ObservedScanEvent],
+    pub(crate) async fn write_native(
+        &self, entries: &[Arc<ObservedEntry>], target: ObservationTarget<'_>,
     ) -> Result<()> {
-        let cache = CandidateMetadataCache::new(candidates).await?;
+        let temporary = matches!(target, ObservationTarget::Temporary);
+        let cache = CandidateMetadataCache::new(target.candidates()).await?;
         let gate = if temporary {
             &self.writes.temporary
         } else {

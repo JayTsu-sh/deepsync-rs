@@ -1,3 +1,4 @@
+use crate::scan::ObservationTarget;
 use std::sync::Arc;
 
 use data_mover::model::ObservedEntry;
@@ -55,13 +56,10 @@ impl ClickHouseDatabase {
             typed_handles: self.resume_base_has_typed_handles.unwrap_or(false),
         })
     }
-    pub(crate) async fn write_native(&self, entries: &[Arc<ObservedEntry>], temporary: bool) -> Result<()> {
-        self.write_native_candidates(entries, temporary, &[]).await
-    }
-
-    pub(crate) async fn write_native_candidates(
-        &self, entries: &[Arc<ObservedEntry>], temporary: bool, candidates: &[ObservedScanEvent],
+    pub(crate) async fn write_native(
+        &self, entries: &[Arc<ObservedEntry>], target: ObservationTarget<'_>,
     ) -> Result<()> {
+        let temporary = matches!(target, ObservationTarget::Temporary);
         check_scan_cancellation()?;
         if entries.is_empty() {
             return Ok(());
@@ -74,7 +72,7 @@ impl ClickHouseDatabase {
         let access = self.native_access().await?;
         let table = if temporary { &access.stage } else { &access.base };
         let generation = self.get_cached_scan_state().await?;
-        let cache = CandidateMetadataCache::new(candidates).await?;
+        let cache = CandidateMetadataCache::new(target.candidates()).await?;
         let mut views = native_views(entries).peekable();
         while views.peek().is_some() {
             check_scan_cancellation()?;

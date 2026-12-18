@@ -1,3 +1,4 @@
+use crate::scan::ObservationTarget;
 use std::{sync::Arc, time::Duration};
 
 use data_mover::model::{
@@ -317,7 +318,7 @@ async fn source_deletion_completion_waits_for_writers_then_closes_all_base_entry
         database.clone().batch_insert_base_record(&[entry.clone()]).await,
         database.insert_temp_to_base_table(&[]).await,
         database.merge_native().await,
-        database.write_native(&[entry], false).await,
+        database.write_native(&[entry], ObservationTarget::Full).await,
     ] {
         assert!(matches!(
             result,

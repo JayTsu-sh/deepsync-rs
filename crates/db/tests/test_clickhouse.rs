@@ -9,6 +9,7 @@ mod observed_fixtures;
 mod clickhouse_integration_tests {
     // 标准库
     use super::migration_fixtures;
+    use db::scan::ObservationTarget;
     use std::path::PathBuf;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -433,7 +434,10 @@ mod clickhouse_integration_tests {
             version_index: None,
         })];
         store.write_resume_events(&candidates, 10).await.unwrap();
-        store.write_candidate_observations(&[added], &candidates).await.unwrap();
+        store
+            .write_observations(&[added], ObservationTarget::Incremental(&candidates))
+            .await
+            .unwrap();
         let hash = clickhouse_client(&config)
             .query(&format!(
                 "SELECT metadata_hash FROM {} FINAL WHERE relative_path='added'",
@@ -448,12 +452,15 @@ mod clickhouse_integration_tests {
             matches!(events.as_slice(),[ScanFinalEvent::Added(row)] if row.size==17 && row.current_state==generation)
         );
         store
-            .write_candidate_observations(&[observation(99)], &candidates)
+            .write_observations(&[observation(99)], ObservationTarget::Incremental(&candidates))
             .await
             .unwrap();
         let events = collect_final_events(&store, 10).await.unwrap();
         assert!(matches!(events.as_slice(),[ScanFinalEvent::Added(row)] if row.size==99));
-        store.write_observations(&[observation(99)], false).await.unwrap();
+        store
+            .write_observations(&[observation(99)], ObservationTarget::Checkpointed)
+            .await
+            .unwrap();
         let hash = clickhouse_client(&config)
             .query(&format!(
                 "SELECT metadata_hash FROM {} FINAL WHERE relative_path='added'",
@@ -555,7 +562,7 @@ mod clickhouse_integration_tests {
                     observation("gone", 23, b"deleted"),
                     observation("keep", 1, b"keep"),
                 ],
-                false,
+                ObservationTarget::Checkpointed,
             )
             .await
             .unwrap();
@@ -585,7 +592,10 @@ mod clickhouse_integration_tests {
         store.begin_resume_batch(&current).await.unwrap();
         let events = store.detect_resume_batch_events(&current).await.unwrap();
         store.write_resume_events(&events, state.event_time).await.unwrap();
-        store.write_observations(&current, false).await.unwrap();
+        store
+            .write_observations(&current, ObservationTarget::Checkpointed)
+            .await
+            .unwrap();
         state.phase = 1;
         state.advance().unwrap();
         store.save_resume_state(&state).await.unwrap();

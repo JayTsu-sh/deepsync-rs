@@ -1,12 +1,8 @@
 //! 检查点扫描：先确认结果与事件持久化，再将 opaque 游标写入 ClickHouse。
 use super::statistics::scan_capabilities;
-use crate::consumer::batch::{PathBatch, observation_path_bytes};
+use crate::consumer::batch::PathBatch;
 use crate::job_execution::JobLease;
-use std::{
-    mem::take,
-    sync::Arc,
-    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
-};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use super::source::{ScanSourceMode, WalkOptions};
 use super::{
@@ -15,15 +11,14 @@ use super::{
     walk_options,
 };
 use crate::storage_factory::{StorageContext, canonicalize_path};
-use data_mover::model::ObservedEntry;
 use data_mover::traversal::{Resumable, TraversalOrder};
 use db::scan::{
     COMPLETED, FINALIZING, RUNNING, ScanEventStatistics, ScanEventSummary, ScanFinalEvent, ScanRecovery,
     ScanResumeState, ScanResumeStatistics, ScanStore,
 };
 use task_model::GenerationCommitResult;
-use tokio::{join, select, task::spawn_blocking};
-use tracing::{Level, info, warn};
+use tokio::{join, select};
+use tracing::{info, warn};
 use utils::app_config::{AppConfig, DatabaseConfig};
 
 use crate::{
@@ -33,6 +28,8 @@ use crate::{
     storage_factory::{StorageRole, create_storage_for_role},
 };
 
+mod batch;
+mod checkpoint;
 mod input;
 mod pipeline;
 mod workers;
@@ -346,99 +343,6 @@ async fn finish_generation(database: &ScanStore, state: &mut ScanResumeState, ca
     Ok(())
 }
 
-async fn flush_batch(
-    database: &mut ScanStore, state: &ScanResumeState, consumers: &TaskStatistics, batch: &mut Vec<Arc<ObservedEntry>>,
-    cancel: &ScanCancellation,
-) -> Result<()> {
-    cancel.check()?;
-    if batch.is_empty() {
-        return Ok(());
-    }
-    // 与 base 的主键顺序一致；排序只调整本批落盘顺序，不改变检查点推进边界。
-    if batch.len() >= 4096 {
-        // 大批次排序独占 CPU，将其移出 Tokio 的遍历与网络调度线程。
-        let mut sorting = take(batch);
-        let mut sorted = spawn_blocking(move || {
-            sort_batch(&mut sorting);
-            sorting
-        });
-        *batch = select! {
-            biased;
-            ()=cancel.cancelled()=>{
-                // 排队中的计算可撤销，已经运行的计算仍等待退出。
-                sorted.abort();
-                let _=sorted.await;
-                return Err(AppError::ObservationScanCancelled);
-            }
-            result=&mut sorted=>result?,
-        };
-    } else {
-        sort_batch(batch);
-    }
-    cancel.check()?;
-    let mut events = Vec::new();
-    // 与分发屏障使用相同的路径计量。仅在诊断时统计，不复制路径或快照。
-    let path_bytes = tracing::enabled!(Level::DEBUG).then(|| {
-        batch.iter().fold(0usize, |bytes, entry| {
-            bytes.saturating_add(observation_path_bytes(entry))
-        })
-    });
-    let writing = Instant::now();
-    tracing::debug!(
-        entries = batch.len(),
-        incremental = state.incremental,
-        path_bytes,
-        "Scan batch started"
-    );
-    if state.incremental {
-        database.begin_resume_batch(batch).await?;
-        cancel.check()?;
-        let comparing = Instant::now();
-        events = database.detect_resume_batch_events(batch).await?;
-        cancel.check()?;
-        tracing::debug!(
-            keys_ms = (comparing - writing).as_millis(),
-            compare_ms = comparing.elapsed().as_millis(),
-            events = events.len(),
-            "Scan batch compared"
-        );
-        database.write_resume_events(&events, state.event_time).await?;
-        cancel.check()?;
-        #[cfg(feature = "lab-fault-injection")]
-        if !events.is_empty() && std::env::var_os("DEEPSYNC_LAB_SCAN_FAIL_AFTER_EVENTS").is_some() {
-            return Err(AppError::ScanError(
-                "Lab failure after durable events, before base update".into(),
-            ));
-        }
-        database.write_candidate_observations(batch, &events).await?;
-    } else {
-        cancel.check()?;
-        database.write_observations(batch, false).await?;
-    }
-    tracing::debug!(
-        batch_ms = writing.elapsed().as_millis(),
-        entries = batch.len(),
-        events = events.len(),
-        "Scan batch acknowledged"
-    );
-    consumers.record_observed_events(&events).await;
-    let entries = batch.len();
-    drop(events);
-    batch.clear();
-    tracing::debug!(
-        entries,
-        elapsed_ms = writing.elapsed().as_millis(),
-        path_bytes,
-        "Scan batch references released"
-    );
-    Ok(())
-}
-
-fn sort_batch(batch: &mut [Arc<ObservedEntry>]) {
-    // 相同路径保留源交付顺序，保证重放或路径复用时最后观察到的记录生效。
-    batch.sort_by(|a, b| a.path().as_str().cmp(b.path().as_str()));
-}
-
 #[derive(Debug, PartialEq, Eq)]
 enum FinalSnapshot {
     Reuse,
@@ -534,47 +438,6 @@ async fn flush_final_events(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use data_mover::model::{BackendIdentity, BackendKind, EntryKind, IdentityStrength, SourceIdentity, StoragePath};
-
-    #[test]
-    #[allow(clippy::unwrap_used)]
-    fn batch_sort_preserves_delivery_order_when_a_path_is_replayed() {
-        let backend = BackendIdentity::new(BackendKind::Nfs, "replayed-path").unwrap();
-        let mut batch: Vec<_> = (0_u64..1000)
-            .map(|index| {
-                let path = if index % 2 == 0 { "a" } else { "b" };
-                let identity = SourceIdentity::new(
-                    backend.clone(),
-                    IdentityStrength::StableWithinBackend,
-                    index.to_le_bytes(),
-                )
-                .unwrap();
-                Arc::new(
-                    ObservedEntry::new(
-                        StoragePath::new(path).unwrap(),
-                        EntryKind::File,
-                        Some(index),
-                        None,
-                        identity,
-                    )
-                    .unwrap(),
-                )
-            })
-            .collect();
-        sort_batch(&mut batch);
-        for path in ["a", "b"] {
-            let observed: Vec<_> = batch
-                .iter()
-                .filter(|entry| entry.path().as_str() == path)
-                .map(|entry| entry.size().unwrap())
-                .collect();
-            assert!(
-                observed.windows(2).all(|pair| pair[0] < pair[1]),
-                "same-path observations changed order"
-            );
-        }
-    }
-
     #[test]
     fn binds_source_depth_filters_and_tag_policy_but_not_secrets_in_plaintext() -> Result<()> {
         let key = request_key("local", "root", 0, &None, &None, false, true)?;

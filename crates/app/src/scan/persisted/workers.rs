@@ -1,7 +1,8 @@
 //! 按 SQL 路径分配有界批次 worker；同一路径串行，检查点等待所有 worker 提交。
 use super::{
-    flush_batch,
-    pipeline::{DISPATCH_BATCH, Entries, SaveState},
+    batch,
+    checkpoint::SaveState,
+    pipeline::{DISPATCH_BATCH, Entries},
 };
 use crate::scan::cancellation::ScanCancellation;
 use crate::{
@@ -31,7 +32,7 @@ pub(super) async fn consume(
     let mut tasks = JoinSet::new();
     let mut senders = Vec::with_capacity(WORKERS);
     for _ in 0..WORKERS {
-        let writer = template.batch_writer().ok_or_else(worker_stopped)?;
+        let mut writer = template.batch_writer().ok_or_else(worker_stopped)?;
         let (tx, rx) = mpsc::channel(batch_size.div_ceil(DISPATCH_BATCH).max(1));
         senders.push(tx);
         let state = state.clone();
@@ -39,7 +40,18 @@ pub(super) async fn consume(
         let cancel = cancel.clone();
         tasks.spawn(async move {
             let result = cancel
-                .operation(work(writer, state, statistics, rx, batch_size, &cancel))
+                .operation(batch::write(
+                    &mut writer,
+                    state,
+                    &statistics,
+                    rx,
+                    None,
+                    batch::BatchSettings {
+                        size: batch_size,
+                        resume: false,
+                    },
+                    &cancel,
+                ))
                 .await;
             if result.is_err() {
                 cancel.cancel();
@@ -164,36 +176,6 @@ async fn barrier(senders: &[mpsc::Sender<Delivery<Entries>>]) -> Result<()> {
         ack.await.map_err(|_| worker_stopped())?;
     }
     Ok(())
-}
-
-async fn work(
-    mut database: ScanStore, state: ScanResumeState, statistics: TaskStatistics,
-    mut receiver: mpsc::Receiver<Delivery<Entries>>, batch_size: usize, cancel: &ScanCancellation,
-) -> Result<()> {
-    let mut batch = Vec::with_capacity(batch_size);
-    loop {
-        let delivery = select! {
-            biased;
-            _=cancel.cancelled()=>return Err(AppError::ObservationScanCancelled),
-            delivery=receiver.recv()=>delivery,
-        };
-        let Some(delivery) = delivery else { break };
-        match delivery {
-            Delivery::Data(entries) => {
-                for entry in entries.iter() {
-                    batch.push(Arc::clone(entry));
-                    if batch.len() >= batch_size {
-                        flush_batch(&mut database, &state, &statistics, &mut batch, cancel).await?;
-                    }
-                }
-            }
-            Delivery::Barrier(ack) => {
-                flush_batch(&mut database, &state, &statistics, &mut batch, cancel).await?;
-                let _ = ack.send(());
-            }
-        }
-    }
-    flush_batch(&mut database, &state, &statistics, &mut batch, cancel).await
 }
 
 fn worker_stopped() -> AppError {

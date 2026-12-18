@@ -1,5 +1,10 @@
 //! 扫描分发及检查点协调。数据库批次 B 写入时，下一批 A 在有界队列中积累。
-use super::{flush_batch, input::ScanInput, workers};
+use super::{
+    batch,
+    checkpoint::{Boundary, Checkpoints, SaveState},
+    input::ScanInput,
+    workers,
+};
 use crate::consumer::batch::{MAX_PATH_BYTES, observation_path_bytes};
 use crate::error::StorageError;
 use crate::scan::cancellation::ScanCancellation;
@@ -14,20 +19,16 @@ use crate::{
 };
 use data_mover::traversal::RemoteScanFailure;
 use data_mover::{model::ObservedEntry, traversal::TraversalOrder};
-use db::{
-    scan::ScanStore,
-    scan::{FINALIZING, ScanRecovery, ScanResumeState},
-};
+use db::scan::{ScanResumeState, ScanStore};
 use std::{
     sync::Arc,
     time::{Duration, Instant},
 };
-use task_model::GenerationCommitResult;
 #[cfg(feature = "lab-fault-injection")]
 use tokio::time::sleep;
 use tokio::{
     select,
-    sync::{mpsc, oneshot},
+    sync::mpsc,
     time::{MissedTickBehavior, interval},
 };
 use tokio_util::task::AbortOnDropHandle;
@@ -35,44 +36,6 @@ use tracing::info;
 
 pub(super) const DISPATCH_BATCH: usize = 256;
 pub(super) type Entries = Arc<[Arc<ObservedEntry>]>;
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum SaveAction {
-    Capture,
-    Restore,
-    ManifestOnly,
-}
-
-pub(super) struct SaveState {
-    state: ScanResumeState,
-    action: SaveAction,
-    ack: oneshot::Sender<ScanResumeState>,
-}
-
-impl SaveState {
-    pub(super) async fn execute(mut self, database: &ScanStore) -> Result<()> {
-        let started = Instant::now();
-        match self.action {
-            SaveAction::Restore => {
-                database
-                    .recover_scan_generation(
-                        &mut self.state,
-                        ScanRecovery::Resume,
-                        &mut GenerationCommitResult::NotCommitted,
-                    )
-                    .await?;
-            }
-            SaveAction::Capture => database.seal_resume_state(&mut self.state).await?,
-            SaveAction::ManifestOnly => database.save_resume_state(&self.state).await?,
-        }
-        info!(
-            action = ?self.action, checkpoint_ms = started.elapsed().as_millis(),
-            entries = self.state.observed_entries, "Scan checkpoint persisted"
-        );
-        let _ = self.ack.send(self.state);
-        Ok(())
-    }
-}
-
 fn prefetch_budget(batch_size: usize, resume: bool) -> usize {
     // 写入队列已按 worker 分配。入口共享一个批次，续扫只留两个分发块，
     // 让读取和交付重叠，同时限制检查点确认期间在应用层排队的后续条目。
@@ -151,13 +114,16 @@ pub(super) async fn consume(
             .await
         } else {
             cancel
-                .operation(write(
+                .operation(batch::write(
                     database,
                     writer_state,
                     &writer_statistics,
                     db_rx,
-                    control_rx,
-                    batch_size,
+                    Some(control_rx),
+                    batch::BatchSettings {
+                        size: batch_size,
+                        resume,
+                    },
                     &cancel,
                 ))
                 .await
@@ -300,62 +266,12 @@ async fn count(statistics: &TaskStatistics, mut receiver: mpsc::Receiver<Deliver
         }
     }
 }
-async fn write(
-    database: &mut ScanStore, state: ScanResumeState, statistics: &TaskStatistics,
-    mut receiver: mpsc::Receiver<Delivery<Entries>>, mut control: mpsc::Receiver<SaveState>, batch_size: usize,
-    cancel: &ScanCancellation,
-) -> Result<()> {
-    let mut batch = Vec::with_capacity(batch_size);
-    let mut control_open = true;
-    loop {
-        select! {
-            biased;
-            _=cancel.cancelled()=>return Err(AppError::ObservationScanCancelled),
-            command=control.recv(),if control_open=>match command {
-                Some(command)=>command.execute(database).await?,
-                None=>control_open=false,
-            },
-            delivery=receiver.recv()=>match delivery {
-                Some(Delivery::Data(entries))=>{
-                    for entry in entries.iter() {
-                        batch.push(Arc::clone(entry));
-                        if batch.len()>=batch_size{flush_batch(database,&state,statistics,&mut batch,cancel).await?;}
-                    }
-                }
-                Some(Delivery::Barrier(ack))=>{
-                    flush_batch(database,&state,statistics,&mut batch,cancel).await?;
-                    let _=ack.send(());
-                }
-                None=>break,
-            }
-        }
-    }
-    flush_batch(database, &state, statistics, &mut batch, cancel).await
-}
 async fn deliver(forwarder: &ObservedForwarder<Entries>, pending: &mut Vec<Arc<ObservedEntry>>) -> Result<()> {
     if !pending.is_empty() {
         let entries = Arc::from(std::mem::replace(pending, Vec::with_capacity(DISPATCH_BATCH)));
         forwarder.send(entries).await?;
     }
     Ok(())
-}
-/// 仅在数据库回执到达后才能复用快照。目录检查点和源末屏障共用此规则。
-async fn save(
-    control: &mpsc::Sender<SaveState>, state: &mut ScanResumeState, action: SaveAction,
-) -> Result<SaveAction> {
-    let (tx, rx) = oneshot::channel();
-    control
-        .send(SaveState {
-            state: state.clone(),
-            action,
-            ack: tx,
-        })
-        .await
-        .map_err(|_| AppError::ConsumerError("ClickHouse checkpoint consumer stopped".into()))?;
-    *state = rx
-        .await
-        .map_err(|_| AppError::ConsumerError("ClickHouse checkpoint was not acknowledged".into()))?;
-    Ok(SaveAction::ManifestOnly)
 }
 async fn produce(
     source: ResumableScan, state: &mut ScanResumeState, statistics: &TaskStatistics,
@@ -389,7 +305,7 @@ async fn produce_items(
 ) -> Result<()> {
     let mut pending = Vec::with_capacity(DISPATCH_BATCH);
     let mut path_bytes = 0usize;
-    let mut next_save = SaveAction::Capture;
+    let mut checkpoints = Checkpoints::new(state, control, statistics, &cancel);
     let mut tick = interval(Duration::from_millis(100));
     tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
     loop {
@@ -408,12 +324,14 @@ async fn produce_items(
                     pending.clear();
                     path_bytes = 0;
                     cancel.interrupt(forwarder.barrier()).await??;
-                    next_save = cancel.interrupt(save(&control, state, SaveAction::Restore)).await??;
+                    checkpoints.restore().await?;
                     progress.resumed(&event, statistics).await?;
-                    statistics.restore_scan_event_counts(&state.statistics).await?;
+                    statistics
+                        .restore_scan_event_counts(&checkpoints.state().statistics)
+                        .await?;
                 }
                 ResumableScanItem::Entry(entry) => {
-                    next_save = SaveAction::Capture;
+                    checkpoints.observed_entry();
                     path_bytes = path_bytes.saturating_add(observation_path_bytes(&entry));
                     pending.push(Arc::from(entry));
                     if pending.len() >= DISPATCH_BATCH || path_bytes >= MAX_PATH_BYTES {
@@ -438,12 +356,10 @@ async fn produce_items(
                         prefetched_batches_after=?source.prefetched_batches(),"Scan checkpoint consumer barrier finished");
 
                     path_bytes = 0;
-                    state.checkpoint = checkpoint.clone();
+                    checkpoints.state().checkpoint = checkpoint.clone();
                     let prefix = progress.checkpoint_counts()?.clone();
-                    state.observed_entries = prefix.scanned.total();
-                    state.advance()?;
-                    state.statistics = statistics.checkpoint_for_scan_prefix(&prefix).await?;
-                    next_save = cancel.interrupt(save(&control, state, next_save)).await??;
+                    checkpoints.publish(Boundary::Directory { prefix: &prefix }).await?;
+                    let state = checkpoints.state();
                     progress.confirm(checkpoint);
                     info!(
                         version = state.version,
@@ -477,11 +393,7 @@ async fn produce_items(
 
     let outcome = cancel.interrupt(source.finish()).await??;
     progress.finish_scan(outcome, statistics).await?;
-    state.phase = FINALIZING;
-    state.observed_entries = statistics.scanned_entries().await;
-    state.advance()?;
-    state.statistics = statistics.statistics_checkpoint().await?;
-    cancel.interrupt(save(&control, state, next_save)).await??;
+    checkpoints.publish(Boundary::SourceEnd).await?;
     #[cfg(feature = "lab-fault-injection")]
     if std::env::var_os("DEEPSYNC_LAB_SCAN_FAIL_AFTER_FINALIZING").is_some() {
         return Err(AppError::ScanError(
