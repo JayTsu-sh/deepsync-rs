@@ -168,3 +168,45 @@ async fn cancelled_checkpoint_reader_stops_before_taking_input_and_between_chunk
     ));
     assert_eq!(json, "large checkpoint");
 }
+
+#[test]
+fn cancelling_queued_checkpoint_releases_reader_before_pool_is_free() -> Result<()> {
+    use std::{sync::mpsc, time::Duration};
+    use tokio::{runtime::Builder, sync::oneshot, task::yield_now, time::timeout};
+    static READERS: Semaphore = Semaphore::const_new(1);
+
+    let runtime = Builder::new_current_thread()
+        .max_blocking_threads(1)
+        .enable_time()
+        .build()?;
+    runtime.block_on(async {
+        let (ready, started) = oneshot::channel();
+        let (release, waiting) = mpsc::channel::<()>();
+        let occupied = spawn_blocking(move || {
+            let _ = ready.send(());
+            let _ = waiting.recv_timeout(Duration::from_secs(10));
+        });
+        started.await.unwrap();
+        let permit = READERS.try_acquire().unwrap();
+        let token = CancellationToken::new();
+        let mut json = "x".repeat(128 * 1024);
+        let result = {
+            let queued = SavedStatistics::read_with_permit(&mut json, &token, permit);
+            tokio::pin!(queued);
+            select! {
+                biased;
+                _ = &mut queued => panic!("阻塞线程池占满时不应完成解析"),
+                () = yield_now() => {}
+            }
+            token.cancel();
+            timeout(Duration::from_secs(1), queued).await
+        };
+        assert!(json.is_empty(), "检查点应已进入解析队列");
+        assert!(matches!(result, Ok(Err(AppError::ObservationScanCancelled))));
+        // 阻塞线程仍未释放，后续恢复必须能取得全部解析许可。
+        assert_eq!(READERS.available_permits(), 1);
+        drop(release);
+        occupied.await?;
+        Ok(())
+    })
+}

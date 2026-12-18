@@ -12,11 +12,16 @@ use serde::{
 };
 use std::io::{self, BufReader, Error as IoError, Read};
 use std::mem;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{SystemTime, UNIX_EPOCH};
 use std::{fmt, result::Result as StdResult};
 use task_model::diagnostics::{CallbackIdentity, MAX_DIAGNOSTIC_BATCH_EVENTS};
 use task_model::report::{ErrorStats, ProgressReport, ScanRuntimePhase, ScanRuntimeState};
-use tokio::{select, sync::Semaphore, task::spawn_blocking};
+use tokio::{
+    select,
+    sync::{Semaphore, SemaphorePermit},
+    task::spawn_blocking,
+};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
@@ -71,10 +76,19 @@ impl SavedStatistics {
             () = cancel.cancelled() => return Err(AppError::ObservationScanCancelled),
             result = READERS.acquire() => result.map_err(AppError::CheckpointReaderClosed)?,
         };
+        Self::read_with_permit(json, cancel, permit).await
+    }
+
+    async fn read_with_permit(
+        json: &mut String, cancel: &CancellationToken, permit: SemaphorePermit<'static>,
+    ) -> Result<Self> {
+        // 取消方和解析线程只在领取输入与许可时互斥，解析期间不持锁。
+        let pending = Arc::new(Mutex::new(Some((mem::take(json), permit))));
+        let claim = move || pending.lock().unwrap_or_else(PoisonError::into_inner).take();
+        let start = claim.clone();
         let token = cancel.clone();
-        let input = mem::take(json);
         let mut worker = spawn_blocking(move || -> Result<_> {
-            let _permit = permit;
+            let (input, _permit) = start().ok_or(AppError::ObservationScanCancelled)?;
             let mut saved: Self = if input.len() <= 65536 {
                 serde_json::from_str(&input)?
             } else {
@@ -104,8 +118,13 @@ impl SavedStatistics {
         let (saved, bounded) = select! {
             biased;
             () = cancel.cancelled() => {
-                worker.abort();
-                let _ = worker.await;
+                if claim().is_some() {
+                    // 排队任务即使被中止，也可能要等线程池空闲才能完成。
+                    worker.abort();
+                } else {
+                    // 已开始解析，等待读取器在下一个缓冲块边界退出。
+                    let _ = worker.await;
+                }
                 return Err(AppError::ObservationScanCancelled);
             }
             result = &mut worker => result??,
