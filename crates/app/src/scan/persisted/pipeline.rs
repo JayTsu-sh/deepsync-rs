@@ -327,7 +327,7 @@ async fn produce_items(
                     checkpoints.restore().await?;
                     progress.resumed(&event, statistics).await?;
                     statistics
-                        .restore_scan_event_counts(&checkpoints.state().statistics)
+                        .restore_scan_event_counts(&checkpoints.confirmed().statistics)
                         .await?;
                 }
                 ResumableScanItem::Entry(entry) => {
@@ -356,10 +356,14 @@ async fn produce_items(
                         prefetched_batches_after=?source.prefetched_batches(),"Scan checkpoint consumer barrier finished");
 
                     path_bytes = 0;
-                    checkpoints.state().checkpoint = checkpoint.clone();
                     let prefix = progress.checkpoint_counts()?.clone();
-                    checkpoints.publish(Boundary::Directory { prefix: &prefix }).await?;
-                    let state = checkpoints.state();
+                    checkpoints
+                        .publish(Boundary::Directory {
+                            cursor: &checkpoint,
+                            prefix: &prefix,
+                        })
+                        .await?;
+                    let state = checkpoints.confirmed();
                     progress.confirm(checkpoint);
                     info!(
                         version = state.version,
