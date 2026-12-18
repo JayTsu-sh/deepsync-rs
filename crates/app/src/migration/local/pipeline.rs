@@ -1,5 +1,5 @@
 //! 从同一份迁移计划派生扫描和消费者配置，避免两个阶段各自决定任务类型和范围。
-use data_mover::{redact_storage_url, storage::NamespaceReadPolicy};
+use data_mover::redact_storage_url;
 #[cfg(feature = "license")]
 use licensing::{get_global_license, verify::quick_verify};
 use std::time::Duration;
@@ -17,20 +17,14 @@ use crate::migration::plan::MigrationPlan;
 use crate::migration::settings::parse_size;
 use crate::migration::source_cleanup::SourceCleanupCheck;
 use crate::scan::ScanType;
+#[cfg(feature = "license")]
+use crate::scan::read_policy;
 
 pub(super) struct PipelineConfig {
     pub(super) scan: ScanConfig,
     pub(super) consumer: ConsumerConfig,
     pub(super) block_size: Option<usize>,
     pub(super) copy_concurrency: usize,
-}
-
-pub(super) fn read_policy(app: &AppConfig) -> NamespaceReadPolicy {
-    NamespaceReadPolicy {
-        operation_timeout: Duration::from_secs(app.scan.operation_timeout_secs),
-        recovery_window: Duration::from_secs(app.scan.recovery_window_secs),
-        retry_interval: Duration::from_millis(100),
-    }
 }
 
 pub(super) fn cleanup_check(app: &AppConfig, consumers: &ConsumerManager) -> SourceCleanupCheck {
@@ -66,7 +60,7 @@ impl LocalMigration {
             if let Ok(license) = get_global_license() {
                 quick_verify(license)?;
             }
-            verify_storage_time(&c.dest_path).await?;
+            verify_storage_time(&c.dest_path, read_policy(&app.scan).operation_timeout, &self.cancel).await?;
         }
 
         let (scan_type, job_type, name) = match mode {
@@ -90,7 +84,7 @@ impl LocalMigration {
             &c.exclude,
             c.concurrency.unwrap_or(app.scan.concurrency),
             false,
-            &c.file_list,
+            MigrationPlan::selected_list(plan.as_ref(), c.file_list.as_deref())?.cloned(),
             c.packaged,
             c.package_depth,
         )?;

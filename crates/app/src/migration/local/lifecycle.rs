@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use super::pipeline::read_policy;
+use crate::scan::read_policy;
 use db::ClickHouseDatabase;
 use futures::FutureExt;
 use task_model::TransferMode;
@@ -15,16 +15,19 @@ use tracing::info;
 use utils::app_config::AppConfig;
 
 use super::LocalMigration;
+use crate::config::FileList;
 use crate::consumer::ConsumerManager;
 use crate::error::{AppError, Result, StorageError};
 use crate::job_execution::JobLease;
 use crate::migration::completion;
-use crate::migration::execution::{CopyDatabaseExecution, begin_copy_catalogue, compile_copy_request};
+use crate::migration::execution::{
+    CopyDatabaseExecution, begin_copy_catalogue, compile_copy_request, validate_file_list_options,
+};
 use crate::migration::file_copy::transfer as copy_transfer;
 use crate::migration::plan::MigrationPlan;
 use crate::migration::root::CopyRootMetadata;
 use crate::migration::source_cleanup::RemainingSourceCleanup;
-use crate::storage_factory::{StorageContext, StorageRole, create_storage_for_role};
+use crate::storage_factory::{StorageContext, StorageRole, create_storage_for_role, open_existing};
 
 pub(super) fn terminal_phase(result: &Result<()>, requested: bool) -> CopyGenerationPhase {
     match result {
@@ -49,23 +52,36 @@ impl LocalMigration {
                 "Packaged sync supports Direct only; generated archives do not support --resume".into(),
             ));
         }
+        validate_file_list_options(c)?;
+        let file_list = match &c.file_list {
+            Some(path) => Some(FileList::load_for_copy(path, &self.cancel, [&c.src_path, &c.dest_path]).await?),
+            None => None,
+        };
         let (observation_plan, request, root_source, root_destination) = {
             let destination =
                 Arc::new(create_storage_for_role(&c.dest_path, None, true, StorageRole::Destination).await?);
-            let source = Arc::new(create_storage_for_role(&c.src_path, None, false, StorageRole::Source).await?);
+            let source = Arc::new(
+                open_existing(
+                    &c.src_path,
+                    None,
+                    StorageRole::Source,
+                    read_policy(&app_config.scan).operation_timeout,
+                    &self.cancel,
+                )
+                .await?,
+            );
             if !c.source_cleanup.retains_source() && source.storage().identity() == destination.storage().identity() {
                 return Err(AppError::ConfigError("移动任务的源端和目标端不能是同一存储根".into()));
             }
             copy_transfer::validate_transfer_mode(&destination, c.transfer_mode)?;
-            let plan = MigrationPlan::compile(&source, &destination, c.enable_acl).await?;
+            let mut plan = MigrationPlan::compile(&source, &destination, c.enable_acl).await?;
+            plan.file_list = file_list;
             #[cfg(test)]
-            let plan = {
-                let mut plan = plan;
+            {
                 if let Some(epoch) = self.filter_time {
                     plan.filter_time_anchor = epoch;
                 }
-                plan
-            };
+            }
             plan.log();
             let request = compile_copy_request(
                 c,
@@ -74,8 +90,7 @@ impl LocalMigration {
                 &plan,
                 app_config,
                 consumers.copy_attempt_id().await?,
-            )
-            .await?;
+            )?;
             (plan, request, source, destination)
         };
 
@@ -112,7 +127,7 @@ impl LocalMigration {
             root_destination,
             observation_plan.root_metadata,
             observation_plan.observation,
-            read_policy(app_config),
+            read_policy(&app_config.scan),
             execution
                 .as_ref()
                 .map(|execution| execution.token().clone())

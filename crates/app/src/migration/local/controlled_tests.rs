@@ -2,6 +2,7 @@
 #![allow(clippy::unwrap_used)]
 
 use std::{
+    error::Error,
     fs::{File, FileTimes, Permissions, create_dir_all, write},
     num::NonZeroUsize,
     os::unix::fs::PermissionsExt,
@@ -17,8 +18,8 @@ use std::{
 use async_trait::async_trait;
 use data_mover::{
     model::{
-        BackendSessionFailure, FailureClass, MetadataObservation, MetadataObservations, ObservationMode,
-        ObservationPlan, Operation, StoragePath, Transience,
+        BackendSessionFailure, FailureClass, MetadataObservation, MetadataObservations, ModelValueError,
+        ObservationMode, ObservationPlan, Operation, StoragePath, Transience,
     },
     storage::{
         ListRequest, ListingStream, Metadata, MetadataMutation, Namespace, NamespaceReadPolicy, SourceDescriptor,
@@ -461,4 +462,36 @@ async fn source_failure_during_startup_drains_known_metadata_fact_once() -> Resu
 #[tokio::test]
 async fn source_failure_during_startup_preserves_independent_startup_failure() -> Result<()> {
     startup_source_failure_during_mount(true, true).await
+}
+
+#[tokio::test]
+async fn file_list_rejects_unrepresentable_tail_before_creating_destination() -> Result<()> {
+    let job = tempfile::tempdir()?;
+    let source = tempfile::tempdir()?;
+    write(source.path().join("first"), b"first")?;
+    let dest = job.path().join("new-destination");
+    let file = job.path().join("config.toml");
+    write(&file, "[database]\nenabled = false\n")?;
+    let app = AppConfig::load(
+        Some(include_str!("../../../../cli/src/resources/default_config.toml")),
+        Some(&file),
+    )?;
+    let mut config = local_directory_job(job.path(), source.path(), &dest);
+    let list = job.path().join("list");
+    write(&list, format!("first\n# comment\nsub/{}\n", "é".repeat(128)))?;
+    config.file_list = Some(list.to_string_lossy().into_owned());
+    let err = sync(config.clone(), CancellationToken::new(), &app, None)
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("第 3 行"), "{err:?}");
+    assert!(!dest.exists());
+    write(&list, b"first\n# comment\nsub/a\0b\n")?;
+    let err = sync(config, CancellationToken::new(), &app, None).await.unwrap_err();
+    assert!(err.to_string().contains("第 3 行"), "{err:?}");
+    assert!(
+        err.source().is_some_and(|source| source.is::<ModelValueError>()),
+        "{err:?}"
+    );
+    assert!(!dest.exists());
+    Ok(())
 }

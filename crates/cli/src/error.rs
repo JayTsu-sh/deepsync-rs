@@ -74,6 +74,13 @@ pub enum CliError {
     #[error("{0}")]
     IoError(#[from] std::io::Error),
 
+    #[error("无法监听中断信号: {source}；删除收尾: {deletion}")]
+    DeleteSignalFailure {
+        #[source]
+        source: std::io::Error,
+        deletion: Box<app::error::AppError>,
+    },
+
     /// Web GUI 错误
     #[cfg(feature = "gui")]
     #[error("{0}")]

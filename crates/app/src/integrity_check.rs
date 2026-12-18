@@ -4,7 +4,7 @@
 //! 1. 扫描源路径全部条目
 //! 2. 由 data-mover 统一解析目标 metadata、重试并归因错误
 //! 3. 使用结构化 mismatch 比对类型、size、mtime、数字或命名身份、mode
-//! 4. quick 模式跳过内容读取，full 模式比较文件内容摘要
+//! 4. quick 模式跳过内容读取，full 模式比较文件内容摘要及软链接原值
 //! 5. 可选 auto-fix：仅修可修的元数据字段（mode/uid/gid 等）
 //!
 //! 与 [`crate::migration::sync`] 解耦：此处不依赖 sync 主流程，仅复用通用 storage / broadcast / consumer 设施。
@@ -18,6 +18,7 @@ use crate::migration::file_copy::metadata as copy_metadata;
 use data_mover::probes::probe_server_time;
 use task_model::metadata::MetadataScope;
 mod comparison;
+mod link_repair;
 mod summary;
 #[cfg(feature = "license")]
 use crate::storage_factory::backend_kind_from_location;
@@ -31,6 +32,7 @@ pub use comparison::{
 use data_mover::model::BackendKind;
 use std::mem::discriminant;
 use std::path::Path;
+use std::slice;
 use std::sync::Arc;
 use std::time::Duration;
 use summary::IssueOutput;
@@ -54,9 +56,11 @@ use crate::config::{JobType, ScanConfig, initialize_consumer_config};
 use crate::consumer::ConsumerManager;
 use crate::dir_walker::DirectoryWalker;
 use crate::error::{AppError, Result};
-use crate::scan::ScanType;
-use crate::storage_factory::{StorageRole, create_storage_for_role};
-use crate::task_stream::finish_phase;
+use crate::scan::{ScanType, read_policy};
+#[cfg(test)]
+use crate::storage_factory::create_storage_for_role;
+use crate::storage_factory::{StorageRole, open_existing};
+use crate::task_stream::{drain_phase, finish_phase, primary_failure};
 use tokio_util::sync::CancellationToken;
 use utils::app_config::AppConfig;
 
@@ -155,6 +159,13 @@ fn build_lookup_issue(entry_type: &'static str, relative_path: &Path, err: &Stor
 // Worker 上下文 + 单条目处理函数
 // ─────────────────────────────────────────────────
 
+/// 输出或广播失败时保留独立的校验或修复故障。已确认的目标缺失属于校验结果。
+fn diagnostic_failure(outcome: IntegrityOutcome, failure: Option<StorageError>, delivery: AppError) -> AppError {
+    failure
+        .filter(|_| outcome != IntegrityOutcome::Missing)
+        .map_or(delivery, AppError::from)
+}
+
 /// 单个 worker 的运行时上下文（避免 16 个 Arc 在每个 helper 之间逐个传递）。
 struct CheckContext<W = Stdout> {
     cancel: CancellationToken,
@@ -166,39 +177,31 @@ struct CheckContext<W = Stdout> {
 }
 
 impl<W: AsyncWrite + Unpin> CheckContext<W> {
-    /// 只写入可修复的差异，并按原校验精度回读元数据。内容差异始终保留。
-    async fn apply_auto_fix(
-        &self, entry: &ObservedEntry, data: &[MismatchDataField], metadata: &[MismatchMetaField],
-    ) -> storage::Result<FixStatus> {
-        if !self.auto_fix
-            || data
-                .iter()
-                .any(|field| matches!(field, MismatchDataField::EntryKind { .. }))
-        {
-            return Ok(FixStatus::NotAttempted);
-        }
+    async fn repair_file_or_directory(
+        &self, entry: &ObservedEntry, metadata: &[MismatchMetaField],
+    ) -> storage::Result<bool> {
         let mut mtime = None;
         let mut mode = None;
         let mut ownership = false;
         for field in metadata {
             match field {
-                MismatchMetaField::Mtime { src, .. } if entry.get_is_dir() || entry.get_is_symlink() => {
+                MismatchMetaField::Mtime { src, .. } if entry.get_is_dir() => {
                     mtime = Some(*src);
                 }
-                MismatchMetaField::Mode { src, .. } if !entry.get_is_symlink() => mode = Some(*src),
+                MismatchMetaField::Mode { src, .. } => mode = Some(*src),
                 MismatchMetaField::Uid { .. } | MismatchMetaField::Gid { .. } => ownership = true,
                 // 无命名身份映射，不能用数字 uid/gid 代替。
                 _ => {}
             }
         }
-        let (uid, gid) = if ownership && !entry.get_is_symlink() {
+        let (uid, gid) = if ownership {
             mode = mode.or_else(|| entry.get_mode());
             (entry.get_uid(), entry.get_gid())
         } else {
             (None, None)
         };
         if mtime.is_none() && mode.is_none() {
-            return Ok(FixStatus::NotAttempted);
+            return Ok(false);
         }
         let path = entry.get_relative_path();
         if self.cancel.is_cancelled() {
@@ -215,6 +218,38 @@ impl<W: AsyncWrite + Unpin> CheckContext<W> {
         )
         .await?;
 
+        Ok(true)
+    }
+
+    /// 只写入可修复的差异，并按原校验精度回读元数据。内容差异始终保留。
+    async fn apply_auto_fix(
+        &self, entry: &ObservedEntry, data: &[MismatchDataField], metadata: &[MismatchMetaField],
+        observed: Option<&ObservedEntry>,
+    ) -> storage::Result<FixStatus> {
+        if !self.auto_fix
+            || metadata.is_empty()
+            || data
+                .iter()
+                .any(|field| matches!(field, MismatchDataField::EntryKind { .. }))
+        {
+            return Ok(FixStatus::NotAttempted);
+        }
+        let verified_target = if entry.get_is_symlink() {
+            let Some(target) = observed else {
+                return Ok(FixStatus::NotAttempted);
+            };
+            let Some(current) =
+                link_repair::repair(&self.dest_storage, entry, target, metadata, self.options, &self.cancel).await?
+            else {
+                return Ok(FixStatus::NotAttempted);
+            };
+            Some(current)
+        } else {
+            if !self.repair_file_or_directory(entry, metadata).await? {
+                return Ok(FixStatus::NotAttempted);
+            }
+            None
+        };
         // 元数据接口可因权限或目标能力跳过字段，写入返回成功不等于差异消失。
         let options = IntegrityCheckOptions {
             mode: IntegrityCheckMode::Quick,
@@ -225,8 +260,9 @@ impl<W: AsyncWrite + Unpin> CheckContext<W> {
             &self.dest_storage,
             entry,
             options,
-            Some(&self.cancel),
+            &self.cancel,
             metadata,
+            verified_target.as_ref(),
         )
         .await;
         match verified {
@@ -247,16 +283,26 @@ impl<W: AsyncWrite + Unpin> CheckContext<W> {
 
     async fn process_entry(
         &self, entry: &ObservedEntry, relative_path: &Path, entry_type: &'static str,
-    ) -> Result<(IntegrityOutcome, Option<String>)> {
-        match compare_entry(
-            &self.src_storage,
-            &self.dest_storage,
-            entry,
-            self.options,
-            Some(&self.cancel),
-        )
-        .await
-        {
+    ) -> Result<(IntegrityOutcome, Option<StorageError>)> {
+        // 修复必须绑定本次比较的目标。目标消失时由原生比较先复核源端。
+        let mut observed = None;
+        let checked = async {
+            if entry.get_is_symlink() && (self.auto_fix || self.options.mode == IntegrityCheckMode::Full) {
+                observed = comparison::link_destination(&self.dest_storage, entry, self.options, &self.cancel).await?;
+            }
+            comparison::compare_with_required_metadata(
+                &self.src_storage,
+                &self.dest_storage,
+                entry,
+                self.options,
+                &self.cancel,
+                &[],
+                observed.as_ref(),
+            )
+            .await
+        }
+        .await;
+        match checked {
             Ok(()) => {
                 debug!("Integrity check passed for {:?}", relative_path);
                 Ok((IntegrityOutcome::Passed, None))
@@ -264,15 +310,24 @@ impl<W: AsyncWrite + Unpin> CheckContext<W> {
             Err(error) => {
                 if let Some((data, metadata)) = mismatch_fields(&error) {
                     error!("Integrity mismatch for {:?}: {:?}", relative_path, error);
-                    let (fix_status, failure) = match self.apply_auto_fix(entry, data, metadata).await {
+                    let (fix_status, failure) = match self
+                        .apply_auto_fix(entry, data, metadata, observed.as_ref())
+                        .await
+                    {
                         Ok(status) => (status, None),
-                        Err(error) if error.is_cancelled() => return Err(error.into()),
+                        // SETATTR 已发出时，取消诊断输出不能掩盖写入结果未知的事实。
+                        Err(error @ StorageError::LinkMetadataWrite { unconfirmed: true, .. }) => {
+                            return Err(error.into());
+                        }
+                        Err(error) if error.is_cancelled() || self.cancel.is_cancelled() => return Err(error.into()),
                         Err(error) => {
                             error!("Auto-fix failed for {:?}: {}", relative_path, error);
-                            (FixStatus::FixFailed, Some(format!("Auto-fix failed: {error}")))
+                            (FixStatus::FixFailed, Some(error))
                         }
                     };
-                    self.issues
+                    let outcome = IntegrityOutcome::Mismatch(fix_status);
+                    if let Err(output) = self
+                        .issues
                         .record(
                             &IntegrityIssue {
                                 path: relative_path.display().to_string(),
@@ -283,8 +338,11 @@ impl<W: AsyncWrite + Unpin> CheckContext<W> {
                             },
                             &self.cancel,
                         )
-                        .await?;
-                    Ok((IntegrityOutcome::Mismatch(fix_status), failure))
+                        .await
+                    {
+                        return Err(diagnostic_failure(outcome, failure, output));
+                    }
+                    Ok((outcome, failure))
                 } else if error.is_cancelled() {
                     Err(error.into())
                 } else {
@@ -294,8 +352,10 @@ impl<W: AsyncWrite + Unpin> CheckContext<W> {
                     } else {
                         IntegrityOutcome::Unverified
                     };
-                    self.issues.record(&issue, &self.cancel).await?;
-                    Ok((outcome, Some(error.to_string())))
+                    if let Err(output) = self.issues.record(&issue, &self.cancel).await {
+                        return Err(diagnostic_failure(outcome, Some(error), output));
+                    }
+                    Ok((outcome, Some(error)))
                 }
             }
         }
@@ -306,7 +366,7 @@ impl<W: AsyncWrite + Unpin> CheckContext<W> {
         &self, entry: Arc<ObservedEntry>, broadcaster: &BroadcastForwarder<StorageEntryMessage>,
     ) -> Result<()> {
         let relative_path = entry.get_relative_path().to_path_buf();
-        let (outcome, error_reason) = if entry.get_is_symlink() {
+        let (outcome, failure) = if entry.get_is_symlink() {
             self.process_entry(&entry, &relative_path, "symlink").await?
         } else if entry.get_is_dir() {
             if self.dest_storage.storage().holds_directory_objects() {
@@ -317,23 +377,33 @@ impl<W: AsyncWrite + Unpin> CheckContext<W> {
         } else {
             self.process_entry(&entry, &relative_path, "file").await?
         };
-        broadcaster
-            .broadcast(StorageEntryMessage::IntegrityChecked {
-                entry: entry.clone(),
-                outcome,
-            })
-            .await?;
-        if let Some(reason) = error_reason {
+        // 两次广播均完成前保留原始错误。
+        let delivery = async {
             broadcaster
-                .broadcast(StorageEntryMessage::Error {
-                    event: ErrorEvent::IntegrityCheck,
-                    path: relative_path,
-                    entry: Some(entry),
-                    reason,
+                .broadcast(StorageEntryMessage::IntegrityChecked {
+                    entry: entry.clone(),
+                    outcome,
                 })
                 .await?;
+            if let Some(error) = &failure {
+                let reason = if outcome == IntegrityOutcome::Mismatch(FixStatus::FixFailed) {
+                    format!("Auto-fix failed: {error}")
+                } else {
+                    error.to_string()
+                };
+                broadcaster
+                    .broadcast(StorageEntryMessage::Error {
+                        event: ErrorEvent::IntegrityCheck,
+                        path: relative_path,
+                        entry: Some(entry),
+                        reason,
+                    })
+                    .await?;
+            }
+            Ok(())
         }
-        Ok(())
+        .await;
+        delivery.map_err(|error| diagnostic_failure(outcome, failure, error))
     }
 }
 
@@ -412,19 +482,23 @@ pub async fn integrity_check(
         utils::app_config::IntegrityMtimePrecision::Exact => MtimePrecision::Exact,
         utils::app_config::IntegrityMtimePrecision::Auto => MtimePrecision::Auto,
     };
-    let check_options = IntegrityCheckOptions::new(if quick {
+    let mut check_options = IntegrityCheckOptions::new(if quick {
         IntegrityCheckMode::Quick
     } else {
         IntegrityCheckMode::Full
     })
     .with_mtime_precision(mtime_precision)
     .with_mtime_tolerance(Duration::from_millis(app_config.integrity_check.mtime_tolerance_ms));
+    let policy = read_policy(&app_config.scan);
+    check_options.operation_timeout = policy.operation_timeout;
+    check_options.recovery_window = policy.recovery_window;
     info!(
         "Integrity check configuration: scan_concurrency={}, check_concurrency={}, mtime_precision={:?}, mtime_tolerance_ms={}",
         app_config.scan.concurrency, check_concurrency, mtime_precision, app_config.integrity_check.mtime_tolerance_ms
     );
 
     let walkdir_iter = match DirectoryWalker::new(scan_config)
+        .with_read_policy(policy)
         .with_cancellation(Some(cancel.clone()))
         .walk()
         .await
@@ -432,6 +506,11 @@ pub async fn integrity_check(
         Ok(iter) => iter,
         Err(e) => {
             error!("Failed to start directory walker: {}", e);
+            // 尚无事实需要消费，沿用扫描启动失败时的统计与归档路径。
+            match ConsumerManager::statistics_only(&consumer_config) {
+                Ok(mut manager) => finish_check(&mut manager, slice::from_ref(&e), &cancel).await,
+                Err(reporting) => error!(%reporting, "Failed to prepare integrity failure report"),
+            }
             return Err(e);
         }
     };
@@ -455,21 +534,19 @@ pub async fn integrity_check(
         let span = info_span!("integrity_check_worker", worker_id = worker_id);
         let handle = tokio::spawn(
             async move {
-                let src_storage = match create_storage_for_role(&src_path, None, false, StorageRole::Source).await {
-                    Ok(s) => Arc::new(s),
-                    Err(e) => {
-                        error!("Worker {}: Failed to create src storage: {}", worker_id, e);
-                        return Err(e);
-                    }
-                };
-                let dest_storage =
-                    match create_storage_for_role(&dest_path, None, false, StorageRole::Destination).await {
-                        Ok(s) => Arc::new(s),
-                        Err(e) => {
-                            error!("Worker {}: Failed to create dest storage: {}", worker_id, e);
-                            return Err(e);
-                        }
-                    };
+                let src_storage = Arc::new(
+                    open_existing(&src_path, None, StorageRole::Source, policy.operation_timeout, &cancel).await?,
+                );
+                let dest_storage = Arc::new(
+                    open_existing(
+                        &dest_path,
+                        None,
+                        StorageRole::Destination,
+                        policy.operation_timeout,
+                        &cancel,
+                    )
+                    .await?,
+                );
                 let ctx = CheckContext {
                     cancel: cancel.clone(),
                     src_storage,
@@ -481,7 +558,7 @@ pub async fn integrity_check(
 
                 while let Some(msg) = walkdir_iter.next().await {
                     if cancel.is_cancelled() {
-                        break;
+                        return Err(StorageError::Cancelled.into());
                     }
                     match msg {
                         StorageEntryMessage::Scanned(entry) => ctx.dispatch(entry, &broadcaster).await?,
@@ -514,31 +591,21 @@ pub async fn integrity_check(
         worker_handles.push(handle);
     }
 
-    let workers_result = finish_phase(worker_handles).await;
-    if workers_result.is_err() || cancel.is_cancelled() {
+    let mut failures = drain_phase(worker_handles).await;
+    if !failures.is_empty() || cancel.is_cancelled() {
         walkdir_iter.close();
     }
     walkdir_iter.wait_for_producer().await;
 
     drop(broadcaster);
 
-    let result = workers_result.and(finish_phase(consumer_handles).await).and_then(|()| {
-        if let Some(error) = walkdir_iter.take_error() {
-            return Err(error.into());
-        }
-        if cancel.is_cancelled() {
-            return Err(StorageError::Cancelled.into());
-        }
-        Ok(())
-    });
-    let cancelled = cancel.is_cancelled() && result.as_ref().is_err_and(AppError::is_confirmed_cancellation);
-    if let Err(error) = &result
-        && !cancelled
-    {
-        consumer_manager.record_task_error(error).await;
+    // 丢弃缓冲由遍历流报告，已取出但未处理的条目由 worker 报告。末批完成后的请求不改写成功。
+    failures.extend(finish_phase(consumer_handles).await.err());
+    failures.extend(walkdir_iter.take_error().map(AppError::from));
+    finish_check(&mut consumer_manager, &failures, &cancel).await;
+    if let Some(error) = primary_failure(failures) {
+        return Err(error);
     }
-    consumer_manager.end_lifecycle(cancelled).await;
-    result?;
 
     let summary = consumer_manager.task_statistics().integrity_summary().await?;
     summary::print_integrity_check_result(issues.counts().await, summary, quick, auto_fix);
@@ -547,13 +614,42 @@ pub async fn integrity_check(
     Ok(summary)
 }
 
+async fn finish_check(manager: &mut ConsumerManager, failures: &[AppError], cancel: &CancellationToken) {
+    // 每个 worker 最多留下一个终止错误。每笔未确认写入都需保留路径，不能被主错误或取消遮蔽。
+    let mut reported = false;
+    for error in failures.iter().filter(|error| !error.is_confirmed_cancellation()) {
+        if let AppError::StorageError(StorageError::LinkMetadataWrite { path, .. }) = error {
+            manager
+                .record_task_diagnostic(ErrorEvent::IntegrityCheck, path.as_str().into(), error.to_string())
+                .await;
+        } else if !reported {
+            manager.record_task_error(error).await;
+        }
+        reported = true;
+    }
+    let cancelled = !reported
+        && failures
+            .first()
+            .is_some_and(|error| error.is_user_cancellation(cancel.is_cancelled()));
+    if !reported
+        && !cancelled
+        && let Some(error) = failures.first()
+    {
+        manager.record_task_error(error).await;
+    }
+    manager.end_lifecycle(cancelled).await;
+}
+
 /// 远程存储时间校验
 ///
 /// 在目标远程存储上写入临时文件 → 读取 mtime → 删除 → 和 license_clock 比较差值。
 /// 存储端 mtime 由服务端设置，客户端无法伪造，可作为可信外部时钟源。
 /// 仅对远程存储（NFS/S3/CIFS）启用，本地存储自动跳过。
 #[cfg(feature = "license")]
-pub(crate) async fn verify_storage_time(dest_path: &str) -> Result<()> {
+pub(crate) async fn verify_storage_time(dest_path: &str, limit: Duration, cancel: &CancellationToken) -> Result<()> {
+    if cancel.is_cancelled() {
+        return Err(StorageError::Cancelled.into());
+    }
     if matches!(backend_kind_from_location(dest_path), BackendKind::Local) {
         return Ok(());
     }
@@ -568,24 +664,32 @@ pub(crate) async fn verify_storage_time(dest_path: &str) -> Result<()> {
         None => return Ok(()),
     };
 
-    let dest_storage = match create_storage_for_role(dest_path, None, false, StorageRole::Destination).await {
+    let dest_storage = match open_existing(dest_path, None, StorageRole::Destination, limit, cancel).await {
         Ok(s) => s,
+        Err(error) if error.is_confirmed_cancellation() => return Err(error),
         Err(e) => {
             warn!("Storage time check: failed to create storage: {}", e);
             return Ok(());
         }
     };
 
-    let server_time = match probe_server_time(dest_storage.storage()).await {
+    if cancel.is_cancelled() {
+        return Err(StorageError::Cancelled.into());
+    }
+    // 探测会写入并清理临时文件，启动后必须等待收尾。
+    let probe = probe_server_time(dest_storage.storage()).await;
+    if let Err(error) = &probe {
+        warn!(%error, path = ?error.path, cleanup = ?error.cleanup, "Storage time check: probe failed");
+    }
+    if cancel.is_cancelled() {
+        return Err(StorageError::Cancelled.into());
+    }
+    let server_time = match probe {
         Ok(Some(mtime)) => match DateTime::from_timestamp((mtime.unix_nanos() / 1_000_000_000) as i64, 0) {
             Some(dt) => dt,
             None => return Ok(()),
         },
-        Ok(None) => return Ok(()),
-        Err(e) => {
-            warn!("Storage time check: probe failed: {}", e);
-            return Ok(());
-        }
+        Ok(None) | Err(_) => return Ok(()),
     };
 
     let gap = server_time.signed_duration_since(license_clock);
@@ -608,6 +712,9 @@ pub(crate) async fn verify_storage_time(dest_path: &str) -> Result<()> {
 mod tests {
     #[cfg(unix)]
     mod permissions;
+    mod startup;
+    #[cfg(unix)]
+    mod symlinks;
 
     use data_mover::integrity::IntegritySide as NativeSide;
     use data_mover::model::{
@@ -651,7 +758,7 @@ mod tests {
             }
             let (outcome, reason) = ctx.process_entry(&entry, path, "file").await?;
             assert_eq!(outcome, IntegrityOutcome::Unverified);
-            assert!(reason.unwrap().contains("Source"));
+            assert!(reason.unwrap().to_string().contains("Source"));
         }
         Ok(())
     }
