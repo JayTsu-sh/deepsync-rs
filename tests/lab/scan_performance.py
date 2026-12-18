@@ -17,7 +17,7 @@ import uuid
 
 from copy_takeover import rows, sql
 from scan_generation_result import archived_reports, check_report
-from scan_telemetry import DiskMonitor, check_logs, discover, metrics, temporary_disks
+from scan_telemetry import DiskMonitor, archive_queries, check_logs, discover, metrics, temporary_disks
 
 ROOT = Path(__file__).resolve().parents[2]
 FILES = 60_000_000
@@ -57,9 +57,20 @@ def fixture(database, cluster, work, record, nodes):
         record["status"] = "passed"
     except BaseException as error:
         record.update(status="failed", error=repr(error))
+        if created and not (work / "query-log.json").exists():
+            # 失败时也要保留超限证据。部分节点无法刷新日志时仍尝试读取已有记录。
+            try:
+                sql(f"SYSTEM FLUSH LOGS ON CLUSTER {cluster}")
+            except Exception as flush_error:
+                record["flush_error"] = repr(flush_error)
+            try:
+                if not archive_queries(database, cluster, work):
+                    record["telemetry_error"] = "no extension queries available"
+            except Exception as telemetry_error:
+                record["telemetry_error"] = repr(telemetry_error)
         if created and not (work / "reports.json").exists():
             try:
-                if not save_reports(database, work):
+                if not save_reports(database, work, record):
                     record["archive_error"] = "no final reports available"
             except Exception as archive_error:
                 record["archive_error"] = repr(archive_error)
@@ -82,9 +93,14 @@ def fixture(database, cluster, work, record, nodes):
             result.write_text(json.dumps(record, indent=2))
 
 
-def save_reports(database, work):
+def save_reports(database, work, record):
     reports = archived_reports(database, JOB)
     (work / "reports.json").write_text(json.dumps(reports, indent=2))
+    if len(reports) == 1:
+        report, = reports
+        stats = report.get("final_stats") or {}
+        record.update(commit_result=report.get("generation_commit_result"), files=stats.get("regular_files"),
+                      directories=stats.get("dirs"), file_bytes=stats.get("regular_file_size"))
     return reports
 
 
@@ -151,15 +167,12 @@ read_timeout = 600
         monitor = DiskMonitor(cluster, disks)
         command = [binary, "-c", config, "scan", "--id", JOB, source]
         scan(command, work, monitor, record)
-        reports = save_reports(database, work)
+        if record["exit_code"]:
+            raise subprocess.CalledProcessError(record["exit_code"], command)
+        reports = save_reports(database, work, record)
         if len(reports) != 1:
             raise ValueError(f"expected one final report, got {len(reports)}, exit={record['exit_code']}")
         report, = reports
-        stats = report.get("final_stats") or {}
-        record.update(commit_result=report.get("generation_commit_result"), files=stats.get("regular_files"),
-                      directories=stats.get("dirs"), file_bytes=stats.get("regular_file_size"))
-        if record["exit_code"]:
-            raise subprocess.CalledProcessError(record["exit_code"], command)
         dirs = verify(report, fixed=fixed)
         record.update(files_per_second=record["files"] / record["seconds"],
                       entries_per_second=(record["files"] + dirs) / record["seconds"])

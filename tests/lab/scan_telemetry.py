@@ -41,7 +41,9 @@ def summarize(records, nodes, job_shard):
         shards = {nodes[int(r["node"])] for r in children}
         # prefer_localhost_replica=0 时协调节点也会生成子查询。
         # optimize_skip_unused_shards 可能只保留作业所在分片。
-        if (len(parents) != 1 or job_shard not in shards or len(shards) != len(children)
+        if (len(parents) != 1 or int(parents[0].get("result_rows", -1)) != 1
+                or any(r["type"] != "QueryFinish" for r in group)
+                or job_shard not in shards or len(shards) != len(children)
                 or int(parents[0]["connections"]) != len(children)
                 or any(int(r["memory"]) <= 0 for r in group)):
             raise ValueError(f"incomplete extension query evidence for {query}: {group}")
@@ -51,20 +53,26 @@ def summarize(records, nodes, job_shard):
                 external_uncompressed_bytes=sum(int(r["uncompressed"]) for r in records))
 
 
-def metrics(database, cluster, nodes, job, work):
-    check_logs(cluster, database + "_end", nodes)
+def archive_queries(database, cluster, work):
+    terminal = "type IN ('QueryFinish','ExceptionBeforeStart','ExceptionWhileProcessing')"
     parent = f"""SELECT query_id FROM system.query_log
-        WHERE type='QueryFinish' AND current_database='{database}' AND is_initial_query
+        WHERE {terminal} AND current_database='{database}' AND is_initial_query
         AND positionCaseInsensitive(query,'groupArraySortedIf(')>0
         AND positionCaseInsensitive(query,'top_extensions')>0"""
     records = rows(f"""SELECT _shard_num AS node, initial_query_id AS parent, is_initial_query AS initial,
-        query_id, memory_usage AS memory, ProfileEvents['DistributedConnectionUsable'] AS connections,
+        query_id, type, exception_code, result_rows, memory_usage AS memory, ProfileEvents['DistributedConnectionUsable'] AS connections,
         ProfileEvents['ExternalAggregationWritePart'] AS spill_parts,
         ProfileEvents['ExternalProcessingCompressedBytesTotal'] AS compressed,
         ProfileEvents['ExternalProcessingUncompressedBytesTotal'] AS uncompressed
         FROM clusterAllReplicas('{cluster}',system.query_log)
-        WHERE type='QueryFinish' AND initial_query_id GLOBAL IN ({parent})""")
+        WHERE {terminal} AND initial_query_id GLOBAL IN ({parent})""")
     (work / "query-log.json").write_text(json.dumps(records, indent=2))
+    return records
+
+
+def metrics(database, cluster, nodes, job, work):
+    check_logs(cluster, database + "_end", nodes)
+    records = archive_queries(database, cluster, work)
     job_shard = int(sql(f"SELECT 1 + cityHash64('{job}') % 2"))
     evidence = summarize(records, nodes, job_shard)
     topology = sql(f"""SELECT count() FROM system.query_log WHERE type='QueryFinish'
