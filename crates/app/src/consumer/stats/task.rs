@@ -151,11 +151,11 @@ impl TaskStatistics {
         }
     }
 
-    pub(crate) async fn record_observations(&self, entries: &[Arc<ObservedEntry>]) {
+    pub(crate) async fn record_observations(&self, entries: &[impl AsRef<ObservedEntry>]) {
         if let Some(sc) = &self.inner {
             let mut sc = sc.lock().await;
             for entry in entries {
-                sc.update_observed_entry(entry);
+                sc.update_observed_entry(entry.as_ref());
             }
         }
     }

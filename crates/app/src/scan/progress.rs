@@ -108,13 +108,13 @@ impl ScanProgress {
     pub(crate) async fn push(
         &mut self, value: DirectoryStatistics, statistics: &TaskStatistics, cancel: &ScanCancellation,
     ) -> Result<()> {
-        let key = value.path.as_str().to_owned();
-        if self.order == TraversalOrder::Blocks && self.active.keys().any(|path| path != &key) {
+        let key = value.path.as_str();
+        if self.order == TraversalOrder::Blocks && self.active.keys().any(|path| path != key) {
             return Err(AppError::ScanError(
                 "Blocks traversal interleaved two directory blocks".into(),
             ));
         }
-        let previous = self.active.remove(&key);
+        let previous = self.active.remove(key);
         if value.pass_start != previous.is_none()
             || previous
                 .as_ref()
@@ -132,10 +132,10 @@ impl ScanProgress {
                 self.complete_prefix.replace(&ScanCounts::default(), &new);
             }
             None => {
-                self.active.insert(key, (new, value.revision));
+                self.active.insert(value.path.into_string(), (new, value.revision));
             }
             _ => {
-                self.active.insert(key, (new, value.revision));
+                self.active.insert(value.path.into_string(), (new, value.revision));
                 statistics.replace_directory_contributions(&contribution).await;
                 return Err(AppError::ScanError(
                     "Incomplete directory cannot advance the scan checkpoint".into(),

@@ -16,7 +16,7 @@ use data_mover::{
     model::ObservedEntry,
     traversal::{TraversalOrder, TraversalOutcome},
 };
-use std::{sync::Arc, time::Duration};
+use std::time::Duration;
 use tokio::time::{MissedTickBehavior, interval};
 use utils::app_config::AppConfig;
 
@@ -120,7 +120,7 @@ fn streaming_order() -> TraversalOrder {
 async fn consume_observed(
     source: &mut ResumableScan, statistics: &TaskStatistics, progress: &mut ScanProgress, cancel: &ScanCancellation,
 ) -> Result<()> {
-    let mut entries = Vec::<Arc<ObservedEntry>>::with_capacity(256);
+    let mut entries = Vec::<Box<ObservedEntry>>::with_capacity(256);
     let mut tick = interval(Duration::from_millis(100));
     tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
     loop {
@@ -138,7 +138,7 @@ async fn consume_observed(
                 progress.resumed(&event, statistics).await?;
             }
             Some(Ok(ResumableScanItem::Entry(entry))) => {
-                entries.push(Arc::from(entry));
+                entries.push(entry);
                 if entries.len() >= 256 {
                     statistics.record_observations(&entries).await;
                     entries.clear();
