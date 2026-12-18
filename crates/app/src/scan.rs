@@ -6,8 +6,8 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
+use crate::storage_factory::read_policy;
 use data_mover::filter::parse_filter_expression;
-use data_mover::storage::NamespaceReadPolicy;
 #[cfg(feature = "license")]
 use licensing::{get_global_license, verify::quick_verify};
 use tokio_util::sync::CancellationToken;
@@ -88,14 +88,6 @@ pub async fn scan(request: ScanRequest<'_>, mut config: AppConfig) -> Result<()>
         persisted::run_persisted(request, config).await
     } else {
         stream::run(request, config).await
-    }
-}
-
-pub(crate) fn read_policy(config: &ScanConfig) -> NamespaceReadPolicy {
-    NamespaceReadPolicy {
-        operation_timeout: Duration::from_secs(config.operation_timeout_secs),
-        recovery_window: Duration::from_secs(config.recovery_window_secs),
-        retry_interval: Duration::from_millis(100),
     }
 }
 

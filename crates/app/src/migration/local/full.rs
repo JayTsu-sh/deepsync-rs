@@ -6,7 +6,7 @@ use std::sync::{
 };
 
 use super::pipeline::{CopyConsumers, CopyQos, PipelineConfig, cleanup_check};
-use crate::scan::read_policy;
+use crate::storage_factory::read_policy;
 use db::ClickHouseDatabase;
 use task_model::migration::MigrationMode;
 use tokio::sync::Semaphore;

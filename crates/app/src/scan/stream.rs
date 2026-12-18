@@ -1,7 +1,8 @@
 //! 不落库扫描的轻量通道；与持久化通道共享取消及故障域。
-use super::{read_policy, statistics::scan_capabilities};
+use super::statistics::scan_capabilities;
 use crate::error::StorageError;
 use crate::scan::source::{ResumableScan, ResumableScanItem, ScanSourceMode};
+use crate::storage_factory::read_policy;
 use crate::{
     config::{JobType, initialize_consumer_config},
     consumer::{ConsumerManager, TaskStatistics},

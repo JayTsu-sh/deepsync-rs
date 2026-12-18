@@ -38,7 +38,7 @@ use crate::error::{AppError, Result, StorageError};
 use crate::job_execution::JobLease;
 use crate::migration::settings::create_qos_manager;
 use crate::migration::settings::parse_size;
-use crate::scan::read_policy;
+use crate::storage_factory::read_policy;
 
 /// 监听一个 Sender 连接。写出证书并在成功发送终态后等待连接关闭。
 pub async fn serve(

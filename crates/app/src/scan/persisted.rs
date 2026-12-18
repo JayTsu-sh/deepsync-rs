@@ -8,8 +8,9 @@ use super::source::{ScanSourceMode, WalkOptions};
 use super::{
     ScanRequest, ScanStep, ScanType,
     cancellation::{self, ScanCancellation},
-    read_policy, scan_time, walk_options,
+    scan_time, walk_options,
 };
+use crate::storage_factory::read_policy;
 use crate::storage_factory::{StorageContext, canonicalize_path};
 use data_mover::traversal::{Resumable, TraversalOrder};
 use db::scan::{

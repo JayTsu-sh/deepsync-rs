@@ -22,7 +22,8 @@ use crate::integrity_check::verify_storage_time;
 use crate::migration::plan::MigrationPlan;
 use crate::migration::settings::{create_qos_manager, parse_size};
 use crate::migration::source_cleanup::SourceCleanupCheck;
-use crate::scan::{ScanType, read_policy, source::WalkDirAsyncIterator};
+use crate::scan::{ScanType, source::WalkDirAsyncIterator};
+use crate::storage_factory::read_policy;
 use crate::task_stream::finish_copy_phase;
 use db::ClickHouseDatabase;
 

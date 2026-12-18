@@ -17,10 +17,17 @@ use std::{
 use tokio::fs::canonicalize;
 use tokio::{fs::create_dir_all, time::timeout};
 use tokio_util::sync::CancellationToken;
-use utils::app_config::{AppConfig, HdfsClientConfig, StorageConfig};
+use utils::app_config::{AppConfig, HdfsClientConfig, ScanConfig, StorageConfig};
 
 use crate::error::{AppError, Result};
-use crate::scan::read_policy;
+
+pub(crate) fn read_policy(config: &ScanConfig) -> NamespaceReadPolicy {
+    NamespaceReadPolicy {
+        operation_timeout: Duration::from_secs(config.operation_timeout_secs),
+        recovery_window: Duration::from_secs(config.recovery_window_secs),
+        retry_interval: Duration::from_millis(100),
+    }
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum StorageRole {
