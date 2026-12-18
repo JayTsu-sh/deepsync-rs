@@ -620,7 +620,8 @@ async fn analytics_bounds_legacy_extensions_and_preserves_the_empty_suffix() -> 
         .bind(Utc::now().to_rfc3339())
         .execute(&pool)
         .await?;
-    let data = AnalyticsService::new(Arc::new(repo)).get_analytics("task").await?;
+    let service = AnalyticsService::new(Arc::new(repo));
+    let data = service.get_analytics("task").await?;
     assert_eq!(data.db_error, None);
     let types = data.file_type_distribution;
     assert_eq!(types.len(), 21);
@@ -628,5 +629,12 @@ async fn analytics_bounds_legacy_extensions_and_preserves_the_empty_suffix() -> 
     assert_eq!(types[19].ext, "x82");
     assert!(types[20].is_other && !types[20].approximate);
     assert_eq!((types[20].count, types[20].total_size), (81, 3321));
+
+    sqlx::query("UPDATE task_progress SET report_json='{' WHERE task_id='task'")
+        .execute(&pool)
+        .await?;
+    let invalid = service.get_analytics("task").await?;
+    assert!(invalid.file_type_distribution.is_empty());
+    assert!(invalid.db_error.is_some());
     Ok(())
 }
