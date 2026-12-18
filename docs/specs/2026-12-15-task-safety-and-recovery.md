@@ -207,7 +207,7 @@
 
 ### D02　按操作选择遍历时限和恢复方式
 
-[读取策略](../../crates/app/src/scan.rs)使用现有的 `scan.operation_timeout_secs` 和 `scan.recovery_window_secs`，默认分别为 30 秒和 3 秒。前者限制一次读取，后者限制识别出可恢复故障后的恢复时间。能否重放由消费方决定，单凭进程数、是否有库或是否保留源都无法证明重放安全。
+[读取策略](../../crates/app/src/storage_factory.rs)使用现有的 `scan.operation_timeout_secs` 和 `scan.recovery_window_secs`，默认分别为 30 秒和 3 秒。前者限制一次读取，后者限制识别出可恢复故障后的恢复时间。能否重放由消费方决定，单凭进程数、是否有库或是否保留源都无法证明重放安全。
 
 | 操作 | 失败或取消时的处理 |
 | --- | --- |
