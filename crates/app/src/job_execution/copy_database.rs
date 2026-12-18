@@ -167,6 +167,7 @@ mod tests {
         for data_failed in [false, true] {
             // 只构造执行身份，不连接数据库；事实冲刷在真实故障回归中验证。
             let config = ClickhouseConfig {
+                path_shard_dsns: None,
                 mode: Default::default(),
                 cluster: None,
                 dsn: "http://127.0.0.1:9".into(),
@@ -204,6 +205,7 @@ mod tests {
     #[tokio::test]
     async fn fatal_peer_failure_is_not_hidden_by_an_earlier_reported_entry_result() -> Result<()> {
         let config = ClickhouseConfig {
+            path_shard_dsns: None,
             mode: Default::default(),
             cluster: None,
             dsn: "http://127.0.0.1:9".into(),

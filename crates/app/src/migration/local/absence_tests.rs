@@ -359,6 +359,7 @@ async fn real_source_absence_guards_target_mutations() -> Result<()> {
     let admin = Client::default().with_url(&dsn).with_user("default");
     for cluster in [false, true] {
         let config = ClickHouseConfig {
+            path_shard_dsns: None,
             mode: if cluster {
                 ClickHouseMode::Cluster
             } else {

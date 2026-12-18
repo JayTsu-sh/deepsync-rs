@@ -2008,6 +2008,7 @@ dependencies = [
  "rustc-hash",
  "serde",
  "serde_json",
+ "siphasher",
  "smol_str",
  "task-model",
  "thiserror 2.0.20",
@@ -6910,6 +6911,7 @@ dependencies = [
  "tracing-appender",
  "tracing-log",
  "tracing-subscriber",
+ "url",
 ]
 
 [[package]]

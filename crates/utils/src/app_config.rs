@@ -16,6 +16,7 @@ use std::sync::{OnceLock, RwLock};
 // 外部crate
 use config::{Config, File, FileFormat};
 use serde::{Deserialize, Serialize};
+use url::Url;
 
 // 内部模块
 use crate::crypto::CryptoUtil;
@@ -170,6 +171,9 @@ pub struct ClickhouseConfig {
     /// 集群模式的名称；单机模式不使用此参数。
     #[serde(default)]
     pub cluster: Option<String>,
+    /// 指定独立路径分片库的三个 HTTP 入口，顺序与集群分片编号一致。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path_shard_dsns: Option<[String; 3]>,
     pub dsn: String,
     pub dial_timeout: u32,
     pub read_timeout: u32,
@@ -180,6 +184,32 @@ pub struct ClickhouseConfig {
 
 impl ClickhouseConfig {
     pub fn cluster_name(&self) -> Result<Option<&str>> {
+        if let Some(origins) = &self.path_shard_dsns {
+            let mut seen = Vec::new();
+            for (index, dsn) in origins.iter().enumerate() {
+                let invalid = || {
+                    UtilsError::ConfigConversionError(
+                        "path_shard_dsns 要求集群模式及三个不同的 HTTP 入口，不能带路径、凭据或参数".into(),
+                    )
+                };
+                let url = Url::parse(dsn).map_err(|source| UtilsError::ShardAddress {
+                    index: index + 1,
+                    source,
+                })?;
+                if self.mode != ClickHouseMode::Cluster
+                    || url.scheme() != "http"
+                    || !url.username().is_empty()
+                    || url.password().is_some()
+                    || url.path() != "/"
+                    || url.query().is_some()
+                    || url.fragment().is_some()
+                    || seen.contains(&url)
+                {
+                    return Err(invalid());
+                }
+                seen.push(url);
+            }
+        }
         let name = self.cluster.as_deref().map(str::trim).filter(|name| !name.is_empty());
         match (self.mode, name) {
             (ClickHouseMode::Single, None) => Ok(None),
@@ -538,6 +568,8 @@ impl AppConfig {
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+    use std::error::Error;
+    use url::ParseError;
 
     const BASE_CONFIG: &str = r#"
 [log]
@@ -638,8 +670,42 @@ username = "default"
     }
 
     #[test]
+    fn path_shards_require_a_cluster_and_three_distinct_http_origins() {
+        let load = |mode: &str, third: &str| {
+            let source = format!(
+                r#"
+                {mode}
+                dsn="http://one:8123"
+                username="u"
+                database="new_layout"
+                dial_timeout=10
+                read_timeout=30
+                path_shard_dsns=["http://one:8123","http://two:8123","{third}"]
+            "#
+            );
+            Config::builder()
+                .add_source(File::from_str(&source, FileFormat::Toml))
+                .build()
+                .unwrap()
+                .try_deserialize::<ClickhouseConfig>()
+                .unwrap()
+        };
+        let cluster = "mode='cluster'\ncluster='measure'";
+        let error = load(cluster, "http://user:secret@[bad").cluster_name().unwrap_err();
+        assert!(error.source().is_some_and(|cause| cause.is::<ParseError>()));
+        assert!(!error.to_string().contains("secret"));
+        assert!(load(cluster, "http://two:8123").cluster_name().is_err());
+        assert!(load(cluster, "https://three:8123").cluster_name().is_err());
+        let cfg = load(cluster, "http://three:8123");
+        assert_eq!(cfg.cluster_name().unwrap(), Some("measure"));
+        assert!(!format!("{cfg:?}").contains("three"));
+        assert!(load("mode='single'", "http://three:8123").cluster_name().is_err());
+    }
+
+    #[test]
     fn clickhouse_debug_redacts_password() {
         let config = ClickhouseConfig {
+            path_shard_dsns: None,
             mode: Default::default(),
             cluster: None,
             dsn: "http://dsn-user:dsn-secret@clickhouse.internal".to_string(),

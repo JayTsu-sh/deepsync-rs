@@ -52,6 +52,9 @@ batch_size = 100000       # Batch size for file entries
 [database.clickhouse]
 mode = "single"          # single | cluster
 # cluster = "clickhouse"  # Required for cluster mode; omit for single mode
+# Optional, separate new database only. Three equal-weight shards, two replicas each.
+# One HTTP endpoint per shard in order. Ordinary full scans use two writers per shard, up to 32768 entries each.
+# path_shard_dsns = ["http://shard1:8123", "http://shard2:8123", "http://shard3:8123"]
 # ClickHouse specific configuration
 dsn = "http://localhost:8123"  # DSN format: http://host:port
 dial_timeout = 5          # Connection timeout (seconds)

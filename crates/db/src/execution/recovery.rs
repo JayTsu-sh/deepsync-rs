@@ -23,6 +23,7 @@ use tokio::{
 use tokio_util::{sync::CancellationToken, task::AbortOnDropHandle};
 use tracing::{debug, warn};
 
+const PATH_PROBES: std::ops::RangeInclusive<u64> = 1..=3;
 const RECOVERY_WINDOW: Duration = Duration::from_secs(3);
 const PROBE_INTERVAL: Duration = Duration::from_secs(1);
 const PROBE_TIMEOUT: Duration = Duration::from_secs(1);
@@ -58,6 +59,8 @@ struct Inner {
     transport: ScanHttpCancellation,
     probe: Client,
     probe_cluster: Option<String>,
+    shard_probes: Option<[Client; 3]>,
+    shard_users: AtomicU64,
 }
 
 #[derive(Clone)]
@@ -120,12 +123,18 @@ impl ScanDatabaseExecution {
         probe.dial_timeout = probe.dial_timeout.min(1);
         probe.read_timeout = probe.read_timeout.min(1);
         let (terminal, _) = watch::channel(None);
+        let probe = build_client(&probe, None)?.with_validation(false);
+        let shard_probes = config
+            .path_shard_dsns
+            .as_ref()
+            .map(|dsns| dsns.each_ref().map(|dsn| probe.clone().with_url(dsn)));
         Ok(Self {
             request_phase: None,
             inner: Arc::new(Inner {
                 origin: Instant::now(),
                 last_ack_millis: AtomicU64::new(0),
-                next_operation: AtomicU64::new(1),
+                // 0 为主入口，1..=3 为路径分片 HTTP 入口。业务请求另用独立编号。
+                next_operation: AtomicU64::new(*PATH_PROBES.end() + 1),
                 monitoring: AtomicBool::new(false),
                 recovering: AtomicBool::new(false),
                 expired: AtomicBool::new(false),
@@ -134,7 +143,9 @@ impl ScanDatabaseExecution {
                 terminal,
                 stopping: CancellationToken::new(),
                 transport: ScanHttpCancellation::default(),
-                probe: build_client(&probe, None)?.with_validation(false),
+                probe,
+                shard_probes,
+                shard_users: AtomicU64::new(0),
                 probe_cluster: config.cluster_name()?.map(str::to_owned),
             }),
         })
@@ -202,6 +213,19 @@ impl ScanDatabaseExecution {
         Ok(ConnectivityWatch { stop, task })
     }
 
+    pub(crate) fn monitor_path_shards(&self) -> impl Drop + use<> {
+        struct Active(Arc<Inner>);
+        impl Drop for Active {
+            fn drop(&mut self) {
+                if self.0.shard_users.fetch_sub(1, Ordering::AcqRel) == 1 {
+                    self.0.changed.notify_waiters();
+                }
+            }
+        }
+        self.inner.shard_users.fetch_add(1, Ordering::AcqRel);
+        Active(self.inner.clone())
+    }
+
     fn acknowledged(&self) {
         self.inner.last_ack_millis.store(
             u64::try_from(self.inner.origin.elapsed().as_millis()).unwrap_or(u64::MAX),
@@ -210,17 +234,31 @@ impl ScanDatabaseExecution {
     }
 
     async fn recovered(&self, operation: u64) {
-        self.acknowledged();
+        if !PATH_PROBES.contains(&operation) {
+            self.acknowledged();
+        }
+        self.resolve_operation(operation, true).await;
+    }
+
+    async fn resolve_operation(&self, operation: u64, acknowledged: bool) {
         if !self.inner.recovering.load(Ordering::Acquire) {
             return;
         }
         let mut state = self.inner.recovery.lock().await;
-        state.failed.remove(&operation);
+        if state.failed.remove(&operation).is_none() {
+            return;
+        }
         if state.first_operation == Some(operation) {
             state.first_operation = state.failed.keys().copied().min();
         }
-        debug!(operation, unresolved_operations = ?state.failed.keys(), "ClickHouse request acknowledged during recovery");
+        debug!(operation, acknowledged, unresolved_operations = ?state.failed.keys(), "ClickHouse recovery operation closed");
         if state.failed.is_empty() {
+            if acknowledged && let Some(started) = state.started {
+                tracing::info!(
+                    recovery_ms = started.elapsed().as_millis(),
+                    "ClickHouse connection recovery finished"
+                );
+            }
             *state = Recovery::default();
             self.inner.recovering.store(false, Ordering::Release);
             self.inner.changed.notify_waiters();
@@ -233,7 +271,10 @@ impl ScanDatabaseExecution {
             let (error_class, server_code) = error.diagnostic_class();
             warn!(
                 operation,
-                error_class, server_code, "ClickHouse connection recovery started"
+                execution_elapsed_ms = self.inner.origin.elapsed().as_millis(),
+                error_class,
+                server_code,
+                "ClickHouse connection recovery started"
             );
         }
         state.started.get_or_insert_with(Instant::now);
@@ -255,7 +296,11 @@ impl ScanDatabaseExecution {
             && let Some(cause) = state.first_operation.and_then(|id| state.failed.get(&id))
         {
             self.inner.expired.store(true, Ordering::Release);
-            warn!(unresolved_operations = ?state.failed.keys(), "ClickHouse connection recovery window exhausted");
+            warn!(
+                recovery_ms = state.started.map(|start| start.elapsed().as_millis()),
+                unresolved_operations = ?state.failed.keys(),
+                "ClickHouse connection recovery window exhausted"
+            );
             self.inner.terminal.send_replace(Some(cause.clone()));
             self.inner.changed.notify_waiters();
         }
@@ -368,6 +413,15 @@ impl ScanDatabaseExecution {
     async fn monitor(&self, done: CancellationToken) {
         let mut next_probe = Instant::now() + PROBE_INTERVAL;
         loop {
+            if self.inner.shard_probes.is_some()
+                && self.inner.shard_users.load(Ordering::Acquire) == 0
+                && self.inner.recovering.load(Ordering::Acquire)
+            {
+                // 普通全量写入结束后释放探测票据，不清除业务请求的独立失败。
+                for id in PATH_PROBES {
+                    self.resolve_operation(id, false).await;
+                }
+            }
             let deadline = self.expire_if_due().await;
             if self.failure().is_some() || self.inner.stopping.is_cancelled() {
                 return;
@@ -383,40 +437,70 @@ impl ScanDatabaseExecution {
             }
             let elapsed = u64::try_from(self.inner.origin.elapsed().as_millis()).unwrap_or(u64::MAX);
             let idle = elapsed.saturating_sub(self.inner.last_ack_millis.load(Ordering::Relaxed));
-            if Duration::from_millis(idle) < PROBE_INTERVAL && !self.inner.recovering.load(Ordering::Acquire) {
-                next_probe = Instant::now() + PROBE_INTERVAL;
-                continue;
-            }
+            // 分片写入的业务应答不能证明独立主入口可用。
+            let primary = self.inner.shard_users.load(Ordering::Acquire) > 0
+                || Duration::from_millis(idle) >= PROBE_INTERVAL
+                || self.inner.recovering.load(Ordering::Acquire);
             let remaining = deadline.map_or(PROBE_TIMEOUT, |deadline| {
                 deadline.saturating_duration_since(Instant::now()).min(PROBE_TIMEOUT)
             });
-            let result = select! {
+            let probes = async {
+                let main = async {
+                    if primary {
+                        self.probe_endpoint(0, self.probe_query(), remaining).await;
+                    }
+                };
+                let paths = async {
+                    if self.inner.shard_users.load(Ordering::Acquire) > 0
+                        && let Some([a, b, c]) = &self.inner.shard_probes
+                    {
+                        // 入口可达性独立于集群内部复制链路。三个请求并行，共用同一剩余预算。
+                        tokio::join!(
+                            self.probe_endpoint(1, a.query("SELECT toUInt8(1)"), remaining),
+                            self.probe_endpoint(2, b.query("SELECT toUInt8(1)"), remaining),
+                            self.probe_endpoint(3, c.query("SELECT toUInt8(1)"), remaining),
+                        );
+                    }
+                };
+                tokio::join!(main, paths);
+            };
+            select! {
                 () = done.cancelled() => return,
                 () = self.inner.stopping.cancelled() => return,
-                result = timeout(remaining, self.probe_query().fetch_one::<u8>()) => result,
-            };
-            match result {
-                Ok(Ok(1)) => self.recovered(0).await,
-                Ok(Ok(_)) => {
-                    self.failed_operation(0, self.recovery_cause(DatabaseError::ClusterProbeIncomplete))
-                        .await
-                }
-                Ok(Err(error)) => {
-                    let error = DatabaseError::from(error);
-                    if !error.is_transient_connectivity_failure() {
-                        // 本次探测已收到明确的终态，不能把它先前的瞬时失败另计一次。
-                        self.recovered(0).await;
-                        self.inner.terminal.send_replace(Some(self.recovery_cause(error)));
-                        return;
-                    }
-                    self.failed_operation(0, self.recovery_cause(error)).await;
-                }
-                Err(error) => {
-                    self.failed_operation(0, self.recovery_cause(DatabaseError::ProbeTimeout { source: error }))
-                        .await
-                }
+                () = probes => {}
             }
             next_probe = Instant::now() + PROBE_INTERVAL;
+        }
+    }
+
+    async fn probe_endpoint(&self, id: u64, query: Query, remaining: Duration) {
+        let started = Instant::now();
+        let result = timeout(remaining, query.fetch_one::<u8>()).await;
+        if id != 0 && self.inner.shard_users.load(Ordering::Acquire) == 0 {
+            return;
+        }
+        let error = match result {
+            Ok(Ok(1)) => return self.recovered(id).await,
+            Ok(Ok(_)) => DatabaseError::ClusterProbeIncomplete,
+            Ok(Err(error)) => DatabaseError::from(error),
+            Err(source) => DatabaseError::ProbeTimeout { source },
+        };
+        warn!(
+            probe = id,
+            probe_ms = started.elapsed().as_millis(),
+            "ClickHouse connectivity probe failed"
+        );
+        if error.is_transient_connectivity_failure() {
+            self.failed_operation(id, self.recovery_cause(error)).await;
+        } else {
+            self.resolve_operation(id, false).await;
+            self.inner.terminal.send_if_modified(|current| {
+                if current.is_some() {
+                    return false;
+                }
+                *current = Some(self.recovery_cause(error));
+                true
+            });
         }
     }
 

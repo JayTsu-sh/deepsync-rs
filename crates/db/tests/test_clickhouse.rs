@@ -9,6 +9,7 @@ mod observed_fixtures;
 mod clickhouse_integration_tests {
     // 标准库
     use super::migration_fixtures;
+    use db::scan::ObservationTarget;
     use std::path::PathBuf;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -63,6 +64,7 @@ mod clickhouse_integration_tests {
 
     fn setup_test_db_with_job_id(job_id: &str) -> ClickHouseDatabase {
         let config = ClickHouseConfig {
+            path_shard_dsns: None,
             mode: Default::default(),
             cluster: None,
             dsn: std::env::var("LAB_CLICKHOUSE_DSN").unwrap_or_else(|_| "http://10.131.9.11:8123".to_string()),
@@ -80,6 +82,7 @@ mod clickhouse_integration_tests {
 
     fn lab_clickhouse_config(database: String) -> ClickHouseConfig {
         ClickHouseConfig {
+            path_shard_dsns: None,
             mode: Default::default(),
             cluster: None,
             dsn: std::env::var("LAB_CLICKHOUSE_DSN").unwrap_or_else(|_| "http://10.131.9.11:8123".to_string()),
@@ -433,7 +436,10 @@ mod clickhouse_integration_tests {
             version_index: None,
         })];
         store.write_resume_events(&candidates, 10).await.unwrap();
-        store.write_candidate_observations(&[added], &candidates).await.unwrap();
+        store
+            .write_observations(&[added], ObservationTarget::Incremental(&candidates))
+            .await
+            .unwrap();
         let hash = clickhouse_client(&config)
             .query(&format!(
                 "SELECT metadata_hash FROM {} FINAL WHERE relative_path='added'",
@@ -448,12 +454,15 @@ mod clickhouse_integration_tests {
             matches!(events.as_slice(),[ScanFinalEvent::Added(row)] if row.size==17 && row.current_state==generation)
         );
         store
-            .write_candidate_observations(&[observation(99)], &candidates)
+            .write_observations(&[observation(99)], ObservationTarget::Incremental(&candidates))
             .await
             .unwrap();
         let events = collect_final_events(&store, 10).await.unwrap();
         assert!(matches!(events.as_slice(),[ScanFinalEvent::Added(row)] if row.size==99));
-        store.write_observations(&[observation(99)], false).await.unwrap();
+        store
+            .write_observations(&[observation(99)], ObservationTarget::Checkpointed)
+            .await
+            .unwrap();
         let hash = clickhouse_client(&config)
             .query(&format!(
                 "SELECT metadata_hash FROM {} FINAL WHERE relative_path='added'",
@@ -555,7 +564,7 @@ mod clickhouse_integration_tests {
                     observation("gone", 23, b"deleted"),
                     observation("keep", 1, b"keep"),
                 ],
-                false,
+                ObservationTarget::Checkpointed,
             )
             .await
             .unwrap();
@@ -585,7 +594,10 @@ mod clickhouse_integration_tests {
         store.begin_resume_batch(&current).await.unwrap();
         let events = store.detect_resume_batch_events(&current).await.unwrap();
         store.write_resume_events(&events, state.event_time).await.unwrap();
-        store.write_observations(&current, false).await.unwrap();
+        store
+            .write_observations(&current, ObservationTarget::Checkpointed)
+            .await
+            .unwrap();
         state.phase = 1;
         state.advance().unwrap();
         store.save_resume_state(&state).await.unwrap();
@@ -1026,6 +1038,7 @@ mod clickhouse_integration_tests {
     #[tokio::test]
     async fn failed_begin_does_not_enable_commit() {
         let config = ClickHouseConfig {
+            path_shard_dsns: None,
             mode: Default::default(),
             cluster: None,
             dsn: "http://127.0.0.1:1".to_string(),
@@ -1083,6 +1096,7 @@ mod clickhouse_integration_tests {
     #[tokio::test]
     async fn query_scan_state_preserves_connection_error() {
         let config = ClickHouseConfig {
+            path_shard_dsns: None,
             mode: Default::default(),
             cluster: None,
             dsn: "http://127.0.0.1:1".to_string(),

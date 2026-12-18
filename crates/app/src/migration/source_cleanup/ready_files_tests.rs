@@ -122,6 +122,7 @@ async fn failure_case(peer_failed: bool) -> TestResult {
     let token = CancellationToken::new();
     // 只构造已有执行作用域，不连接数据库；该测试仅观察清理门闩及最初原因。
     let config = ClickhouseConfig {
+        path_shard_dsns: None,
         mode: ClickHouseMode::default(),
         cluster: None,
         dsn: "http://127.0.0.1:9".into(),

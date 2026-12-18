@@ -240,7 +240,7 @@ impl NativeScanAccess<'_> {
              WHERE (relative_path,version_id) NOT IN
                 (SELECT assumeNotNull(comment),version_id FROM {events} AND operation_type='rename')"
         );
-        // 分片按 job_id 固定。全局排序保证同一身份先交付候选，再交付相邻的旧键；
+        // 全局排序保证同一身份先交付候选，再交付相邻的旧键；
         // 重连只跳过已交付的键，不依赖可能已删除的前缀长度。
         let key = "(isNull(file_handle),ifNull(file_handle,''),toUInt8(origin!=0),relative_path,version_id,origin)";
         format!("SELECT * FROM ({current} UNION ALL {old}) WHERE ? OR {key} > ? ORDER BY {key}")

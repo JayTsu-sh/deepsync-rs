@@ -4,22 +4,22 @@ import { useSystemSettings } from '../useSystemSettings'
 
 vi.mock('../../api/config', () => ({ getConfig: vi.fn(), testClickhouse: vi.fn(), updateConfig: vi.fn() }))
 
-it('地址校验失败不提交，接口失败保留原始错误并恢复保存按钮', async () => {
+it('分片校验失败不提交，接口失败保留原始错误并恢复保存按钮', async () => {
   const settings = useSystemSettings()
   vi.mocked(getConfig).mockResolvedValueOnce({ items: [] })
   await settings.fetchSettings()
   settings.clickhouseMode.value = 'cluster'
-  settings.dsn.value = 'http://invalid/path'
+  settings.pathShardDsns.value = 'http://a http://a http://b'
   await expect(settings.saveSettings('db')).rejects.toMatchObject({ name: 'ValidationError' })
   expect(updateConfig).not.toHaveBeenCalled()
-  settings.dsn.value = 'http://db:8123'
+  settings.pathShardDsns.value = 'http://a http://b http://c'
   const failure = new Error('配置未保存')
   vi.mocked(updateConfig).mockRejectedValueOnce(failure)
   await expect(settings.saveSettings('db')).rejects.toBe(failure)
   expect(settings.saving.value).toBe(false)
 })
 
-it('加载成功前拒绝提交，日志设置不受未保存的地址错误影响', async () => {
+it('加载成功前拒绝提交，日志设置不受未保存的分片错误影响', async () => {
   vi.mocked(updateConfig).mockClear()
   const settings = useSystemSettings()
   await settings.saveSettings('db')
@@ -29,7 +29,7 @@ it('加载成功前拒绝提交，日志设置不受未保存的地址错误影�
   await settings.fetchSettings()
   expect(settings.logLevel.value).toBe('trace')
   settings.clickhouseMode.value = 'cluster'
-  settings.dsn.value = 'http://invalid/path'
+  settings.pathShardDsns.value = 'http://one'
   await Promise.all([settings.saveSettings('log'), settings.saveSettings('log')])
   expect(updateConfig).toHaveBeenCalledTimes(1)
   expect(updateConfig).toHaveBeenCalledWith([{ key: 'log.level', value: 'trace' }])

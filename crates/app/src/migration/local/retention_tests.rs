@@ -183,6 +183,7 @@ async fn real_retention_events_preserve_targets_and_archive_successful_callbacks
     let admin = Client::default().with_url(&dsn).with_user("default");
     for cluster in [false, true] {
         let config = ClickHouseConfig {
+            path_shard_dsns: None,
             mode: if cluster {
                 ClickHouseMode::Cluster
             } else {

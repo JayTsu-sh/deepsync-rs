@@ -336,7 +336,7 @@ deepsync -c config.toml scan --id archive_scan --resume /mnt/archive
 基础记录和增量事件会幂等去重，包括同一 S3 key 的不同版本。
 检查点扫描直接把 `Arc<ObservedEntry>` 分发到统计和 ClickHouse 消费者的独立有界队列，
 不经过 `EntryEnum` 转换。普通条目只等待各队列接收；队列满时对上游施加背压。
-ClickHouse 写入当前批次时，下一批在有界队列中积累；同一任务的数据库批次保持顺序。
+ClickHouse 写入当前批次时，下一批在有界队列中积累；同一路径的观察记录保持源端交付顺序。
 检查点屏障等待所有消费者处理完前序数据、数据库确认持久化后，才保存游标及对应累计统计。
 必要消费者退出或写入失败会终止执行，保留上次已确认断点。基础表同时保存原生 opaque snapshot。
 
@@ -771,6 +771,31 @@ Rust DeepSync 使用TOML格式的配置文件。配置优先级为：**CLI 命�
 - `[sync]` 下的 `enable_integrity_check`、`enable_acl`、`qos`、`peak_qos_rate`、`block_size`
 
 Rust DeepSync 使用 ClickHouse 存储扫描和同步状态。
+
+**三分片双副本集群的全量扫描**
+
+默认按任务分片。大型任务可在集群上预先创建独立的空数据库，在已有连接配置中按分片编号添加三个可信入口。
+每个入口固定指向对应分片中的一个实例。分片须等权、各有两个副本并启用内部复制，所有实例须使用一致的集群定义。
+入口沿用主连接的用户和密码，地址中不能放凭据、参数或额外路径。Web 系统设置的“路径分片”中每行填一个入口。
+
+```toml
+[database]
+enabled = true
+batch_size = 100000
+
+[database.clickhouse]
+mode = "cluster"
+cluster = "clickhouse"
+database = "deepsync_paths"
+dsn = "http://shard1:8123"
+path_shard_dsns = ["http://shard1:8123", "http://shard2:8123", "http://shard3:8123"]
+```
+
+- 主连接必须指向六个副本之一，分片入口按分片顺序直连固定副本。所有节点须共用同一 Keeper 集群。建表中断造成副本缺失时，先恢复副本再重试初始化或清理。
+- 首次全量扫描不带 `--resume` 时，每分片两路，每路最多 32,768 条或配置的更小批次。六路均收到双副本确认后才能提交。
+- 续扫和增量继续使用原有检查点和批次策略。基线、增量事件、临时批次和临时键按任务和路径分布。任务状态与断点仍按任务保存。
+- 同一库的 CLI、Web 和后续任务须保持布局一致。切换时连同数据库名一起切换，新库先重建全量基线。程序会拒绝在不同分片键的扫描表上初始化或清理任务。
+- 移除 `path_shard_dsns` 并换回原库可继续使用原有数据。两库之间不会自动同步。已有数据时不要更改分片数量、权重或顺序。
 
 **ClickHouse 远程访问配置：**
 

@@ -220,6 +220,7 @@ async fn real_directory_metadata_failures_are_all_reported_and_recoverable() -> 
     let admin = Client::default().with_url(&dsn).with_user("default");
     for cluster in [false, true] {
         let config = ClickHouseConfig {
+            path_shard_dsns: None,
             mode: if cluster {
                 ClickHouseMode::Cluster
             } else {

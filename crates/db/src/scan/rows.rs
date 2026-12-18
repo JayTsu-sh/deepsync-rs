@@ -231,8 +231,22 @@ pub(crate) struct NativeScanRecord<'a> {
     pub copy_target_version: Option<&'a str>,
 }
 // 按主要变长字段估算请求负载，软上限最多超出一行。逐行编码后无需保留整批 snapshot。
-const MAX_NATIVE_REQUEST_BYTES: usize = 16 * 1024 * 1024;
-const MAX_NATIVE_REQUEST_ROWS: usize = 65_536;
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct RequestLimits {
+    bytes: usize,
+    rows: usize,
+}
+
+impl RequestLimits {
+    pub(crate) const STANDARD: Self = Self {
+        bytes: 16 * 1024 * 1024,
+        rows: 65_536,
+    };
+    pub(crate) const CLUSTER_FULL: Self = Self {
+        bytes: 64 * 1024 * 1024,
+        rows: 131_072,
+    };
+}
 
 /// 重试只复制当前观察及版本位置。写入方在 insert.end 成功后才能推进已确认游标。
 pub(crate) fn native_views(entries: &[Arc<ObservedEntry>]) -> impl Iterator<Item = ObservedView<'_>> + Clone {
@@ -242,15 +256,17 @@ pub(crate) fn native_views(entries: &[Arc<ObservedEntry>]) -> impl Iterator<Item
 pub(crate) fn native_request<'a>(
     views: &mut impl Iterator<Item = ObservedView<'a>>, generation: u8,
 ) -> impl Iterator<Item = Result<NativeScanRecord<'a>>> {
+    native_request_with_limits(views, generation, RequestLimits::STANDARD)
+}
+
+pub(crate) fn native_request_with_limits<'a>(
+    views: &mut impl Iterator<Item = ObservedView<'a>>, generation: u8, limits: RequestLimits,
+) -> impl Iterator<Item = Result<NativeScanRecord<'a>>> {
     let mut bytes = 0usize;
     let mut rows = 0usize;
-    let mut views = views.take(MAX_NATIVE_REQUEST_ROWS);
+    let mut views = views.take(limits.rows);
     iter::from_fn(move || {
-        let view = if bytes < MAX_NATIVE_REQUEST_BYTES {
-            views.next()
-        } else {
-            None
-        };
+        let view = if bytes < limits.bytes { views.next() } else { None };
         let Some(view) = view else {
             // 编码预算是主要变长列的估计值，实际写入确认由 insert.end 单独记录。
             tracing::debug!(rows, estimated_bytes = bytes, "Scan native request encoded");

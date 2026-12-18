@@ -107,6 +107,7 @@ async fn real_nfs_full_move_ready_window_and_combined_failure() -> Result<()> {
     let admin = Client::default().with_url(&dsn).with_user("default");
     for cluster in [false, true] {
         let config = ClickHouseConfig {
+            path_shard_dsns: None,
             mode: if cluster {
                 ClickHouseMode::Cluster
             } else {

@@ -14,6 +14,7 @@ pub mod analysis;
 mod checkpoint;
 mod commit;
 pub(crate) mod model;
+pub use cluster::layout::FullScanPlan;
 pub use model::*;
 pub(crate) mod candidate_cache;
 pub(crate) mod cluster;
@@ -91,6 +92,25 @@ pub struct ScanStore {
     cuts: ScanCuts,
 }
 
+/// 区分全量、检查点、临时表和增量写入，空候选集也保留增量语义。
+#[derive(Clone, Copy)]
+pub enum ObservationTarget<'a> {
+    Full,
+    Checkpointed,
+    Temporary,
+    /// 候选事件已持久化，随当前基线保存这些候选的可校验摘要。
+    Incremental(&'a [ObservedScanEvent]),
+}
+
+impl<'a> ObservationTarget<'a> {
+    pub(crate) fn candidates(self) -> &'a [ObservedScanEvent] {
+        match self {
+            Self::Incremental(events) => events,
+            _ => &[],
+        }
+    }
+}
+
 macro_rules! delegate {
     ($($name:ident($($param:ident:$ty:ty),*) -> $ret:ty;)*) => {$ (
         pub async fn $name(&self,$($param:$ty),*) -> $ret {
@@ -103,6 +123,15 @@ impl ScanStore {
     pub(crate) async fn ensure_metadata_available(config: &ClickHouseConfig, job: &str) -> Result<()> {
         ScanCuts::ensure_metadata_available(config, job).await
     }
+    /// 仅在普通全量使用分片入口期间探测它们，守卫随流水线收尾释放。
+    pub fn begin_full_scan(&self) -> Option<(FullScanPlan, impl Drop + use<>)> {
+        let Store::Cluster(store) = &self.inner else {
+            return None;
+        };
+        let plan = store.full_scan_plan()?;
+        Some((plan, self.queries.execution().monitor_path_shards()))
+    }
+
     /// 集群批次独享临时分区，连接池与扫描轮次共享；单机串行写入。
     pub fn batch_writer(&self) -> Option<Self> {
         match &self.inner {
@@ -269,19 +298,12 @@ impl ScanStore {
             Store::Cluster(store) => store.compare_native(entries).await,
         }
     }
-    pub async fn write_observations(&self, entries: &[Arc<ObservedEntry>], temporary: bool) -> Result<()> {
-        match &self.inner {
-            Store::Single(store) => store.write_native(entries, temporary).await,
-            Store::Cluster(store) => store.write_native(entries, temporary).await,
-        }
-    }
-    /// 候选事件已持久化后，随当前基线保存这些候选的可校验摘要。
-    pub async fn write_candidate_observations(
-        &self, entries: &[Arc<ObservedEntry>], candidates: &[ObservedScanEvent],
+    pub async fn write_observations(
+        &self, entries: &[Arc<ObservedEntry>], target: ObservationTarget<'_>,
     ) -> Result<()> {
         match &self.inner {
-            Store::Single(store) => store.write_native_candidates(entries, false, candidates).await,
-            Store::Cluster(store) => store.write_native_candidates(entries, false, candidates).await,
+            Store::Single(store) => store.write_native(entries, target).await,
+            Store::Cluster(store) => store.write_native(entries, target).await,
         }
     }
     pub async fn write_resume_events(&self, events: &[ObservedScanEvent], time: i64) -> Result<()> {

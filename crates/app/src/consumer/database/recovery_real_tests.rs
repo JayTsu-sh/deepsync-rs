@@ -44,6 +44,7 @@ impl Fixture {
         let required =
             |name| std::env::var(name).map_err(|_| AppError::ConfigError(format!("missing owned fixture {name}")));
         let mut config = ClickHouseConfig {
+            path_shard_dsns: None,
             mode: if cluster {
                 ClickHouseMode::Cluster
             } else {

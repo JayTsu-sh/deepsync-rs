@@ -8,6 +8,7 @@ use std::{
     sync::atomic::AtomicUsize,
 };
 use tokio::{sync::Barrier, task::yield_now, time::advance};
+use utils::app_config::ClickHouseMode;
 
 fn disconnected() -> DatabaseError {
     DatabaseError::from(ClickHouseError::Network(
@@ -374,5 +375,107 @@ async fn cancellation_releases_new_requests_waiting_at_the_recovery_gate() {
         timeout(Duration::from_millis(50), &mut request).await.unwrap().unwrap(),
         Err(DatabaseError::ScanCancelled)
     ));
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn one_stalled_path_endpoint_exhausts_the_shared_window_despite_other_acks() {
+    let primary = Blackhole::start(false).await;
+    let second = Blackhole::start(false).await;
+    let silent = Blackhole::start(false).await;
+    primary.responsive.store(true, Ordering::SeqCst);
+    second.responsive.store(true, Ordering::SeqCst);
+    let mut config = primary.config.clone();
+    config.mode = ClickHouseMode::Cluster;
+    config.cluster = Some("test".into());
+    config.path_shard_dsns = Some([config.dsn.clone(), second.config.dsn.clone(), silent.config.dsn.clone()]);
+    let execution = ScanDatabaseExecution::new(&config).unwrap();
+    let watch = execution.start_monitor().unwrap();
+    sleep(PROBE_INTERVAL + Duration::from_millis(200)).await;
+    assert_eq!(silent.requests.load(Ordering::SeqCst), 0);
+    let _guard = execution.monitor_path_shards();
+    let cause = timeout(Duration::from_secs(8), async {
+        loop {
+            execution.acknowledged();
+            select! {
+                error = execution.failed() => break error,
+                () = sleep(Duration::from_millis(200)) => {}
+            }
+        }
+    })
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(cause.is_transient_connectivity_failure());
+    assert_eq!(execution.recovery_window(), RECOVERY_WINDOW);
+    assert!(silent.requests.load(Ordering::SeqCst) > 0);
+    assert!(second.requests.load(Ordering::SeqCst) > 0);
+    watch.finish().await.unwrap();
+    primary.stop().await;
+    second.stop().await;
+    silent.stop().await;
+}
+
+#[tokio::test]
+async fn shard_writes_cannot_mask_a_stalled_independent_primary_endpoint() {
+    let primary = Blackhole::start(false).await;
+    let shards = [
+        Blackhole::start(false).await,
+        Blackhole::start(false).await,
+        Blackhole::start(false).await,
+    ];
+    let mut config = primary.config.clone();
+    config.mode = ClickHouseMode::Cluster;
+    config.cluster = Some("test".into());
+    config.path_shard_dsns = Some(shards.each_ref().map(|server| {
+        server.responsive.store(true, Ordering::SeqCst);
+        server.config.dsn.clone()
+    }));
+    let execution = ScanDatabaseExecution::new(&config).unwrap();
+    let _guard = execution.monitor_path_shards();
+    let watch = execution.start_monitor().unwrap();
+    timeout(Duration::from_secs(4), async {
+        while !execution.inner.recovering.load(Ordering::Acquire) {
+            execution.acknowledged();
+            sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(primary.requests.load(Ordering::SeqCst) > 0);
+    watch.finish().await.unwrap();
+    primary.stop().await;
+    for server in shards {
+        server.stop().await;
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn dropping_last_shard_guard_releases_only_path_probe_failures() {
+    let server = Blackhole::start(false).await;
+    let mut config = server.config.clone();
+    config.mode = ClickHouseMode::Cluster;
+    config.cluster = Some("test".into());
+    config.path_shard_dsns = Some([1, 2, 3].map(|id| format!("http://shard{id}:8123")));
+    let execution = ScanDatabaseExecution::new(&config).unwrap();
+    let first = execution.monitor_path_shards();
+    let last = execution.monitor_path_shards();
+    let write = execution.inner.next_operation.fetch_add(1, Ordering::Relaxed);
+    for id in [0, 1, 2, 3, write] {
+        execution.failed_operation(id, Arc::new(disconnected())).await;
+    }
+    let watch = execution.start_monitor().unwrap();
+    drop(first);
+    sleep(Duration::from_millis(1)).await;
+    assert_eq!(execution.inner.recovery.lock().await.failed.len(), 5);
+    drop(last);
+    sleep(Duration::from_millis(1)).await;
+    {
+        let state = execution.inner.recovery.lock().await;
+        assert_eq!(state.failed.len(), 2);
+        assert!(state.failed.contains_key(&0));
+        assert!(state.failed.contains_key(&write));
+    }
+    watch.finish().await.unwrap();
     server.stop().await;
 }

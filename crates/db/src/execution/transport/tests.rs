@@ -120,6 +120,7 @@ impl Blackhole {
         }));
         Self {
             config: ClickHouseConfig {
+                path_shard_dsns: None,
                 mode: ClickHouseMode::Single,
                 cluster: None,
                 dsn: format!("http://{address}"),
@@ -200,6 +201,7 @@ struct Number {
 #[ignore = "requires LAB_CLICKHOUSE_DSN pointing to a writable Single server"]
 async fn ordinary_writes_do_not_inherit_scan_block_deduplication() -> Result<()> {
     let config = ClickHouseConfig {
+        path_shard_dsns: None,
         mode: ClickHouseMode::Single,
         cluster: None,
         dsn: std::env::var("LAB_CLICKHOUSE_DSN").map_err(|error| DatabaseError::ConfigError(error.to_string()))?,
@@ -291,6 +293,7 @@ async fn cancellation_unblocks_an_upload_when_the_peer_stops_reading() {
         drop(socket);
     }));
     let config = ClickHouseConfig {
+        path_shard_dsns: None,
         mode: ClickHouseMode::Single,
         cluster: None,
         dsn: format!("http://{address}"),

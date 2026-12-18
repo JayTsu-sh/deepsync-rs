@@ -391,6 +391,7 @@ impl Drop for LiveDatabase {
 pub(crate) async fn live_database() -> LiveDatabase {
     let cluster = env::var("LAB_NOTIFICATION_CLICKHOUSE_CLUSTER").ok();
     let mut config = ClickHouseConfig {
+        path_shard_dsns: None,
         dsn: env::var("LAB_NOTIFICATION_CLICKHOUSE_DSN").expect("explicit isolated service required"),
         mode: if cluster.is_some() {
             ClickHouseMode::Cluster

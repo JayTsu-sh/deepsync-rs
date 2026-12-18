@@ -357,6 +357,7 @@ async fn real_copy_requests_freeze_cleanup_and_report_preflight_rejections() -> 
     let admin = Client::default().with_url(&dsn).with_user("default");
     for cluster in [false, true] {
         let config = ClickHouseConfig {
+            path_shard_dsns: None,
             mode: if cluster {
                 ClickHouseMode::Cluster
             } else {

@@ -391,6 +391,7 @@ async fn real_full_move_ready_window_does_not_wait_for_fact_receipts() -> Result
     let admin = Client::default().with_url(&dsn).with_user("default");
     for cluster in [false, true] {
         let config = ClickHouseConfig {
+            path_shard_dsns: None,
             mode: if cluster {
                 ClickHouseMode::Cluster
             } else {

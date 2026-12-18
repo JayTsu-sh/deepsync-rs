@@ -76,6 +76,7 @@ mod tests {
 
     fn config() -> ClickHouseConfig {
         ClickHouseConfig {
+            path_shard_dsns: None,
             mode: Default::default(),
             cluster: None,
             dsn: "http://127.0.0.1:8123".into(),

@@ -18,8 +18,17 @@ fn value(raw: &str) -> String {
 }
 
 pub(crate) fn parse_ch_config(all: &[(String, String)]) -> Result<Option<ChConfig>> {
-    let get = |key: &str| all.iter().find(|(k, _)| k == key).map(|(_, raw)| value(raw));
+    let raw = |key: &str| all.iter().find(|(k, _)| k == key).map(|(_, raw)| raw.as_str());
+    let get = |key: &str| raw(key).map(value);
+    // 页面用空字符串清除分片入口，其他值必须直接是数组。
+    let path_shard_dsns = raw("clickhouse_path_shard_dsns")
+        .filter(|text| !value(text).trim().is_empty())
+        .map(|text| serde_json::from_str(text).map_err(WebError::InvalidShardDsns))
+        .transpose()?;
     let Some(host) = get("clickhouse_host").filter(|host| !host.trim().is_empty()) else {
+        if path_shard_dsns.is_some() {
+            return Err(WebError::ValidationError("分片入口需要同时配置 ClickHouse 主机".into()));
+        }
         return Ok(None);
     };
     let port: u16 = get("clickhouse_port")
@@ -47,6 +56,7 @@ pub(crate) fn parse_ch_config(all: &[(String, String)]) -> Result<Option<ChConfi
         serde_json::from_value(Value::String(get("clickhouse_mode").unwrap_or_else(|| "single".into())))
             .map_err(|_| WebError::ValidationError("clickhouse_mode 必须是 single 或 cluster".into()))?;
     let connection = ClickhouseConfig {
+        path_shard_dsns,
         mode,
         cluster: get("clickhouse_cluster")
             .map(|name| name.trim().to_owned())
@@ -162,6 +172,23 @@ mod tests {
     }
 
     #[test]
+    fn path_shard_settings_preserve_order_and_require_three_cluster_origins() -> Result<()> {
+        let key = "clickhouse_path_shard_dsns";
+        let origins = r#"["http://z:8123","http://a:8123","http://b:8123"]"#;
+        let mut all = settings("cluster", "test_cluster");
+        all.push((key.into(), origins.into()));
+        let config = parse_ch_config(&all)?.ok_or_else(|| WebError::ValidationError("missing fixture".into()))?;
+        assert_eq!(config.connection.path_shard_dsns, Some(serde_json::from_str(origins)?));
+        all.pop();
+        all.push((key.into(), r#"["http://a"]"#.into()));
+        assert!(parse_ch_config(&all).is_err());
+        let mut single = settings("single", "");
+        single.push((key.into(), origins.into()));
+        assert!(parse_ch_config(&single).is_err());
+        Ok(())
+    }
+
+    #[test]
     fn mode_and_batch_are_validated_before_applying_settings() -> Result<()> {
         let single = parse_ch_config(&settings("single", ""))?
             .ok_or_else(|| WebError::ValidationError("missing fixture".into()))?;
@@ -200,6 +227,29 @@ mod tests {
         assert_eq!(
             json["error"],
             "Validation error: 请填写有效的 ClickHouse 主机，端口应单独设置"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn invalid_shard_array_preserves_json_source_and_redacts_response()
+    -> std::result::Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        let mut all = settings("cluster", "test_cluster");
+        all.push((
+            "clickhouse_path_shard_dsns".into(),
+            r#""http://user:secret@host""#.into(),
+        ));
+        let Err(error) = parse_ch_config(&all) else {
+            panic!("分片配置必须是数组")
+        };
+        assert!(StdError::source(&error).is_some_and(|e| e.is::<serde_json::Error>()));
+        let response = error.into_response();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        let body = to_bytes(response.into_body(), 4096).await?;
+        let json: serde_json::Value = serde_json::from_slice(&body)?;
+        assert_eq!(
+            json["error"],
+            "Validation error: clickhouse_path_shard_dsns 必须是包含三个分片入口的 JSON 数组"
         );
         Ok(())
     }

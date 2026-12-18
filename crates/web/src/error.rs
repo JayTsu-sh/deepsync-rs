@@ -32,6 +32,9 @@ pub enum WebError {
     #[error("Validation error: 请填写有效的 ClickHouse 主机，端口应单独设置")]
     InvalidClickHouseHost(#[source] <Url as FromStr>::Err),
 
+    #[error("Validation error: clickhouse_path_shard_dsns 必须是包含三个分片入口的 JSON 数组")]
+    InvalidShardDsns(#[source] serde_json::Error),
+
     /// `SQLite` 数据库错误
     #[error("Database error: {0}")]
     DatabaseError(#[from] sqlx::Error),
@@ -184,6 +187,7 @@ impl IntoResponse for WebError {
             WebError::ValidationError(_)
             | WebError::ClickHouseConfigInvalid(_)
             | WebError::InvalidClickHouseHost(_)
+            | WebError::InvalidShardDsns(_)
             | WebError::InvalidTaskState { .. }
             | WebError::JsonRejectionError(_) => StatusCode::BAD_REQUEST,
 

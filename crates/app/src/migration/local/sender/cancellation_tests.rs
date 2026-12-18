@@ -161,6 +161,7 @@ async fn peer_failure_releases_send_backpressure_and_preserves_the_original_type
     let token = CancellationToken::new();
     // 构造作用域不发送数据库请求；此用例只验证已有作用域对子任务失败的取消传播。
     let config = ClickhouseConfig {
+        path_shard_dsns: None,
         mode: Default::default(),
         cluster: None,
         dsn: "http://127.0.0.1:9".into(),
