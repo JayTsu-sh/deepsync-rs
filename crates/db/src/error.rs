@@ -10,6 +10,7 @@
 // 无
 
 // 外部crate
+use clickhouse::error::Error as ClickHouseError;
 use data_mover::model::SnapshotDecodeError;
 use hyper_util::client::legacy::Error as HyperClientError;
 use std::error::Error as StdError;
@@ -256,7 +257,41 @@ impl From<clickhouse::error::Error> for DatabaseError {
     }
 }
 
+/// 只读扫描预检的失败原因，不包含服务器返回的诊断文本。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScanPreflightFailure {
+    Configuration,
+    AccessDenied,
+    Connectivity,
+    Cancelled,
+    Other,
+}
+
 impl DatabaseError {
+    pub fn scan_preflight_failure(&self) -> ScanPreflightFailure {
+        match self {
+            Self::RequestFailureInPhase { source, .. } => source.scan_preflight_failure(),
+            Self::ScanRequestFailed { source } | Self::ScanDatabaseUnavailable { source, .. } => {
+                source.scan_preflight_failure()
+            }
+            Self::ConfigError(_) => ScanPreflightFailure::Configuration,
+            _ if self.is_confirmed_scan_cancellation() => ScanPreflightFailure::Cancelled,
+            _ if self.is_transient_connectivity_failure() => ScanPreflightFailure::Connectivity,
+            Self::ClickHouseError(ClickHouseError::BadResponse(message)) => {
+                match server_error_code(message) {
+                    // UNKNOWN_DATABASE / CLUSTER_DOESNT_EXIST
+                    Some(81 | 701) => ScanPreflightFailure::Configuration,
+                    Some(192..=194 | 497 | 516) => ScanPreflightFailure::AccessDenied,
+                    _ if matches!(message.as_str(), "401 Unauthorized" | "403 Forbidden") => {
+                        ScanPreflightFailure::AccessDenied
+                    }
+                    _ => ScanPreflightFailure::Other,
+                }
+            }
+            _ => ScanPreflightFailure::Other,
+        }
+    }
+
     /// 日志只暴露稳定分类和服务端数字码，原始响应可能含 SQL 或绑定值，留在 typed cause 中。
     pub fn diagnostic_class(&self) -> (&'static str, Option<u32>) {
         match self {

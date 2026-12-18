@@ -66,6 +66,42 @@ impl EndpointRepository for SqliteEndpointRepo {
         let endpoint_type = endpoint.endpoint_type.to_string();
         let updated_at = endpoint.updated_at.to_rfc3339();
 
+        // 连通性检查后再取得写锁，与任务启动事务串行，避免迟到的强制编辑覆盖运行端点。
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let running: Vec<String> = sqlx::query_scalar(
+            "SELECT name FROM migration_tasks WHERE status='running' AND (source_endpoint_id=? OR dest_endpoint_id=?)",
+        )
+        .bind(&endpoint.id)
+        .bind(&endpoint.id)
+        .fetch_all(&mut *tx)
+        .await?;
+        if !running.is_empty() {
+            return Err(WebError::EndpointInUseByRunningTask(running.join(", ")));
+        }
+        let (old_type, old_config, old_version): (String, String, String) =
+            sqlx::query_as("SELECT endpoint_type,config_json,updated_at FROM endpoints WHERE id=?")
+                .bind(&endpoint.id)
+                .fetch_optional(&mut *tx)
+                .await?
+                .ok_or_else(|| WebError::EndpointNotFound(endpoint.id.clone()))?;
+        if old_type != endpoint_type || serde_json::from_str::<EndpointConfig>(&old_config)? != endpoint.config {
+            // 与端点版本一起提交，防止下一轮在旧数据上做增量或续扫。
+            sqlx::query(
+                "UPDATE migration_tasks SET config_json=json_set(config_json,'$.reset_scan_on_start',json('true'))
+                 WHERE source_endpoint_id=? AND task_type='scan' AND status!='deleting'",
+            )
+            .bind(&endpoint.id)
+            .execute(&mut *tx)
+            .await?;
+        } else {
+            // 改名延续已有归属，但不能使更早的失效基线重新有效。
+            sqlx::query("UPDATE task_scan_sources SET source_version=? WHERE endpoint_id=? AND source_version=?")
+                .bind(&updated_at)
+                .bind(&endpoint.id)
+                .bind(old_version)
+                .execute(&mut *tx)
+                .await?;
+        }
         let result = sqlx::query(
             "UPDATE endpoints SET name = ?, endpoint_type = ?, config_json = ?, updated_at = ? WHERE id = ?",
         )
@@ -74,13 +110,14 @@ impl EndpointRepository for SqliteEndpointRepo {
         .bind(&config_json)
         .bind(&updated_at)
         .bind(&endpoint.id)
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await
         .map_err(|e| map_unique_violation(e, "Endpoint", &endpoint.name))?;
 
         if result.rows_affected() == 0 {
             return Err(WebError::EndpointNotFound(endpoint.id.clone()));
         }
+        tx.commit().await?;
         Ok(())
     }
 

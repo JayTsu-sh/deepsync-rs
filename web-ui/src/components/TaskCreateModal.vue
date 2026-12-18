@@ -39,6 +39,9 @@ const {
   showAdvanced,
   showFilter,
   endpointOptions,
+  destPathOptions,
+  destPathError,
+  loadingPaths,
   sourceLabel,
   sourcePlaceholder,
   fetchData,
@@ -112,6 +115,17 @@ async function onSubmit() {
               v-model:value="form.dest_endpoint_id"
               :options="endpointOptions"
               placeholder="选择目标迁移目标"
+              clearable
+            />
+          </NFormItem>
+
+          <NFormItem v-if="needDest && form.dest_endpoint_id" label="目标子路径" :feedback="destPathError || undefined"
+            :validation-status="destPathError ? 'error' : undefined">
+            <NSelect
+              v-model:value="form.dest_path_id"
+              :options="destPathOptions"
+              :loading="loadingPaths"
+              placeholder="使用目标端点根目录"
               clearable
             />
           </NFormItem>

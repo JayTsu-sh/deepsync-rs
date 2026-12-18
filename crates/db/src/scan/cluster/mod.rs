@@ -335,6 +335,8 @@ impl ClusterScanStore {
         for table in ["base_local", "incremental_local", "state_local", "scan_resume_local"] {
             if present.contains(table) {
                 self.client
+                    .clone()
+                    .with_option("max_partition_size_to_drop", "0")
                     .query(&format!(
                         "ALTER TABLE {database}.{table} ON CLUSTER {cluster} DROP PARTITION ?"
                     ))
@@ -460,32 +462,6 @@ impl ClusterScanStore {
             Err(DatabaseError::ClickHouseError(ClickHouseError::RowNotFound)) => Ok(None),
             Err(e) => Err(e),
         }
-    }
-    pub(crate) async fn resume_execution_is_incremental(&self) -> Result<bool> {
-        let database = identifier(&self.database)?;
-        let exists: u64 = self
-            .client
-            .query("SELECT count() FROM system.tables WHERE database=? AND name='scan_resume'")
-            .bind(&self.database)
-            .fetch_quorum_one()
-            .await?;
-        if exists == 0 {
-            return Ok(false);
-        }
-        match self
-            .client
-            .query(&format!(
-                "SELECT incremental,phase FROM {database}.scan_resume FINAL WHERE job_id=?"
-            ))
-            .bind(&self.job_id)
-            .fetch_quorum_one::<(bool, u8)>()
-            .await
-        {
-            Ok((incremental, phase)) if ScanResumeState::is_active_phase(phase) => return Ok(incremental),
-            Ok(_) | Err(DatabaseError::ClickHouseError(ClickHouseError::RowNotFound)) => {}
-            Err(error) => return Err(error),
-        }
-        self.has_baseline().await
     }
     pub(crate) async fn has_baseline(&self) -> Result<bool> {
         Ok(self.committed().await?.is_some())

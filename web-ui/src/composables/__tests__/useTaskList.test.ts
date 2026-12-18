@@ -2,11 +2,12 @@ import { describe, it, expect, vi, beforeEach } from 'vitest'
 
 vi.mock('../../api/tasks', () => ({
   listTasks: vi.fn().mockResolvedValue([]),
+  startTask: vi.fn().mockResolvedValue('execution'),
   deleteTask: vi.fn().mockResolvedValue(undefined),
 }))
 
 import { useTaskList } from '../useTaskList'
-import { listTasks } from '../../api/tasks'
+import { deleteTask, listTasks } from '../../api/tasks'
 import type { MigrationTask } from '../../api/tasks'
 
 function makeTask(overrides: Partial<MigrationTask> & { id: string; name: string }): MigrationTask {
@@ -69,15 +70,15 @@ describe('useTaskList - 搜索过滤', () => {
   })
 })
 
-describe('useTaskList - fetchTasks', () => {
-  it('fetchTasks 正确设置 loading 状态并获取数据', async () => {
+describe('useTaskList - reload', () => {
+  it('reload 正确设置 loading 状态并获取数据', async () => {
     const mockTasks = [makeTask({ id: '1', name: '测试任务' })]
     vi.mocked(listTasks).mockResolvedValueOnce(mockTasks)
 
     const list = useTaskList()
     expect(list.loading.value).toBe(false)
 
-    const promise = list.fetchTasks()
+    const promise = list.reload()
     expect(list.loading.value).toBe(true)
 
     await promise
@@ -85,11 +86,38 @@ describe('useTaskList - fetchTasks', () => {
     expect(list.tasks.value).toEqual(mockTasks)
   })
 
-  it('fetchTasks 失败时 loading 重置为 false 并抛出错误', async () => {
+  it('reload 失败时 loading 重置为 false 并提供重试', async () => {
     vi.mocked(listTasks).mockRejectedValueOnce(new Error('网络错误'))
 
     const list = useTaskList()
-    await expect(list.fetchTasks()).rejects.toThrow('网络错误')
+    await list.reload()
+    expect(list.refreshFailed.value).toBe(true)
     expect(list.loading.value).toBe(false)
   })
+})
+
+it('清理前因任务已运行而拒绝删除，显示当前状态并保留拒绝原因', async () => {
+  const list = useTaskList()
+  const task = makeTask({ id: '1', name: '扫描', status: 'completed' })
+  list.tasks.value = [task]
+  const failure = new Error('任务正在运行')
+  vi.mocked(deleteTask).mockRejectedValueOnce(failure)
+  vi.mocked(listTasks).mockResolvedValueOnce([{ ...task, status: 'running' }])
+  await expect(list.removeTask(task.id)).rejects.toBe(failure)
+  expect(list.tasks.value[0]?.status).toBe('running')
+})
+
+it('启动后的过期读取不能清除随后删除刷新失败的重试提示', async () => {
+  const list = useTaskList()
+  let release!: (tasks: MigrationTask[]) => void
+  const delayed = new Promise<MigrationTask[]>(resolve => { release = resolve })
+  vi.mocked(listTasks).mockImplementationOnce(() => delayed).mockRejectedValueOnce(new Error('刷新失败'))
+  const starting = list.start('a')
+  await vi.waitFor(() => expect(list.loading.value).toBe(true))
+  await list.removeTask('b')
+  release([])
+  await starting
+  expect(list.refreshFailed.value).toBe(true)
+  await list.reload()
+  expect(list.refreshFailed.value).toBe(false)
 })

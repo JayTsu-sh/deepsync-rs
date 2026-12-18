@@ -39,6 +39,7 @@ impl std::str::FromStr for TaskType {
 pub enum TaskStatus {
     Pending,
     Running,
+    Deleting,
     Completed,
     Failed,
     Cancelled,
@@ -48,6 +49,7 @@ impl std::fmt::Display for TaskStatus {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Pending => write!(f, "pending"),
+            Self::Deleting => write!(f, "deleting"),
             Self::Running => write!(f, "running"),
             Self::Completed => write!(f, "completed"),
             Self::Failed => write!(f, "failed"),
@@ -62,6 +64,7 @@ impl std::str::FromStr for TaskStatus {
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         match s {
             "pending" => Ok(Self::Pending),
+            "deleting" => Ok(Self::Deleting),
             "running" => Ok(Self::Running),
             "completed" => Ok(Self::Completed),
             "failed" => Ok(Self::Failed),
@@ -74,11 +77,11 @@ impl std::str::FromStr for TaskStatus {
 impl TaskStatus {
     /// 该状态下是否允许启动任务
     pub fn can_start(&self) -> bool {
-        !matches!(self, Self::Running)
+        !matches!(self, Self::Running | Self::Deleting)
     }
 
     pub(crate) fn can_edit(&self) -> bool {
-        !matches!(self, Self::Running)
+        !matches!(self, Self::Running | Self::Deleting)
     }
 
     /// 该状态下是否允许取消任务

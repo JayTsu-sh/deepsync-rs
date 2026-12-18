@@ -6,6 +6,7 @@ import type { MigrationTask } from '../api/tasks'
 import type { Endpoint } from '../api/endpoints'
 import { TASK_ACTIONS, startActionLabel, statusColorMap, statusLabelMap, taskTypeLabelMap } from '../shared/task-rules'
 import type { TaskStatus } from '../shared/task-rules'
+import { requestPhase } from '../composables/taskRequests'
 import EndpointCard from './EndpointCard.vue'
 
 const props = defineProps<{
@@ -22,6 +23,8 @@ const emit = defineEmits<{
 }>()
 
 const taskTypeLabel = computed(() => taskTypeLabelMap[props.task.task_type] || props.task.task_type)
+const phase = computed(() => requestPhase(props.task.id))
+const busy = computed(() => !!phase.value)
 const status = computed(() => props.task.status as TaskStatus)
 </script>
 
@@ -41,10 +44,10 @@ const status = computed(() => props.task.status as TaskStatus)
       </div>
       <div class="flex items-center gap-2">
         <span class="text-xs text-gray-300">创建 {{ new Date(task.created_at).toLocaleString() }}</span>
-        <NButton v-if="TASK_ACTIONS.canEdit(status)" size="small" @click="emit('edit')">编辑</NButton>
-        <NButton v-if="TASK_ACTIONS.canStart(status)" type="success" size="small" @click="emit('start')">{{ startActionLabel(status, task.task_type, task.config.scan_resume === true) }}</NButton>
-        <NButton v-if="TASK_ACTIONS.canCancel(status)" size="small" @click="emit('cancel')">取消</NButton>
-        <NButton v-if="TASK_ACTIONS.canDelete(status)" type="error" size="small" @click="emit('delete')">删除</NButton>
+        <NButton v-if="TASK_ACTIONS.canEdit(status, busy)" size="small" @click="emit('edit')">编辑</NButton>
+        <NButton v-if="TASK_ACTIONS.canStart(status, busy)" type="success" size="small" @click="emit('start')">{{ startActionLabel(status, task.task_type, task.config.scan_resume === true) }}</NButton>
+        <NButton v-if="TASK_ACTIONS.canCancel(status, phase)" :loading="phase === 'cancelling'" size="small" @click="emit('cancel')">取消</NButton>
+        <NButton v-if="TASK_ACTIONS.canDelete(status, busy)" type="error" size="small" @click="emit('delete')">删除</NButton>
       </div>
     </div>
 

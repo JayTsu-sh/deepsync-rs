@@ -14,6 +14,7 @@ use uuid::Uuid;
 // 内部模块
 // 公共模块导出
 pub mod catalogue; // ClickHouse数据库实现
+pub mod cleanup;
 pub mod config; // 数据库配置定义
 pub mod error; // 错误处理
 mod execution;

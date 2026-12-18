@@ -3,6 +3,7 @@ import { ref, onMounted } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { NTabs, NTabPane, NDataTable, NCard, NSpin, useMessage, useDialog } from 'naive-ui'
 import BackLink from '../components/BackLink.vue'
+import TaskRefreshError from '../components/TaskRefreshError.vue'
 import TaskInfoPanel from '../components/TaskInfoPanel.vue'
 import TaskConfigPanel from '../components/TaskConfigPanel.vue'
 import TaskEditModal from '../components/TaskEditModal.vue'
@@ -55,6 +56,8 @@ const {
   loadMoreLogs,
   closeLog,
   fetchData,
+  refreshFailed,
+  reload,
   handleStart,
   handleCancel,
   performDelete,
@@ -72,8 +75,7 @@ async function loadData() {
 
 async function onStart() {
   try {
-    await handleStart()
-    message.success('任务已启动')
+    if (await handleStart()) message.success('任务已启动')
   } catch (e: any) {
     message.error(e.message)
   }
@@ -81,8 +83,7 @@ async function onStart() {
 
 async function onCancel() {
   try {
-    await handleCancel()
-    message.success(task.value?.task_type === 'scan' ? '已发送取消请求，扫描进度会保留' : '已发送取消请求')
+    if (await handleCancel()) message.success('已完成取消请求')
   } catch (e: any) {
     message.error(e.message)
   }
@@ -117,7 +118,8 @@ onMounted(loadData)
 
 <template>
   <NSpin :show="pageLoading" class="min-h-[200px]">
-    <div v-if="task">
+    <TaskRefreshError v-if="refreshFailed" @retry="reload" />
+    <div v-else-if="task">
       <BackLink to="/tasks" />
 
       <TaskInfoPanel

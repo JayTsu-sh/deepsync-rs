@@ -89,6 +89,14 @@ impl CallbackState {
             ..Self::default()
         }
     }
+    // 统计对象可能早于数据库选定轮次创建，恢复时本机时钟也可能回拨。
+    // 保留持久化的轮次时间和本次尝试 ID，尝试在该轮次内最早从轮次起点开始。
+    fn bind_scan_round(&mut self, round_id: String, started: u64) {
+        self.identity.round_id = round_id;
+        self.identity.round_started_at_millis = started;
+        self.identity.attempt_started_at_millis = self.identity.attempt_started_at_millis.max(started);
+    }
+
     pub(crate) fn initialize_scan(&mut self, job_id: &str, round: Option<i64>) -> Result<()> {
         if let Some(round) = round {
             let round_id = format!("{job_id}:{round}");
@@ -102,8 +110,7 @@ impl CallbackState {
                 self.journal.reset_delivery();
                 self.outbox = DiagnosticOutbox::new(round_id.clone(), self.identity.attempt_id.clone(), 512, 64);
             }
-            self.identity.round_id = round_id;
-            self.identity.round_started_at_millis = u64::try_from(round / 1_000_000)?;
+            self.bind_scan_round(round_id, u64::try_from(round / 1_000_000)?);
         }
         Ok(())
     }
@@ -133,8 +140,7 @@ impl CallbackState {
         {
             return Err(AppError::ScanError("Saved callback outbox identity is invalid".into()));
         }
-        self.identity.round_id = saved.identity.round_id;
-        self.identity.round_started_at_millis = saved.identity.round_started_at_millis;
+        self.bind_scan_round(saved.identity.round_id, saved.identity.round_started_at_millis);
         self.outbox = saved.outbox;
         self.outbox.set_attempt(self.identity.attempt_id.clone());
         self.runtime = saved.runtime;

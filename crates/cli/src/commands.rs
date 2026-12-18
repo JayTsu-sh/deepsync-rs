@@ -9,6 +9,7 @@
 //! 6. 参数校验函数
 
 // 标准库
+use app::error::Result as AppResult;
 use app::scan::ScanRequest;
 use std::fs;
 #[cfg(feature = "remote")]
@@ -36,6 +37,30 @@ use {
 
 // 内部模块
 use crate::error::{CliError, Result};
+
+/// Ctrl+C 只请求停止调度，已发出的操作和终态归档仍由任务收尾。
+async fn run_interruptible<T, F: Future<Output = AppResult<T>>>(
+    signal: impl Future<Output = std::io::Result<()>>, start: impl FnOnce(CancellationToken) -> F,
+) -> Result<()> {
+    let requested = CancellationToken::new();
+    let mut work = Box::pin(start(requested.child_token()));
+    let result = tokio::select! {
+        biased;
+        signal = signal => {
+            match signal {
+                Ok(()) => requested.cancel(),
+                Err(error) => tracing::warn!(%error, "Unable to listen for Ctrl+C"),
+            }
+            work.await
+        }
+        result = &mut work => result,
+    };
+    match result {
+        Ok(_) => Ok(()),
+        Err(error) if error.is_user_cancellation(requested.is_cancelled()) => Err(CliError::Cancelled(error)),
+        Err(error) => Err(error.into()),
+    }
+}
 
 pub async fn copy_changes_cmd(job_id: &str, execution_id: &str, offset: u64, limit: u32) -> Result<()> {
     let page = incremental_copy_changes(job_id, execution_id, offset, limit)
@@ -181,32 +206,26 @@ pub async fn scan_cmd(
         return Err(CliError::InvalidParameter("扫描 --resume 需要启用 ClickHouse".into()));
     }
     let job_dir = prepare_job("scan", job_id)?;
-    let cancel = CancellationToken::new();
-    let signal_cancel = cancel.clone();
-    let signal = tokio::spawn(async move {
-        if ctrl_c().await.is_ok() {
-            signal_cancel.cancel();
-        }
-    });
-    let result = scan(
-        ScanRequest {
-            resume,
-            job_id,
-            job_dir: &job_dir,
-            path,
-            depth: effective_depth,
-            include: &effective_match,
-            exclude: &effective_exclude,
-            command: raw_command_line,
-            cancel,
-            callback_url: None,
-            concurrency: None,
-        },
-        config,
-    )
-    .await;
-    signal.abort();
-    result.map_err(Into::into)
+    run_interruptible(ctrl_c(), |cancel| {
+        scan(
+            ScanRequest {
+                startup: None,
+                resume,
+                job_id,
+                job_dir: &job_dir,
+                path,
+                depth: effective_depth,
+                include: &effective_match,
+                exclude: &effective_exclude,
+                command: raw_command_line,
+                cancel,
+                callback_url: None,
+                concurrency: None,
+            },
+            config,
+        )
+    })
+    .await
 }
 
 /// 处理复制命令
@@ -414,22 +433,23 @@ pub async fn integrity_check_cmd(
         auto_fix
     );
 
-    integrity_check(
-        job_id.to_string(),
-        job_dir,
-        src_path,
-        dest_path,
-        quick,
-        auto_fix,
-        raw_command_line,
-        None,
-        None,
-        CancellationToken::new(),
-        AppConfig::fetch()?,
-    )
-    .await?;
-
-    Ok(())
+    let config = AppConfig::fetch()?;
+    run_interruptible(ctrl_c(), |cancel| {
+        integrity_check(
+            job_id.to_string(),
+            job_dir,
+            src_path,
+            dest_path,
+            quick,
+            auto_fix,
+            raw_command_line,
+            None,
+            None,
+            cancel,
+            config,
+        )
+    })
+    .await
 }
 
 /// 启动 Web GUI 管理界面
@@ -459,4 +479,48 @@ pub async fn serve_cmd(listen: &str, dest_path: &str, tls_cert_out: &str, token:
 
     serve(listen_addr, dest_path, Path::new(tls_cert_out), token.as_deref()).await?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use app::error::AppError;
+    use tokio::task::yield_now;
+
+    #[tokio::test]
+    async fn interrupt_waits_for_the_actual_task_outcome() {
+        for outcome in [
+            Ok(()),
+            Err(AppError::ObservationScanCancelled),
+            Err(AppError::ConfigError("original".into())),
+        ] {
+            let success = outcome.is_ok();
+            let confirmed = matches!(outcome, Err(AppError::ObservationScanCancelled));
+            let result = run_interruptible(async { Ok(()) }, |cancel| async move {
+                cancel.cancelled().await;
+                yield_now().await;
+                outcome
+            })
+            .await;
+            match result {
+                Ok(()) => assert!(success),
+                Err(CliError::Cancelled(AppError::ObservationScanCancelled)) => assert!(confirmed),
+                Err(CliError::AppError(AppError::ConfigError(reason))) => assert_eq!(reason, "original"),
+                other => panic!("unexpected result {other:?}"),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn internal_stop_is_not_a_user_interrupt() {
+        let result = run_interruptible(std::future::pending(), |cancel| async move {
+            cancel.cancel();
+            Err::<(), _>(AppError::ObservationScanCancelled)
+        })
+        .await;
+        assert!(matches!(
+            result,
+            Err(CliError::AppError(AppError::ObservationScanCancelled))
+        ));
+    }
 }

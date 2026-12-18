@@ -39,5 +39,8 @@ app        = { workspace = true }
 utils      = { workspace = true }
 data-mover = { workspace = true }
 
+[dev-dependencies]
+tempfile = "3"
+
 [lints]
 workspace = true

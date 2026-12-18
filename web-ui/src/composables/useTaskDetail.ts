@@ -1,10 +1,7 @@
-import { ref, computed, watch, nextTick, h } from 'vue'
+import { onScopeDispose, ref, computed, watch, nextTick, h } from 'vue'
 import { NTag } from 'naive-ui'
 import {
   getTask,
-  startTask,
-  cancelTask,
-  deleteTask,
   deleteExecution,
   listExecutions,
   getTaskProgress,
@@ -17,10 +14,12 @@ import { getFilterFields } from '../api/filters'
 import type { FilterField } from '../api/filters'
 import { getTaskAnalytics } from '../api/analytics'
 import type { AnalyticsData } from '../api/analytics'
-import { statusColorMap, statusLabelMap, taskTypeLabelMap } from '../shared/task-rules'
+import { TASK_ACTIONS, isCurrentExecution, statusColorMap, statusLabelMap, taskTypeLabelMap } from '../shared/task-rules'
 import type { TaskStatus } from '../shared/task-rules'
 import { formatNumber, formatBytes, formatDuration } from '../shared/formatters'
+import { requestCancel, useTaskRefresh } from './taskRequests'
 import { usePolling } from './usePolling'
+import { deleteTaskWithRecovery } from './deleteTaskWithRecovery'
 
 interface TaskDetailOptions {
   onDeleteExecution?: (id: string) => void
@@ -45,7 +44,8 @@ export function useTaskDetail(id: string, options?: TaskDetailOptions) {
   const report = computed(() => {
     const selected = executions.value.find((execution) => execution.id === expandedExecutionId.value)
     if (selected && selected.status !== 'running') {
-      const latest = !isRunning.value && selected.id === executions.value[0]?.id && selected.status === 'completed'
+      const latest = task.value?.status === 'completed' && selected.status === 'completed'
+        && isCurrentExecution(task.value, selected)
       return {
         status: selected.status,
         statusLabel: statusLabelMap[selected.status],
@@ -71,36 +71,45 @@ export function useTaskDetail(id: string, options?: TaskDetailOptions) {
   // Polling
   const polling = usePolling(pollProgress, 3000)
 
-  async function pollProgress() {
+  let lastLoad = 0
+  let pollingLoad: number | undefined
+  onScopeDispose(() => { lastLoad++ })
+
+  async function updateProgress(load: number) {
     try {
-      const prevStatus = task.value?.status
-      task.value = await getTask(id)
-      if (task.value.status === 'running') {
-        try {
-          liveProgress.value = await getTaskProgress(id)
-        } catch (e) {
-          console.warn('获取实时进度失败:', e)
-        }
-      } else {
-        liveProgress.value = null
-        if (prevStatus === 'running') {
-          executions.value = await listExecutions(id)
-          expandedExecutionId.value = executions.value[0]?.id ?? null
-          if (task.value.status === 'completed') loadAnalytics()
-        }
-      }
+      const progress = await getTaskProgress(id)
+      if (load === lastLoad) liveProgress.value = progress
     } catch (e) {
-      console.warn('轮询任务状态失败:', e)
+      console.warn('获取实时进度失败:', e)
     }
   }
 
-  watch(
-    () => task.value?.status,
-    (status) => {
-      if (status === 'running') polling.start()
-      else polling.stop()
-    },
-  )
+  async function pollProgress() {
+    const load = lastLoad
+    if (pollingLoad === load) return
+    pollingLoad = load
+    try {
+      const current = await getTask(id)
+      if (load !== lastLoad) return
+      if (current.status === 'running') {
+        task.value = current
+        await updateProgress(load)
+      } else {
+        const execs = await listExecutions(id)
+        if (load !== lastLoad) return
+        polling.stop()
+        task.value = current
+        liveProgress.value = null
+        executions.value = execs
+        expandedExecutionId.value = execs[0]?.id ?? null
+        if (current.status === 'completed') loadAnalytics(load)
+      }
+    } catch (e) {
+      console.warn('轮询任务状态失败:', e)
+    } finally {
+      if (pollingLoad === load) pollingLoad = undefined
+    }
+  }
 
   // Logs
   const selectedExecutionId = ref<string | null>(null)
@@ -210,7 +219,7 @@ export function useTaskDetail(id: string, options?: TaskDetailOptions) {
         key: 'actions',
         width: 140,
         render: (row: TaskExecution) => {
-          const isRunning = row.status === 'running'
+          const canDelete = TASK_ACTIONS.canDeleteExecution(task.value?.status, row.status)
           return h('span', { class: 'space-x-3' }, [
             h(
               'span',
@@ -222,16 +231,12 @@ export function useTaskDetail(id: string, options?: TaskDetailOptions) {
               },
               '查看报告',
             ),
-            h(
-              'span',
-              {
-                class: isRunning ? 'text-gray-300 cursor-not-allowed' : 'text-red-500 cursor-pointer',
-                onClick: () => {
-                  if (!isRunning) options?.onDeleteExecution?.(row.id)
-                },
-              },
-              '删除',
-            ),
+            canDelete
+              ? h('span', {
+                  class: 'text-red-500 cursor-pointer',
+                  onClick: () => options?.onDeleteExecution?.(row.id),
+                }, '删除')
+              : null,
           ])
         },
       },
@@ -239,26 +244,35 @@ export function useTaskDetail(id: string, options?: TaskDetailOptions) {
   })
 
   // Data loading
-  async function loadAnalytics() {
+  async function loadAnalytics(load: number) {
     if (task.value?.task_type === 'integrity_check' || analyticsData.value || loadingAnalytics.value) return
     loadingAnalytics.value = true
     try {
-      analyticsData.value = await getTaskAnalytics(id)
+      const data = await getTaskAnalytics(id)
+      if (load === lastLoad) analyticsData.value = data
     } catch (e) {
       console.warn('加载分析数据失败:', e)
     }
-    loadingAnalytics.value = false
+    if (load === lastLoad) loadingAnalytics.value = false
   }
 
   // Throws on failure
+  const { start, refreshFailed, reload } = useTaskRefresh(fetchData, taskId => taskId === id)
   async function fetchData() {
-    task.value = await getTask(id)
+    polling.stop()
+    analyticsData.value = null
+    loadingAnalytics.value = false
+    const load = ++lastLoad
+    const current = await getTask(id)
+    if (load !== lastLoad) return
+    task.value = current
     const [srcEp, destEp, execs, fields] = await Promise.all([
       getEndpoint(task.value.source_endpoint_id).catch(() => null),
       task.value.dest_endpoint_id ? getEndpoint(task.value.dest_endpoint_id).catch(() => null) : Promise.resolve(null),
       listExecutions(id),
       getFilterFields().catch(() => [] as FilterField[]),
     ])
+    if (load !== lastLoad) return
     sourceEndpoint.value = srcEp
     destEndpoint.value = destEp
     executions.value = execs
@@ -272,35 +286,34 @@ export function useTaskDetail(id: string, options?: TaskDetailOptions) {
     }
 
     if (task.value.status === 'running') {
-      try {
-        liveProgress.value = await getTaskProgress(id)
-      } catch (e) {
-        console.warn('获取实时进度失败:', e)
-      }
+      await updateProgress(load)
+      if (load === lastLoad) polling.start()
+      return
     }
-    if (task.value.status === 'completed') loadAnalytics()
+    if (task.value.status === 'completed') loadAnalytics(load)
   }
 
   // Throws on failure
   async function handleStart() {
-    await startTask(id)
-    analyticsData.value = null
-    await fetchData()
+    return start(id)
   }
 
   // Throws on failure
   async function handleCancel() {
-    await cancelTask(id)
-    await fetchData()
+    return !!await requestCancel(id, reload)
   }
 
   // Throws on failure — view layer handles confirmation dialog
   async function performDelete() {
-    await deleteTask(id)
+    await deleteTaskWithRecovery(id, reload)
   }
 
   // Throws on failure — view layer handles confirmation dialog
   async function performDeleteExecution(executionId: string) {
+    const row = executions.value.find(item => item.id === executionId)
+    if (!row || !TASK_ACTIONS.canDeleteExecution(task.value?.status, row.status)) {
+      throw new Error('当前状态无法删除执行记录')
+    }
     await deleteExecution(executionId)
     executions.value = executions.value.filter((e) => e.id !== executionId)
     if (expandedExecutionId.value === executionId) expandedExecutionId.value = null
@@ -325,6 +338,8 @@ export function useTaskDetail(id: string, options?: TaskDetailOptions) {
     loadMoreLogs,
     closeLog,
     fetchData,
+    refreshFailed,
+    reload,
     handleStart,
     handleCancel,
     performDelete,

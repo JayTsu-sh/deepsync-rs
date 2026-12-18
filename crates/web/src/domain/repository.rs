@@ -40,12 +40,21 @@ pub trait ProgressRepository: Send + Sync {
     async fn receive(&self, submission: ProgressSubmission<'_>) -> Result<ProgressReceipt>;
     async fn diagnostics(&self, task_id: &str, offset: u32, limit: u32) -> Result<DiagnosticPage>;
     async fn find_by_task_id(&self, task_id: &str) -> Result<Option<TaskProgress>>;
-    async fn delete_by_task_id(&self, task_id: &str) -> Result<()>;
 }
+
+/// 不含凭据的任务数据库归属，不能与作业 ID 互换。
+pub struct DatabaseLocation(pub(crate) String);
 
 #[async_trait]
 pub trait ExecutionRepository: Send + Sync {
-    async fn start(&self, execution: &TaskExecution) -> Result<()>;
+    /// 在启动事务内返回该执行实际需要的扫描重置标志。
+    async fn start(
+        &self, execution: &TaskExecution, location: &DatabaseLocation, source_version: chrono::DateTime<chrono::Utc>,
+        dest_version: Option<chrono::DateTime<chrono::Utc>>,
+    ) -> Result<bool>;
+    async fn matches_scan_source(&self, task: &MigrationTask, endpoint: &Endpoint) -> Result<bool>;
+    async fn begin_delete(&self, task_id: &str, location: &DatabaseLocation) -> Result<()>;
+    async fn confirm_scan_reset(&self, task_id: &str, execution_id: &str) -> Result<()>;
     async fn record_plan(&self, id: &str, mode: ExecutionType) -> Result<()>;
     async fn find_by_task_id(&self, task_id: &str) -> Result<Vec<TaskExecution>>;
     async fn find_by_id(&self, id: &str) -> Result<Option<TaskExecution>>;
@@ -57,7 +66,6 @@ pub trait ExecutionRepository: Send + Sync {
     async fn find_logs(
         &self, execution_id: &str, level: Option<LogLevel>, offset: u32, limit: u32,
     ) -> Result<Vec<TaskLog>>;
-    async fn delete_by_task_id(&self, task_id: &str) -> Result<()>;
     async fn delete_by_id(&self, id: &str) -> Result<()>;
 }
 

@@ -1,11 +1,14 @@
 //! Web 配置到统一 ClickHouse 配置的转换；业务模块不推断部署模式。
 use crate::{
-    domain::repository::ConfigRepository,
+    domain::repository::{ConfigRepository, DatabaseLocation},
     error::{Result, WebError},
 };
+use app::error::AppError;
+use db::scan::ScanStore;
 use reqwest::Url;
 use serde_json::Value;
 use sqlx::SqlitePool;
+use tokio_util::sync::CancellationToken;
 use utils::app_config::{AppConfig, ClickHouseMode, ClickhouseConfig, DEFAULT_DATABASE_BATCH_SIZE};
 
 pub(crate) struct ChConfig {
@@ -38,7 +41,7 @@ pub(crate) fn parse_ch_config(all: &[(String, String)]) -> Result<Option<ChConfi
     if port == 0 {
         return Err(WebError::ValidationError("clickhouse_port 必须大于 0".into()));
     }
-    // 驱动首次查询时才解析 URL。提前校验完整地址，保留原始大小写和显式端口。
+    // 驱动首次查询时才解析 URL。绑定前检查完整地址，保留原始大小写和显式端口。
     let dsn = format!("http://{host}:{port}");
     if host.contains(['/', '\\', '?', '#', '@']) || host.chars().any(|ch| ch.is_whitespace() || ch.is_control()) {
         return Err(WebError::ValidationError(
@@ -99,11 +102,23 @@ impl ChConfig {
     }
 }
 
+/// 只取已验证的定位字段。凭据轮换、批次大小变更不改变数据归属。
+pub(crate) fn database_location(config: &ClickhouseConfig) -> serde_json::Result<DatabaseLocation> {
+    serde_json::to_string(&(
+        &config.dsn,
+        &config.database,
+        config.mode,
+        &config.cluster,
+        &config.path_shard_dsns,
+    ))
+    .map(DatabaseLocation)
+}
+
 /// 任务一次性读取 SQLite 配置，不覆盖其他执行看到的进程快照。
 pub(crate) async fn execution_config(repository: &dyn ConfigRepository) -> Result<AppConfig> {
     let config = load_ch_config(repository)
         .await?
-        .ok_or_else(|| WebError::ConnectionTestFailed("ClickHouse 未配置".into()))?;
+        .ok_or_else(|| WebError::ValidationError("请先在系统设置中配置 ClickHouse".into()))?;
     let mut snapshot = AppConfig::fetch()?;
     config.apply(&mut snapshot);
     Ok(snapshot)
@@ -299,5 +314,17 @@ mod tests {
             .await?;
         assert_eq!(second, "\"single\"");
         Ok(())
+    }
+}
+
+/// 绑定前只有只读请求。已返回的服务端错误优先于同时到达的取消。
+pub(crate) async fn preflight_binding(
+    config: &ClickhouseConfig, job_id: &str, scan: bool, cancel: &CancellationToken,
+) -> Result<()> {
+    let check = ScanStore::preflight_binding(config, job_id, scan).map_err(WebError::DatabasePreflight)?;
+    tokio::select! {
+        biased;
+        result = check => result.map_err(WebError::DatabasePreflight),
+        () = cancel.cancelled() => Err(AppError::ObservationScanCancelled.into()),
     }
 }

@@ -1,3 +1,4 @@
+import { requestPhase } from './taskRequests'
 import { h } from 'vue'
 import { NTag } from 'naive-ui'
 import type { DataTableColumn } from 'naive-ui'
@@ -32,11 +33,13 @@ export function useTaskColumns(callbacks: {
       key: 'actions',
       width: 160,
       render: (row) => {
-        const actions = getListActions(row.status as TaskStatus, row.task_type, row.config.scan_resume === true)
+        const phase = requestPhase(row.id)
+        const actions = getListActions(row.status, row.task_type, row.config.scan_resume === true, phase)
         // ⚠️ 非默认: 语义颜色(蓝详情/绿启动/黄取消/红删除) + cursor-pointer
-        const links = actions.map((a) =>
-          h('span', { class: `${a.color} cursor-pointer`, onClick: () => actionHandlers[a.key](row) }, a.label),
-        )
+        const links = actions.map((a) => {
+          if (a.key === 'cancel' && phase === 'cancelling') return h('span', '取消中')
+          return h('span', { class: `${a.color} cursor-pointer`, onClick: () => actionHandlers[a.key](row) }, a.label)
+        })
         return h('div', { class: 'flex gap-3' }, links)
       },
     },
@@ -55,6 +58,7 @@ export function useTaskColumns(callbacks: {
       filterOptions: [
         { label: '等待中', value: 'pending' },
         { label: '运行中', value: 'running' },
+        { label: '删除中', value: 'deleting' },
         { label: '已完成', value: 'completed' },
         { label: '失败', value: 'failed' },
         { label: '已取消', value: 'cancelled' },

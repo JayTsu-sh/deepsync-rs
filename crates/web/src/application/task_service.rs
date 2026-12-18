@@ -8,17 +8,13 @@ use tracing::info;
 use super::task_runner::TaskRunner;
 use crate::domain::execution::{ExecutionStats, LogLevel, TaskExecution, TaskLog};
 use crate::domain::progress::{DiagnosticPage, ProgressSubmission, TaskProgress};
-use crate::domain::repository::{
-    EndpointRepository, ExecutionRepository, PathRepository, ProgressRepository, TaskRepository,
-};
+use crate::domain::repository::{ExecutionRepository, ProgressRepository, TaskRepository};
 use crate::domain::task::{MigrationTask, TaskConfig, TaskEdit, TaskFilter, TaskStatus, TaskType};
 use crate::error::{Result, WebError};
 
 pub struct TaskService {
     task_repo: Arc<dyn TaskRepository>,
     execution_repo: Arc<dyn ExecutionRepository>,
-    endpoint_repo: Arc<dyn EndpointRepository>,
-    path_repo: Arc<dyn PathRepository>,
     progress_repo: Arc<dyn ProgressRepository>,
     task_runner: Arc<TaskRunner>,
 }
@@ -38,14 +34,11 @@ pub struct CreateTaskRequest {
 impl TaskService {
     pub fn new(
         task_repo: Arc<dyn TaskRepository>, execution_repo: Arc<dyn ExecutionRepository>,
-        endpoint_repo: Arc<dyn EndpointRepository>, path_repo: Arc<dyn PathRepository>,
         progress_repo: Arc<dyn ProgressRepository>, task_runner: Arc<TaskRunner>,
     ) -> Self {
         Self {
             task_repo,
             execution_repo,
-            endpoint_repo,
-            path_repo,
             progress_repo,
             task_runner,
         }
@@ -53,37 +46,6 @@ impl TaskService {
 
     pub async fn create_task(&self, req: CreateTaskRequest) -> Result<MigrationTask> {
         validate_task_name(&req.name)?;
-
-        // 校验源端点存在
-        self.endpoint_repo
-            .find_by_id(&req.source_endpoint_id)
-            .await?
-            .ok_or_else(|| WebError::EndpointNotFound(req.source_endpoint_id.clone()))?;
-        // 仅在提供了 path_id 时校验路径存在
-        if let Some(ref path_id) = req.source_path_id {
-            self.path_repo
-                .find_by_id(path_id)
-                .await?
-                .ok_or_else(|| WebError::PathNotFound(path_id.clone()))?;
-        }
-
-        // Sync 和 IntegrityCheck 需要目标端点
-        if req.task_type != TaskType::Scan {
-            let dest_ep_id = req.dest_endpoint_id.as_ref().ok_or_else(|| {
-                WebError::ValidationError("Destination endpoint is required for sync/integrity_check".to_string())
-            })?;
-            let dest_path_id = req.dest_path_id.as_ref().ok_or_else(|| {
-                WebError::ValidationError("Destination path is required for sync/integrity_check".to_string())
-            })?;
-            self.endpoint_repo
-                .find_by_id(dest_ep_id)
-                .await?
-                .ok_or_else(|| WebError::EndpointNotFound(dest_ep_id.clone()))?;
-            self.path_repo
-                .find_by_id(dest_path_id)
-                .await?
-                .ok_or_else(|| WebError::PathNotFound(dest_path_id.clone()))?;
-        }
 
         let task = MigrationTask {
             id: uuid::Uuid::new_v4().to_string(),
@@ -102,11 +64,13 @@ impl TaskService {
             storage_error: None,
         };
 
+        self.task_runner.resolve_storage(&task).await?;
         self.task_repo.save(&task).await?;
         Ok(task)
     }
 
     pub async fn update_task(&self, id: &str, req: TaskEdit) -> Result<MigrationTask> {
+        let _guard = self.task_runner.reserve_task(id, "update", None)?;
         let mut task = self.get_task(id).await?;
 
         if !task.status.can_edit() {
@@ -119,30 +83,18 @@ impl TaskService {
         if let Some(name) = &req.name {
             validate_task_name(name)?;
         }
-        if let Some(id) = &req.source_endpoint_id {
-            self.endpoint_repo
-                .find_by_id(id)
-                .await?
-                .ok_or_else(|| WebError::EndpointNotFound(id.clone()))?;
-        }
-        if let Some(id) = req.source_path_id.as_ref().filter(|id| !id.is_empty()) {
-            self.path_repo
-                .find_by_id(id)
-                .await?
-                .ok_or_else(|| WebError::PathNotFound(id.clone()))?;
-        }
         if let Some(config) = &req.config {
             validate_task_config(config)?;
         }
         task.apply_edit(req);
 
+        self.task_runner.resolve_storage(&task).await?;
         self.task_repo.update(&task).await?;
         Ok(task)
     }
 
     pub async fn start_task(&self, id: &str) -> Result<String> {
-        let task = self.get_task(id).await?;
-        self.task_runner.start_task(&task).await
+        self.task_runner.start_task(id).await
     }
 
     pub async fn cancel_task(&self, id: &str) -> Result<()> {
@@ -166,6 +118,7 @@ impl TaskService {
     }
 
     pub async fn delete_task(&self, id: &str) -> Result<()> {
+        let _guard = self.task_runner.reserve_task(id, "delete", None)?;
         let task = self.get_task(id).await?;
         if !task.status.can_delete() {
             return Err(WebError::InvalidTaskState {
@@ -173,11 +126,7 @@ impl TaskService {
                 operation: "delete".to_string(),
             });
         }
-        // 清理关联的 ClickHouse 表和 job 目录
-        self.task_runner.cleanup_task_data(id).await;
-        // 清理关联的执行记录和日志
-        self.execution_repo.delete_by_task_id(id).await?;
-        self.task_repo.delete(id).await
+        self.task_runner.delete_task(&task).await
     }
 
     pub async fn get_executions(&self, task_id: &str) -> Result<Vec<TaskExecution>> {
@@ -334,6 +283,16 @@ mod configuration_tests {
                 },
             })
             .await?;
+        {
+            let _editing = app.task_service.task_runner.reserve_task(&task.id, "update", None)?;
+            assert!(matches!(
+                app.task_service.start_task(&task.id).await,
+                Err(WebError::InvalidTaskState { .. })
+            ));
+            assert!(app.task_service.delete_task(&task.id).await.is_err());
+            assert!(app.task_service.cancel_task(&task.id).await.is_err());
+        }
+
         let update = |config| TaskEdit {
             name: None,
             source_endpoint_id: None,

@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 
 use super::source::{ScanSourceMode, WalkOptions};
 use super::{
-    ScanRequest,
+    ScanRequest, ScanStep, ScanType,
     cancellation::{self, ScanCancellation},
     read_policy, scan_time, walk_options,
 };
@@ -18,8 +18,8 @@ use db::scan::{
 };
 use task_model::GenerationCommitResult;
 use tokio::{join, select};
-use tracing::{info, warn};
-use utils::app_config::{AppConfig, DatabaseConfig};
+use tracing::info;
+use utils::app_config::AppConfig;
 
 use crate::{
     config::{JobType, initialize_consumer_config},
@@ -36,6 +36,7 @@ mod workers;
 
 pub(super) async fn run_persisted(request: ScanRequest<'_>, config: AppConfig) -> Result<()> {
     let ScanRequest {
+        startup,
         job_id,
         job_dir,
         path,
@@ -54,7 +55,6 @@ pub(super) async fn run_persisted(request: ScanRequest<'_>, config: AppConfig) -
             "Persisted scanning requires enabled ClickHouse storage".into(),
         ));
     }
-    tokio::fs::create_dir_all(job_dir).await?;
     let _lease = JobLease::acquire(Some(&config.database.clickhouse), job_id, job_dir)?;
     let mut database = ScanStore::new(&config.database.clickhouse, job_id)?;
     let queries = database.query_cancellation();
@@ -87,6 +87,10 @@ pub(super) async fn run_persisted(request: ScanRequest<'_>, config: AppConfig) -
         )?;
         let initializing = Instant::now();
         cancellation.operation(database.ping()).await?;
+        if let Some(startup) = startup.as_ref().filter(|s| s.reset) {
+            cancellation.operation(database.reset_scan()).await?;
+            startup.publish(ScanStep::ResetCleared, &cancellation).await?;
+        }
         let mut old = cancellation.operation(database.load_resume_state()).await?;
         let loaded = Instant::now();
         let resuming = resume && old.as_ref().is_some_and(ScanResumeState::active);
@@ -102,6 +106,14 @@ pub(super) async fn run_persisted(request: ScanRequest<'_>, config: AppConfig) -
             settle_previous_generation(&database, old.as_mut(), &cancellation).await?;
             cancellation.operation(database.has_baseline()).await?
         };
+        if let Some(startup) = startup {
+            let plan = if incremental {
+                ScanType::Incremental
+            } else {
+                ScanType::Full
+            };
+            startup.publish(ScanStep::Plan(plan), &cancellation).await?;
+        }
         consumer_config.job_type = if incremental {
             JobType::IncrementalScan
         } else {
@@ -167,13 +179,16 @@ pub(super) async fn run_persisted(request: ScanRequest<'_>, config: AppConfig) -
         Some(consumers) => consumers,
         None => ConsumerManager::statistics_only(&consumer_config)?,
     };
+    let cancelled = result
+        .as_ref()
+        .is_err_and(|error| error.is_user_cancellation(cancel.is_cancelled()));
     if let Err(AppError::ObservationScanIncomplete { entry_failures }) = &result {
         consumers
             .task_statistics()
             .finish_incomplete_scan(*entry_failures)
             .await;
     } else if let Err(error) = &result
-        && !matches!(error, AppError::ObservationScanCancelled)
+        && !cancelled
     {
         consumers.record_task_error(error).await;
     }
@@ -181,9 +196,7 @@ pub(super) async fn run_persisted(request: ScanRequest<'_>, config: AppConfig) -
         consumers.set_generation_commit_result(outcome).await;
     }
     let notifying = Instant::now();
-    consumers
-        .end_lifecycle(cancel.is_cancelled() && result.as_ref().is_err_and(AppError::is_confirmed_cancellation))
-        .await;
+    consumers.end_lifecycle(cancelled).await;
     info!(
         notification_ms = notifying.elapsed().as_millis(),
         "Scan lifecycle finished"
@@ -341,10 +354,7 @@ async fn complete_manifest(database: &ScanStore, state: &mut ScanResumeState, ca
 async fn finish_generation(database: &ScanStore, state: &mut ScanResumeState, cancel: &ScanCancellation) -> Result<()> {
     complete_manifest(database, state, cancel).await?;
     cancel.operation(database.cleanup_scan_snapshots(state)).await?;
-    if let Err(error) = cancel.operation(database.cleanup_resume_batch()).await {
-        warn!(%error, "Completed scan; deferred batch-table cleanup");
-    }
-    Ok(())
+    cancel.await_completion(database.cleanup_resume_batch()).await
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -442,6 +452,70 @@ async fn flush_final_events(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use clickhouse::test::{Mock, handlers};
+    use reqwest::StatusCode;
+    use tokio_util::sync::CancellationToken;
+
+    fn cleanup_fixture() -> Result<(Mock, ScanStore, ScanResumeState)> {
+        let mock = Mock::new();
+        let mut config = AppConfig::load(
+            Some(include_str!("../../../cli/src/resources/default_config.toml")),
+            None,
+        )?
+        .database
+        .clickhouse;
+        config.dsn = mock.url().into();
+        let database = ScanStore::new(&config, "cleanup")?;
+        let state = ScanResumeState {
+            id: 1,
+            schema_version: ScanResumeState::SCHEMA_VERSION,
+            version: 1,
+            request_key: "scan".into(),
+            generation: 1,
+            incremental: false,
+            phase: FINALIZING,
+            event_time: 1,
+            filter_time_anchor: 0,
+            observed_entries: 0,
+            checkpoint: vec![],
+            statistics: String::new(),
+            baseline_snapshot: String::new(),
+            checkpoint_snapshot: String::new(),
+        };
+        mock.add(handlers::record_ddl());
+        mock.add(handlers::provide(Vec::<String>::new()));
+        Ok((mock, database, state))
+    }
+
+    #[tokio::test]
+    async fn cancellation_during_last_cleanup_acknowledgement_preserves_success() -> Result<()> {
+        let (mock, database, mut state) = cleanup_fixture()?;
+        mock.add(handlers::record_ddl());
+        mock.add(handlers::record_ddl());
+        let last = mock.add(handlers::record_ddl());
+        let user = CancellationToken::new();
+        let cancel = ScanCancellation::new(user.clone());
+        let finish = finish_generation(&database, &mut state, &cancel);
+        tokio::pin!(finish);
+        tokio::select! {
+            biased;
+            _ = last.query() => user.cancel(),
+            result = &mut finish => panic!("cleanup ended before the last acknowledgement: {result:?}"),
+        }
+        finish.await
+    }
+
+    #[tokio::test]
+    async fn completed_manifest_does_not_hide_batch_cleanup_failure() -> Result<()> {
+        let (mock, database, mut state) = cleanup_fixture()?;
+        mock.add(handlers::failure(StatusCode::FORBIDDEN));
+        let cancel = ScanCancellation::new(CancellationToken::new());
+        let result = finish_generation(&database, &mut state, &cancel).await;
+        assert_eq!(state.phase, COMPLETED);
+        assert!(matches!(result, Err(AppError::DatabaseError(_))), "{result:?}");
+        Ok(())
+    }
+
     #[test]
     fn binds_source_depth_filters_and_tag_policy_but_not_secrets_in_plaintext() -> Result<()> {
         let key = request_key("local", "root", 0, &None, &None, false, true)?;
@@ -455,20 +529,4 @@ mod tests {
         assert_ne!(key, request_key("local", "root", 0, &None, &None, true, true)?);
         Ok(())
     }
-}
-
-/// 清理一个扫描作业的数据；表布局及其他作业隔离由数据库层负责。
-pub async fn clear_scan(job_id: &str, config: &DatabaseConfig) -> Result<()> {
-    if !config.enabled {
-        return Err(AppError::ConfigError("ClickHouse is not enabled".into()));
-    }
-    let store = ScanStore::new(&config.clickhouse, job_id)?;
-    store.clear_job().await?;
-    Ok(())
-}
-
-/// 根据持久化轮次识别执行类型，不能用作业目录是否存在来区分全量续扫和增量。
-pub async fn scan_execution_is_incremental(job_id: &str, config: &DatabaseConfig) -> Result<bool> {
-    let store = ScanStore::new(&config.clickhouse, job_id)?;
-    Ok(store.resume_execution_is_incremental().await?)
 }

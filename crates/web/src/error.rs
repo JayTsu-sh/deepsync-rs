@@ -9,6 +9,7 @@ use axum::response::{IntoResponse, Response};
 use data_mover::model::FailureClass;
 use data_mover::probes::ProbeError;
 use data_mover::storage::StorageRoleFailure;
+use db::error::{DatabaseError, ScanPreflightFailure};
 use reqwest::Url;
 use serde::Serialize;
 use thiserror::Error;
@@ -20,6 +21,9 @@ pub enum WebError {
     /// App 层错误
     #[error("{0}")]
     AppError(#[from] AppError),
+
+    #[error("ClickHouse 任务预检失败")]
+    DatabasePreflight(#[source] DatabaseError),
 
     /// 工具错误
     #[error("{0}")]
@@ -141,6 +145,8 @@ pub type Result<T> = std::result::Result<T, WebError>;
 #[derive(Serialize)]
 struct ErrorResponse {
     error: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    code: Option<&'static str>,
 }
 
 // 只返回类型化分类对应的提示，不将底层 URL、认证信息或任意诊断文本写入响应。
@@ -176,9 +182,45 @@ fn connection_failure_message(class: Option<FailureClass>) -> &'static str {
     }
 }
 
+fn database_preflight_response(source: &DatabaseError) -> Response {
+    let failure = source.scan_preflight_failure();
+    let (status, message) = match failure {
+        ScanPreflightFailure::Configuration => (
+            StatusCode::BAD_REQUEST,
+            "ClickHouse 预检失败，请检查数据库、集群名、分片入口顺序和扫描表布局",
+        ),
+        ScanPreflightFailure::AccessDenied => (
+            StatusCode::BAD_GATEWAY,
+            "ClickHouse 预检失败，请检查账号、密码和访问权限",
+        ),
+        ScanPreflightFailure::Connectivity => (
+            StatusCode::BAD_GATEWAY,
+            "ClickHouse 预检无法连接，请检查网络、节点地址和服务状态后重试",
+        ),
+        ScanPreflightFailure::Cancelled => (StatusCode::CONFLICT, "ClickHouse 预检已取消，可重新启动任务"),
+        ScanPreflightFailure::Other => (
+            StatusCode::BAD_GATEWAY,
+            "ClickHouse 预检失败，请检查数据库服务日志后重试",
+        ),
+    };
+    if failure != ScanPreflightFailure::Cancelled {
+        let (class, code) = source.diagnostic_class();
+        error!(?failure, class, code, %status, "ClickHouse task preflight failed");
+    }
+    (
+        status,
+        Json(ErrorResponse {
+            error: message.into(),
+            code: (failure == ScanPreflightFailure::Cancelled).then_some("task_start_cancelled"),
+        }),
+    )
+        .into_response()
+}
+
 impl IntoResponse for WebError {
     fn into_response(self) -> Response {
         let status = match &self {
+            WebError::DatabasePreflight(source) => return database_preflight_response(source),
             WebError::EndpointNotFound(_)
             | WebError::PathNotFound(_)
             | WebError::TaskNotFound(_)
@@ -191,7 +233,8 @@ impl IntoResponse for WebError {
             | WebError::InvalidTaskState { .. }
             | WebError::JsonRejectionError(_) => StatusCode::BAD_REQUEST,
 
-            WebError::EndpointInUseByRunningTask(_)
+            WebError::AppError(AppError::ObservationScanCancelled)
+            | WebError::EndpointInUseByRunningTask(_)
             | WebError::EndpointReferenced(_)
             | WebError::DuplicateName { .. }
             | WebError::AnalysisUnavailable(_) => StatusCode::CONFLICT,
@@ -212,7 +255,9 @@ impl IntoResponse for WebError {
             _ => None,
         };
         // 可预期的连接失败提供安全提示；其他 5xx 仍隐藏内部错误。
-        let error_msg = if let WebError::ClickHouseRequestFailed { message, source } = &self {
+        let error_msg = if matches!(self, WebError::AppError(AppError::ObservationScanCancelled)) {
+            "任务启动已取消，可重新启动任务".into()
+        } else if let WebError::ClickHouseRequestFailed { message, source } = &self {
             error!(error = ?source, status = %status, "ClickHouse request failed");
             (*message).to_string()
         } else if let Some(class) = connection_error {
@@ -225,7 +270,11 @@ impl IntoResponse for WebError {
             self.to_string()
         };
 
-        let body = ErrorResponse { error: error_msg };
+        let body = ErrorResponse {
+            error: error_msg,
+            code: matches!(self, WebError::AppError(AppError::ObservationScanCancelled))
+                .then_some("task_start_cancelled"),
+        };
 
         (status, Json(body)).into_response()
     }

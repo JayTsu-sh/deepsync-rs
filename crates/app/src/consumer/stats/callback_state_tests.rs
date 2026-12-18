@@ -35,3 +35,29 @@ fn new_round_does_not_restore_a_previous_round_queue() -> Result<()> {
     assert!(callback.outbox.prepare_batch().is_none());
     Ok(())
 }
+
+#[test]
+fn scan_attempt_cannot_predate_its_persisted_round() -> Result<()> {
+    let round_ms = u64::try_from(ROUND / 1_000_000)?;
+    // 统计对象先创建，数据库准备完成后才选定新轮次。
+    let mut first = CallbackState::default();
+    first.identity.attempt_started_at_millis = round_ms - 7;
+    let attempt = first.identity.attempt_id.clone();
+    first.initialize_scan("scan", Some(ROUND))?;
+    assert_eq!(first.identity.round_started_at_millis, round_ms);
+    assert_eq!(first.identity.attempt_started_at_millis, round_ms);
+    assert_eq!(first.identity.attempt_id, attempt);
+
+    // 恢复时即使墙钟回拨也要生成有效身份；正常重试保留自己的启动时间。
+    for started in [round_ms - 1, round_ms + 15] {
+        let mut resumed = CallbackState::default();
+        resumed.identity.attempt_started_at_millis = started;
+        resumed.restore_checkpoint(first.clone())?;
+        assert_eq!(resumed.identity.attempt_started_at_millis, started.max(round_ms));
+        resumed.initialize_scan("scan", Some(ROUND))?;
+        assert_eq!(resumed.identity.attempt_started_at_millis, started.max(round_ms));
+        assert_eq!(resumed.identity.round_id, first.identity.round_id);
+        assert_ne!(resumed.identity.attempt_id, attempt);
+    }
+    Ok(())
+}

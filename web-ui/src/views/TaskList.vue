@@ -3,7 +3,8 @@ import { ref, computed, onMounted } from 'vue'
 import { NButton, NDataTable, NInput, NIcon, useMessage, useDialog } from 'naive-ui'
 import { SearchOutline } from '@vicons/ionicons5'
 import { useRouter } from 'vue-router'
-import { startTask, cancelTask } from '../api/tasks'
+import { requestCancel } from '../composables/taskRequests'
+import TaskRefreshError from '../components/TaskRefreshError.vue'
 import PageHeader from '../components/PageHeader.vue'
 import TaskCreateModal from '../components/TaskCreateModal.vue'
 import { useTaskList } from '../composables/useTaskList'
@@ -14,7 +15,7 @@ const message = useMessage()
 const dialog = useDialog()
 const showCreateModal = ref(false)
 
-const { filteredTasks, loading, searchQuery, fetchTasks, removeTask } = useTaskList()
+const { start, refreshFailed, reload, filteredTasks, loading, searchQuery, removeTask } = useTaskList()
 
 const pagination = computed(() =>
   filteredTasks.value.length > 10 ? { pageSize: 10, showSizePicker: true, pageSizes: [10, 20, 50] } : false,
@@ -24,18 +25,16 @@ const { columns } = useTaskColumns({
   onDetail: (id) => router.push(`/tasks/${id}`),
   onStart: async (id) => {
     try {
-      await startTask(id)
-      message.success('任务已启动')
-      await fetchTasks()
+      if (await start(id)) message.success('任务已启动')
     } catch (e: any) {
       message.error(e.message)
     }
   },
   onCancel: async (id) => {
     try {
-      await cancelTask(id)
-      message.success('任务已停止')
-      await fetchTasks()
+      const result = await requestCancel(id, reload)
+      if (!result) return
+      message.success(result === 'start-cancelled' ? '任务启动已取消' : '任务已停止')
     } catch (e: any) {
       message.error(e.message)
     }
@@ -58,13 +57,7 @@ const { columns } = useTaskColumns({
   },
 })
 
-onMounted(async () => {
-  try {
-    await fetchTasks()
-  } catch (e: any) {
-    message.error(e.message || '加载任务列表失败')
-  }
-})
+onMounted(reload)
 </script>
 
 <template>
@@ -82,7 +75,8 @@ onMounted(async () => {
       </template>
     </PageHeader>
 
-    <div class="bg-white border border-gray-200 rounded-lg overflow-hidden shadow-sm">
+    <TaskRefreshError v-if="refreshFailed" @retry="reload" />
+    <div v-else class="bg-white border border-gray-200 rounded-lg overflow-hidden shadow-sm">
       <NDataTable
         :columns="columns"
         :data="filteredTasks"
@@ -93,6 +87,6 @@ onMounted(async () => {
       />
     </div>
 
-    <TaskCreateModal v-model:show="showCreateModal" @created="fetchTasks" />
+    <TaskCreateModal v-model:show="showCreateModal" @created="reload" />
   </div>
 </template>

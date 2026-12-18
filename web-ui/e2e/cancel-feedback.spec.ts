@@ -31,3 +31,66 @@ for (const [view, terminal] of cases) {
     if (view === 'list') await expect(page.locator('.n-message')).toContainText('任务已停止')
   })
 }
+
+test('从任务列表重启后在详情页取消，迟到的启动冲突只提示一次', async ({ page }) => {
+  const task = makeTask({ id: 'restart', task_type: 'scan', source_endpoint_id: 'ep-nfs-1', status: 'completed' })
+  await setupApiMocks(page, { tasks: [task], executions: [] })
+  let release!: () => void
+  const pending = new Promise<void>(resolve => { release = resolve })
+  await page.route('**/tasks/restart/start', async route => {
+    await pending
+    await route.fulfill({ status: 409, json: { error: '启动已取消', code: 'task_start_cancelled' } })
+  })
+  await page.route('**/tasks/restart/cancel', route => route.fulfill({ json: null }))
+  await page.goto('/tasks')
+  const sent = page.waitForRequest('**/tasks/restart/start')
+  await page.getByText('启动', { exact: true }).click()
+  await sent
+  await page.getByText('详情', { exact: true }).click()
+  const cancelled = page.waitForResponse('**/tasks/restart/cancel')
+  await page.getByRole('button', { name: '取消', exact: true }).click()
+  await cancelled
+  release()
+  await expect(page.locator('.n-message')).toHaveText(['已完成取消请求'])
+  await expect(page.getByRole('button', { name: '启动', exact: true })).toBeVisible()
+})
+
+test('启动成功后等待状态刷新，刷新失败可重试且不重复启动', async ({ page }) => {
+  const task = makeTask({ id: 'refresh', status: 'pending' })
+  await setupApiMocks(page, { tasks: [task], executions: [] })
+  await page.goto('/tasks/refresh')
+  const start = page.getByRole('button', { name: '启动', exact: true })
+  await expect(start).toBeVisible()
+  let release!: () => void
+  const pending = new Promise<void>(resolve => { release = resolve })
+  await page.route('**/tasks/refresh', async route => {
+    await pending
+    await route.fulfill({ status: 503, json: { error: '暂不可用' } })
+  }, { times: 1 })
+  const refresh = page.waitForRequest('**/tasks/refresh')
+  await start.click()
+  await refresh
+  try {
+    await expect(start).toBeHidden({ timeout: 1000 })
+  } finally {
+    release()
+  }
+  await expect(page.getByText('任务已启动', { exact: true })).toBeVisible()
+  await expect(page.getByText('任务状态刷新失败')).toBeVisible()
+  await expect(start).toBeHidden()
+  await page.getByRole('button', { name: '重试' }).click()
+  await expect(page.getByText('任务状态刷新失败')).toBeHidden()
+})
+
+test('端点首次读取任务失败后可重试，确认状态前禁止启动扫描', async ({ page }) => {
+  await setupApiMocks(page, { tasks: [] })
+  await page.route(/\/api\/v1\/tasks\/?(?:\?.*)?$/, route =>
+    route.fulfill({ status: 503, json: { error: '暂不可用' } }), { times: 1 })
+  await page.goto('/endpoints/ep-nfs-1')
+  await expect(page.getByText('任务状态刷新失败')).toBeVisible()
+  const start = page.getByRole('button', { name: '启动扫描' })
+  await expect(start).toBeDisabled()
+  await page.getByRole('button', { name: '重试' }).click()
+  await expect(start).toBeEnabled()
+  await expect(page.getByText('任务状态刷新失败')).toBeHidden()
+})

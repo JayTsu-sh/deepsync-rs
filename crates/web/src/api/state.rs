@@ -40,7 +40,7 @@ impl AppState {
         let config_repo = Arc::new(SqliteConfigRepo::new(pool.clone()));
 
         let storage_analysis_service = Arc::new(StorageAnalysisService::new(
-            Arc::new(ClickHouseAnalysisRepo::new(config_repo.clone())),
+            Arc::new(ClickHouseAnalysisRepo::new(config_repo.clone(), pool.clone())),
             task_repo.clone(),
             path_repo.clone(),
             endpoint_repo.clone(),
@@ -57,12 +57,10 @@ impl AppState {
         ));
 
         let endpoint_service = Arc::new(EndpointService::new(endpoint_repo.clone(), task_repo.clone()));
-        let path_service = Arc::new(PathService::new(path_repo.clone(), endpoint_repo.clone()));
+        let path_service = Arc::new(PathService::new(path_repo, endpoint_repo));
         let task_service = Arc::new(TaskService::new(
             task_repo,
             execution_repo,
-            endpoint_repo,
-            path_repo,
             progress_repo.clone(),
             task_runner,
         ));
