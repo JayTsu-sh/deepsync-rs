@@ -12,8 +12,8 @@ use std::{
 use async_trait::async_trait;
 use data_mover::{
     model::{
-        EntryIdentityKey, MetadataCapabilities, MetadataObservations, ObservationPlan, PermissionFacts, SourceIdentity,
-        SourceVersion, StoragePath, StorageTimestamp, SymlinkTarget,
+        EntryIdentityKey, EntryKind, MetadataCapabilities, MetadataObservations, ObservationPlan, PermissionFacts,
+        SourceIdentity, SourceVersion, StoragePath, StorageTimestamp, SymlinkTarget,
     },
     storage::{
         CopiedMetadataObservation, CreateSymlinkRequest, ListRequest, ListingStream, Metadata, MetadataBatchFailure,
@@ -210,12 +210,12 @@ impl Metadata for PhaseMetadata {
         self.inner.apply(path, mutation, cancel).await
     }
 
-    fn supports_bound_directory_metadata(&self) -> bool {
-        self.inner.supports_bound_directory_metadata()
+    fn supports_bound_metadata(&self, kind: EntryKind) -> bool {
+        self.inner.supports_bound_metadata(kind)
     }
 
-    async fn apply_bound_directory(
-        &self, path: &StoragePath, identity: EntryIdentityKey, mutations: Vec<MetadataMutation>,
+    async fn apply_bound_entry(
+        &self, kind: EntryKind, path: &StoragePath, identity: EntryIdentityKey, mutations: Vec<MetadataMutation>,
         cancel: CancellationToken,
     ) -> Result<(), MetadataBatchFailure> {
         if path.as_str() == "dir" {
@@ -224,7 +224,7 @@ impl Metadata for PhaseMetadata {
             self.evidence.fresh_phase(Case::TargetPre, self.control.as_ref()).await;
         }
         self.inner
-            .apply_bound_directory(path, identity, mutations, cancel)
+            .apply_bound_entry(kind, path, identity, mutations, cancel)
             .await
     }
 }

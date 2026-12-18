@@ -13,7 +13,7 @@ use crate::{
 use async_trait::async_trait;
 use data_mover::{
     model::{
-        AclMetadata, BackendSessionFailure, EntryIdentityKey, EntryOperationFailure, FailureClass,
+        AclMetadata, BackendSessionFailure, EntryIdentityKey, EntryKind, EntryOperationFailure, FailureClass,
         MetadataCapabilities, MetadataObservation, MetadataObservationParts, MetadataObservations, ObservationMode,
         ObservationPlan, Operation, SourceIdentity, StoragePath, SymlinkTarget, Transience,
     },
@@ -1200,18 +1200,18 @@ impl Metadata for MetadataProbe {
         self.inner.apply(path, value, cancel).await
     }
 
-    fn supports_bound_directory_metadata(&self) -> bool {
-        self.inner.supports_bound_directory_metadata()
+    fn supports_bound_metadata(&self, kind: EntryKind) -> bool {
+        self.inner.supports_bound_metadata(kind)
     }
 
-    async fn apply_bound_directory(
-        &self, path: &StoragePath, expected: EntryIdentityKey, mutations: Vec<MetadataMutation>,
+    async fn apply_bound_entry(
+        &self, kind: EntryKind, path: &StoragePath, expected: EntryIdentityKey, mutations: Vec<MetadataMutation>,
         cancel: CancellationToken,
     ) -> Result<(), MetadataBatchFailure> {
         let count = mutations.len();
         let result = self
             .inner
-            .apply_bound_directory(path, expected, mutations, cancel)
+            .apply_bound_entry(kind, path, expected, mutations, cancel)
             .await;
         self.applied.fetch_add(
             result.as_ref().map_or_else(|error| error.completed, |()| count),

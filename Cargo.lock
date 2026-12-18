@@ -120,7 +120,7 @@ version = "1.1.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "40c48f72fd53cd289104fc64099abca73db4166ad86ea0b4341abe65af83dadc"
 dependencies = [
- "windows-sys 0.61.2",
+ "windows-sys 0.60.2",
 ]
 
 [[package]]
@@ -131,7 +131,7 @@ checksum = "291e6a250ff86cd4a820112fb8898808a366d8f9f58ce16d1f538353ad55747d"
 dependencies = [
  "anstyle",
  "once_cell_polyfill",
- "windows-sys 0.61.2",
+ "windows-sys 0.60.2",
 ]
 
 [[package]]
@@ -782,7 +782,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "31b698c5f9a010f6573133b09e0de5408834d0c82f8d7475a89fc1867a71cd90"
 dependencies = [
  "axum-core",
- "base64",
+ "base64 0.22.1",
  "bytes 1.12.1",
  "form_urlencoded",
  "futures-util",
@@ -847,6 +847,12 @@ name = "base64"
 version = "0.22.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "72b3254f16251a8381aa12e40e3c4d2f0199f8c6508fbecb9d91f575e0fbb8c6"
+
+[[package]]
+name = "base64"
+version = "0.23.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ac07cdecf99051d9a5238b80f35af32cdeba5b336e55d957b318b50137e18da5"
 
 [[package]]
 name = "base64-simd"
@@ -1059,7 +1065,7 @@ dependencies = [
  "maybe-owned",
  "rustix",
  "rustix-linux-procfs",
- "windows-sys 0.61.2",
+ "windows-sys 0.60.2",
  "winx",
 ]
 
@@ -1506,6 +1512,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "crc32c"
+version = "0.6.9"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7f132a176423ee852e8f0a35d43088d1850966b50745be818a88b76f64b1c6cb"
+dependencies = [
+ "rustc_version",
+]
+
+[[package]]
 name = "crc32fast"
 version = "1.5.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1708,7 +1723,7 @@ checksum = "4583a4551df46e2792f82ceeac45e850d2e2d5debba0b91f102385cda5b11f06"
 [[package]]
 name = "data-mover"
 version = "0.4.0"
-source = "git+https://github.com/JayTsu-sh/data-mover-rs.git?rev=c52c2100a8d248b157cfaea7d91984dd0b5bc045#c52c2100a8d248b157cfaea7d91984dd0b5bc045"
+source = "git+https://github.com/JayTsu-sh/data-mover-rs.git?rev=9ccdbdaadc521f5304f72461c450002af96212f3#9ccdbdaadc521f5304f72461c450002af96212f3"
 dependencies = [
  "aws-config",
  "aws-credential-types",
@@ -1737,7 +1752,7 @@ dependencies = [
 [[package]]
 name = "data-mover-acl"
 version = "0.4.0"
-source = "git+https://github.com/JayTsu-sh/data-mover-rs.git?rev=c52c2100a8d248b157cfaea7d91984dd0b5bc045#c52c2100a8d248b157cfaea7d91984dd0b5bc045"
+source = "git+https://github.com/JayTsu-sh/data-mover-rs.git?rev=9ccdbdaadc521f5304f72461c450002af96212f3#9ccdbdaadc521f5304f72461c450002af96212f3"
 dependencies = [
  "data-mover-model",
  "thiserror 2.0.20",
@@ -1746,7 +1761,7 @@ dependencies = [
 [[package]]
 name = "data-mover-backend-cifs"
 version = "0.4.0"
-source = "git+https://github.com/JayTsu-sh/data-mover-rs.git?rev=c52c2100a8d248b157cfaea7d91984dd0b5bc045#c52c2100a8d248b157cfaea7d91984dd0b5bc045"
+source = "git+https://github.com/JayTsu-sh/data-mover-rs.git?rev=9ccdbdaadc521f5304f72461c450002af96212f3#9ccdbdaadc521f5304f72461c450002af96212f3"
 dependencies = [
  "async-trait",
  "binrw",
@@ -1768,13 +1783,14 @@ dependencies = [
 [[package]]
 name = "data-mover-backend-hdfs"
 version = "0.4.0"
-source = "git+https://github.com/JayTsu-sh/data-mover-rs.git?rev=c52c2100a8d248b157cfaea7d91984dd0b5bc045#c52c2100a8d248b157cfaea7d91984dd0b5bc045"
+source = "git+https://github.com/JayTsu-sh/data-mover-rs.git?rev=9ccdbdaadc521f5304f72461c450002af96212f3#9ccdbdaadc521f5304f72461c450002af96212f3"
 dependencies = [
  "async-trait",
  "blake3",
  "bytes 1.12.1",
  "data-mover-model",
  "data-mover-storage-core",
+ "dns-lookup",
  "futures",
  "hdfs-native",
  "tokio",
@@ -1786,7 +1802,7 @@ dependencies = [
 [[package]]
 name = "data-mover-backend-local"
 version = "0.4.0"
-source = "git+https://github.com/JayTsu-sh/data-mover-rs.git?rev=c52c2100a8d248b157cfaea7d91984dd0b5bc045#c52c2100a8d248b157cfaea7d91984dd0b5bc045"
+source = "git+https://github.com/JayTsu-sh/data-mover-rs.git?rev=9ccdbdaadc521f5304f72461c450002af96212f3#9ccdbdaadc521f5304f72461c450002af96212f3"
 dependencies = [
  "async-trait",
  "blake3",
@@ -1811,7 +1827,7 @@ dependencies = [
 [[package]]
 name = "data-mover-backend-nfs"
 version = "0.4.0"
-source = "git+https://github.com/JayTsu-sh/data-mover-rs.git?rev=c52c2100a8d248b157cfaea7d91984dd0b5bc045#c52c2100a8d248b157cfaea7d91984dd0b5bc045"
+source = "git+https://github.com/JayTsu-sh/data-mover-rs.git?rev=9ccdbdaadc521f5304f72461c450002af96212f3#9ccdbdaadc521f5304f72461c450002af96212f3"
 dependencies = [
  "async-trait",
  "blake3",
@@ -1835,7 +1851,7 @@ dependencies = [
 [[package]]
 name = "data-mover-backend-s3"
 version = "0.4.0"
-source = "git+https://github.com/JayTsu-sh/data-mover-rs.git?rev=c52c2100a8d248b157cfaea7d91984dd0b5bc045#c52c2100a8d248b157cfaea7d91984dd0b5bc045"
+source = "git+https://github.com/JayTsu-sh/data-mover-rs.git?rev=9ccdbdaadc521f5304f72461c450002af96212f3#9ccdbdaadc521f5304f72461c450002af96212f3"
 dependencies = [
  "async-trait",
  "aws-config",
@@ -1844,7 +1860,7 @@ dependencies = [
  "aws-smithy-runtime-api",
  "aws-smithy-types",
  "aws-types",
- "base64",
+ "base64 0.22.1",
  "blake3",
  "bytes 1.12.1",
  "data-mover-model",
@@ -1869,7 +1885,7 @@ dependencies = [
 [[package]]
 name = "data-mover-integrity"
 version = "0.4.0"
-source = "git+https://github.com/JayTsu-sh/data-mover-rs.git?rev=c52c2100a8d248b157cfaea7d91984dd0b5bc045#c52c2100a8d248b157cfaea7d91984dd0b5bc045"
+source = "git+https://github.com/JayTsu-sh/data-mover-rs.git?rev=9ccdbdaadc521f5304f72461c450002af96212f3#9ccdbdaadc521f5304f72461c450002af96212f3"
 dependencies = [
  "async-trait",
  "blake3",
@@ -1885,7 +1901,7 @@ dependencies = [
 [[package]]
 name = "data-mover-metadata"
 version = "0.4.0"
-source = "git+https://github.com/JayTsu-sh/data-mover-rs.git?rev=c52c2100a8d248b157cfaea7d91984dd0b5bc045#c52c2100a8d248b157cfaea7d91984dd0b5bc045"
+source = "git+https://github.com/JayTsu-sh/data-mover-rs.git?rev=9ccdbdaadc521f5304f72461c450002af96212f3#9ccdbdaadc521f5304f72461c450002af96212f3"
 dependencies = [
  "async-trait",
  "blake3",
@@ -1900,7 +1916,7 @@ dependencies = [
 [[package]]
 name = "data-mover-model"
 version = "0.4.0"
-source = "git+https://github.com/JayTsu-sh/data-mover-rs.git?rev=c52c2100a8d248b157cfaea7d91984dd0b5bc045#c52c2100a8d248b157cfaea7d91984dd0b5bc045"
+source = "git+https://github.com/JayTsu-sh/data-mover-rs.git?rev=9ccdbdaadc521f5304f72461c450002af96212f3#9ccdbdaadc521f5304f72461c450002af96212f3"
 dependencies = [
  "blake3",
  "bytes 1.12.1",
@@ -1909,11 +1925,11 @@ dependencies = [
 [[package]]
 name = "data-mover-storage-core"
 version = "0.4.0"
-source = "git+https://github.com/JayTsu-sh/data-mover-rs.git?rev=c52c2100a8d248b157cfaea7d91984dd0b5bc045#c52c2100a8d248b157cfaea7d91984dd0b5bc045"
+source = "git+https://github.com/JayTsu-sh/data-mover-rs.git?rev=9ccdbdaadc521f5304f72461c450002af96212f3#9ccdbdaadc521f5304f72461c450002af96212f3"
 dependencies = [
  "arc-swap",
  "async-trait",
- "base64",
+ "base64 0.22.1",
  "blake3",
  "bytes 1.12.1",
  "cap-std",
@@ -1937,7 +1953,7 @@ dependencies = [
 [[package]]
 name = "data-mover-transfer"
 version = "0.4.0"
-source = "git+https://github.com/JayTsu-sh/data-mover-rs.git?rev=c52c2100a8d248b157cfaea7d91984dd0b5bc045#c52c2100a8d248b157cfaea7d91984dd0b5bc045"
+source = "git+https://github.com/JayTsu-sh/data-mover-rs.git?rev=9ccdbdaadc521f5304f72461c450002af96212f3#9ccdbdaadc521f5304f72461c450002af96212f3"
 dependencies = [
  "async-trait",
  "blake3",
@@ -1958,7 +1974,7 @@ dependencies = [
 [[package]]
 name = "data-mover-traversal"
 version = "0.4.0"
-source = "git+https://github.com/JayTsu-sh/data-mover-rs.git?rev=c52c2100a8d248b157cfaea7d91984dd0b5bc045#c52c2100a8d248b157cfaea7d91984dd0b5bc045"
+source = "git+https://github.com/JayTsu-sh/data-mover-rs.git?rev=9ccdbdaadc521f5304f72461c450002af96212f3#9ccdbdaadc521f5304f72461c450002af96212f3"
 dependencies = [
  "async-trait",
  "blake3",
@@ -2114,13 +2130,13 @@ dependencies = [
 
 [[package]]
 name = "dns-lookup"
-version = "3.0.1"
+version = "4.0.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6e39034cee21a2f5bbb66ba0e3689819c4bb5d00382a282006e802a7ffa6c41d"
+checksum = "263c0ccfc6b3b6a93e959edad4f985779e76c0b36dbb2e13e3d27c690974adf1"
 dependencies = [
  "cfg-if",
  "libc",
- "socket2 0.6.5",
+ "socket2 0.5.10",
  "windows-sys 0.60.2",
 ]
 
@@ -2303,7 +2319,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "39cab71617ae0d63f51a36d69f866391735b51691dbda63cf6f96d042b63efeb"
 dependencies = [
  "libc",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -2791,6 +2807,36 @@ dependencies = [
 ]
 
 [[package]]
+name = "hadoop-native"
+version = "0.2.0"
+source = "git+https://github.com/kimahriman/hdfs-native?rev=8c6e841af4d5c94c7e247c37bb665f574937d12a#8c6e841af4d5c94c7e247c37bb665f574937d12a"
+dependencies = [
+ "base64 0.23.1",
+ "bumpalo",
+ "bytes 1.12.1",
+ "cbc",
+ "cipher",
+ "des",
+ "dns-lookup",
+ "hex",
+ "hmac 0.13.0",
+ "libloading",
+ "log",
+ "md-5 0.11.0",
+ "once_cell",
+ "prost",
+ "rand 0.10.2",
+ "regex",
+ "roxmltree",
+ "socket2 0.6.5",
+ "tempfile",
+ "thiserror 2.0.20",
+ "tokio",
+ "uuid",
+ "whoami 2.1.3",
+]
+
+[[package]]
 name = "hashbrown"
 version = "0.14.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2849,33 +2895,23 @@ dependencies = [
 
 [[package]]
 name = "hdfs-native"
-version = "0.14.6"
-source = "git+https://github.com/JayTsu-sh/hdfs-native?rev=ce732d579a1ff9a60e4376ec5ffe4814c25715d9#ce732d579a1ff9a60e4376ec5ffe4814c25715d9"
+version = "0.16.0"
+source = "git+https://github.com/kimahriman/hdfs-native?rev=8c6e841af4d5c94c7e247c37bb665f574937d12a#8c6e841af4d5c94c7e247c37bb665f574937d12a"
 dependencies = [
  "aes",
- "base64",
- "bitflags 2.13.1",
- "bumpalo",
+ "base64 0.23.1",
  "bytes 1.12.1",
- "cbc",
- "chrono",
  "cipher",
  "crc",
+ "crc32c",
  "ctr",
- "des",
  "dns-lookup",
  "futures",
  "g2p",
- "hex",
- "hmac 0.13.0",
- "libc",
- "libloading",
+ "hadoop-native",
  "log",
- "md-5 0.11.0",
  "num-traits",
- "once_cell",
  "prost",
- "prost-types",
  "rand 0.10.2",
  "regex",
  "roxmltree",
@@ -2885,7 +2921,6 @@ dependencies = [
  "tokio-util",
  "url",
  "uuid",
- "whoami 2.1.3",
 ]
 
 [[package]]
@@ -2894,7 +2929,7 @@ version = "7.6.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f49d1053f4708f0af3cf9fc5bffc7e68a914a3c45becb231c80068c9c3f78bea"
 dependencies = [
- "base64",
+ "base64 0.22.1",
  "byteorder",
  "flate2",
  "nom",
@@ -3156,7 +3191,7 @@ version = "0.1.20"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "96547c2556ec9d12fb1578c4eaf448b04993e7fb79cbaad930a656880a6bdfa0"
 dependencies = [
- "base64",
+ "base64 0.22.1",
  "bytes 1.12.1",
  "futures-channel",
  "futures-util",
@@ -3167,7 +3202,7 @@ dependencies = [
  "libc",
  "percent-encoding",
  "pin-project-lite",
- "socket2 0.6.5",
+ "socket2 0.5.10",
  "tokio",
  "tower-service",
  "tracing",
@@ -3550,7 +3585,7 @@ dependencies = [
 name = "licensing"
 version = "1.0.0"
 dependencies = [
- "base64",
+ "base64 0.22.1",
  "chrono",
  "clap",
  "ed25519-dalek 2.2.0",
@@ -3779,7 +3814,7 @@ checksum = "cf5a574dadd7941adeaa71823ecba5e28331b8313fb2e1c6a5c7e5981ea53ad6"
 [[package]]
 name = "nfs-rs"
 version = "0.13.2"
-source = "git+https://github.com/JayTsu-sh/nfs-rs?rev=53e960d495416a220d029641e3884445df3f21b4#53e960d495416a220d029641e3884445df3f21b4"
+source = "git+https://github.com/JayTsu-sh/nfs-rs?rev=0514e3f2a41e61333a016233a86234429d973399#0514e3f2a41e61333a016233a86234429d973399"
 dependencies = [
  "async-trait",
  "byteorder",
@@ -3836,7 +3871,7 @@ version = "0.50.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7957b9740744892f114936ab4a57b3f487491bbeafaf8083688b16841a4240e5"
 dependencies = [
- "windows-sys 0.61.2",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -4107,7 +4142,7 @@ version = "3.0.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1d30c53c26bc5b31a98cd02d20f25a7c8567146caf63ed593a9d87b2775291be"
 dependencies = [
- "base64",
+ "base64 0.22.1",
  "serde_core",
 ]
 
@@ -4183,7 +4218,7 @@ version = "7.0.0-rc.25"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c1ae9cd78eb1d61be4790713d28368cf71c844218fcd91542768805423f02666"
 dependencies = [
- "base64",
+ "base64 0.22.1",
  "crypto-bigint 0.7.5",
  "crypto-common 0.2.2",
  "curve25519-dalek 5.0.0-rc.1",
@@ -4246,7 +4281,7 @@ version = "0.15.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "859d4117bd1b1dc5646359ee7243c50c5000c0920ea2d1fb120335a2f4c684b8"
 dependencies = [
- "base64",
+ "base64 0.22.1",
  "crypto-bigint 0.7.5",
  "oid",
  "picky-asn1",
@@ -4570,7 +4605,7 @@ dependencies = [
  "quinn-udp",
  "rustc-hash",
  "rustls 0.23.40",
- "socket2 0.6.5",
+ "socket2 0.5.10",
  "thiserror 2.0.20",
  "tokio",
  "tracing",
@@ -4611,9 +4646,9 @@ dependencies = [
  "cfg_aliases",
  "libc",
  "once_cell",
- "socket2 0.6.5",
+ "socket2 0.5.10",
  "tracing",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -4856,7 +4891,7 @@ version = "0.12.28"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "eddd3ca559203180a307f12d114c268abf583f59b03cb906fd0b3ff8646c1147"
 dependencies = [
- "base64",
+ "base64 0.22.1",
  "bytes 1.12.1",
  "futures-channel",
  "futures-core",
@@ -4896,7 +4931,7 @@ version = "0.13.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "219c5811de6525e5416c7d5d53bb656d3afdbc6c5af816e0802bcfa42dbdc1c3"
 dependencies = [
- "base64",
+ "base64 0.22.1",
  "bytes 1.12.1",
  "futures-core",
  "http 1.5.0",
@@ -4986,9 +5021,9 @@ dependencies = [
 
 [[package]]
 name = "roxmltree"
-version = "0.21.1"
+version = "0.21.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f1964b10c76125c36f8afe190065a4bf9a87bf324842c05701330bba9f1cacbb"
+checksum = "4a9cd7b33b8883867a277a43930e18c9ba8a6e0c4950fddc95e4bab50609787a"
 dependencies = [
  "memchr",
 ]
@@ -5158,7 +5193,7 @@ dependencies = [
  "errno",
  "libc",
  "linux-raw-sys",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -5239,7 +5274,7 @@ dependencies = [
  "security-framework",
  "security-framework-sys",
  "webpki-root-certs",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -5820,7 +5855,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c3d1e2c7f27f8d4cb10542a02c49005dbd6e93095799d6f3be745fae9f8fedd4"
 dependencies = [
  "libc",
- "windows-sys 0.61.2",
+ "windows-sys 0.60.2",
 ]
 
 [[package]]
@@ -5901,7 +5936,7 @@ version = "0.8.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ee6798b1838b6a0f69c007c133b8df5866302197e404e8b6ee8ed3e3a5e68dc6"
 dependencies = [
- "base64",
+ "base64 0.22.1",
  "bytes 1.12.1",
  "crc",
  "crossbeam-queue",
@@ -5974,7 +6009,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "aa003f0038df784eb8fecbbac13affe3da23b45194bd57dba231c8f48199c526"
 dependencies = [
  "atoi",
- "base64",
+ "base64 0.22.1",
  "bitflags 2.13.1",
  "byteorder",
  "bytes 1.12.1",
@@ -6016,7 +6051,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "db58fcd5a53cf07c184b154801ff91347e4c30d17a3562a635ff028ad5deda46"
 dependencies = [
  "atoi",
- "base64",
+ "base64 0.22.1",
  "bitflags 2.13.1",
  "byteorder",
  "crc",
@@ -6253,7 +6288,7 @@ dependencies = [
  "getrandom 0.4.3",
  "once_cell",
  "rustix",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -6461,9 +6496,9 @@ dependencies = [
 
 [[package]]
 name = "tokio-util"
-version = "0.7.19"
+version = "0.7.20"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "494815d09bf52b5548659851081238f0ca39ff638363907596da739561c62c52"
+checksum = "e464cf451ba96ebfc6f9b6542f17ee8b8956e33f1e40d9690624e59d7a7f8a4b"
 dependencies = [
  "bytes 1.12.1",
  "futures-core",
@@ -6513,7 +6548,7 @@ checksum = "ac2a5518c70fa84342385732db33fb3f44bc4cc748936eb5833d2df34d6445ef"
 dependencies = [
  "async-trait",
  "axum",
- "base64",
+ "base64 0.22.1",
  "bytes 1.12.1",
  "h2 0.4.19",
  "http 1.5.0",
