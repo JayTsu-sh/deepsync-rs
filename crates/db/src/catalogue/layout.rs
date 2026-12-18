@@ -9,6 +9,7 @@ use super::lifecycle::CopyFactRange;
 use crate::config::ClickHouseConfig;
 use crate::error::{DatabaseError, Result};
 use crate::execution::WriteQuorum;
+use crate::execution::queries::{ScanExecute, check_scan_cancellation};
 use crate::schema::identifier;
 use crate::schema::records::ExcludeRecord;
 
@@ -18,7 +19,6 @@ pub(super) const SINGLE_WRITE_SETTINGS: &str = "non_replicated_deduplication_win
 #[derive(Clone)]
 pub(super) struct ClusterCatalogue {
     cluster: String,
-    quorum: WriteQuorum,
     database: String,
     job_id: String,
 }
@@ -56,16 +56,11 @@ impl ClusterCatalogue {
                 identifier(&config.database)?;
                 Ok(Self {
                     cluster: cluster.into(),
-                    quorum: Default::default(),
                     database: config.database.clone(),
                     job_id: job_id.into(),
                 })
             })
             .transpose()
-    }
-
-    pub(super) fn reset_quorum(&mut self) {
-        self.quorum = Default::default();
     }
 
     pub(super) fn client(&self, client: Client) -> Client {
@@ -129,25 +124,28 @@ impl ClusterCatalogue {
     }
 }
 
-impl ClickHouseDatabase {
-    pub(super) async fn catalogue_write_client(&self, client: &Client) -> Result<Client> {
-        if let Some(cluster) = &self.catalogue_cluster {
-            // 0/1 代次会复用相同 payload，但新一轮确认不能被历史 block 去重吞掉。
-            Ok(cluster
-                .quorum
-                .client(client, &cluster.cluster, &cluster.database)
-                .await?
-                .with_option("insert_deduplication_token", Uuid::new_v4().to_string()))
-        } else {
-            Ok(client.clone())
-        }
+// 写入策略与建表共享同一把锁，避免并发写入沿用建表前的副本信息。
+pub(super) struct CatalogueWrite<'a>(Option<(&'a ClusterCatalogue, MutexGuard<'a, WriteQuorum>)>);
+
+impl CatalogueWrite<'_> {
+    pub(super) async fn client(&self, client: &Client) -> Result<Client> {
+        let Some((cluster, quorum)) = &self.0 else {
+            return Ok(client.clone());
+        };
+        // 0/1 代次会复用相同 payload，但新一轮确认不能被历史 block 去重吞掉。
+        Ok(quorum
+            .client(client, &cluster.cluster, &cluster.database)
+            .await?
+            .with_option("insert_deduplication_token", Uuid::new_v4().to_string()))
     }
-    pub(super) async fn catalogue_write_guard(&self) -> Option<MutexGuard<'_, ()>> {
-        if self.catalogue_cluster.is_some() {
-            Some(self.generation_lifecycle.writes.lock().await)
-        } else {
-            None
-        }
+}
+
+impl ClickHouseDatabase {
+    pub(super) async fn catalogue_write_guard(&self) -> CatalogueWrite<'_> {
+        CatalogueWrite(match &self.catalogue_cluster {
+            Some(cluster) => Some((cluster, self.generation_lifecycle.writes.lock().await)),
+            None => None,
+        })
     }
 
     pub(super) async fn create_catalogue_exclusions(&self, table: &str) -> Result<()> {
@@ -171,8 +169,8 @@ impl ClickHouseDatabase {
     }
 
     pub(super) async fn write_catalogue_exclusions(&self, table: &str, paths: &[(String, String, bool)]) -> Result<()> {
-        let _write = self.catalogue_write_guard().await;
-        let client = self.catalogue_write_client(&self.sync_client).await?;
+        let write = self.catalogue_write_guard().await;
+        let client = write.client(&self.sync_client).await?;
         let mut insert = client.insert::<ExcludeRecord<'_>>(table).await?;
         for (path, version, data_unchanged) in paths {
             insert
@@ -207,17 +205,19 @@ impl ClickHouseDatabase {
         };
         self.validate_catalogue_frontend(table).await?;
         let [local, public] = cluster.create_statements(table, columns, order, engine, identity)?;
-        self.execute(&local, &[]).await?;
-        self.execute(
-            &public,
-            &[
-                cluster.cluster.clone().into(),
-                cluster.database.clone().into(),
-                format!("__catalogue_{table}").into(),
-                cluster.job_id.clone().into(),
-            ],
-        )
-        .await?;
+        check_scan_cancellation()?;
+        let mut quorum = self.generation_lifecycle.writes.lock().await;
+        // CREATE 可能接入已有 Keeper 路径。即使 DDL 超时或取消，后续写入也必须重新核对注册副本。
+        *quorum = WriteQuorum::default();
+        self.sync_client.query(&local).execute_scan().await?;
+        self.sync_client
+            .query(&public)
+            .bind(&cluster.cluster)
+            .bind(&cluster.database)
+            .bind(format!("__catalogue_{table}"))
+            .bind(&cluster.job_id)
+            .execute_scan()
+            .await?;
         Ok(())
     }
 

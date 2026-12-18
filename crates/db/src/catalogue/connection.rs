@@ -16,9 +16,6 @@ impl ClickHouseDatabase {
     #[must_use]
     pub fn new_execution_scope(&self) -> Self {
         let mut next = self.clone();
-        if let Some(cluster) = &mut next.catalogue_cluster {
-            cluster.reset_quorum();
-        }
         next.scan_temp_table_name = None;
         next.cached_scan_state = AtomicU8::new(255);
         next.resume_base_has_typed_handles = None;

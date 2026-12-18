@@ -281,7 +281,7 @@ impl ClickHouseDatabase {
             return Ok(());
         }
         self.ensure_notification_archive().await?;
-        let _write = self.catalogue_write_guard().await;
+        let write = self.catalogue_write_guard().await;
         let table = self.notification_table();
         let mut hash = blake3::Hasher::new();
         hash.update(b"deepsync/notification-batch/v1\0");
@@ -289,8 +289,8 @@ impl ClickHouseDatabase {
         for record in records {
             hash.update(record.record_id.as_bytes());
         }
-        let client = self
-            .catalogue_write_client(&self.sync_client)
+        let client = write
+            .client(&self.sync_client)
             .await?
             .with_validation(false)
             .with_option("async_insert", "0")

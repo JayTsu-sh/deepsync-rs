@@ -27,10 +27,18 @@ fn record(sequence: u64) -> Result<NotificationRecord> {
 }
 
 fn mocked_database(mock: &Mock) -> Result<ClickHouseDatabase> {
+    mocked_catalogue(mock, None)
+}
+
+fn mocked_catalogue(mock: &Mock, cluster: Option<String>) -> Result<ClickHouseDatabase> {
     let config = ClickHouseConfig {
         path_shard_dsns: None,
-        mode: ClickHouseMode::Single,
-        cluster: None,
+        mode: if cluster.is_some() {
+            ClickHouseMode::Cluster
+        } else {
+            ClickHouseMode::Single
+        },
+        cluster,
         dsn: mock.url().into(),
         database: "default".into(),
         username: "default".into(),
@@ -46,6 +54,46 @@ fn mocked_database(mock: &Mock) -> Result<ClickHouseDatabase> {
             .with_validation(false)
             .with_compression(Compression::None),
     )
+}
+
+#[tokio::test]
+async fn notification_ddl_invalidates_cached_single_replica_registration() -> Result<()> {
+    for cached in [false, true] {
+        let mock = Mock::new();
+        let database = mocked_catalogue(&mock, Some("solo".into()))?;
+        if cached {
+            mock.add(handlers::provide([(1u64, 1u64)]));
+            mock.add(handlers::provide([0u64]));
+            let write = database.catalogue_write_guard().await;
+            write.client(&database.sync_client).await?;
+        }
+        mock.add(handlers::provide(Vec::<(String, String)>::new()));
+        let local = mock.add(handlers::record_ddl());
+        let public = mock.add(handlers::record_ddl());
+        mock.add(handlers::provide([(1u64, 1u64)]));
+        mock.add(handlers::provide([1u64]));
+        let result = database.clone().archive_notifications(&[record(1)?]).await;
+        assert!(
+            matches!(result, Err(DatabaseError::ConfigError(ref message)) if message.contains("registered")),
+            "{result:?}"
+        );
+        assert!(local.query().await.contains("ReplicatedReplacingMergeTree"));
+        assert!(public.query().await.contains("Distributed("));
+
+        // 冲突不能被缓存。注册恢复后重新探测，后续 ACK 复用成功的决策。
+        mock.add(handlers::provide([(1u64, 1u64)]));
+        mock.add(handlers::provide([0u64]));
+        let archived = mock.add(handlers::record::<NotificationRecord>());
+        let acked = mock.add(handlers::record::<NotificationRecord>());
+        database.archive_notifications(&[record(1)?]).await?;
+        database.acknowledge_notifications(&[record(1)?]).await?;
+        let rows: Vec<NotificationRecord> = archived.collect().await;
+        assert_eq!(rows.len(), 1);
+        let rows: Vec<NotificationRecord> = acked.collect().await;
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].delivery_revision, 1);
+    }
+    Ok(())
 }
 
 #[test]
