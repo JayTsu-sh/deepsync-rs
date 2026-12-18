@@ -113,3 +113,66 @@ impl ConfigService {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::infrastructure::config_repo::SqliteConfigRepo;
+    use axum::{http::StatusCode, response::IntoResponse};
+    use sqlx::sqlite::SqlitePoolOptions;
+
+    #[tokio::test]
+    async fn invalid_host_rejects_entire_settings_update()
+    -> std::result::Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await?;
+        sqlx::raw_sql(include_str!("../migrations/001_init.sql"))
+            .execute(&pool)
+            .await?;
+        let repo = Arc::new(SqliteConfigRepo::new(pool));
+        repo.set_many(&[
+            ("clickhouse_host".into(), "\"db.example\"".into()),
+            ("clickhouse_port".into(), "8123".into()),
+        ])
+        .await?;
+        let service = ConfigService::new(repo);
+        for host in [
+            "db\\private-test",
+            "bad host",
+            "localhost:8123",
+            "[:::]",
+            "db\tname",
+            "db\u{001f}",
+        ] {
+            let result = service
+                .update_config(&[
+                    ConfigUpdate {
+                        key: "clickhouse_host".into(),
+                        value: host.into(),
+                    },
+                    ConfigUpdate {
+                        key: "clickhouse_port".into(),
+                        value: 9000.into(),
+                    },
+                ])
+                .await;
+            assert_eq!(result.into_response().status(), StatusCode::BAD_REQUEST);
+            let config = service.get_config().await?;
+            assert!(
+                config
+                    .items
+                    .iter()
+                    .any(|item| item.key == "clickhouse_host" && item.value == "db.example")
+            );
+            assert!(
+                config
+                    .items
+                    .iter()
+                    .any(|item| item.key == "clickhouse_port" && item.value == 8123)
+            );
+        }
+        Ok(())
+    }
+}

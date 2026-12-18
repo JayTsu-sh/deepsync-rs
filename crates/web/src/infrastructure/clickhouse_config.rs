@@ -3,6 +3,7 @@ use crate::{
     domain::repository::ConfigRepository,
     error::{Result, WebError},
 };
+use reqwest::Url;
 use serde_json::Value;
 use sqlx::SqlitePool;
 use utils::app_config::{AppConfig, ClickHouseMode, ClickhouseConfig, DEFAULT_DATABASE_BATCH_SIZE};
@@ -21,9 +22,6 @@ pub(crate) fn parse_ch_config(all: &[(String, String)]) -> Result<Option<ChConfi
     let Some(host) = get("clickhouse_host").filter(|host| !host.trim().is_empty()) else {
         return Ok(None);
     };
-    if host.contains(['/', '?', '#', '@', '\n', '\r', '\0']) {
-        return Err(WebError::ValidationError("clickhouse_host 包含非法字符".into()));
-    }
     let port: u16 = get("clickhouse_port")
         .unwrap_or_else(|| "8123".into())
         .parse()
@@ -31,6 +29,14 @@ pub(crate) fn parse_ch_config(all: &[(String, String)]) -> Result<Option<ChConfi
     if port == 0 {
         return Err(WebError::ValidationError("clickhouse_port 必须大于 0".into()));
     }
+    // 驱动首次查询时才解析 URL。提前校验完整地址，保留原始大小写和显式端口。
+    let dsn = format!("http://{host}:{port}");
+    if host.contains(['/', '\\', '?', '#', '@']) || host.chars().any(|ch| ch.is_whitespace() || ch.is_control()) {
+        return Err(WebError::ValidationError(
+            "请填写有效的 ClickHouse 主机，端口应单独设置".into(),
+        ));
+    }
+    Url::parse(&dsn).map_err(WebError::InvalidClickHouseHost)?;
     let batch_size = get("clickhouse_batch_size")
         .map_or(Ok(DEFAULT_DATABASE_BATCH_SIZE), |size| size.parse::<u32>())
         .map_err(|_| WebError::ValidationError("clickhouse_batch_size 必须是正整数".into()))?;
@@ -45,7 +51,7 @@ pub(crate) fn parse_ch_config(all: &[(String, String)]) -> Result<Option<ChConfi
         cluster: get("clickhouse_cluster")
             .map(|name| name.trim().to_owned())
             .filter(|name| !name.is_empty()),
-        dsn: format!("http://{host}:{port}"),
+        dsn,
         username: get("clickhouse_user").unwrap_or_else(|| "default".into()),
         password: get("clickhouse_password").filter(|password| !password.is_empty()),
         database: get("clickhouse_database").unwrap_or_else(|| "default".into()),
@@ -122,6 +128,7 @@ mod tests {
     use axum::{body::to_bytes, http::StatusCode, response::IntoResponse};
     use sqlx::sqlite::SqlitePoolOptions;
     use std::error::Error as StdError;
+    use std::str::FromStr;
 
     #[test]
     fn task_config_does_not_follow_later_database_changes() -> Result<()> {
@@ -176,6 +183,24 @@ mod tests {
             all.push(("clickhouse_batch_size".into(), size.into()));
             assert!(parse_ch_config(&all).is_err());
         }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn invalid_host_preserves_parse_error_and_redacts_response()
+    -> std::result::Result<(), Box<dyn StdError + Send + Sync>> {
+        let Err(error) = parse_ch_config(&[("clickhouse_host".into(), "[:::]".into())]) else {
+            panic!("非法 IPv6 主机不能通过校验")
+        };
+        assert!(error.source().ok_or("缺少 URL 解析错误")?.is::<<Url as FromStr>::Err>());
+        let response = error.into_response();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        let body = to_bytes(response.into_body(), 4096).await?;
+        let json: Value = serde_json::from_slice(&body)?;
+        assert_eq!(
+            json["error"],
+            "Validation error: 请填写有效的 ClickHouse 主机，端口应单独设置"
+        );
         Ok(())
     }
 
