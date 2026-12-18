@@ -1,7 +1,11 @@
 #![allow(clippy::unwrap_used)]
 
+use crate::application::analytics_service::AnalyticsService;
+use serde_json::json;
 use std::net::SocketAddr;
+use std::sync::Arc;
 use std::time::Duration;
+use task_model::report::ErrorStats;
 
 use app::callback::DiagnosticOutbox;
 use axum::Router;
@@ -592,5 +596,45 @@ async fn resumed_scan_after_an_early_failure_accepts_the_older_round_and_dedupli
             .scanned_files,
         17
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn analytics_bounds_legacy_extensions_and_preserves_the_empty_suffix() -> Result<()> {
+    let (pool, repo) = fixture().await?;
+    let mut entries: Vec<_> = (1..=100)
+        .map(|i| json!({"extension":format!("x{i}"),"count":1,"total_size":i}))
+        .collect();
+    // 旧格式把尾点计为空串，普通无后缀文件只计入父级总量。
+    entries.push(json!({"extension":"","count":1,"total_size":0}));
+    let report = json!({
+        "job_id":"task","job_type":"Scan","target_preserved_count":0,"is_final":true,
+        "elapsed_secs":1,"speed_bytes_per_sec":0,
+        "detail":{"kind":"Full","scanned_files":102,"scanned_dirs":0,"total_bytes":5151,
+                  "transferred_bytes":0,"error_count":0},
+        "final_stats":{"dirs":0,"regular_files":102,"regular_file_size":5151,"symlinks":0,
+                       "errors":ErrorStats::default(),"extension_stats":entries}
+    });
+    sqlx::query("INSERT INTO task_progress(task_id,report_json,is_final,updated_at) VALUES('task',?,1,?)")
+        .bind(report.to_string())
+        .bind(Utc::now().to_rfc3339())
+        .execute(&pool)
+        .await?;
+    let service = AnalyticsService::new(Arc::new(repo));
+    let data = service.get_analytics("task").await?;
+    assert_eq!(data.db_error, None);
+    let types = data.file_type_distribution;
+    assert_eq!(types.len(), 21);
+    assert_eq!((&*types[0].ext, types[0].count), ("", 2));
+    assert_eq!(types[19].ext, "x82");
+    assert!(types[20].is_other && !types[20].approximate);
+    assert_eq!((types[20].count, types[20].total_size), (81, 3321));
+
+    sqlx::query("UPDATE task_progress SET report_json='{' WHERE task_id='task'")
+        .execute(&pool)
+        .await?;
+    let invalid = service.get_analytics("task").await?;
+    assert!(invalid.file_type_distribution.is_empty());
+    assert!(invalid.db_error.is_some());
     Ok(())
 }

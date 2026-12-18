@@ -10,6 +10,7 @@ thiserror = { workspace = true }
 blake3 = { workspace = true }
 
 [dev-dependencies]
+serde_json = { workspace = true }
 data-mover = { workspace = true }
 
 [lints]

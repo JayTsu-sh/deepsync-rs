@@ -58,7 +58,7 @@ impl ScanStore {
         }
         let query = match &self.inner {
             Store::Single(store) => store.persisted_scan_commit_query(state).await?,
-            Store::Cluster(store) => store.persisted_scan_commit_query(state),
+            Store::Cluster(store) => store.persisted_scan_commit_query(state).await?,
         };
         commit_with_readback(
             query,

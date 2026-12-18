@@ -94,12 +94,17 @@ export function useAnalyticsCharts(analyticsData: Ref<AnalyticsData | null>, sca
     const isSizeMode = viewMode.value === 'size'
 
     const items = rawData.map((d) => ({
-      label: 'ext' in d ? (d.ext ? (d.ext.startsWith('.') ? d.ext : '.' + d.ext) : '(无扩展名)') : d.range,
+      isOther: 'is_other' in d && d.is_other === true,
+      label: 'ext' in d ? fileTypeLabel(d) : d.range,
       size: d.total_size,
       count: d.count,
     }))
 
-    items.sort((a, b) => (isSizeMode ? b.size - a.size : b.count - a.count))
+    // 后端按估算权重排名，观测字节数只用于绘图。数量视图单独排序并保留末尾汇总项。
+    if (!isFileType || !isSizeMode) {
+      items.sort((a, b) => Number(a.isOther) - Number(b.isOther)
+        || (isSizeMode ? b.size - a.size : b.count - a.count))
+    }
 
     const total = items.reduce((s, d) => s + (isSizeMode ? d.size : d.count), 0)
     const labels = items.map((d) => d.label)
@@ -167,4 +172,10 @@ export function useAnalyticsCharts(analyticsData: Ref<AnalyticsData | null>, sca
     usageBarOption,
     usageBarHeight,
   }
+}
+
+export function fileTypeLabel(entry: import('../api/analytics').FileTypeEntry): string {
+  const name = entry.is_other ? '其他' : !entry.ext ? '(无扩展名)'
+    : entry.ext.startsWith('.') ? entry.ext : '.' + entry.ext
+  return entry.approximate ? name + '（近似）' : name
 }

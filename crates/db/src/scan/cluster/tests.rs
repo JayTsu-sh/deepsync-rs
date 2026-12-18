@@ -1,18 +1,21 @@
 //! 真正经过六个副本的读写，验证共享表不会跨 job 比较或删除。
 use super::*;
+use crate::DatabaseExecutionMonitor;
 use crate::scan::ObservationTarget;
-use crate::scan::ScanFinalEvent;
-use crate::scan::with_scan_cancellation;
-use crate::scan::{COMPLETED, RUNNING, ScanStore};
+use crate::scan::{COMPLETED, RUNNING};
+use crate::scan::{ScanFinalEvent, extension_summary};
+use crate::scan::{ScanStore, with_scan_cancellation};
 use clickhouse::test::{Mock, handlers};
 use data_mover::model::{
     BackendIdentity, BackendKind, EntryKind, IdentityStrength, ObservedEntry, SourceIdentity, StoragePath,
     StorageTimestamp, SymlinkTarget, SymlinkTargetEncoding, TimePrecision,
 };
 use std::sync::atomic::AtomicUsize;
+use std::{env, error::Error, result::Result as TestResult};
 use task_model::ChangeKind;
 use task_model::observation::{ObservedItem, ObservedScanEvent};
 use tokio::{join, sync::Barrier, task::JoinSet};
+use tokio::{signal::ctrl_c, time::timeout};
 use tokio_util::sync::CancellationToken;
 use utils::app_config::ClickHouseMode;
 
@@ -600,7 +603,10 @@ async fn cluster_shared_tables_isolate_jobs_and_resume_rounds() -> Result<()> {
     full.phase = FINALIZING;
     full.version += 1;
     a.save_resume_state(&full).await?;
-    a.persisted_scan_commit_query(&full).execute_idempotent_scan().await?;
+    a.persisted_scan_commit_query(&full)
+        .await?
+        .execute_idempotent_scan()
+        .await?;
     assert!(
         a.restore_resume_generation(&full).await?,
         "recover committed finalization"
@@ -686,6 +692,7 @@ async fn cluster_shared_tables_isolate_jobs_and_resume_rounds() -> Result<()> {
     resumed.save_resume_state(&incremental).await?;
     resumed
         .persisted_scan_commit_query(&incremental)
+        .await?
         .execute_idempotent_scan()
         .await?;
     resumed.cleanup_resume_batch().await?;
@@ -1008,6 +1015,7 @@ async fn cluster_native_key_stage_replays_events_before_direct_base_write() -> R
     store.save_resume_state(&full).await?;
     store
         .persisted_scan_commit_query(&full)
+        .await?
         .execute_idempotent_scan()
         .await?;
     let incremental = state(epoch + 10, true, 0);
@@ -1110,6 +1118,7 @@ async fn cluster_native_parallel_unchanged_batches_never_create_candidates() -> 
     store.save_resume_state(&full).await?;
     store
         .persisted_scan_commit_query(&full)
+        .await?
         .execute_idempotent_scan()
         .await?;
     store.save_resume_state(&state(epoch + 10, true, 0)).await?;
@@ -1171,6 +1180,7 @@ async fn cluster_native_parallel_batches_preserve_reused_paths_and_hardlinks() -
     store.save_resume_state(&full).await?;
     store
         .persisted_scan_commit_query(&full)
+        .await?
         .execute_idempotent_scan()
         .await?;
     let incremental = state(epoch + 10, true, 0);
@@ -1255,6 +1265,7 @@ async fn cluster_native_replayed_path_restoring_original_identity_is_not_deleted
     store.save_resume_state(&full).await?;
     store
         .persisted_scan_commit_query(&full)
+        .await?
         .execute_idempotent_scan()
         .await?;
     let incremental = state(epoch + 10, true, 0);
@@ -1308,6 +1319,7 @@ async fn cluster_shared_native_observations_roundtrip_merge_replay_and_deletions
     store.save_resume_state(&full).await?;
     store
         .persisted_scan_commit_query(&full)
+        .await?
         .execute_idempotent_scan()
         .await?;
     let incremental = state(epoch + 10, true, 0);
@@ -1638,7 +1650,15 @@ async fn aggregate_statistics_keep_unique_rows_histograms_and_job_scope() -> Res
         (statistics.summary.total_name_length, statistics.summary.max_name_length),
         (29, 12)
     );
-    assert_eq!(statistics.extensions, vec![("txt".into(), 4097, 2)]);
+    assert_eq!(
+        statistics.extensions.top_extensions,
+        vec![(String::new(), 65536, 1), ("txt".into(), 4097, 2)]
+    );
+    assert_eq!(
+        (statistics.extensions.total_files, statistics.extensions.total_bytes),
+        (3, 69633)
+    );
+    assert!(!statistics.extensions.approximate);
     assert_eq!(statistics.ages, vec![(5, 70657, 5)]);
     assert_eq!(statistics.sizes, vec![(0, 1, 1), (1, 4096, 1), (2, 65536, 1)]);
     assert!(statistics.events.is_empty());
@@ -1653,7 +1673,7 @@ async fn aggregate_statistics_keep_unique_rows_histograms_and_job_scope() -> Res
         (next.summary.files, next.summary.file_bytes, next.summary.dirs),
         (1, 1, 0)
     );
-    assert_eq!(next.extensions, vec![("txt".into(), 1, 1)]);
+    assert_eq!(next.extensions.top_extensions, vec![("txt".into(), 1, 1)]);
     let empty = ClusterScanStore::new(&config, &cluster, "empty_stats")?;
     empty.save_resume_state(&state(epoch + 20, false, 0)).await?;
     let empty = empty.resume_statistics(0, None).await?;
@@ -1661,7 +1681,47 @@ async fn aggregate_statistics_keep_unique_rows_histograms_and_job_scope() -> Res
         (empty.summary.files, empty.summary.dirs, empty.summary.links),
         (0, 0, 0)
     );
-    assert!(empty.extensions.is_empty() && empty.ages.is_empty() && empty.sizes.is_empty());
+    assert!(empty.extensions.top_extensions.is_empty() && empty.ages.is_empty() && empty.sizes.is_empty());
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires a real multi-shard ClickHouse cluster"]
+async fn extension_ranking_uses_global_bytes_with_stable_ties_and_exact_totals() -> Result<()> {
+    let (config, admin, _guard, cluster, epoch) = fixture().await?;
+    // 真实表按作业分片。用独立分片数据额外验证每片第 21 名在全局成为第一名。
+    let name = identifier(&cluster)?;
+    let scope = format!(
+        "FROM (SELECT if(number=0, 'JPG', concat(toString(_shard_num),'-',toString(number))) AS ext,
+        if(number=0,60,100) AS size, 1 AS is_regular_file
+        FROM cluster({name}, view(SELECT number FROM numbers(21))) WHERE _shard_num<=2) WHERE 1"
+    );
+    let global = extension_summary(&admin, &scope).await?;
+    assert_eq!(global.top_extensions[0], ("jpg".into(), 120, 2));
+    assert_eq!((global.total_files, global.total_bytes), (42, 4120));
+    let store = ClusterScanStore::new(&config, &cluster, "extension_rank")?;
+    store.initialize().await?;
+    store.save_resume_state(&state(epoch, false, 0)).await?;
+    let mut entries = (0..32)
+        .map(|i| native_entry(&format!("item.x{i:02}"), 10, None))
+        .collect::<Result<Vec<_>>>()?;
+    entries.push(native_entry("late.JPG", 7, None)?);
+    entries.push(native_entry("more.jpg", 8, None)?);
+    entries.push(native_entry("no-extension", 1000, None)?);
+    entries.push(native_entry(&format!("item.{}", "z".repeat(1025)), 2000, None)?);
+    entries.push(native_entry(&format!("small.{}", "K".repeat(342)), 3000, None)?);
+    entries.push(native_entry(&format!("large.{}", "İ".repeat(342)), 4000, None)?);
+    store.write_native(&entries, ObservationTarget::Full).await?;
+    let stats = store.resume_statistics(0, None).await?;
+    assert_eq!(
+        (stats.extensions.total_bytes, stats.extensions.total_files),
+        (10335, 38)
+    );
+    assert_eq!(stats.extensions.top_extensions.len(), 20);
+    assert_eq!(stats.extensions.top_extensions[0], (String::new(), 1000, 1));
+    assert_eq!(stats.extensions.top_extensions[1], ("jpg".into(), 15, 2));
+    assert_eq!(stats.extensions.top_extensions[19], ("x17".into(), 10, 1));
+    assert!(stats.extensions.approximate);
     Ok(())
 }
 
@@ -1706,7 +1766,7 @@ async fn aggregate_statistics_cover_every_size_and_age_bucket() -> Result<()> {
         .collect();
     assert_eq!(statistics.ages, expected_ages);
     assert_eq!(
-        statistics.extensions,
+        statistics.extensions.top_extensions,
         vec![("dat".into(), sizes.iter().sum::<u64>() as i64, 12)]
     );
     Ok(())
@@ -1732,6 +1792,7 @@ async fn cluster_native_path_scoped_unchanged_batches_never_create_events() -> R
     store.save_resume_state(&full).await?;
     store
         .persisted_scan_commit_query(&full)
+        .await?
         .execute_idempotent_scan()
         .await?;
     store.save_resume_state(&state(epoch + 10, true, 0)).await?;
@@ -1947,6 +2008,7 @@ async fn path_layout_replays_cross_shard_rename_and_streams_deletions() -> Resul
     store.save_resume_state(&full).await?;
     store
         .persisted_scan_commit_query(&full)
+        .await?
         .execute_idempotent_scan()
         .await?;
     let next = state(epoch + 10, true, 0);
@@ -2166,5 +2228,111 @@ async fn first_binding_does_not_wait_for_a_silent_or_late_retry() -> Result<()> 
         );
         assert!((Duration::from_millis(2700)..Duration::from_millis(4000)).contains(&start.elapsed()));
     }
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires LAB_CLICKHOUSE_CLUSTER with one replica per shard"]
+async fn single_replica_manifest_is_visible_after_acknowledgement() -> Result<()> {
+    let (config, admin, _guard, cluster, epoch) = fixture().await?;
+    let replicas: u64 = admin
+        .query("SELECT max(n) FROM (SELECT count() AS n FROM system.clusters WHERE cluster=? GROUP BY shard_num)")
+        .bind(&cluster)
+        .fetch_one()
+        .await?;
+    assert_eq!(replicas, 1);
+    let client = base_client(&config)?.with_option("insert_quorum_timeout", "2000");
+    let store = ClusterScanStore::with_client(&config, &cluster, "single_replica", client)?;
+    store.initialize().await?;
+    let saved = state(epoch, false, 0);
+    store.save_resume_state(&saved).await?;
+    assert_eq!(store.load_resume_state().await?.map(|row| row.event_time), Some(epoch));
+    Ok(())
+}
+
+// 首次写入由真实 ClickHouse 代理暂停，后续执行仍需重新核对拓扑。
+#[tokio::test]
+#[ignore = "requires the scan quorum fault relay and isolated ClickHouse"]
+async fn stalled_quorum_probe_releases_all_writers_before_retry() -> TestResult<(), Box<dyn Error>> {
+    let fault = env::var("LAB_QUORUM_FAULT")?;
+    let (read_timeout, detection_window, writer_window) = match fault.as_str() {
+        "offline" => (1, Some(0.0..0.8), 2.9..4.0),
+        "timeout" => (1, Some(0.9..1.8), 2.9..4.0),
+        "cancel" => (10, None, 0.0..2.0),
+        _ => return Err(format!("invalid LAB_QUORUM_FAULT={fault}, expected offline, timeout or cancel").into()),
+    };
+    let (mut config, _, _guard, cluster, epoch) = fixture().await?;
+    let job = "quorum_probe";
+    let observer = ClusterScanStore::new(&config, &cluster, job)?;
+    observer.initialize().await?;
+    config.mode = ClickHouseMode::Cluster;
+    config.cluster = Some(cluster);
+    config.dsn = env::var("LAB_QUORUM_PROXY")?;
+    config.read_timeout = read_timeout;
+    let store = ScanStore::new(&config, job)?;
+    let worker = store.batch_writer().ok_or("missing cluster writer")?;
+    let saved = state(epoch, false, 0);
+    let cancel = CancellationToken::new();
+    let queries = store.query_cancellation();
+    let execution = queries.execution();
+    let monitor = DatabaseExecutionMonitor::start(queries, cancel.clone(), None)?;
+    let started = Instant::now();
+    // 分别记录两路完成时间。只测 join! 返回时刻会漏掉提前报错的等待者。
+    let save = async |target: &ScanStore| {
+        let result = target.save_resume_state(&saved).await;
+        (Instant::now(), result)
+    };
+    let writes = with_scan_cancellation(cancel.clone(), Some(execution.clone()), async {
+        join!(save(&store), save(&worker))
+    });
+    tokio::pin!(writes);
+    let (results, trigger) = if detection_window.is_none() {
+        // 代理收到探测后再发信号，确保取消时两个写入都在等同一决策。
+        tokio::select! {
+            biased;
+            signal = ctrl_c() => signal?,
+            _ = &mut writes => panic!("writers returned before cancellation"),
+        }
+        let stopping = Instant::now();
+        cancel.cancel();
+        let results = timeout(Duration::from_secs(2), &mut writes).await?;
+        assert!(execution.failure().is_none());
+        (results, stopping)
+    } else {
+        let results = timeout(Duration::from_secs(6), &mut writes).await?;
+        let detected = execution.recovery_started().await.ok_or("no recovery")?.into_std();
+        let detection = detected.duration_since(started);
+        println!("quorum {fault} detection={detection:?}");
+        assert_eq!(execution.recovery_window(), Duration::from_secs(3));
+        let expected = detection_window.ok_or("missing detection window")?;
+        assert!(expected.contains(&detection.as_secs_f64()), "{detection:?}");
+        let cause = execution.failure().ok_or("missing terminal network failure")?;
+        assert!(cause.is_transient_connectivity_failure(), "{cause:?}");
+        (results, detected)
+    };
+    monitor.finish().await?;
+    for (index, (stopped, result)) in [results.0, results.1].into_iter().enumerate() {
+        let elapsed = stopped
+            .checked_duration_since(trigger)
+            .ok_or("writer exited before cancellation or detection")?;
+        println!("quorum {fault} writer={index} elapsed={elapsed:?}");
+        assert!(
+            writer_window.contains(&elapsed.as_secs_f64()),
+            "writer {index}: {elapsed:?}"
+        );
+        let error = result.err().ok_or("a writer proceeded without a quorum")?;
+        let cancelled =
+            error.is_confirmed_scan_cancellation() || matches!(error, DatabaseError::ScanTerminationUnconfirmed { .. });
+        assert!(
+            cancelled || (fault != "cancel" && error.is_transient_connectivity_failure()),
+            "{error:?}"
+        );
+    }
+    let retry = ScanStore::new(&config, job)?;
+    retry.save_resume_state(&saved).await?;
+    assert_eq!(
+        observer.read_resume_state().await?.map(|row| row.event_time),
+        Some(epoch)
+    );
     Ok(())
 }

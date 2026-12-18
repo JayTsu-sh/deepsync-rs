@@ -385,6 +385,9 @@ pub enum AppError {
     #[error("{0}")]
     IoError(#[from] std::io::Error),
 
+    #[error("Checkpoint reader stopped: {0}")]
+    CheckpointReaderClosed(#[source] tokio::sync::AcquireError),
+
     /// 扫描错误
     #[error("Scan error: {0}")]
     ScanError(String),

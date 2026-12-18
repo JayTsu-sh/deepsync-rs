@@ -39,4 +39,4 @@ workspace = true
 bytes      = { workspace = true }
 # 测试启用 clickhouse test-util（mock server / fixtures）
 clickhouse = { version = "0.14.3", features = ["uuid", "time", "test-util"] }
-tokio      = { version = "1.51", features = ["rt-multi-thread", "macros", "test-util"] }
+tokio      = { version = "1.51", features = ["rt-multi-thread", "macros", "signal", "test-util"] }

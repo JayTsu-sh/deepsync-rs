@@ -8,6 +8,7 @@ use task_model::GenerationCommitResult;
 use tracing::{debug, info};
 
 use super::ClickHouseDatabase;
+use super::layout::CatalogueWrite;
 use super::lifecycle::{CopyFactRange, ScanGenerationLifecycle};
 use crate::error::{DatabaseError, Result};
 use crate::execution::commit::commit_with_readback;
@@ -110,14 +111,14 @@ impl ClickHouseDatabase {
     pub(super) async fn insert_scan_state_with_baseline(
         &self, scan_state: u8, baseline_committed: bool, version: u64,
     ) -> Result<()> {
-        let _write = self.catalogue_write_guard().await;
+        let mut write = self.catalogue_write_guard().await;
         let table_name = get_scan_state_table_name(&self.job_id);
         let insert_sql =
             format!("INSERT INTO {table_name} (id, scan_state, baseline_committed, state_version) VALUES (?, ?, ?, ?)");
 
         debug!("Inserting scan state: id=1, scan_state={}", scan_state);
 
-        let client = idempotent_insert_client(&self.catalogue_write_client(&self.sync_client));
+        let client = idempotent_insert_client(&write.client(&self.sync_client, &table_name).await?);
         execute_request(RequestSafety::IdempotentWrite, || {
             let query = client
                 .query(&insert_sql)
@@ -136,19 +137,21 @@ impl ClickHouseDatabase {
     pub(super) async fn prepare_copy_scan_state(
         &self, scan_state: u8, execution_id: &str, facts: CopyFactRange,
     ) -> Result<()> {
-        let _write = self.catalogue_write_guard().await;
-        self.copy_scan_state_query(scan_state, false, execution_id, facts)?
+        let mut write = self.catalogue_write_guard().await;
+        self.copy_scan_state_query(&mut write, scan_state, false, execution_id, facts)
+            .await?
             .execute_scan()
             .await
     }
 
-    fn copy_scan_state_query(
-        &self, scan_state: u8, committed: bool, execution_id: &str, facts: CopyFactRange,
+    async fn copy_scan_state_query(
+        &self, write: &mut CatalogueWrite<'_>, scan_state: u8, committed: bool, execution_id: &str,
+        facts: CopyFactRange,
     ) -> Result<Query> {
         let table = get_scan_state_table_name(&self.job_id);
         let version = copy_state_version(facts.last)? + u64::from(committed);
         let baseline = facts.first;
-        let client = self.catalogue_write_client(&self.sync_client);
+        let client = write.client(&self.sync_client, &table).await?;
         Ok(client.query(&format!("INSERT INTO {table} (id,scan_state,baseline_committed,copy_execution_id,state_version,copy_baseline_sequence) VALUES (1,{scan_state},{committed},?,{version},{baseline})"))
             .bind(execution_id))
     }
@@ -218,8 +221,10 @@ impl ClickHouseDatabase {
                     return Err(DatabaseError::CopyGenerationCommitUnconfirmed);
                 }
             } else {
-                let _write = self.catalogue_write_guard().await;
-                let query = self.copy_scan_state_query(working, true, execution_id, facts)?;
+                let mut write = self.catalogue_write_guard().await;
+                let query = self
+                    .copy_scan_state_query(&mut write, working, true, execution_id, facts)
+                    .await?;
                 let mut outcome = GenerationCommitResult::NotCommitted;
                 let result = commit_with_readback(query, async || {
                     let confirmed = self.copy_scan_commit_confirmed(working, execution_id, facts).await?;

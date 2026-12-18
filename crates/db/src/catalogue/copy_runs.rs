@@ -110,7 +110,7 @@ impl ClickHouseDatabase {
         let table = self.copy_runs_table();
         // 二进制经 hex 绑定而非逐字节 JSON Value 数组，控制大 ACL/xattr 的临时内存。
         // 重试使用同一 sequence／execution_id／revision 和原文，不将超时解释成未执行。
-        self.execute(
+        self.execute_insert(&table,
             &format!(
                 "INSERT INTO {table} (sequence,execution_id,revision,descriptor,root_snapshot) VALUES (?,?,?,?,unhex(?))"
             ),

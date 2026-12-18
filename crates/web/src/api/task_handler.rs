@@ -11,6 +11,7 @@ use task_model::report::ProgressReport;
 use tracing::warn;
 
 use crate::api::state::AppState;
+use crate::application::stored_report::StoredReport;
 use crate::application::task_service::CreateTaskRequest;
 use crate::domain::execution::{ChangeCounts, LogLevel, TaskExecution, TaskLog};
 use crate::domain::progress::DiagnosticPage;
@@ -125,8 +126,8 @@ pub async fn delete_execution(State(state): State<AppState>, Path(id): Path<Stri
 
 pub async fn get_progress(State(state): State<AppState>, Path(id): Path<String>) -> Result<Json<serde_json::Value>> {
     // 从 SQLite 读取（callback 上报的数据），转换为前端期望的扁平结构
-    if let Some(progress) = state.task_service.get_progress(&id).await? {
-        match serde_json::from_str::<ProgressReport>(&progress.report_json) {
+    if let Some(progress) = StoredReport::load(state.task_service.get_progress(&id)).await? {
+        match progress.parse().await? {
             Ok(report) => return Ok(Json(progress_report_to_snapshot(&report)?)),
             Err(e) => warn!("[Progress] Failed to parse report_json for task {id}: {e}"),
         }

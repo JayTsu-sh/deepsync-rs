@@ -1,4 +1,5 @@
 //! 扫描持久化与恢复契约，独立于单机和集群布局。
+use super::ExtensionSummary;
 use crate::{DatabaseError, Result};
 use serde::{Deserialize, Serialize};
 
@@ -160,7 +161,7 @@ pub type ScanEventStatistics = Vec<ScanEventSummary>;
 
 pub struct ScanResumeStatistics {
     pub summary: ScanResumeSummary,
-    pub extensions: Vec<(String, i64, u64)>,
+    pub extensions: ExtensionSummary,
     pub ages: Vec<(u8, i64, u64)>,
     pub sizes: Vec<(u8, i64, u64)>,
     pub events: ScanEventStatistics,

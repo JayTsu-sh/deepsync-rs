@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use task_model::report::ProgressReport;
+use super::stored_report::StoredReport;
 
 use crate::domain::analysis::{AnalysisRepository, AnalysisTreeQuery, StorageAnalysis};
 use crate::domain::endpoint::EndpointConfig;
@@ -110,10 +110,10 @@ impl StorageAnalysisService {
         let total_bytes = children.iter().map(|child| child.bytes).sum();
         let file_count = children.iter().map(|child| child.file_count).sum();
         let directory_count = children.iter().map(|child| child.directory_count).sum();
-        let progress = self.progress_repo.find_by_task_id(task_id).await?;
-        let report = progress
-            .as_ref()
-            .and_then(|p| serde_json::from_str::<ProgressReport>(&p.report_json).ok());
+        let report = match StoredReport::load(self.progress_repo.find_by_task_id(task_id)).await? {
+            Some(progress) => progress.parse().await?.ok(),
+            None => None,
+        };
         let final_stats = report
             .as_ref()
             .filter(|r| r.is_final)

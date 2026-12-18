@@ -503,7 +503,8 @@ impl ClickHouseDatabase {
             .ok_or_else(|| DatabaseError::TableNotFound("No temporary table available".to_string()))?;
 
         let temp_table_name = self.catalogue_query_table(temp_table_name)?;
-        let base_table_name = self.catalogue_query_table(&get_scan_base_table_name(&self.job_id))?;
+        let target = get_scan_base_table_name(&self.job_id);
+        let base_table_name = self.catalogue_query_table(&target)?;
         let copy_identity = self
             .generation_lifecycle
             .lock()
@@ -548,7 +549,7 @@ impl ClickHouseDatabase {
         if excluded_paths.is_empty() {
             // 增量扫描：全量插入（无额外开销）
             let insert_sql = format!("INSERT INTO {base_table_name} ({columns}) SELECT {projection} FROM {from}");
-            self.execute(&insert_sql, &[]).await?;
+            self.execute_insert(&target, &insert_sql, &[]).await?;
         } else {
             // 增量拷贝：Memory 排除表 + NOT IN 过滤
             let exclude_table = format!("exclude_{}", uuid::Uuid::new_v4().simple());
@@ -592,7 +593,7 @@ impl ClickHouseDatabase {
                 let parameters = copy_identity
                     .as_ref()
                     .map_or_else(Vec::new, |(execution, _)| vec![Value::from(execution.clone())]);
-                self.execute(&insert_sql, &parameters).await
+                self.execute_insert(&target, &insert_sql, &parameters).await
             }
             .await;
             let cleanup = self

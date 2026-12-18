@@ -70,7 +70,7 @@ impl ClusterScanStore {
             return Ok(());
         }
         let _guard = self.write_guard(&self.writes.temporary, "keys", entries.len()).await;
-        let client = idempotent_insert_client(&self.client).with_validation(false);
+        let client = idempotent_insert_client(&self.write_client().await?).with_validation(false);
         retry_quorum(RequestSafety::IdempotentWrite, || async {
             let started = Instant::now();
             let mut insert = client.insert::<ClusterNativeScanKey>("scan_resume_batch").await?;
@@ -135,7 +135,11 @@ impl ClusterScanStore {
         let mut views = native_views(entries).peekable();
         while views.peek().is_some() {
             check_scan_cancellation()?;
-            let client = idempotent_insert_client(endpoint.unwrap_or(&self.client)).with_validation(false);
+            let writer = match endpoint {
+                Some(client) => client.clone(),
+                None => self.write_client().await?,
+            };
+            let client = idempotent_insert_client(&writer).with_validation(false);
             views = retry_quorum(RequestSafety::IdempotentWrite, || async {
                 let started = Instant::now();
                 let mut attempt = views.clone();
@@ -189,9 +193,10 @@ impl ClusterScanStore {
     }
     pub(crate) async fn merge_native(&self) -> Result<()> {
         let _guard = self.writes.base.lock().await;
+        let client = self.write_client().await?;
         retry_quorum(RequestSafety::UnconfirmedWrite, ||async {
             let database=identifier(&self.database)?;
-            self.client.query(&format!("INSERT INTO {database}.base (job_id,epoch,ver,{OBSERVED_COLUMNS}) SELECT job_id,epoch,ver,{OBSERVED_COLUMNS} FROM {database}.scan_resume_batch WHERE job_id=? AND batch_id=?")).bind(&self.job_id).bind(self.batch_id).execute_scan().await?;
+            client.query(&format!("INSERT INTO {database}.base (job_id,epoch,ver,{OBSERVED_COLUMNS}) SELECT job_id,epoch,ver,{OBSERVED_COLUMNS} FROM {database}.scan_resume_batch WHERE job_id=? AND batch_id=?")).bind(&self.job_id).bind(self.batch_id).execute_scan().await?;
             Ok(())
         }).await
     }
@@ -211,7 +216,7 @@ impl ClusterScanStore {
             return Ok(());
         }
         let _guard = self.write_guard(&self.writes.events, "events", records.len()).await;
-        let client = idempotent_insert_client(&self.client);
+        let client = idempotent_insert_client(&self.write_client().await?);
         retry_quorum(RequestSafety::IdempotentWrite, || async {
             let started = Instant::now();
             let mut insert = client

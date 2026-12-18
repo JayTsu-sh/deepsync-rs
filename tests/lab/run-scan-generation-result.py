@@ -31,15 +31,16 @@ def build_binary(command, name, kind, results, binaries, environment):
     messages = results / f"{name}.cargo.jsonl"
     diagnostics = results / f"{name}.cargo.stderr.log"
     show(f"Building {name}; diagnostics: {diagnostics}\n")
+    features = [] if kind == "lib" else ["--features", FEATURE]
     with messages.open("w") as stdout, diagnostics.open("w") as stderr:
-        run_command(["cargo", *command, "--locked", "--features", FEATURE, "--message-format=json"],
+        run_command(["cargo", *command, "--locked", *features, "--message-format=json"],
                     environment=environment, stdout=stdout, stderr=stderr)
     executables = []
     with messages.open() as stdout:
         for line in stdout:
             message = json.loads(line)
             if (message["reason"] == "compiler-artifact" and message["target"]["name"] == name
-                    and message["target"]["kind"] == [kind] and FEATURE in message["features"]
+                    and message["target"]["kind"] == [kind] and (not features or FEATURE in message["features"])
                     and message["executable"]):
                 executables.append(Path(message["executable"]))
     if len(executables) != 1:
@@ -93,25 +94,29 @@ def run_command(command, *, stdout=None, stderr=None, environment=None, transcri
             signal.signal(signum, handler)
 
 
-def run_suite(cli, driver, results):
+def run_suite(cli, driver, results, db):
     variables = {
         "LAB_DEEPSYNC_BIN": cli,
         "LAB_SCAN_CALLBACK_DRIVER": driver,
         "LAB_SCAN_RESULT_LOG_DIR": results / "scenarios",
     }
+    if db:
+        variables["LAB_SCAN_DB_DRIVER"] = db
     if "NOTIFICATION_CLICKHOUSE_IMAGE" in os.environ:
         variables["NOTIFICATION_CLICKHOUSE_IMAGE"] = os.environ["NOTIFICATION_CLICKHOUSE_IMAGE"]
     command = ["sudo", "-n", "--"] if os.geteuid() else []
     command += ["env", "-u", "PYTHONOPTIMIZE", *(f"{key}={value}" for key, value in variables.items()),
                 "sh", "-c", 'umask 022; exec "$@"', "scan-generation-lab", sys.executable,
                 str(ROOT / "tests/lab/run-notification-archive-local.py"), "--scan-generation-result"]
+    if db:
+        command.append("--scan-extensions")
     with (results / "run.log").open("w", buffering=1) as log:
         code = run_command(command, transcript=log, check=False)
         log.write(f"Scan generation lab exit: {code}\n")
         return code
 
 
-def build_and_run(results):
+def build_and_run(results, extensions):
     metadata_file = results / "cargo-metadata.json"
     with metadata_file.open("w") as stdout, (results / "cargo-metadata.stderr.log").open("w") as stderr:
         run_command(["cargo", "metadata", "--locked", "--format-version=1", "--no-deps"],
@@ -131,6 +136,8 @@ def build_and_run(results):
             cli = build_binary(["build", "--bin", "deepsync"], "deepsync", "bin", results, binaries, environment)
             driver = build_binary(["test", "--profile", "dev", "-p", "app", "--test", "scan_resume", "--no-run"],
                                   "scan_resume", "test", results, binaries, environment)
+            db = build_binary(["test", "-p", "db", "--lib", "--no-run"], "db", "lib",
+                              results, binaries, environment) if extensions else None
         with (results / "cli-version.txt").open("w") as log:
             run_command([cli, "--version"], stdout=log, stderr=subprocess.STDOUT)
         listing = results / "callback-test-list.txt"
@@ -140,16 +147,17 @@ def build_and_run(results):
         if f"{CALLBACK_TEST}: test" not in listing.read_text().splitlines():
             raise RuntimeError(f"callback driver does not contain the ignored {CALLBACK_TEST} test")
         hashes = {}
-        for binary in (cli, driver):
+        for binary in filter(None, (cli, driver, db)):
             with binary.open("rb") as executable:
                 hashes[binary.name] = hashlib.file_digest(executable, "sha256").hexdigest()
         (results / "binary-sha256.json").write_text(json.dumps(hashes, indent=2) + "\n")
-        return run_suite(cli, driver, results)
+        return run_suite(cli, driver, results, db)
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output-dir", type=Path, help="new results directory (default: a temporary directory)")
+    parser.add_argument("--extensions", action="store_true", help="run extension and quorum gate on two shards")
     args = parser.parse_args()
     if args.output_dir is None:
         results = Path(tempfile.mkdtemp(prefix="deepsync-scan-generation-"))
@@ -158,7 +166,7 @@ def main():
         results.mkdir(mode=0o700, parents=True)
     show(f"Scan generation evidence: {results}\n")
     try:
-        return build_and_run(results)
+        return build_and_run(results, args.extensions)
     except (OSError, RuntimeError, subprocess.CalledProcessError, json.JSONDecodeError) as error:
         (results / "launcher-error.log").write_text(f"{error}\n")
         print(f"Scan generation lab: {error}", file=sys.stderr)

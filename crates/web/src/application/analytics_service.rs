@@ -1,9 +1,10 @@
 use std::sync::Arc;
 
 use serde::Serialize;
-use task_model::report::{FinalStats, ProgressReport};
+use task_model::report::FinalStats;
 use tracing::{debug, warn};
 
+use super::stored_report::StoredReport;
 use crate::domain::repository::ProgressRepository;
 use crate::error::Result;
 
@@ -19,6 +20,8 @@ pub struct AnalyticsData {
 
 #[derive(Debug, Serialize)]
 pub struct FileTypeEntry {
+    pub is_other: bool,
+    pub approximate: bool,
     pub ext: String,
     pub count: u64,
     pub total_size: u64,
@@ -52,21 +55,20 @@ impl AnalyticsService {
     /// 数据来源：`task_progress.report_json` 中 `is_final=true` 的 `FinalStats`，
     /// 由 app 层 `StatisticConsumer` 通过 HTTP callback 写入。
     pub async fn get_analytics(&self, task_id: &str) -> Result<AnalyticsData> {
-        let progress = self.progress_repo.find_by_task_id(task_id).await?;
-
+        let progress = StoredReport::load(self.progress_repo.find_by_task_id(task_id)).await?;
         let Some(progress) = progress else {
             debug!("[analytics] no progress data for task {task_id}");
             return Ok(empty_analytics(Some("任务尚未产生统计数据".to_string())));
         };
 
-        if !progress.is_final {
+        if !progress.is_final() {
             debug!("[analytics] progress for task {task_id} is not final yet");
             return Ok(empty_analytics(Some(
                 "任务尚未完成，统计数据待最终回调写入".to_string(),
             )));
         }
 
-        let report: ProgressReport = match serde_json::from_str(&progress.report_json) {
+        let report = match progress.parse().await? {
             Ok(r) => r,
             Err(e) => {
                 warn!("[analytics] failed to parse report_json for task {task_id}: {e}");
@@ -101,11 +103,9 @@ fn convert_final_stats(stats: &FinalStats) -> AnalyticsData {
             entries
                 .iter()
                 .map(|e| FileTypeEntry {
-                    ext: if e.extension.is_empty() {
-                        "(无扩展名)".to_string()
-                    } else {
-                        e.extension.clone()
-                    },
+                    is_other: e.is_other,
+                    approximate: e.approximate,
+                    ext: e.extension.clone(),
                     count: e.count as u64,
                     total_size: e.total_size.max(0) as u64,
                 })

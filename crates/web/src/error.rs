@@ -54,6 +54,12 @@ pub enum WebError {
     #[error("GUI 数据库已被其他进程占用，无法启动第二个后端")]
     DatabaseLease(#[from] std::fs::TryLockError),
 
+    #[error("统计报告读取队列已关闭")]
+    ReportAdmission(#[source] tokio::sync::AcquireError),
+
+    #[error("统计报告解析线程异常退出")]
+    ReportWorker(#[source] tokio::task::JoinError),
+
     /// JSON 序列化/反序列化错误
     #[error("Serialization error: {0}")]
     SerdeError(#[from] serde_json::Error),

@@ -203,7 +203,7 @@ impl ClickHouseDatabase {
             &temp_table_name,
             FILE_SCAN_COLUMNS_DEFINITION,
             "(relative_path, version_id, identity_key)",
-            CatalogueEngine::MergeTree,
+            CatalogueEngine::Temporary,
         )
         .await?;
 

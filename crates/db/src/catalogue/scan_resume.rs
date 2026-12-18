@@ -84,6 +84,8 @@ impl ClickHouseDatabase {
             state.advance()?;
             state.phase = ABANDONED;
             state.checkpoint.clear();
+            // 已放弃的轮次不再恢复，避免再次持久化历史大分布。
+            state.statistics.clear();
             self.save_resume_state(&state).await?;
             self.cleanup_resume_batch().await?;
         }

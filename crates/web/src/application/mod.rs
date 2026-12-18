@@ -4,5 +4,6 @@ pub mod endpoint_service;
 pub mod path_service;
 pub mod storage_analysis_service;
 pub mod storage_browser_service;
+pub(crate) mod stored_report;
 pub mod task_runner;
 pub mod task_service;
