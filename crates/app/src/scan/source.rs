@@ -68,7 +68,7 @@ impl StorageContext {
         let mut request = self.traversal_request(None, options, false)?;
         request.consumer_completion_budget = Some(budget);
         request.consumer_max_inflight = window;
-        let execution = self.start_traversal(request, options)?;
+        let execution = self.start_traversal(request, options, None)?;
         Ok((execution.session, execution.failure))
     }
 
@@ -94,7 +94,7 @@ impl StorageContext {
                 TraversalRecoveryResume::RestartRoot
             }
         };
-        let scan = self.start_traversal_with_resume(request, options, recovery_resume)?;
+        let scan = self.start_traversal(request, options, Some(recovery_resume))?;
         Ok(ResumableScan {
             session: scan.session,
             guard: scan.failure,
@@ -133,7 +133,7 @@ impl StorageContext {
             .traversal_request(sub, &options, false)?
             .report_root_directory_object(report_root);
         let cancel = request.cancel.clone();
-        let scan = self.start_traversal(request, &options)?;
+        let scan = self.start_traversal(request, &options, None)?;
         let mut session = scan.session;
         let guard = scan.failure;
         let recovery = scan.recovery;
@@ -297,7 +297,7 @@ impl StorageContext {
         let validation = validation_for(&self.roles, options)?;
         let request = self.traversal_request(None, options, true)?;
         let cancel = request.cancel.clone();
-        let execution = self.start_traversal(request, options)?;
+        let execution = self.start_traversal(request, options, None)?;
         Ok(DirectoryInventory {
             validation,
             cancel,
@@ -564,7 +564,7 @@ pub struct WalkOptions {
     pub metadata_scope: MetadataScope,
     /// 单个远程存储操作的等待上限；独立于自动恢复，不包含消费者背压。
     pub operation_timeout: Option<std::time::Duration>,
-    /// 仅 scan_source 可启用恢复窗口。普通、受控和编号遍历均拒绝重放。
+    /// 仅 `scan_source` 可启用恢复窗口。普通、受控和编号遍历均拒绝重放。
     pub recovery_window: Option<std::time::Duration>,
     pub depth: Option<usize>,
     pub match_expressions: Option<FilterExpression>,

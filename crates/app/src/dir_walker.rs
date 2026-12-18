@@ -22,7 +22,7 @@ use crate::storage_factory::{StorageRole, open_existing};
 /// 目录遍历器 - 提供通用的目录遍历功能
 pub struct DirectoryWalker {
     config: ScanConfig,
-    cancel: Option<CancellationToken>,
+    cancel: CancellationToken,
     read_policy: NamespaceReadPolicy,
 }
 
@@ -31,7 +31,7 @@ impl DirectoryWalker {
     pub fn new(config: ScanConfig) -> Self {
         Self {
             config,
-            cancel: None,
+            cancel: CancellationToken::new(),
             // 独立调用默认不重试；复制任务显式传入配置中的检测与恢复预算。
             read_policy: NamespaceReadPolicy {
                 operation_timeout: Duration::from_secs(30),
@@ -43,7 +43,7 @@ impl DirectoryWalker {
 
     /// 取消本次枚举，不反向取消调用方持有的任务信号。
     pub(crate) fn with_cancellation(mut self, cancel: Option<CancellationToken>) -> Self {
-        self.cancel = cancel;
+        self.cancel = cancel.unwrap_or_default();
         self
     }
 
@@ -58,7 +58,7 @@ impl DirectoryWalker {
             None,
             StorageRole::Source,
             self.read_policy.operation_timeout,
-            &self.cancel.clone().unwrap_or_default(),
+            &self.cancel,
         )
         .await
     }
@@ -78,10 +78,7 @@ impl DirectoryWalker {
                 list.clone(),
                 self.config.observation_plan,
                 self.read_policy,
-                self.cancel
-                    .as_ref()
-                    .map(CancellationToken::child_token)
-                    .unwrap_or_default(),
+                self.cancel.child_token(),
             ))
         } else {
             // 使用现有的walkdir扫描方式
@@ -102,7 +99,7 @@ impl DirectoryWalker {
                 .walkdir(
                     None,
                     WalkOptions {
-                        cancel: self.cancel.clone(),
+                        cancel: Some(self.cancel.clone()),
                         filter_time_anchor: self.config.filter_time_anchor,
                         observation_plan: self.config.observation_plan,
                         metadata_scope: self.config.metadata_scope,
@@ -228,7 +225,7 @@ mod tests {
     use tokio::fs;
 
     #[tokio::test]
-    async fn ordinary_walk_uses_the_selected_read_deadline() -> Result<()> {
+    async fn ordinary_walk_uses_the_selected_read_deadline() -> std::result::Result<(), Box<dyn std::error::Error>> {
         let root = tempfile::tempdir()?;
         let config = initialize_scan_config(
             "deadline",
@@ -256,7 +253,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn directory_open_preserves_backend_error_and_honours_precancellation() -> Result<()> {
+    async fn directory_open_preserves_backend_error_and_honours_precancellation()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
         let config = initialize_scan_config(
             "open",
             "nfs://",
