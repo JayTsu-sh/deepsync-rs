@@ -485,13 +485,14 @@ fn entry(path: &str, size: u64, handle: Option<&str>) -> Arc<ObservedEntry> {
 fn state(epoch: i64, incremental: bool, generation: u8) -> ScanResumeState {
     ScanResumeState {
         id: 1,
-        schema_version: 1,
+        schema_version: ScanResumeState::SCHEMA_VERSION,
         version: epoch as u64,
         request_key: "fixture".into(),
         generation,
         incremental,
         phase: RUNNING,
         event_time: epoch,
+        filter_time_anchor: 0,
         observed_entries: 0,
         checkpoint: vec![],
         statistics: String::new(),

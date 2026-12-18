@@ -153,12 +153,13 @@ mod tests {
         let statistics = ConsumerManager::statistics_only(&consumer)?.task_statistics();
         let mut state = ScanResumeState {
             id: 1,
-            schema_version: 1,
+            schema_version: ScanResumeState::SCHEMA_VERSION,
             version: 3,
             generation: 0,
             request_key: "prefix".into(),
             incremental: false,
             event_time: 1,
+            filter_time_anchor: 0,
             phase: RUNNING,
             observed_entries: 200,
             checkpoint: vec![1],

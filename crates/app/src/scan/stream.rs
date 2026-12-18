@@ -6,7 +6,7 @@ use crate::{
     config::{JobType, initialize_consumer_config},
     consumer::{ConsumerManager, TaskStatistics},
     error::{AppError, Result},
-    scan::{ScanRequest, cancellation::ScanCancellation, progress::ScanProgress, walk_options},
+    scan::{ScanRequest, cancellation::ScanCancellation, progress::ScanProgress, scan_time, walk_options},
     storage_factory::{StorageRole, open_existing},
 };
 use data_mover::{
@@ -28,12 +28,13 @@ pub(super) async fn run(request: ScanRequest<'_>, config: AppConfig) -> Result<(
             cancel.token(),
         ))
         .await??;
-    let options = walk_options(
+    let mut options = walk_options(
         request.depth,
         request.include.as_deref(),
         request.exclude.as_deref(),
         &config.scan,
     )?;
+    options.filter_time_anchor = Some(i64::try_from(scan_time()?.as_secs())?);
     let order = streaming_order();
     let mut source = storage.scan_source(&options, ScanSourceMode::Streaming { order }, cancel.token().clone())?;
     let failure = source.failure_signal();

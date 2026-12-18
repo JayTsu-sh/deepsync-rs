@@ -411,7 +411,7 @@ impl ClusterScanStore {
         let row = self
             .client
             .query(&format!(
-                "SELECT id,schema_version,version,request_key,generation,incremental,phase,event_time,\
+                "SELECT id,schema_version,version,request_key,generation,incremental,phase,event_time,filter_time_anchor,\
              observed_entries,checkpoint,statistics,baseline_snapshot,checkpoint_snapshot \
              FROM {database}.scan_resume FINAL WHERE job_id=?"
             ))
@@ -420,10 +420,7 @@ impl ClusterScanStore {
             .await;
         match row {
             Ok(state) => {
-                state.validate(&state.request_key)?;
-                if state.event_time < 0 {
-                    return Err(DatabaseError::ConversionError("Negative scan epoch".into()));
-                }
+                state.validate_envelope()?;
                 self.epoch.store(state.event_time as u64, Ordering::Relaxed);
                 Ok(Some(state))
             }
@@ -433,6 +430,7 @@ impl ClusterScanStore {
     }
 
     pub(crate) async fn save_resume_state(&self, state: &ScanResumeState) -> Result<()> {
+        state.validate_envelope()?;
         let client = idempotent_insert_client(&self.client);
         retry_quorum(RequestSafety::IdempotentWrite, || async {
             self.epoch.store(state.event_time as u64, Ordering::Relaxed);

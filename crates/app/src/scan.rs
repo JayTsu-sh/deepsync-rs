@@ -1,5 +1,10 @@
 //! 扫描统一入口：落库使用持久化检查点，不落库使用轻量流式统计。
-use std::{num::NonZeroUsize, time::Duration};
+#[cfg(feature = "lab-fault-injection")]
+use std::env;
+use std::{
+    num::NonZeroUsize,
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
 
 use data_mover::filter::parse_filter_expression;
 use data_mover::storage::NamespaceReadPolicy;
@@ -85,6 +90,19 @@ pub(crate) fn read_policy(config: &ScanConfig) -> NamespaceReadPolicy {
         recovery_window: Duration::from_secs(config.recovery_window_secs),
         retry_interval: Duration::from_millis(100),
     }
+}
+
+/// 仅在新轮次取一次墙钟。续扫使用已验证的轮次记录，不重新取时。
+fn scan_time() -> Result<Duration> {
+    #[cfg(feature = "lab-fault-injection")]
+    if let Some(seconds) = env::var_os("DEEPSYNC_LAB_SCAN_CLOCK_SECS") {
+        return seconds
+            .to_str()
+            .and_then(|s| s.parse().ok())
+            .map(Duration::from_secs)
+            .ok_or_else(|| AppError::ConfigError("Invalid DEEPSYNC_LAB_SCAN_CLOCK_SECS".into()));
+    }
+    Ok(SystemTime::now().duration_since(UNIX_EPOCH)?)
 }
 
 fn walk_options(depth: u32, include: Option<&str>, exclude: Option<&str>, config: &ScanConfig) -> Result<WalkOptions> {

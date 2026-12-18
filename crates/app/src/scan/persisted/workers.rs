@@ -246,13 +246,14 @@ mod tests {
         let template = database.batch_writer().unwrap();
         let state = ScanResumeState {
             id: 1,
-            schema_version: 1,
+            schema_version: ScanResumeState::SCHEMA_VERSION,
             version: 1,
             request_key: "fixture".into(),
             generation: 0,
             incremental: true,
             phase: 0,
             event_time: 1,
+            filter_time_anchor: 0,
             observed_entries: 0,
             checkpoint: vec![],
             statistics: String::new(),

@@ -1,9 +1,10 @@
 //! 扫描及目录共用的 ClickHouse 列定义与查询投影。
 use std::sync::LazyLock;
 
-/// 集群建表与布局校验共用轮次列，物理表额外以 `job_id` 区分作业。
+/// 单机与集群共享轮次列，集群物理表额外以 `job_id` 区分作业。
+/// 查询使用 `?fields`，使返回顺序与 `ScanResumeState` 一致。
 pub(crate) const SCAN_RESUME_COLUMNS_DEFINITION: &str = "id UInt8, schema_version UInt8, version UInt64, \
-    request_key String, generation UInt8, incremental Bool, phase UInt8, event_time Int64, \
+    request_key String, generation UInt8, incremental Bool, phase UInt8, event_time Int64, filter_time_anchor Int64, \
     observed_entries UInt64, checkpoint Array(UInt8), statistics String DEFAULT '', \
     baseline_snapshot String DEFAULT '', checkpoint_snapshot String DEFAULT ''";
 

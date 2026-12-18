@@ -973,6 +973,124 @@ async fn killed_scan_resumes_full_and_incremental_without_skips_or_duplicate_eve
     Ok(())
 }
 
+#[test]
+#[ignore = "requires DEEPSYNC_TEST_BINARY built with lab-fault-injection"]
+fn streaming_relative_time_applies_to_match_and_exclude_at_the_boundary() -> Result {
+    let work = tempfile::tempdir()?;
+    let root = work.path();
+    let config = root.join("config.toml");
+    fs::write(&config, "[database]\nenabled=false\n")?;
+    let source = root.join("source");
+    fs::create_dir(&source)?;
+    fs::File::create(source.join("file"))?.set_modified(UNIX_EPOCH + Duration::from_secs(1_700_000_000))?;
+    for (flag, second, retained) in [
+        ("--match", 1_700_086_399, 1),
+        ("--match", 1_700_086_400, 0),
+        ("--exclude", 1_700_086_399, 0),
+        ("--exclude", 1_700_086_400, 1),
+    ] {
+        let mut scan = command_for_mode(root, &config, &source, "stream-clock", false)?;
+        let status = scan
+            .command
+            .args([flag, "modified < 1d"])
+            .env("DEEPSYNC_LAB_SCAN_CLOCK_SECS", second.to_string())
+            .status()?;
+        let report = fs::read_to_string(scan.log)?;
+        assert!(status.success(), "{report}");
+        let expected = format!("Retained Entries: {retained}");
+        assert!(
+            report.lines().any(|line| line.trim() == expected),
+            "{flag} {second}: {report}"
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires isolated ClickHouse and DEEPSYNC_TEST_BINARY built with lab-fault-injection"]
+async fn relative_time_keeps_the_original_second_until_the_next_round() -> Result {
+    const MODIFIED: u64 = 1_700_000_000;
+    const BOUNDARY: u64 = MODIFIED + 86_400;
+    let name = format!(
+        "ts_scan_clock_{}",
+        SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos()
+    );
+    client("default")
+        .query(&format!("CREATE DATABASE {name}"))
+        .execute()
+        .await?;
+    let _guard = DatabaseGuard(name.clone());
+    let database = client(&name);
+    let work = tempfile::tempdir()?;
+    let root = work.path();
+    let source = root.join("source");
+    fs::create_dir(&source)?;
+    for index in 0..30 {
+        let dir = source.join(format!("dir{index:03}"));
+        fs::create_dir(&dir)?;
+        for file in 0..13 {
+            fs::File::create(dir.join(format!("file{file}")))?
+                .set_modified(UNIX_EPOCH + Duration::from_secs(MODIFIED))?;
+        }
+    }
+    let config = root.join("config.toml");
+    write_scan_config(&config, &name, 64)?;
+    let at = |second: u64, label: &str| -> Result<ScanCommand> {
+        let mut scan = command(root, &config, &source, label)?;
+        scan.command
+            .args(["--match", "modified < 1d"])
+            .env("DEEPSYNC_LAB_SCAN_CLOCK_SECS", second.to_string());
+        Ok(scan)
+    };
+    // 同一秒内全部命中。跨过临界秒并丢弃本地文件后，未枚举的后缀仍应命中。
+    interrupt_after_checkpoint(at(BOUNDARY - 1, "before-boundary")?, &database, false).await?;
+    let prefix = count(&database, "SELECT observed_entries FROM scan_resume_resume_case FINAL").await?;
+    assert!((1..420).contains(&prefix), "expected a partial scan, observed {prefix}");
+    discard_pod_local_state(root, "clock")?;
+    let mut changed = at(BOUNDARY, "changed-selection")?;
+    assert!(!changed.command.args(["--exclude", "name == file0"]).status()?.success());
+    assert!(fs::read_to_string(changed.log)?.contains("source/options differ"));
+
+    complete(at(BOUNDARY, "resume-at-boundary")?).await?;
+    assert_eq!(
+        count(
+            &database,
+            "SELECT count() FROM base_resume_case FINAL WHERE is_regular_file=1"
+        )
+        .await?,
+        390
+    );
+    assert_paths(&database, &source).await?;
+
+    // 新增量轮次重新取时，恰满一天的文件全部退出范围。
+    complete(at(BOUNDARY, "new-round")?).await?;
+    assert_eq!(
+        count(
+            &database,
+            "SELECT count() FROM base_resume_case FINAL WHERE is_regular_file=1"
+        )
+        .await?,
+        0
+    );
+    let last = database
+        .query("SELECT event_time FROM scan_resume_resume_case FINAL")
+        .fetch_one::<i64>()
+        .await?;
+
+    // 回拨后的新一轮事件时间仍前进，过滤时间可以后退。增量续扫也复用回拨后的值。
+    interrupt_after_checkpoint(at(BOUNDARY - 1, "rolled-back")?, &database, true).await?;
+    discard_pod_local_state(root, "rollback")?;
+    complete(at(BOUNDARY + 1, "resume-incremental")?).await?;
+    let (epoch, anchor, incremental) = database
+        .query("SELECT event_time,filter_time_anchor,incremental FROM scan_resume_resume_case FINAL")
+        .fetch_one::<(i64, i64, bool)>()
+        .await?;
+    assert!(incremental && epoch > last);
+    assert_eq!(anchor, i64::try_from(BOUNDARY - 1)?);
+    assert_paths(&database, &source).await?;
+    Ok(())
+}
+
 #[tokio::test]
 #[ignore = "run via the isolated scan generation callback lab"]
 async fn scan_generation_callback_entrypoint() -> Result {
