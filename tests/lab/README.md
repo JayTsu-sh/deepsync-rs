@@ -526,14 +526,10 @@ unknown or failed HDFS cleanup, use the recorded scope and routing details to lo
 the original cluster and verify it independently before manual cleanup.
 A known alias or routing fingerprint alone does not prove cluster identity.
 
-For a scope recorded before writes on a guarded connection, the matrix
-driver supports explicit `--delete-verified-hdfs-run HDFS_BASE SCOPE`.
-Set both `LAB_HDFS_NAMESPACE_ANCHOR` to the administrator-owned identity
-file outside the scope and `LAB_HDFS_BLOCK_POOL_ID` to its independently
-recorded block pool ID. The same settings guard matrix writes, reads and
-cleanup. The verified command prints `HDFS_CLEANUP_VERIFIED` only after
-deletion or confirmed absence on a connection that verified the namespace.
-Apply it under the lab lock after confirming the previous writer stopped.
+The pinned upstream HDFS client cannot verify namespace identity on each
+connection. The current driver refuses `--delete-verified-hdfs-run` before
+connecting. Keep guarded scopes for independent operator verification.
+Never retry a guarded cleanup with the unverified command.
 
 The systemd stop hook records the actual worker exit before cleanup. The
 workflow publishes a diagnostic artifact for failures and cancellations,
@@ -647,23 +643,18 @@ fails. CIFS cleanup allows 30 seconds per endpoint. When one endpoint
 confirms absence, the reconciler makes one fresh read-only check through the
 other endpoint after a transport failure, timeout or unknown mutation outcome.
 The operation supervisor holds the locks through cancellation, the kill grace
-period and worker reaping. Set both `LAB_HDFS_NAMESPACE_ANCHOR` and
-`LAB_HDFS_BLOCK_POOL_ID` in the repository Actions secrets to enable
-HDFS recovery. Obtain the block-pool ID independently from the trusted NameNode
-metadata. The anchor is an administrator-owned, nonempty file outside the
-matrix's deletable paths. The first cleanup uses the producer's live tunnel.
-Before accessing HDFS, the producer records the scope, target, expected
-namespace identity, starting gateway and exact driver hash in private run state.
-Recovery opens a new tunnel, preferring the other gateway. It matches the
-persisted configuration and driver before asking the driver to authenticate
-and check the identity on its new HDFS connection. The report records at most
-three delete attempts, with a 45-second deadline per attempt. The original
-failure remains in the evidence.
+period and worker reaping.
 
-An unfinished HDFS cell operation can leave a remote directory creation in
-flight. Both cleanup paths leave that scope for operator inspection. Identity
-and authorization failures also block retries. Runs without a recorded
-identity use the producer's legacy one-time cleanup.
+The matrix refuses to start if either `LAB_HDFS_NAMESPACE_ANCHOR` or
+`LAB_HDFS_BLOCK_POOL_ID` has a nonempty value. The runner treats two empty
+Actions secrets as unset. Keep identity requirements in place for guarded
+deployments. Those deployments need a driver with per-connection namespace
+verification before they can resume certification. Test admission locally with
+`python3 -m unittest discover -s tests/lab -p test_matrix_guard.py`.
+
+Runs without a requested identity check retain the producer's one-time cleanup
+on its live tunnel. An interrupted HDFS operation can leave directory creation
+in flight. Preserve uncertain scopes and inspect the original cluster manually.
 
 Recorded cancellation remains in effect even if reconciliation succeeds.
 Cancelling a recovery changes the report status and preserves the original

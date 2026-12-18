@@ -4,6 +4,10 @@ set -euo pipefail
 umask 077
 source "$(dirname "$0")/single-process-matrix-common.sh"
 matrix_paths "${1:?run id required}"
+if [[ -v LAB_HDFS_NAMESPACE_ANCHOR || -v LAB_HDFS_BLOCK_POOL_ID ]]; then
+  echo "The current driver cannot verify HDFS namespace identity. Refusing the guarded matrix before setup." >&2
+  exit 2
+fi
 cd "$repo_root"
 
 profiles=(local nfs3 nfs40 nfs41 cifs_fas2750 s3_standard s3_dxn hdfs)
@@ -22,7 +26,6 @@ export LAB_DXN_S3_BUCKET LAB_DXN_S3_ENDPOINT LAB_DXN_S3_ACCESS_KEY LAB_DXN_S3_SE
 runtime_root="$lab_root/runtime"
 raw_log="$runtime_root/operation.log"
 hdfs_touched=false
-hdfs_delete=--delete-hdfs-run
 cell_status=0
 watch_matrix_cancellation
 
@@ -31,15 +34,7 @@ cleanup_hdfs() (
   trap '' INT TERM HUP
   cancelled=false
   matrix_kill_grace=5
-  if [[ "$hdfs_delete" == --delete-verified-hdfs-run ]]; then
-    local plan
-    plan="$(evidence hdfs-recovery "$run_id")" || return
-    if [[ "$plan" != "$LAB_HDFS_TUNNEL_GATEWAY" ]]; then
-      echo "HDFS cleanup blocked for inspection of $run_id" >&2
-      return 1
-    fi
-  fi
-  delete_matrix_hdfs "$hdfs_delete"
+  delete_matrix_hdfs --delete-hdfs-run
 )
 
 check_cancelled() {
@@ -203,15 +198,7 @@ PY
   source_root="$(storage_url source "$source" "$cell")"
   destination_root="$(storage_url destination "$destination" "$cell")"
   if [[ "$hdfs_touched" == false && ( "$source" == hdfs || "$destination" == hdfs ) ]]; then
-    if [[ -v LAB_HDFS_NAMESPACE_ANCHOR || -v LAB_HDFS_BLOCK_POOL_ID ]]; then
-      local driver_sha
-      driver_sha="$(matrix_driver_sha)"
-      evidence register-hdfs "$hdfs_scope" "$hdfs_base" "${LAB_HDFS_NAMESPACE_ANCHOR:-}" \
-        "${LAB_HDFS_BLOCK_POOL_ID:-}" "${LAB_HDFS_TUNNEL_GATEWAY:-}" "$driver_sha"
-      hdfs_delete=--delete-verified-hdfs-run
-    else
-      evidence mark touched hdfs
-    fi
+    evidence mark touched hdfs
     hdfs_touched=true
   fi
   if [[ "$source" == s3_dxn || "$destination" == s3_dxn ]]; then

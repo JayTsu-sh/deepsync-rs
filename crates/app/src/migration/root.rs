@@ -153,7 +153,10 @@ impl CopyRootMetadata {
                 });
             }
             phase = "root_target_metadata_capability";
-            let supports_bound_metadata = target.storage().metadata()?.supports_bound_directory_metadata();
+            let supports_bound_metadata = target
+                .storage()
+                .metadata()?
+                .supports_bound_metadata(EntryKind::Directory);
             Ok(Some(RootTarget {
                 identity: descriptor.source_identity,
                 supports_bound_metadata,
