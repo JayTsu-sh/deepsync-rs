@@ -4,14 +4,14 @@ use std::{collections::HashMap, path::Path, sync::Arc, time::Duration};
 
 use data_mover::model::{EntryIdentityKey, ObservedEntry, StoragePath};
 use data_mover::storage::NamespaceReadPolicy;
-use db::ClickHouseDatabase;
+use db::{ClickHouseDatabase, catalogue::CopyCatalogueEntry};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
-use tokio_util::task::AbortOnDropHandle;
 
 use crate::consumer::ConsumerManager;
 use crate::error::{AppError, CopyStep, Result, StorageError};
-use crate::storage_factory::{StorageContext, StorageRole, create_storage_for_role, path};
+use crate::storage_factory::{StorageContext, StorageRole, open_existing, path};
+use crate::task_stream::combine_copy_results;
 use task_model::{SourcePresence, TargetRetention, TargetRetentionReason};
 
 mod content;
@@ -90,61 +90,104 @@ impl RemainingSourceCleanup {
         let source = match self.source {
             Some(source) => source,
             None => Arc::new(
-                create_storage_for_role(
+                open_existing(
                     source_path,
                     self.block_size.map(|size| size as u64),
-                    false,
                     StorageRole::Source,
+                    self.check.read_policy.operation_timeout,
+                    &self.check.cancel,
                 )
                 .await?,
             ),
         };
-        remove_confirmed_sources(database.clone(), source, destination, self.check).await
+        remove_confirmed_sources(
+            |sender| database.query_current_copy_entries(None, None, None, sender),
+            source,
+            destination,
+            self.check,
+        )
+        .await
     }
 }
 
 /// 调用方必须先排空复制和数据库消费者，并完成目标目录元数据与代次提交。
-pub(super) async fn remove_confirmed_sources(
-    database: ClickHouseDatabase, source: Arc<StorageContext>, destination: Arc<StorageContext>,
-    check: SourceCleanupCheck,
+pub(super) async fn remove_confirmed_sources<F: Future<Output = db::Result<()>>>(
+    query_entries: impl FnOnce(mpsc::Sender<CopyCatalogueEntry>) -> F, source: Arc<StorageContext>,
+    destination: Arc<StorageContext>, check: SourceCleanupCheck,
 ) -> Result<()> {
+    let target = destination.storage().staged_destination()?;
+    let target_history = check
+        .cancel
+        .run_until_cancelled(target.keeps_history())
+        .await
+        .ok_or(StorageError::Cancelled)??;
     let (sender, mut receiver) = mpsc::channel(32);
-    let query = AbortOnDropHandle::new(tokio::spawn(async move {
-        database.query_current_copy_entries(None, None, None, sender).await
-    }));
-    let target_history = destination.storage().staged_destination()?.keeps_history().await?;
     let mut histories = HistoryCleanup::default();
-    while let Some(completion) = receiver.recv().await {
-        let entry = completion.completion.item.entry.clone();
-        if histories.has_other_path(entry.path()) {
-            histories.finish(&source, &check).await?;
+    // 同一个任务内并发轮询，查询沿用本次复制的数据库恢复预算和取消作用域。
+    let stop = check.cancel.child_token();
+    let query = Box::pin(async {
+        tokio::select! {
+            biased;
+            result = query_entries(sender) => {
+                if result.is_err() {
+                    stop.cancel();
+                }
+                result.map_err(AppError::from)
+            }
+            () = stop.cancelled() => Ok(()),
         }
-        if target_history && entry.history().is_some() {
-            histories
-                .observe(completion, &source, &destination, &check)
+    });
+    let cleanup = async {
+        // 查询失败时中断在途只读核验，已发出的删除仍等待结果。最后一个历史组使用父令牌收尾。
+        let check = SourceCleanupCheck {
+            cancel: stop.clone(),
+            ..check.clone()
+        };
+        // 清理提前失败时释放阻塞的查询；正常结束也释放子令牌。
+        let _guard = stop.clone().drop_guard();
+        loop {
+            let completion = tokio::select! {
+                biased;
+                () = stop.cancelled() => break,
+                item = receiver.recv() => match item {
+                    Some(item) => item,
+                    None => break,
+                },
+            };
+            let entry = completion.completion.item.entry.clone();
+            if histories.has_other_path(entry.path()) {
+                histories.finish(&source, &check).await?;
+                if stop.is_cancelled() {
+                    break;
+                }
+            }
+            if target_history && entry.history().is_some() {
+                histories
+                    .observe(completion, &source, &destination, &check)
+                    .await
+                    .map_err(|source| {
+                        AppError::copy_entry_failure(CopyStep::SourceCleanup, Path::new(entry.path().as_str()), source)
+                    })?;
+                continue;
+            }
+            if check.is_prechecked(&entry) {
+                continue;
+            }
+            // 一旦清理失败就停止发出新删除，避免断连后继续扩大未知副作用。
+            remove_entry(&source, &destination, &entry, &check, None)
                 .await
                 .map_err(|source| {
                     AppError::copy_entry_failure(CopyStep::SourceCleanup, Path::new(entry.path().as_str()), source)
                 })?;
-            continue;
         }
-        if check.is_prechecked(&entry) {
-            continue;
-        }
-        // 一旦清理失败就停止发出新删除，避免断连后继续扩大未知副作用。
-        remove_entry(&source, &destination, &entry, &check, None)
-            .await
-            .map_err(|source| {
-                AppError::copy_entry_failure(CopyStep::SourceCleanup, Path::new(entry.path().as_str()), source)
-            })?;
+        Ok(())
+    };
+    let (query, cleanup) = tokio::join!(query, cleanup);
+    combine_copy_results([query.map_err(|error| histories.query_failed(error)), cleanup])?;
+    if check.cancel.is_cancelled() {
+        return Err(histories.query_failed(StorageError::Cancelled.into()));
     }
-    query
-        .await
-        .map_err(AppError::from)
-        .and_then(|result| result.map_err(AppError::from))
-        .map_err(|error| histories.query_failed(error))?;
-    histories.finish(&source, &check).await?;
-    Ok(())
+    histories.finish(&source, &check).await
 }
 
 /// 终态保留事件包含已识别路径；未观察到实际存在性的故障仍明确为 Unknown。

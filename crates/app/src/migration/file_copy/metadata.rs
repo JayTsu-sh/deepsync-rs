@@ -1,8 +1,11 @@
 //! 从已捕获的原生观察编译复制元数据计划。
+use super::namespace::{read_only, stat_fresh};
 use crate::error::storage::{Result, StorageError, operation};
 use crate::storage_factory::path;
 use data_mover::model::*;
-use data_mover::storage::{CopiedAclTarget, MetadataMutation, SourceDescriptor, Storage, StorageRoleFailure};
+use data_mover::storage::{
+    CopiedAclTarget, InlineOwnership, MetadataMutation, SourceDescriptor, Storage, StorageRoleFailure,
+};
 use std::path::Path;
 use tokio_util::sync::CancellationToken;
 
@@ -14,10 +17,32 @@ use data_mover::{
     },
     storage::{CopiedOwnershipTarget, CopiedTimestampTarget, CopiedValueTarget},
 };
+use task_model::ObservedEntryExt;
 use task_model::observation::ObservedView;
 
+#[derive(Clone, Copy)]
+pub(crate) enum MetadataUse {
+    Publication,
+    RemoteTransfer,
+    SourceCleanup,
+}
+
 /// 从已捕获的值编译计划；不回读源端，也不修改最终路径。
-pub(crate) fn copied_metadata_plan(destination: &Storage, entry: ObservedView<'_>) -> Result<MetadataPlan> {
+pub(crate) fn copied_metadata_plan(
+    destination: &Storage, entry: ObservedView<'_>, purpose: MetadataUse,
+) -> Result<MetadataPlan> {
+    if !matches!(purpose, MetadataUse::RemoteTransfer) {
+        let failures: Vec<_> = entry.metadata().failures().collect();
+        if !failures.is_empty() {
+            return Err(StorageError::SourceMetadataAcquisitionFailed {
+                path: entry.source_path()?,
+                version: entry.version().map(|_| entry.version_id().to_owned()),
+                failures,
+            });
+        }
+    }
+    // 清理前回读普通文件本身可能改变 atime，仍要求 mtime 及其余原始属性。
+    let accessed = !matches!(purpose, MetadataUse::SourceCleanup) || entry.entry.kind() != EntryKind::File;
     let staged = destination.staged_destination()?;
     let target = staged.copied_metadata_target();
     let ownership = entry.metadata().ownership_mode().value();
@@ -32,7 +57,7 @@ pub(crate) fn copied_metadata_plan(destination: &Storage, entry: ObservedView<'_
     let timestamps = match target.map(|target| target.timestamps) {
         Some(CopiedTimestampTarget::Stored(precision)) => TimestampTargetCapability::Supported(TimestampTarget {
             precision,
-            accessed: true,
+            accessed,
             modified: true,
             created: false,
         }),
@@ -180,8 +205,15 @@ pub(crate) async fn set_metadata(
     Ok(())
 }
 
-/// 校验修复只提交要更新的字段。软链接不请求 chmod，绑定后端处理组合参数里的 mode。
-/// 调用方负责复核名称、原值和属性。
+fn has_mtime(entry: &SourceDescriptor, expected: StorageTimestamp) -> bool {
+    entry
+        .inline_timestamps()
+        .and_then(|t| t.modified)
+        .is_some_and(|time| time.unix_nanos() == expected.unix_nanos())
+}
+
+/// 迁移和校验只提交要更新的字段。软链接不请求 chmod，绑定后端处理组合参数里的 mode。
+/// 即使字段相同，迁移仍用空批次核验身份。调用方负责复核名称、原值和属性。
 pub(crate) async fn apply_link_metadata(
     storage: &Storage, path: &StoragePath, expected: EntryIdentityKey, owner: Option<(u32, u32)>,
     modified: Option<StorageTimestamp>, cancel: &CancellationToken,
@@ -217,9 +249,61 @@ pub(crate) async fn apply_link_metadata(
     Ok(())
 }
 
+pub(super) async fn update_link(
+    storage: &Storage, entry: &ObservedEntry, target: &SourceDescriptor, cancel: &CancellationToken,
+) -> Result<()> {
+    let path = entry.path();
+    let changed = || StorageError::TargetPublicationChanged {
+        path: path.clone(),
+        source: None,
+    };
+    let ns = storage.namespace()?;
+    if target.kind != EntryKind::Symlink
+        || Some(&read_only(Some(cancel), ns.read_link(path)).await?) != entry.symlink_target()
+    {
+        return Err(changed());
+    }
+    let owner = entry.get_uid().zip(entry.get_gid());
+    let owner_change = owner.filter(|&(uid, gid)| {
+        !matches!(target.inline_ownership, Some(InlineOwnership::Known(value)) if (value.uid, value.gid) == (uid, gid))
+    });
+    let modified = entry.modified().filter(|time| !has_mtime(target, *time));
+    let identity = target.source_identity.identity_key();
+    apply_link_metadata(storage, path, identity, owner_change, modified, cancel).await?;
+    if cancel.is_cancelled() {
+        return Err(StorageError::Cancelled);
+    }
+    let current = stat_fresh(ns.as_ref(), path, Some(cancel)).await?;
+    if current.kind != EntryKind::Symlink
+        || current.source_identity.identity_key() != identity
+        || Some(&read_only(Some(cancel), ns.read_link(path)).await?) != entry.symlink_target()
+        || entry.modified().is_some_and(|time| !has_mtime(&current, time))
+    {
+        return Err(changed());
+    }
+    if let Some((uid, gid)) = owner {
+        let permissions = read_only(Some(cancel), storage.metadata()?.permissions(&current)).await?;
+        if permissions.owner != Some(PrincipalIdentity::Numeric(uid))
+            || permissions.group != Some(PrincipalIdentity::Numeric(gid))
+        {
+            return Err(changed());
+        }
+    }
+    Ok(())
+}
+
 pub(crate) async fn set_entry_metadata(
     storage: &Storage, entry: &ObservedEntry, cancel: Option<CancellationToken>,
 ) -> Result<()> {
+    if entry.kind() == EntryKind::Symlink {
+        let cancel = cancel.unwrap_or_default();
+        if cancel.is_cancelled() {
+            return Err(StorageError::Cancelled);
+        }
+        let namespace = storage.namespace()?;
+        let target = stat_fresh(namespace.as_ref(), entry.path(), Some(&cancel)).await?;
+        return update_link(storage, entry, &target, &cancel).await;
+    }
     let view = ObservedView {
         entry,
         version_index: entry
@@ -230,24 +314,11 @@ pub(crate) async fn set_entry_metadata(
     set_item_metadata(storage, view, None, None, cancel).await.map(|_| ())
 }
 
-/// 核对捕获结果并编译计划；不查询源端，也不应用目标元数据。
-pub(crate) fn captured_metadata_plan(storage: &Storage, view: ObservedView<'_>) -> Result<MetadataPlan> {
-    let failures: Vec<_> = view.metadata().failures().collect();
-    if !failures.is_empty() {
-        return Err(StorageError::SourceMetadataAcquisitionFailed {
-            path: view.source_path()?,
-            version: view.version().map(|_| view.version_id().to_owned()),
-            failures,
-        });
-    }
-    copied_metadata_plan(storage, view)
-}
-
 pub(crate) async fn set_item_metadata(
     storage: &Storage, view: ObservedView<'_>, target_version: Option<&str>, current_anchor: Option<EntryIdentityKey>,
     cancel: Option<CancellationToken>,
 ) -> Result<SourceDescriptor> {
-    let plan = captured_metadata_plan(storage, view)?;
+    let plan = copied_metadata_plan(storage, view, MetadataUse::Publication)?;
     let cancel = cancel.unwrap_or_default();
     let metadata = storage.metadata()?;
     let path = view.source_path()?;

@@ -19,6 +19,7 @@ use crate::consumer::{TaskStatistics, stats::DirectoryMetadataProgressBar};
 use crate::error::{AppError, Result};
 use crate::migration::execution::CopyDatabaseExecution;
 use crate::migration::root::CopyRootMetadata;
+use crate::task_stream::primary_failure;
 
 const DIRECTORY_CONCURRENCY: usize = 32;
 
@@ -144,13 +145,12 @@ async fn apply_directories(
         }
         result = &mut query => result,
     };
-    query_result.map_err(AppError::from)??;
-    if let Some(execution) = &execution
-        && cancel.is_cancelled()
-    {
-        return Err(execution.stopped_error());
-    }
-    updates.finish()
+    let query_error = query_result.map_err(AppError::from).and_then(|result| result).err();
+    let stopped = execution
+        .filter(|_| cancel.is_cancelled())
+        .map(|execution| execution.stopped_error());
+    // 查询、执行域和在途写入都可能独立失败，取消仅在无独立故障时生效。
+    primary_failure([query_error, stopped, updates.finish().err()].into_iter().flatten()).map_or(Ok(()), Err)
 }
 
 enum DirectoryUpdate {
@@ -259,7 +259,7 @@ impl DirectoryUpdates {
                         }])
                         .await;
                 }
-                self.failure.get_or_insert(error);
+                self.failure = primary_failure(self.failure.take().into_iter().chain([error]));
             }
         }
     }

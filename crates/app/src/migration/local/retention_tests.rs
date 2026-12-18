@@ -9,13 +9,13 @@ use task_model::migration::CopyGenerationPhase;
 use clickhouse::Client;
 use data_mover::model::{BackendKind, EntryKind, HistoryOrder, ObjectHistory, ObservedEntry};
 use db::{ClickHouseConfig, ClickHouseDatabase, DatabaseError};
-use task_model::{SourcePresence, StorageEntryMessage, TransferMode};
+use task_model::{SourcePresence, StorageEntryMessage, TargetDeletionOutcome, TransferMode};
 use tempfile::tempdir;
 use tokio::sync::Mutex;
 use utils::app_config::ClickHouseMode;
 use uuid::Uuid;
 
-use super::target_reconciliation::apply_deletions_and_renames;
+use super::target_reconciliation::{TargetAccess, apply_deletions_and_renames};
 use crate::broadcast::BroadcastForwarder;
 use crate::callback::CallbackEndpoint;
 use crate::config::JobType;
@@ -96,7 +96,7 @@ async fn preserve_case(config: &ClickHouseConfig) -> Result<()> {
         &database,
         &source,
         &target,
-        false,
+        TargetAccess::RetainForMove,
         EntryCopy {
             job_id: "retained_target",
             job_dir: "",
@@ -133,6 +133,14 @@ async fn preserve_case(config: &ClickHouseConfig) -> Result<()> {
     while let Ok(message) = received.try_recv() {
         if let StorageEntryMessage::TargetPreserved { retention, .. } = &message {
             assert_eq!(retention.source_presence, SourcePresence::Unknown);
+        } else if matches!(
+            &message,
+            StorageEntryMessage::TargetDeletion {
+                outcome: TargetDeletionOutcome::Preserved,
+                ..
+            }
+        ) {
+            continue;
         } else {
             panic!("only retention events expected: {message:?}");
         }

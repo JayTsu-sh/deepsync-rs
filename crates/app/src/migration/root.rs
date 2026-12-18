@@ -10,7 +10,7 @@ use task_model::observation::ObservedItem;
 use tokio_util::sync::CancellationToken;
 
 use crate::error::{AppError, Result, StorageError};
-use crate::migration::file_copy::metadata::{captured_metadata_plan, set_item_metadata};
+use crate::migration::file_copy::metadata::{MetadataUse, copied_metadata_plan, set_item_metadata};
 use crate::scan::observe_path_with_read_policy;
 use crate::storage_factory::StorageContext;
 
@@ -136,7 +136,7 @@ impl CopyRootMetadata {
             let entry = Arc::new(entry);
             let _ = self.captured.set(entry.clone());
             let item = ObservedItem::from(entry);
-            if let Err(error) = captured_metadata_plan(target.storage(), item.view()) {
+            if let Err(error) = copied_metadata_plan(target.storage(), item.view(), MetadataUse::Publication) {
                 if !matches!(&error, StorageError::SourceMetadataAcquisitionFailed { .. }) {
                     backend = target.storage().kind();
                     phase = "root_metadata_plan";
@@ -217,12 +217,37 @@ impl CopyRootMetadata {
         }
     }
 
-    /// 调用方在内容阶段结束后重开目标根；对子目录和根收尾核对相同端点身份。
-    pub(crate) async fn verify_target_binding(&self, target: &StorageContext) -> Result<()> {
-        let Some(RootPreparation::Ready(root)) = self.prepared.get() else {
-            return Ok(());
+    /// 只有同一轮捕获的稳定源根，才能为旧目标提供缺失证明。
+    pub(crate) async fn verify_source_binding(
+        &self, source: &StorageContext, configured: &str,
+    ) -> Result<Option<SourceIdentity>> {
+        let Some(expected) = self
+            .captured
+            .get()
+            .map(|entry| entry.source_identity())
+            .filter(|identity| identity.stable_bytes().is_some())
+        else {
+            return Ok(None);
         };
-        self.confirm_target(target, &root.identity).await.map(|_| ())
+        source
+            .confirm_visible_root(
+                configured,
+                &StoragePath::root(),
+                Some(expected),
+                self.policy,
+                &self.cancel,
+            )
+            .await?;
+        Ok(Some(expected.clone()))
+    }
+
+    /// 调用方在内容阶段结束后重开目标根；对子目录和根收尾核对相同端点身份。
+    pub(crate) async fn verify_target_binding(&self, target: &StorageContext) -> Result<bool> {
+        let Some(RootPreparation::Ready(root)) = self.prepared.get() else {
+            return Ok(false);
+        };
+        self.confirm_target(target, &root.identity).await?;
+        Ok(root.identity.stable_bytes().is_some())
     }
 
     async fn confirm_target(&self, target: &StorageContext, identity: &SourceIdentity) -> Result<SourceDescriptor> {

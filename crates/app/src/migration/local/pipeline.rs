@@ -5,7 +5,6 @@ use crate::migration::source_cleanup::{EarlyCleanup, ReadyCleanupStage, finish_w
 use data_mover::{qos::QosManager, redact_storage_url};
 #[cfg(feature = "license")]
 use licensing::{get_global_license, verify::quick_verify};
-use std::time::Duration;
 use task_model::StorageEntryMessage;
 use task_model::migration::MigrationMode;
 use tokio::task::JoinHandle;
@@ -23,10 +22,9 @@ use crate::integrity_check::verify_storage_time;
 use crate::migration::plan::MigrationPlan;
 use crate::migration::settings::{create_qos_manager, parse_size};
 use crate::migration::source_cleanup::SourceCleanupCheck;
-use crate::scan::ScanType;
-#[cfg(feature = "license")]
-use crate::scan::read_policy;
+use crate::scan::{ScanType, read_policy, source::WalkDirAsyncIterator};
 use crate::task_stream::finish_copy_phase;
+use db::ClickHouseDatabase;
 
 pub(super) struct PipelineConfig {
     pub(super) scan: ScanConfig,
@@ -36,9 +34,10 @@ pub(super) struct PipelineConfig {
 }
 
 pub(super) fn cleanup_check(app: &AppConfig, consumers: &ConsumerManager) -> SourceCleanupCheck {
+    let policy = read_policy(&app.scan);
     SourceCleanupCheck::new(
-        Duration::from_secs(app.scan.operation_timeout_secs),
-        Duration::from_secs(app.scan.recovery_window_secs),
+        policy.operation_timeout,
+        policy.recovery_window,
         consumers
             .copy_database_execution()
             .map(|execution| execution.token().clone())
@@ -110,7 +109,7 @@ impl LocalMigration {
     }
 }
 
-/// 限速器没有后台任务。仅协调方在写入范围结束时汇总一次。
+/// 限速器没有后台任务。仅协调方在写入范围结束时汇总一次，包含阶段间的早退。
 pub(super) struct CopyQos(Option<QosManager>);
 
 impl CopyQos {
@@ -125,8 +124,10 @@ impl CopyQos {
     pub(super) fn worker(&self) -> Option<QosManager> {
         self.0.clone()
     }
+}
 
-    pub(super) fn shutdown(self) {
+impl Drop for CopyQos {
+    fn drop(&mut self) {
         if let Some(manager) = &self.0 {
             manager.shutdown();
         }
@@ -140,6 +141,33 @@ pub(super) struct CopyConsumers {
 }
 
 impl CopyConsumers {
+    pub(super) async fn begin(
+        manager: &mut ConsumerManager, config: &ConsumerConfig, database: Option<ClickHouseDatabase>,
+        source: Option<&WalkDirAsyncIterator>,
+    ) -> Result<Self> {
+        let started = async {
+            manager.prepare_copy_consumers(config, database).await?;
+            manager.begin_lifecycle().await;
+            Self::start(manager).await
+        }
+        .await;
+        match (started, source) {
+            (Err(startup), Some(source)) => {
+                // 普通枚举可能已经被有界队列阻塞。先解除背压，再等待生产者交付终态。
+                source.close();
+                source.wait_for_producer().await;
+                match source.take_error() {
+                    Some(error) if !error.is_cancelled() => Err(AppError::CopyStartupAndTraversalFailed {
+                        source: Box::new(error.into()),
+                        startup: Box::new(startup),
+                    }),
+                    _ => Err(startup),
+                }
+            }
+            (result, _) => result,
+        }
+    }
+
     pub(super) async fn start(manager: &mut ConsumerManager) -> Result<Self> {
         let mut events = BroadcastForwarder::new(DEFAULT_CHANNEL_CAPACITY);
         let tasks = manager.start_consumers(&mut events).await?;

@@ -85,7 +85,9 @@ pub(crate) async fn copy_version(
         return Ok(());
     }
     let result = if !to.storage().holds_directory_objects() && item.entry.kind() == EntryKind::Directory {
-        namespace::create_dir_all(to.storage(), &item.entry).await.map(|_| None)
+        namespace::create_dir_all(to.storage(), item.entry.path(), options.cancel.as_ref())
+            .await
+            .map(|_| None)
     } else if change == EntryChange::Changed(ChangeKind::MetadataOnly) {
         let version = selection.metadata_version(&item)?;
         metadata::set_item_metadata(

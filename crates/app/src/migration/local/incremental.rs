@@ -14,7 +14,7 @@ use utils::app_config::AppConfig;
 use super::dispatch::{CopyOutput, CopyQueues, PartitionedScan};
 #[cfg(windows)]
 use super::storage::report_local_privileges;
-use super::target_reconciliation::apply_deletions_and_renames;
+use super::target_reconciliation::{TargetAccess, apply_deletions_and_renames};
 use super::{LocalMigration, incremental_worker};
 use crate::broadcast::{BroadcastForwarder, DEFAULT_CHANNEL_CAPACITY};
 use crate::consumer::ConsumerManager;
@@ -30,7 +30,7 @@ use crate::migration::plan::MigrationPlan;
 use crate::migration::root::CopyRootMetadata;
 use crate::migration::source_cleanup::ReadyCleanupStage;
 use crate::migration::target_absence::SourceAbsenceCheck;
-use crate::storage_factory::{StorageContext, StorageRole, create_storage_for_role};
+use crate::storage_factory::{StorageContext, StorageRole, open_existing};
 use crate::task_stream::finish_copy_phase;
 
 // 分派按路径固定 worker。只合并已完成所有整批的尾部，不拆分历史分段，
@@ -84,14 +84,14 @@ impl LocalMigration {
             .await?;
 
         // ── 消费者管理器 + 共享生命周期（跨 Phase A/B 共用同一份统计累积） ──
-        consumer_manager
-            .prepare_copy_consumers(&consumer_config, Some(database.clone()))
-            .await?;
-        consumer_manager.begin_lifecycle().await;
+        let mut consumers = CopyConsumers::begin(
+            consumer_manager,
+            &consumer_config,
+            Some(database.clone()),
+            Some(&walkdir_iter),
+        )
+        .await?;
         let bytes_tracker = consumer_manager.get_bytes_tracker().await;
-
-        // ── Phase A 广播器 + 消费者任务 ──
-        let mut consumers = CopyConsumers::start(consumer_manager).await?;
         let cleanup_check =
             cleanup_check(app_config, consumer_manager).with_content_verification(c.enable_integrity_check);
         let early_cleanup = (!is_source_reserved && !c.packaged && c.file_list.is_none()).then(|| {
@@ -151,6 +151,7 @@ impl LocalMigration {
                     .map(|execution| execution.token().clone()),
             },
             block_size,
+            read_policy(&app_config.scan),
             HistoryCopyPolicy {
                 active_entry_limit: incremental_scan_concurrency,
                 target_history: Some(target_history),
@@ -275,16 +276,9 @@ impl LocalMigration {
                 handler_handles,
             )
             .await;
-        let early = match consumers
+        let early = consumers
             .finish_transfers(phase_a, early_cleanup, cleanup_check.clone(), root_metadata)
-            .await
-        {
-            Ok(completed) => completed,
-            Err(error) => {
-                qos_manager.shutdown();
-                return Err(error);
-            }
-        };
+            .await?;
         info!(
             phase_a_ms = walking.elapsed().as_millis(),
             "Phase A complete; base table ready for delete/rename detection"
@@ -297,25 +291,37 @@ impl LocalMigration {
         let cancel = consumer_manager
             .copy_database_execution()
             .map_or_else(|| self.cancel.child_token(), |execution| execution.token().clone());
+        let policy = read_policy(&app_config.scan);
         let reconciliation = CopyConsumers::start(consumer_manager).await?;
 
         // dest storage 提升到 async 块外，供后续 update_directory_metadata 复用，避免二次挂载
         let phase_b_dest_storage: Result<Arc<StorageContext>> = async {
             let dest_storage_phase_b = Arc::new(
-                create_storage_for_role(
+                open_existing(
                     &c.dest_path,
                     block_size.map(|s| s as u64),
-                    false,
                     StorageRole::Destination,
+                    policy.operation_timeout,
+                    &cancel,
                 )
                 .await?,
             );
+            let bound = root_metadata.verify_target_binding(&dest_storage_phase_b).await?;
             if !preserve_target {
                 let src_storage_phase_b = Arc::new(
-                    create_storage_for_role(&c.src_path, block_size.map(|s| s as u64), false, StorageRole::Source)
-                        .await?,
+                    open_existing(
+                        &c.src_path,
+                        block_size.map(|s| s as u64),
+                        StorageRole::Source,
+                        policy.operation_timeout,
+                        &cancel,
+                    )
+                    .await?,
                 );
 
+                let source_bound = root_metadata
+                    .verify_source_binding(&src_storage_phase_b, &c.src_path)
+                    .await?;
                 let copy = EntryCopy {
                     job_id: &c.job_id,
                     job_dir: &c.job_dir,
@@ -334,9 +340,15 @@ impl LocalMigration {
                     &database,
                     &src_storage_phase_b,
                     &dest_storage_phase_b,
-                    is_source_reserved,
+                    if !is_source_reserved {
+                        TargetAccess::RetainForMove
+                    } else if generation.request.delete_target && bound && source_bound.is_some() {
+                        TargetAccess::Exclusive
+                    } else {
+                        TargetAccess::Shared
+                    },
                     copy,
-                    SourceAbsenceCheck::for_execution(read_policy(&app_config.scan), cancel),
+                    SourceAbsenceCheck::for_execution(policy, cancel, &c.src_path, source_bound),
                 )
                 .await?;
             }
@@ -350,7 +362,7 @@ impl LocalMigration {
         let destination = reconciliation.finish_reconciliation(phase_b_dest_storage).await;
 
         // QoS 在两阶段都走完之后才关闭，保留 Phase B 物理操作期间的限速效果
-        qos_manager.shutdown();
+        drop(qos_manager);
 
         let completing = Instant::now();
         let destination = destination?;

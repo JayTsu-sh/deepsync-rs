@@ -11,6 +11,8 @@ use tokio::task::yield_now;
 use tokio_util::sync::CancellationToken;
 
 use super::*;
+use crate::error::StorageError;
+use crate::migration::source_cleanup::{EarlyCleanup, SourceCleanupCheck};
 
 type TestResult<T = ()> = std::result::Result<T, Box<dyn std::error::Error>>;
 
@@ -29,6 +31,23 @@ fn execution(cancel: CancellationToken) -> Result<(ClickHouseDatabase, CopyDatab
     let mut database = ClickHouseDatabase::new(&config, "directory_cancel")?;
     let execution = CopyDatabaseExecution::prepare(&mut database, cancel)?;
     Ok((database, execution))
+}
+
+#[tokio::test]
+async fn precancelled_remaining_cleanup_skips_source_reopen() -> TestResult {
+    let destination = TempDir::new()?;
+    let cancel = CancellationToken::new();
+    let (database, _execution) = execution(cancel.clone())?;
+    let check = SourceCleanupCheck::new(Duration::from_secs(5), Duration::ZERO, cancel.clone());
+    let cleanup = EarlyCleanup::default().remaining(check, None);
+    cancel.cancel();
+    // 无效地址若进入端点初始化会产生配置错误，取消应先于打开生效。
+    let result = cleanup.finish(&database, "s3://", target(&destination).await?).await;
+    assert!(
+        matches!(result, Err(AppError::StorageError(StorageError::Cancelled))),
+        "{result:?}"
+    );
+    Ok(())
 }
 
 #[tokio::test]
@@ -127,6 +146,8 @@ async fn directory_cancellation_aborts_idle_query_without_dropping_its_owner() -
 }
 
 struct PendingDirectoryMetadata {
+    failure: FailureClass,
+    evidence: Transience,
     inner: Arc<dyn Metadata>,
     entered: Arc<Notify>,
     calls: Arc<AtomicUsize>,
@@ -153,9 +174,9 @@ impl Metadata for PendingDirectoryMetadata {
             EntryOperationFailure::new(
                 path.clone(),
                 Operation::Metadata,
-                FailureClass::Cancelled,
-                Transience::Unknown,
-                "owned in-flight metadata write is unconfirmed",
+                self.failure,
+                self.evidence,
+                "owned in-flight metadata write failed",
             )
             .unwrap_or_else(|error| panic!("{error}")),
         ))
@@ -164,6 +185,12 @@ impl Metadata for PendingDirectoryMetadata {
 
 #[tokio::test]
 async fn directory_cancel_drains_started_writes_without_admitting_the_next_entry() -> TestResult {
+    check_directory_drain(FailureClass::Cancelled, Transience::Transient).await?;
+    check_directory_drain(FailureClass::Cancelled, Transience::Unknown).await?;
+    check_directory_drain(FailureClass::PermissionDenied, Transience::Permanent).await
+}
+
+async fn check_directory_drain(failure: FailureClass, evidence: Transience) -> TestResult {
     let source = TempDir::new()?;
     let destination = TempDir::new()?;
     let manager = statistics_manager(JobType::Copy)?;
@@ -176,6 +203,8 @@ async fn directory_cancel_drains_started_writes_without_admitting_the_next_entry
         .namespace(original.namespace()?)
         .staged_destination(original.staged_destination()?)
         .metadata(Arc::new(PendingDirectoryMetadata {
+            failure,
+            evidence,
             inner: original.metadata()?,
             entered: entered.clone(),
             calls: calls.clone(),
@@ -205,10 +234,17 @@ async fn directory_cancel_drains_started_writes_without_admitting_the_next_entry
     };
     let (result, cancelled) = timeout(Duration::from_secs(2), async { tokio::join!(operation, cancelling) }).await?;
     cancelled?;
-    assert!(
-        matches!(result, Err(AppError::DatabaseError(DatabaseError::ScanCancelled))),
-        "{result:?}"
-    );
+    if failure == FailureClass::Cancelled && evidence == Transience::Transient {
+        assert!(
+            matches!(result, Err(AppError::DatabaseError(DatabaseError::ScanCancelled))),
+            "{result:?}"
+        );
+    } else {
+        assert!(
+            matches!(result, Err(AppError::ReportedCopyFailure { ref source, .. }) if !source.is_confirmed_cancellation()),
+            "{result:?}"
+        );
+    }
     assert_eq!(calls.load(Ordering::SeqCst), DIRECTORY_CONCURRENCY);
     let saved: StatisticsCheckpoint = serde_json::from_str(&manager.task_statistics().statistics_checkpoint().await?)?;
     let events = saved.callback.outbox.archive_prefix();

@@ -100,14 +100,16 @@ pub(crate) fn copied_tags_required(to: &StorageContext) -> storage::Result<bool>
 }
 
 /// 真实目录由 namespace 创建；虚拟目录无需落地，目录标记交给普通文件传输。
-pub(crate) async fn prepare_directory(entry: &ObservedEntry, to: &StorageContext) -> Result<bool> {
+pub(crate) async fn prepare_directory(
+    entry: &ObservedEntry, to: &StorageContext, cancel: Option<&CancellationToken>,
+) -> Result<bool> {
     if entry.kind() != EntryKind::Directory {
         return Ok(false);
     }
     if to.storage().holds_directory_objects() {
         return Ok(entry.directory_marker_object().is_none());
     }
-    namespace::create_dir_all(to.storage(), entry).await?;
+    namespace::create_dir_all(to.storage(), entry.path(), cancel).await?;
     Ok(true)
 }
 

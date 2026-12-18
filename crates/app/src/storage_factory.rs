@@ -7,11 +7,14 @@ use data_mover::storage::{
     NfsBackendConfig, S3BackendConfig, Storage,
 };
 use data_mover::storage::{HdfsConfig, HdfsKerberosCredentials};
+use data_mover::storage::{NamespaceReadOutcome, NamespaceReadPolicy, endpoint, read_namespace_entry};
+use std::io;
 use std::time::Duration;
 use std::{
     num::NonZeroUsize,
     path::{Path, PathBuf},
 };
+use tokio::fs::canonicalize;
 use tokio::{fs::create_dir_all, time::timeout};
 use tokio_util::sync::CancellationToken;
 use utils::app_config::{AppConfig, HdfsClientConfig, StorageConfig};
@@ -208,6 +211,62 @@ pub(crate) fn timestamp(value: i64) -> StorageTimestamp {
 }
 
 impl StorageContext {
+    pub(crate) async fn confirm_visible_root(
+        &self, configured: &str, key: &StoragePath, expected: Option<&SourceIdentity>, policy: NamespaceReadPolicy,
+        cancel: &CancellationToken,
+    ) -> StorageResult<()> {
+        // 子路径可能相对本轮打开的目录句柄查询。授权前再由存储层核对当前可见根与该句柄的绑定。
+        match read_namespace_entry(self.storage(), &StoragePath::root(), None, policy, cancel).await {
+            Ok(NamespaceReadOutcome::Descriptor {
+                descriptor: Some(root), ..
+            }) if root.kind == EntryKind::Directory
+                && expected.is_none_or(|identity| identity == &root.source_identity) =>
+            {
+                tokio::select! {
+                    biased;
+                    () = cancel.cancelled() => Err(StorageError::Cancelled),
+                    result = timeout(policy.operation_timeout, self.confirm_configured_path(configured, key)) =>
+                        result.map_err(|_| StorageError::MirrorRootResolution {
+                            path: key.clone(),
+                            source: io::ErrorKind::TimedOut.into(),
+                        })?,
+                }
+            }
+            result => Err(StorageError::MirrorRootUnconfirmed {
+                path: key.clone(),
+                source: result.err(),
+            }),
+        }
+    }
+
+    // Local 的 fresh 根只核对打开时的规范路径，还须确认用户配置的路径仍指向该端点。
+    async fn confirm_configured_path(&self, configured: &str, key: &StoragePath) -> StorageResult<()> {
+        let opened = self.storage().identity();
+        if opened.kind() != BackendKind::Local {
+            return Ok(());
+        }
+        // 非 Unix 的 fresh 根只能读取原目录句柄，不能证明路径仍绑定到该目录。
+        if cfg!(unix) {
+            let canonical = canonicalize(configured)
+                .await
+                .map_err(|source| StorageError::MirrorRootResolution {
+                    path: key.clone(),
+                    source,
+                })?;
+            let visible = endpoint::local(&canonical).map_err(|source| StorageError::MirrorRootResolution {
+                path: key.clone(),
+                source: io::Error::other(source),
+            })?;
+            if &visible == opened {
+                return Ok(());
+            }
+        }
+        Err(StorageError::MirrorRootUnconfirmed {
+            path: key.clone(),
+            source: None,
+        })
+    }
+
     pub fn storage(&self) -> &Storage {
         &self.roles
     }

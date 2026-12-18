@@ -73,7 +73,7 @@ async fn unchanged_copy_is_deleted(config: &ClickHouseConfig) -> Result<()> {
     assert!(changes.is_empty(), "unchanged entries must produce no copy work");
     completion::complete(database.clone(), Arc::clone(&target), None, None, None).await?;
     remove_confirmed_sources(
-        database.clone(),
+        |sender| database.query_current_copy_entries(None, None, None, sender),
         source,
         target,
         SourceCleanupCheck::new(Duration::from_secs(1), Duration::from_secs(3), CancellationToken::new()),
@@ -269,7 +269,7 @@ async fn only_current_selection_authorizes_source_cleanup(config: &ClickHouseCon
     File::open(target_root.path().join("outside-dir"))?.set_times(FileTimes::new().set_modified(untouched_time))?;
     completion::complete(database.clone(), Arc::clone(&target), None, None, None).await?;
     remove_confirmed_sources(
-        database.clone(),
+        |sender| database.query_current_copy_entries(None, None, None, sender),
         source,
         target,
         SourceCleanupCheck::new(Duration::from_secs(1), Duration::from_secs(3), CancellationToken::new()),

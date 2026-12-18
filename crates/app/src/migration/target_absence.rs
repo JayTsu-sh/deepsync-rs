@@ -3,7 +3,7 @@ use std::iter::once;
 #[cfg(test)]
 use std::time::Duration;
 
-use data_mover::model::{ObservedEntry, StoragePath};
+use data_mover::model::{ObservedEntry, SourceIdentity, StoragePath};
 use data_mover::storage::{NamespaceReadOutcome, NamespaceReadPolicy, read_namespace_entry};
 use task_model::{SourcePresence, StorageEntryMessage, TargetRetention, TargetRetentionReason};
 use tokio_util::sync::CancellationToken;
@@ -16,6 +16,7 @@ use crate::storage_factory::StorageContext;
 pub(crate) struct SourceAbsenceCheck {
     read_policy: NamespaceReadPolicy,
     cancel: CancellationToken,
+    binding: Option<(String, SourceIdentity)>,
 }
 
 impl SourceAbsenceCheck {
@@ -28,16 +29,27 @@ impl SourceAbsenceCheck {
                 retry_interval: Duration::from_millis(100),
             },
             cancel: CancellationToken::new(),
+            binding: None,
         }
     }
 
-    pub(crate) fn for_execution(read_policy: NamespaceReadPolicy, cancel: CancellationToken) -> Self {
-        Self { read_policy, cancel }
+    pub(crate) fn for_execution(
+        read_policy: NamespaceReadPolicy, cancel: CancellationToken, configured: &str, root: Option<SourceIdentity>,
+    ) -> Self {
+        Self {
+            read_policy,
+            cancel,
+            binding: root.map(|identity| (configured.to_owned(), identity)),
+        }
     }
     #[cfg(test)]
     pub fn with_cancellation(mut self, cancel: CancellationToken) -> Self {
         self.cancel = cancel;
         self
+    }
+
+    pub fn read_policy(&self) -> NamespaceReadPolicy {
+        self.read_policy
     }
 
     pub fn cancellation(&self) -> &CancellationToken {
@@ -87,25 +99,38 @@ impl SourceAbsenceCheck {
                     return Ok(SourcePresence::Present);
                 }
                 Err(error) => {
-                    let error = StorageError::from(error);
-                    if error.is_cancelled() {
-                        return Err(error.into());
-                    }
-                    preserve(
-                        events,
-                        path,
-                        target,
-                        SourcePresence::Unknown,
-                        TargetRetentionReason::SourceQueryFailed,
-                        format!("源端存在性确认失败，保留目标并停止清理: {error}"),
-                    )
-                    .await?;
-                    return Err(error.into());
+                    return unconfirmed(events, path, target, "源端存在性确认失败", error.into()).await;
                 }
             }
         }
+        // 子项可能来自已移走的目录句柄，逐项授权前重新核对当前可见源根。
+        if let Some((configured, expected)) = &self.binding
+            && let Err(error) = source
+                .confirm_visible_root(configured, entry.path(), Some(expected), self.read_policy, &self.cancel)
+                .await
+        {
+            return unconfirmed(events, entry.path(), target, "源根绑定复核失败", error).await;
+        }
         Ok(SourcePresence::Absent)
     }
+}
+
+async fn unconfirmed(
+    events: &BroadcastForwarder<StorageEntryMessage>, source: &StoragePath, target: &StoragePath, reason: &str,
+    error: StorageError,
+) -> Result<SourcePresence> {
+    if !error.is_cancelled() {
+        preserve(
+            events,
+            source,
+            target,
+            SourcePresence::Unknown,
+            TargetRetentionReason::SourceQueryFailed,
+            format!("{reason}，保留目标并停止清理: {error}"),
+        )
+        .await?;
+    }
+    Err(error.into())
 }
 
 pub(crate) async fn preserve(

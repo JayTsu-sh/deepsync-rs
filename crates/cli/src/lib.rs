@@ -296,7 +296,7 @@ pub async fn cli_match() -> error::Result<()> {
             #[cfg(feature = "remote")]
             token,
             resume,
-            #[cfg(feature = "remote")]
+            exclusive_target,
             delete_target,
             ..
         } => {
@@ -325,7 +325,7 @@ pub async fn cli_match() -> error::Result<()> {
                 token,
                 raw_command_line,
                 *resume,
-                #[cfg(feature = "remote")]
+                *exclusive_target,
                 *delete_target,
             )
             .await?;

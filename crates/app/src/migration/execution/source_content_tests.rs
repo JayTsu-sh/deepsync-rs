@@ -2,15 +2,16 @@
 use std::{
     env,
     fs::{File, FileTimes, Permissions},
+    io,
     os::unix::fs::PermissionsExt,
-    path::PathBuf,
+    path::{Path, PathBuf},
 };
 
 use clickhouse::Client;
 use db::catalogue::CopyChangeArchiveCoverage;
 use db::{ClickHouseConfig, ClickHouseDatabase, DatabaseError};
 use task_model::{
-    RetentionScope, SourceCleanupPolicy, SourcePresence, TargetRetentionReason,
+    GenerationCommitResult, RetentionScope, SourceCleanupPolicy, SourcePresence, TargetRetentionReason,
     migration::{CopyGenerationPhase, MigrationMode},
 };
 use utils::app_config::{AppConfig, ClickHouseMode};
@@ -24,6 +25,76 @@ use crate::migration::local::LocalMigration;
 
 fn environment(name: &str) -> Result<String> {
     env::var(name).map_err(|_| AppError::ConfigError(format!("owned {name} required")))
+}
+
+fn overwrite_target(path: &Path, data: &[u8], replace: bool) -> io::Result<()> {
+    let before = std::fs::metadata(path)?;
+    if replace {
+        std::fs::rename(path, path.with_extension("previous"))?;
+    }
+    std::fs::write(path, data)?;
+    std::fs::set_permissions(path, before.permissions())?;
+    File::open(path)?.set_times(
+        FileTimes::new()
+            .set_accessed(before.accessed()?)
+            .set_modified(before.modified()?),
+    )?;
+    Ok(())
+}
+
+/// 前一轮保留了目标路径，源恢复后必须重新发布，不能复用被替换前的内容确认。
+async fn restored_source(config: &ClickHouseConfig, deployment: &str, moving: bool) -> Result<()> {
+    let name = format!("restored_{moving}");
+    let root = PathBuf::from(environment("LAB_COPY_CONTENT_ROOT")?).join(format!("{deployment}-{name}"));
+    let source = root.join("source");
+    let target = root.join("target");
+    std::fs::create_dir_all(&source)?;
+    std::fs::create_dir(&target)?;
+    let payload = source.join("payload");
+    let replaced = target.join("payload");
+    std::fs::write(source.join("stable"), b"stable")?;
+    std::fs::write(&payload, b"original")?;
+    let mut command = job(&root.join("job"));
+    command.job_id = name;
+    command.src_path = source.to_string_lossy().into_owned();
+    command.dest_path = target.to_string_lossy().into_owned();
+    command.enable_integrity_check = !moving;
+    command.progress_callback_url = Some(CallbackEndpoint::parse(&environment("LAB_COPY_CONTENT_CALLBACK")?)?);
+    LocalMigration::new(command.clone()).run().await?;
+    std::fs::rename(&payload, root.join("aside"))?;
+    overwrite_target(&replaced, b"replaced", true)?;
+    LocalMigration::new(command.clone()).run().await?;
+    assert_eq!(std::fs::read(&replaced)?, b"replaced");
+    std::fs::rename(root.join("aside"), &payload)?;
+    if moving {
+        command.source_cleanup = SourceCleanupPolicy::DeleteSelectedReady;
+    }
+    LocalMigration::new(command.clone()).run().await?;
+    let database = ClickHouseDatabase::connect(config, &command.job_id).await?;
+    let run = database
+        .latest_copy_generation()
+        .await?
+        .ok_or(DatabaseError::CopyExecutionUnavailable)?;
+    assert_eq!(run.sequence, 3);
+    assert_eq!(run.plan.mode, MigrationMode::Incremental);
+    assert_eq!(run.phase, CopyGenerationPhase::Completed);
+    let report = final_report(config, &command.job_id, &run.request.execution_id).await?;
+    assert!(report.is_final && report.diagnostics_complete);
+    assert_eq!(report.generation_commit_result, Some(GenerationCommitResult::Committed));
+    assert_eq!(report.task_error_count, 0);
+    let migration = report.migration.ok_or(DatabaseError::CopyExecutionUnavailable)?;
+    assert_eq!(migration.execution_id, run.request.execution_id);
+    assert_eq!(migration.phase, CopyGenerationPhase::Completed);
+    assert!(matches!(
+        report.detail,
+        ProgressDetail::Incremental {
+            transferred_bytes: 8,
+            ..
+        }
+    ));
+    assert_eq!(std::fs::read(&replaced)?, b"original");
+    assert_eq!(payload.try_exists()?, !moving);
+    Ok(())
 }
 
 async fn case(config: &ClickHouseConfig, deployment: &str, case: &str) -> Result<()> {
@@ -41,7 +112,7 @@ async fn case(config: &ClickHouseConfig, deployment: &str, case: &str) -> Result
     command.job_id = format!("content_{case}");
     command.src_path = source.to_string_lossy().into_owned();
     command.dest_path = target.to_string_lossy().into_owned();
-    command.enable_integrity_check = true;
+    command.enable_integrity_check = case != "replaced";
     command.concurrency = Some(2);
     command.progress_callback_url = Some(CallbackEndpoint::parse(&environment("LAB_COPY_CONTENT_CALLBACK")?)?);
     LocalMigration::new(command.clone()).run().await?;
@@ -49,9 +120,7 @@ async fn case(config: &ClickHouseConfig, deployment: &str, case: &str) -> Result
     std::fs::remove_file(source.join("old-only"))?;
     let damaged = case != "unchanged";
     if damaged {
-        let before = std::fs::metadata(&target_file)?;
-        std::fs::write(&target_file, b"damaged")?;
-        File::open(&target_file)?.set_times(FileTimes::new().set_modified(before.modified()?))?;
+        overwrite_target(&target_file, b"damaged", case == "replaced")?;
     }
     if case == "metadata" {
         std::fs::set_permissions(&source_file, Permissions::from_mode(0o600))?;
@@ -188,6 +257,7 @@ async fn incremental_reports_actual_bytes_and_paths(config: &ClickHouseConfig, d
     std::fs::remove_file(source.join("removed"))?;
     std::fs::remove_file(source.join("already_absent"))?;
     std::fs::remove_file(target.join("already_absent"))?;
+    command.delete_target = true;
     LocalMigration::new(command.clone()).run().await?;
     let run = database
         .latest_copy_generation()
@@ -201,7 +271,7 @@ async fn incremental_reports_actual_bytes_and_paths(config: &ClickHouseConfig, d
                 transferred_bytes: 16,
                 new_count: 1,
                 changed_count: 3,
-                deleted_count: 2,
+                deleted_count: 1,
                 ..
             }
         ),
@@ -357,7 +427,10 @@ async fn real_incremental_move_checks_existing_data_before_source_removal() -> R
         })?;
         let result: Result<()> = async {
             let deployment = if cluster { "cluster" } else { "single" };
-            for name in ["unchanged", "corrupt", "metadata"] {
+            for moving in [false, true] {
+                restored_source(&config, deployment, moving).await?;
+            }
+            for name in ["replaced", "unchanged", "corrupt", "metadata"] {
                 case(&config, deployment, name).await?;
             }
             incremental_reports_actual_bytes_and_paths(&config, deployment).await?;

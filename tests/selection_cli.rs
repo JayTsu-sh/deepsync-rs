@@ -82,3 +82,19 @@ fn remote_list_rejected_before_connecting() -> io::Result<()> {
     assert!(stderr.contains("双进程模式不支持 --file-list"), "{output:?}");
     Ok(())
 }
+
+#[test]
+fn local_cleanup_requires_exclusive_catalogue_and_complete_selection() -> io::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path();
+    fs::create_dir(root.join("src"))?;
+    fs::write(root.join("src/report"), b"keep")?;
+    for opts in [vec!["--delete-target"], vec!["--delete-target", "--exclusive-target"]] {
+        let output = sync_with_options(root, b"report\n", &opts)?;
+        assert!(!output.status.success());
+        let error = String::from_utf8_lossy(&output.stderr);
+        assert!(error.contains("--exclusive-target"), "{error}");
+        assert!(!root.join("dst").exists());
+    }
+    Ok(())
+}

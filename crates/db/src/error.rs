@@ -29,6 +29,8 @@ pub(crate) struct ScanCancellationDeadline;
 /// 使用thiserror库实现错误处理和转换
 #[derive(Error, Debug)]
 pub enum DatabaseError {
+    #[error("改名身份编码无效，{0}")]
+    HandleEncoding(#[source] hex::FromHexError),
     #[error("根目录原值编码无效: {source}")]
     CopyRootSnapshotEncoding {
         #[source]

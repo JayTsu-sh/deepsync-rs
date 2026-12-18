@@ -32,7 +32,7 @@ use crate::storage_factory::{StorageContext, StorageRole, create_storage_for_rol
 pub(super) fn terminal_phase(result: &Result<()>, requested: bool) -> CopyGenerationPhase {
     match result {
         Ok(()) => CopyGenerationPhase::Completed,
-        Err(error) if requested && error.is_confirmed_cancellation() => CopyGenerationPhase::Cancelled,
+        Err(error) if error.is_user_cancellation(requested) => CopyGenerationPhase::Cancelled,
         Err(_) => CopyGenerationPhase::Failed,
     }
 }

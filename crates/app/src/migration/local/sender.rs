@@ -11,6 +11,7 @@ use crate::storage_factory::StorageContext;
 use crate::task_stream::AsyncReceiver;
 use data_mover::model::ObservedEntry;
 use data_mover::qos::QosManager;
+use data_mover::storage::NamespaceReadPolicy;
 use task_model::StorageEntryMessage;
 use tokio_util::sync::CancellationToken;
 use tracing::{error, info};
@@ -35,6 +36,7 @@ pub(crate) mod copy_queue;
 
 /// Sender worker 配置
 pub(crate) struct SenderWorkerConfig {
+    pub read_policy: NamespaceReadPolicy,
     pub target_history: Option<bool>,
     pub is_source_reserved: bool,
     pub large_file_log_threshold: u64,
@@ -53,19 +55,20 @@ pub(crate) async fn sender_worker(
 ) -> Result<()> {
     info!("[Sender Worker {}] Started", worker_id);
     let mut failure = None;
+    let options = CopyOptions {
+        transfer_mode: copy_config.transfer_mode,
+        qos: qos_manager,
+        enable_integrity_check: copy_config.enable_integrity_check,
+        bytes_counter: bytes_tracker,
+        cancel: copy_config.cancel.clone(),
+    };
     let mut history = HistoryCopyWorker::new(
         HistoryCopyContext {
             source: src_storage.clone(),
             destination: dest_storage.clone(),
             broadcaster: broadcaster.clone(),
             job_id: copy_config.job_id.clone(),
-            options: CopyOptions {
-                transfer_mode: copy_config.transfer_mode,
-                qos: qos_manager.clone(),
-                enable_integrity_check: copy_config.enable_integrity_check,
-                bytes_counter: bytes_tracker.clone(),
-                cancel: copy_config.cancel.clone(),
-            },
+            options: options.clone(),
         },
         HistoryCopyPolicy {
             active_entry_limit: 1,
@@ -148,8 +151,7 @@ pub(crate) async fn sender_worker(
                     &dest_storage,
                     &transport,
                     config,
-                    qos_manager.clone(),
-                    bytes_tracker.clone(),
+                    &options,
                 )
                 .await
                 {
@@ -213,15 +215,15 @@ async fn send_entry(
 async fn send_packaged_entry(
     worker_id: usize, entry: &Arc<ObservedEntry>, src_storage: &Arc<StorageContext>,
     dest_storage: &Arc<StorageContext>, transport: &Arc<dyn CopyCommandSink>, config: &SenderWorkerConfig,
-    qos_manager: Option<QosManager>, bytes_tracker: Option<Arc<CopyBytes>>,
+    options: &CopyOptions,
 ) -> Result<()> {
     match tar_pack::pack_directory(
         src_storage,
         dest_storage,
         entry,
         config.is_source_reserved,
-        qos_manager,
-        bytes_tracker,
+        options,
+        config.read_policy,
     )
     .await
     {
@@ -299,6 +301,7 @@ mod tests {
         let storage = Arc::new(create_storage(tmp.path().to_str().unwrap(), None, false).await.unwrap());
 
         let config = SenderWorkerConfig {
+            read_policy: tar_pack::test_policy(),
             target_history: None,
             is_source_reserved: true,
             large_file_log_threshold: u64::MAX,
@@ -392,6 +395,7 @@ mod tests {
         }
         drop(tx);
         let config = SenderWorkerConfig {
+            read_policy: tar_pack::test_policy(),
             target_history: None,
             is_source_reserved: true,
             large_file_log_threshold: u64::MAX,

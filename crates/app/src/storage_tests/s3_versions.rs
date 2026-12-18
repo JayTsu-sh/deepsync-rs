@@ -17,6 +17,7 @@ use crate::migration::local::sender::copy_queue::copy_queue;
 use crate::migration::local::sender::{SenderWorkerConfig, sender_worker};
 use crate::scan::source::WalkOptions;
 use crate::storage_factory::{CreateStorageOptions, StorageContext, create_storage};
+use crate::tar_pack::test_policy;
 use crate::task_stream::AsyncReceiver;
 use data_mover::model::{
     BackendKind, FailureClass, MetadataObservation, MetadataObservations, ObservationMode, ObservationPlan,
@@ -55,6 +56,7 @@ async fn segmented_sender(
         Arc::new(transport),
         &broadcaster,
         &SenderWorkerConfig {
+            read_policy: test_policy(),
             target_history: Some(true),
             is_source_reserved: true,
             large_file_log_threshold: u64::MAX,
@@ -238,7 +240,7 @@ async fn nonempty_slash_objects_skip_filesystems_but_copy_complete_keys_and_hist
                     result?;
                 }
             } else {
-                assert!(prepare_directory(entry, &destination).await?);
+                assert!(prepare_directory(entry, &destination, None).await?);
             }
         }
         let mut skipped = 0;
@@ -354,6 +356,7 @@ async fn required_consumer_failure_stops_history_worker_before_next_version_or_e
         Arc::new(transport),
         &broadcaster,
         &SenderWorkerConfig {
+            read_policy: test_policy(),
             target_history: None,
             is_source_reserved: true,
             large_file_log_threshold: u64::MAX,
@@ -437,6 +440,7 @@ async fn data_failure_blocks_later_versions_and_counts_each_delivered_entry_once
             Arc::new(transport),
             &broadcaster,
             &SenderWorkerConfig {
+                read_policy: test_policy(),
                 target_history: None,
                 is_source_reserved: true,
                 large_file_log_threshold: u64::MAX,

@@ -137,7 +137,7 @@ async fn nonfile_case(kind: EntryKind, fault: Option<&str>) -> Result<()> {
     .await?;
     let entry = observe_path(source.storage(), Path::new(&name)).await?;
     if kind == EntryKind::Directory {
-        assert!(prepare_directory(&entry, &target).await?);
+        assert!(prepare_directory(&entry, &target, None).await?);
     } else {
         namespace::create_symlink(target.storage(), &entry, Path::new("../opaque/missing"), None).await?;
     }

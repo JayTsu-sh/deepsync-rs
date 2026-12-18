@@ -5,7 +5,7 @@ use std::sync::Arc;
 use data_mover::model::ObservedEntry;
 use serde_json::Value;
 use task_model::observation::ObservedItem;
-use task_model::{CopyCompletion, CopyReadiness, StorageEntryMessage};
+use task_model::{CopyCompletion, CopyReadiness, SourcePresence, StorageEntryMessage};
 use tracing::trace;
 use tracing::{debug, info};
 
@@ -159,11 +159,45 @@ impl ClickHouseDatabase {
         Ok(())
     }
 
+    // 源缺失未证实时保留原确认；仅源已缺失且目标未确认消失时撤销内容证明。
+    // 先撤销再归档，失败时至多重复复制。代次范围避免延迟的批次撤销后续发布。
+    async fn invalidate_retained_data(&self, messages: &[StorageEntryMessage]) -> Result<()> {
+        let paths: Vec<_> = messages
+            .iter()
+            .filter_map(|message| match message {
+                StorageEntryMessage::TargetDeletion {
+                    entry,
+                    source: SourcePresence::Absent,
+                    outcome,
+                    ..
+                } if !outcome.confirms_absence() => Some(entry.path().as_str()),
+                _ => None,
+            })
+            .collect();
+        if paths.is_empty() {
+            return Ok(());
+        }
+        let _base = self.base_write_guard().await?;
+        let facts = self
+            .copy_fact_range()
+            .await?
+            .ok_or(DatabaseError::CopyExecutionUnavailable)?
+            .predicate();
+        let table = self.catalogue_storage_table(&get_scan_base_table_name(&self.job_id))?;
+        for group in bounded_keys(&paths, |path| path.len()) {
+            let placeholders = vec!["?"; group.len()].join(",");
+            let values = group.iter().copied().map(Value::from).collect::<Vec<_>>();
+            self.execute(&format!("ALTER TABLE {table} UPDATE copy_data_confirmed=false WHERE copy_data_confirmed AND relative_path IN ({placeholders}) AND {facts} SETTINGS mutations_sync=2"), &values).await?;
+        }
+        Ok(())
+    }
+
     /// 批量插入增量扫描记录（StorageEntryMessage → `IncrementalStorageEntryRecord`）
     pub async fn batch_insert_incremental_record(&self, messages: &[StorageEntryMessage]) -> Result<()> {
         if messages.is_empty() {
             return Ok(());
         }
+        self.invalidate_retained_data(messages).await?;
         let _write = self.catalogue_write_guard().await;
 
         let table_name = get_incremental_scan_base_table_name(&self.job_id);

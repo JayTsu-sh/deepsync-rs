@@ -130,7 +130,7 @@ async fn unsupported_content_history_is_one_skip_without_success_failure_or_coun
     assert_eq!(std::fs::read_dir(root.path())?.count(), 0);
     let marker = Arc::new(directory_marker("empty", Vec::new()));
     assert!(unrepresentable_object(&marker, &destination).is_none());
-    assert!(prepare_directory(&marker, &destination).await?);
+    assert!(prepare_directory(&marker, &destination, None).await?);
     assert!(root.path().join("empty").is_dir());
     let child = observation(
         BackendKind::S3,

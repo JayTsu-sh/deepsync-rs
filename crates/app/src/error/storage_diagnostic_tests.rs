@@ -179,3 +179,27 @@ fn anchored_target_publication_change_preserves_native_verification_cause() {
     let manual = StorageError::TargetPublicationChanged { path, source: None };
     assert!(manual.source().is_none());
 }
+
+#[test]
+fn purge_cancellation_requires_confirmed_write_status() {
+    use crate::error::AppError;
+    for (evidence, confirmed) in [(Transience::Transient, true), (Transience::Unknown, false)] {
+        let path = StoragePath::new("payload").unwrap();
+        let cause = EntryOperationFailure::new(
+            path.clone(),
+            Operation::Namespace,
+            FailureClass::Cancelled,
+            evidence,
+            "NFS source purge cancelled",
+        )
+        .unwrap();
+        let source = PurgeFailure::from(StorageRoleFailure::Entry(cause));
+        let target = AppError::from(StorageError::TargetPurgeInterrupted {
+            path: path.clone(),
+            source: source.clone(),
+        });
+        assert_eq!(target.is_user_cancellation(true), confirmed, "{evidence:?}");
+        let error = AppError::from(StorageError::SourcePurgeRefused { path, source });
+        assert_eq!(error.is_user_cancellation(true), confirmed, "{evidence:?}");
+    }
+}

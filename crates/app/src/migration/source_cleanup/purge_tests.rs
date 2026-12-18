@@ -49,13 +49,21 @@ async fn equal_length_source_rewrite_with_restored_mtime_is_retained_after_copy(
     assert_eq!(before.ino(), after.ino());
     assert_eq!(before.len(), after.len());
     assert_eq!(before.modified()?, after.modified()?);
+    assert!(matches!(
+        remove_entry(&source, &target, &entry, &check(), None).await,
+        Err(AppError::StorageError(StorageError::MismatchData(_)))
+    ));
+    assert_eq!(std::fs::read(&file)?, b"newest");
+    // 内容和 mtime 均恢复后，最终 purge 仍须识别扫描后变化的 ctime。
+    std::fs::write(&file, b"copied")?;
+    File::open(&file)?.set_times(FileTimes::new().set_modified(before.modified()?))?;
     assert_refusal(
         remove_entry(&source, &target, &entry, &check(), None)
             .await
             .unwrap_err(),
         "ctime",
     );
-    assert_eq!(std::fs::read(&file)?, b"newest");
+    assert_eq!(std::fs::read(&file)?, b"copied");
     assert_eq!(std::fs::read(target_root.path().join("file"))?, b"copied");
     Ok(())
 }

@@ -296,7 +296,7 @@ pub(super) async fn send_full_transfer(
             .await?;
         SourceTransferOutcome::Sent
     } else if entry.get_is_symlink() {
-        match copy_namespace::read_symlink(src_storage.storage(), &entry.entry).await {
+        match copy_namespace::read_symlink(src_storage.storage(), &entry.entry, None).await {
             Ok(target) => {
                 transport
                     .send(SenderMsg::CreateSymlink {

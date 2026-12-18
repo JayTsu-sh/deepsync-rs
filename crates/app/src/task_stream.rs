@@ -209,14 +209,19 @@ pub(crate) fn combine_copy_results(results: impl IntoIterator<Item = Result<()>>
     let Some(source) = failures.next() else {
         return Ok(());
     };
-    let additional: Vec<_> = failures.collect();
+    Err(combine_copy_failures(source, failures))
+}
+
+/// 保留首个错误及所有独立的收尾错误，单一失败仍按原类型传播。
+pub(crate) fn combine_copy_failures(source: AppError, failures: impl IntoIterator<Item = AppError>) -> AppError {
+    let additional: Vec<_> = failures.into_iter().collect();
     if additional.is_empty() {
-        return Err(source);
+        return source;
     }
-    Err(AppError::CopyPhaseFailures {
+    AppError::CopyPhaseFailures {
         source: Box::new(source),
         additional,
-    })
+    }
 }
 
 #[cfg(test)]

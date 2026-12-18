@@ -34,6 +34,7 @@ use crate::{
     migration::local::receiver::ReceiverConfig,
     scan::observe_path,
     storage_factory::{CreateStorageOptions, StorageContext, create_storage},
+    tar_pack::test_policy,
     task_stream::AsyncReceiver,
 };
 
@@ -76,6 +77,7 @@ async fn run(
     transport: Arc<BlockedTransport>, cancel: CancellationToken, active: Arc<AtomicUsize>,
 ) -> Result<()> {
     let config = SenderWorkerConfig {
+        read_policy: test_policy(),
         target_history: None,
         is_source_reserved: true,
         large_file_log_threshold: u64::MAX,

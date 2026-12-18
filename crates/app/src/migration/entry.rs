@@ -1,12 +1,12 @@
 //! 普通增量条目的写入策略。历史版本由有序复制流程处理。
 use data_mover::model::{ObservedEntry, StoragePath};
 use std::sync::Arc;
-use task_model::{ChangeKind, ErrorEvent, ObservedEntryExt, StorageEntryMessage};
+use task_model::{ChangeKind, ObservedEntryExt, StorageEntryMessage};
 use tokio_util::sync::CancellationToken;
-use tracing::{error, instrument, trace, warn};
+use tracing::{instrument, trace, warn};
 
 use crate::broadcast::BroadcastForwarder;
-use crate::error::{AppError, Result, StorageError};
+use crate::error::{AppError, CopyStep, Result, StorageError};
 use crate::migration::file_copy::local::{FileWrite, copy_file_for_job};
 use crate::migration::file_copy::{
     CopyOptions, metadata as copy_metadata, namespace as copy_namespace, prepare_directory,
@@ -63,32 +63,17 @@ impl EntryCopy<'_> {
                 "history must use the ordered version-copy workflow".into(),
             ));
         }
-        if prepare_directory(entry, dest_storage).await? {
+        if prepare_directory(entry, dest_storage, self.options.cancel.as_ref()).await? {
             trace!("Created directory: {:?}", relative_path);
         } else if entry.get_is_symlink() {
-            match copy_namespace::read_symlink(src_storage.storage(), entry).await {
-                Ok(target_path) => {
-                    copy_namespace::create_symlink(
-                        dest_storage.storage(),
-                        entry,
-                        &target_path,
-                        self.options.cancel.as_ref(),
-                    )
-                    .await?;
-                }
-                Err(e) => {
-                    error!("Failed to read symlink {:?}: {}", relative_path, e);
-                    self.events
-                        .broadcast(StorageEntryMessage::Error {
-                            event: ErrorEvent::SymlinkOp,
-                            path: relative_path.to_path_buf(),
-                            entry: Some(Arc::clone(entry)),
-                            reason: format!("{e}"),
-                        })
-                        .await?;
-                    return Err(e.into());
-                }
-            }
+            // 失败和取消由对应的增量执行者统一收尾，避免一项同时产生两条失败。
+            let cancel = self.options.cancel.as_ref();
+            let target_path = copy_namespace::read_symlink(src_storage.storage(), entry, cancel)
+                .await
+                .map_err(|error| AppError::copy_entry_failure(CopyStep::ReadSourceLink, relative_path, error))?;
+            copy_namespace::create_symlink(dest_storage.storage(), entry, &target_path, cancel)
+                .await
+                .map_err(|error| AppError::copy_entry_failure(CopyStep::CreateDestinationLink, relative_path, error))?;
         } else if skip_data_copy {
             // MetadataOnly 变更：chmod/chown 导致 mode/uid/gid 变了但内容未变，跳过 copy_file
             trace!("Skipping data copy (metadata-only change): {:?}", relative_path);

@@ -1,5 +1,5 @@
 use crate::error::storage::{Result, StorageError, operation};
-use crate::migration::file_copy::metadata::copied_metadata_plan;
+use crate::migration::file_copy::metadata::{MetadataUse, copied_metadata_plan};
 use crate::migration::file_copy::transfer as copy_transfer;
 use crate::migration::file_copy::transfer_policy;
 use crate::storage_factory::StorageContext;
@@ -136,7 +136,7 @@ pub async fn prepare_observed_stream(
         entry.version().map_or(entry.entry.modified(), VersionRecord::modified),
         identity,
     )?;
-    let metadata_plan = copied_metadata_plan(&dest.roles, entry)?;
+    let metadata_plan = copied_metadata_plan(&dest.roles, entry, MetadataUse::RemoteTransfer)?;
     let identity_key = observed.identity_key();
     let observer = Arc::new(Mutex::new(None::<CommitCallback>));
     let callback = observer.clone();

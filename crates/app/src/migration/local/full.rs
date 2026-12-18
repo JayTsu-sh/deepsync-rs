@@ -20,7 +20,7 @@ use super::storage::report_local_privileges;
 use super::storage::{collect_controlled_receivers, create_storage_pair_with_retry};
 use super::{
     LocalMigration,
-    storage::{MountProgress, mount_concurrency_for_pair, wait_for_mount_init},
+    storage::{MountOptions, MountProgress, mount_concurrency_for_pair, wait_for_mount_init},
 };
 use crate::consumer::ConsumerManager;
 use crate::dir_walker::DirectoryWalker;
@@ -35,7 +35,7 @@ use crate::migration::root::CopyRootMetadata;
 use crate::migration::source_cleanup::ReadyCleanupStage;
 use crate::scan::source::{WalkDirAsyncIterator, WalkOptions};
 use crate::storage_factory::StorageContext;
-use crate::storage_factory::{StorageRole, create_storage_for_role};
+use crate::storage_factory::{StorageRole, open_existing};
 use crate::task_stream::finish_copy_phase;
 use data_mover::model::BackendKind;
 use data_mover::traversal::{ScanFailureSignal, TraversalSession};
@@ -74,6 +74,11 @@ impl LocalMigration {
             .await?;
 
         let task_cancel = root_metadata.cancellation();
+        let policy = read_policy(&app_config.scan);
+        let mount_options = MountOptions {
+            block_size,
+            source_timeout: policy.operation_timeout,
+        };
         let controlled_source = if database.is_none() && is_source_reserved && !c.packaged && c.file_list.is_none() {
             root_metadata.directory_bindings()
         } else {
@@ -96,7 +101,7 @@ impl LocalMigration {
                     filter_time_anchor: scan_config.filter_time_anchor,
                     observation_plan: scan_config.observation_plan,
                     metadata_scope: scan_config.metadata_scope,
-                    operation_timeout: Some(read_policy(&app_config.scan).operation_timeout),
+                    operation_timeout: Some(policy.operation_timeout),
                     match_expressions: scan_config.match_expressions.clone(),
                     exclude_expressions: scan_config.exclude_expressions.clone(),
                     concurrency: scan_config.concurrency,
@@ -114,18 +119,18 @@ impl LocalMigration {
             FullInput::Ordinary(
                 DirectoryWalker::new(scan_config)
                     .with_cancellation(Some(task_cancel.clone()))
-                    .with_read_policy(read_policy(&app_config.scan))
+                    .with_read_policy(policy)
                     .walk()
                     .await?,
             )
         };
 
         // ── 广播器 + 消费者 ──
-        consumer_manager
-            .prepare_copy_consumers(&consumer_config, database.clone())
-            .await?;
-        consumer_manager.begin_lifecycle().await;
-        let mut consumers = CopyConsumers::start(consumer_manager).await?;
+        let walk = match &input {
+            FullInput::Ordinary(source) => Some(source),
+            FullInput::Controlled { .. } => None,
+        };
+        let mut consumers = CopyConsumers::begin(consumer_manager, &consumer_config, database.clone(), walk).await?;
         let cleanup_check = cleanup_check(app_config, consumer_manager);
         let early_cleanup = if !is_source_reserved && database.is_some() {
             let streaming = if c.packaged || c.file_list.is_some() {
@@ -212,7 +217,7 @@ impl LocalMigration {
                             &mount,
                             &source,
                             &target,
-                            block_size,
+                            mount_options,
                             &format!("Receiver {id}"),
                             config.cancel.as_ref(),
                         )
@@ -287,7 +292,7 @@ impl LocalMigration {
                                     &mount_sem,
                                     &src_path,
                                     &dest_path,
-                                    block_size,
+                                    mount_options,
                                     &format!("Receiver {recv_id}"),
                                     cfg.cancel.as_ref(),
                                 )
@@ -325,6 +330,7 @@ impl LocalMigration {
 
                 // ── 启动 N 个 Sender worker（S1） ──
                 let sender_config = Arc::new(SenderWorkerConfig {
+                    read_policy: policy,
                     target_history,
                     is_source_reserved,
                     large_file_log_threshold: LARGE_FILE_LOG_THRESHOLD,
@@ -358,7 +364,7 @@ impl LocalMigration {
                                     &mount_sem,
                                     &src_path,
                                     &dest_path,
-                                    block_size,
+                                    mount_options,
                                     &format!("Sender {worker_id}"),
                                     copy_cfg.cancel.as_ref(),
                                 )
@@ -392,7 +398,7 @@ impl LocalMigration {
         stats_handle.abort();
         let _ = stats_handle.await;
 
-        qos_manager.shutdown();
+        drop(qos_manager);
 
         let early = consumers
             .finish_transfers(pipeline_result, early_cleanup, cleanup_check.clone(), root_metadata)
@@ -402,11 +408,12 @@ impl LocalMigration {
                 destination
             } else {
                 Arc::new(
-                    create_storage_for_role(
+                    open_existing(
                         &c.dest_path,
                         block_size.map(|size| size as u64),
-                        false,
                         StorageRole::Destination,
+                        policy.operation_timeout,
+                        &task_cancel,
                     )
                     .await?,
                 )
@@ -416,7 +423,14 @@ impl LocalMigration {
             self.complete_persisted(database, destination, consumer_manager, root_metadata, cleanup)
                 .await?;
         } else if root_metadata.enabled() {
-            let destination = create_storage_for_role(&c.dest_path, None, false, StorageRole::Destination).await?;
+            let destination = open_existing(
+                &c.dest_path,
+                None,
+                StorageRole::Destination,
+                policy.operation_timeout,
+                &task_cancel,
+            )
+            .await?;
             root_metadata.finish(&destination).await?;
         }
         info!("Copy job {} completed successfully via orchestrator", c.job_id);
