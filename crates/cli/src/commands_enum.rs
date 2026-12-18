@@ -158,7 +158,7 @@ pub enum Commands {
         block_size: Option<String>,
 
         /// 超过此大小时跳过 delta 并全量传输，例如 512MiB、1GiB。
-        /// Checkpoint 默认 512MiB；Direct 默认不限制文件大小。
+        /// Checkpoint 默认 512MiB。Direct 默认无配置门槛，两种模式均检查目标大小，超过 262144 个签名时改用全量。
         /// 仅用于 --remote 双进程模式。
         #[cfg(feature = "remote")]
         #[arg(long, value_parser = validate_delta_size_threshold)]
@@ -203,7 +203,7 @@ pub enum Commands {
         #[cfg_attr(feature = "remote", arg(conflicts_with = "remote"))]
         exclusive_target: bool,
 
-        /// 清理已确认源端缺失的旧目标。单进程须同时声明 --exclusive-target。
+        /// 清理已确认源端缺失的旧目标。单进程须同时声明 --exclusive-target，远端由接收端声明。
         #[arg(long, default_value_t = false)]
         delete_target: bool,
     },
@@ -215,6 +215,11 @@ pub enum Commands {
         /// Listen address and port
         #[arg(long, default_value = "0.0.0.0:9876")]
         listen: String,
+
+        /// Declare that no other writer can modify this destination during the entire session.
+        /// Without this guarantee, mirror cleanup retains and reports old targets.
+        #[arg(long)]
+        exclusive_target: bool,
 
         /// Destination storage path (supports Local/NFS/S3/CIFS URLs)
         #[arg(value_parser = validate_storage_path)]
@@ -287,7 +292,7 @@ pub enum Commands {
         #[arg(long, default_value_t = false)]
         quick: bool,
 
-        /// 尝试修复文件及目录的 uid/gid/mode，以及目录和软链接的 mtime，回读确认结果
+        /// 尝试修复文件及目录的 uid/gid/mode，以及目录的 mtime 和 Linux 本地软链接自身的 uid/gid/mtime，回读确认结果
         #[arg(long, default_value_t = false)]
         auto_fix: bool,
 

@@ -88,7 +88,7 @@ async fn run() -> TestResult {
             gap_ndx: 1,
         }))
         .await?;
-    transport.send(SenderMsg::FileListDone).await?;
+    transport.send(SenderMsg::FileListDone { pages: 1, entries: 1 }).await?;
     loop {
         match transport.recv().await {
             Some(ReceiverMsg::TransferRequest { ndx: 0, .. }) => break,

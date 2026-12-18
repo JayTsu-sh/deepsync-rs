@@ -1,126 +1,289 @@
-//! 路由文件载荷与逐项操作，清单和传输终态由接收循环处理。
+//! 清单与差分基准读取共用的文件帧路由。
 use super::{
-    AppError, DiskCommitMsg, ObservedEntryExt, Ordering, ReceiverMsg, ReceiverTransport, RemoteReceiverSession,
-    RemoteSessionState, Result, Sender, SenderMsg, copy_metadata, copy_namespace, validate_relative_path,
+    AppError, CancellationToken, Deadline, DiskCommitMsg, NdxEntry, ObservedEntryExt, Ordering, ReceiverMsg,
+    ReceiverTransport, RemoteReceiverSession, RemoteSessionState, Result, Sender, SenderMsg, copy_metadata,
+    copy_namespace, disk_worker_stopped, protocol, run_metadata_operation, validate_relative_path,
 };
-use tracing::{error, info, warn};
-use transport::acl::decode_acl;
+use std::future::Future;
+use tracing::{info, warn};
 
 pub(super) enum Route {
-    Continue,
+    Progress,
+    Ignored,
     Done,
-    // 数据块错误须先由接收循环取消落盘并清理目录状态。删除标记投递失败仍直接返回错误。
-    Failed(AppError),
+}
+
+// 条目观察已由 NdxTable 计费，预读另计队列元素、目录名和页内索引。
+const MAX_INVENTORY_BUFFER: usize = 96 * 1024 * 1024;
+
+fn frame_bytes(frame: &SenderMsg) -> usize {
+    let extra = match frame {
+        SenderMsg::FilePage(page) => {
+            page.dir_path.len() + size_of_val(page.files.as_slice()) + size_of_val(page.subdirs.as_slice())
+        }
+        _ => 0,
+    };
+    size_of::<SenderMsg>() + extra
+}
+
+impl RemoteSessionState {
+    fn defer_frame(&mut self, frame: SenderMsg) -> Result<()> {
+        let bytes = frame_bytes(&frame);
+        if bytes > MAX_INVENTORY_BUFFER - self.inventory_bytes {
+            return Err(protocol("Pending inventory frame byte limit exceeded"));
+        }
+        self.inventory_bytes += bytes;
+        self.inventory.push_back(frame);
+        // 预读时已接受清单或终态，回发可能跨过上一轮空闲截止时间。
+        self.last_activity = Some(Deadline::now());
+        Ok(())
+    }
+
+    async fn receive_frame(&mut self, transport: &dyn ReceiverTransport) -> Result<Option<SenderMsg>> {
+        let frame = transport.recv().await;
+        if let Some(SenderMsg::FilePage(page)) = &frame {
+            self.ingest_page(page)?;
+        }
+        Ok(frame)
+    }
+
+    pub(super) async fn next_frame(&mut self, transport: &dyn ReceiverTransport) -> Result<Option<SenderMsg>> {
+        match self.inventory.pop_front() {
+            Some(frame) => {
+                self.inventory_bytes -= frame_bytes(&frame);
+                Ok(Some(frame))
+            }
+            None => self.receive_frame(transport).await,
+        }
+    }
 }
 
 impl RemoteReceiverSession {
+    pub(super) async fn send_with_payload(
+        &self, transport: &dyn ReceiverTransport, state: &mut RemoteSessionState, dc_tx: &Sender<DiskCommitMsg>,
+        message: ReceiverMsg,
+    ) -> Result<()> {
+        self.read_with_payload(transport, state, dc_tx, async { Ok(transport.send(message).await?) })
+            .await
+    }
+
+    /// 读取目录或差分基准期间也要返还在途数据的信用。只暂存清单，观察立即计入
+    /// 会话索引预算，另限制空页和目录路径。读取和网络均由当前任务驱动，无后台读者。
+    pub(super) async fn read_with_payload<T>(
+        &self, transport: &dyn ReceiverTransport, state: &mut RemoteSessionState, dc_tx: &Sender<DiskCommitMsg>,
+        read: impl Future<Output = Result<T>>,
+    ) -> Result<T> {
+        tokio::pin!(read);
+        while state.ledger.receiving()
+            && !matches!(
+                state.inventory.back(),
+                Some(SenderMsg::TransferDone | SenderMsg::MirrorTransferDone)
+            )
+        {
+            let frame = tokio::select! {
+                biased;
+                result=&mut read=>return result,
+                frame=state.receive_frame(transport)=>frame?.ok_or_else(||protocol("Transport closed during classification"))?,
+            };
+            match frame {
+                SenderMsg::FileListError { path, reason } => {
+                    return Err(AppError::RemoteAdvertisementPeerFailed {
+                        diagnostic: format!("{path}: {reason}"),
+                    });
+                }
+                SenderMsg::TransferDone | SenderMsg::MirrorTransferDone => {
+                    if !state.list_done {
+                        return Err(protocol("Transfer terminal during classification"));
+                    }
+                    state.defer_frame(frame)?;
+                    break;
+                }
+                SenderMsg::FilePage(_) | SenderMsg::FileListDone { .. } | SenderMsg::MirrorInventoryDone { .. } => {
+                    if matches!(
+                        state.inventory.back(),
+                        Some(SenderMsg::FileListDone { .. } | SenderMsg::MirrorInventoryDone { .. })
+                    ) {
+                        return Err(protocol("Inventory after terminal"));
+                    }
+                    state.defer_frame(frame)?;
+                }
+                _ => {
+                    // 外层回发可能持有共享写锁，当前帧也可能需要回发信用或链接结果。
+                    // 只并行推进这两个操作，外层先结束也必须收完已接收的帧。
+                    let (result, routed) = {
+                        let route = self.route_payload(transport, state, dc_tx, frame);
+                        tokio::pin!(route);
+                        tokio::select! {
+                            biased;
+                            result = &mut read => (Some(result), route.await),
+                            routed = &mut route => (None, routed),
+                        }
+                    };
+                    // 回发本地快照不续期，等待期间处理的有效帧按实际处理时间续期。
+                    let value = result.transpose()?;
+                    let routed = routed?;
+                    if matches!(routed, Route::Progress) {
+                        state.last_activity = Some(Deadline::now());
+                        *state
+                            .payload_progress
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner) = state.last_activity;
+                    }
+                    if let Some(value) = value {
+                        return Ok(value);
+                    }
+                    if matches!(routed, Route::Done) {
+                        break;
+                    }
+                }
+            }
+        }
+        read.await
+    }
+
     pub(super) async fn route_payload(
-        &self, transport: &(dyn ReceiverTransport + 'static), state: &mut RemoteSessionState,
-        dc_tx: &Sender<DiskCommitMsg>, frame: SenderMsg,
+        &self, transport: &dyn ReceiverTransport, state: &mut RemoteSessionState, dc_tx: &Sender<DiskCommitMsg>,
+        frame: SenderMsg,
     ) -> Result<Route> {
         let dest_storage = &self.dest_storage;
         let progress = &self.progress;
         match frame {
             // ── 文件开始：标记走全量流式路径，交 disk-commit task 起 resume_prepare + write_chunk_stream ──
-            SenderMsg::WriteDeleteMarker { ndx } => {
-                if let Some(entry) = state.indexed_entry(ndx).cloned() {
-                    dc_tx
-                        .send(DiskCommitMsg::WriteDeleteMarker { ndx, entry })
-                        .await
-                        .map_err(|_| AppError::CopyError("Disk commit task closed before delete marker".into()))?;
+            late @ (SenderMsg::FileBegin { ndx }
+            | SenderMsg::FileData { ndx, .. }
+            | SenderMsg::DeltaMatch { ndx, .. }
+            | SenderMsg::DeltaData { ndx, .. }
+            | SenderMsg::EndOfFile { ndx, .. }
+            | SenderMsg::EntryError { ndx: Some(ndx), .. }
+            | SenderMsg::WriteDeleteMarker { ndx }
+            | SenderMsg::CreateSymlink { ndx, .. })
+                if {
+                    if !state.ledger.pending(ndx) && !state.ledger.terminated(ndx) {
+                        return Err(protocol("Payload for unrequested index"));
+                    }
+                    state.ledger.check_payload(ndx)?;
+                    state.ledger.terminated(ndx)
+                } =>
+            {
+                if !state.drain_failed_payload(transport, ndx, late).await? {
+                    return Ok(Route::Ignored);
                 }
             }
+            SenderMsg::WriteDeleteMarker { ndx } => {
+                let entry = state
+                    .indexed_entry(ndx)
+                    .cloned()
+                    .ok_or_else(|| protocol("Unknown delete marker index"))?;
+                dc_tx
+                    .send(DiskCommitMsg::WriteDeleteMarker { ndx, entry })
+                    .await
+                    .map_err(|_| disk_worker_stopped())?;
+                state.ledger.submitted(ndx);
+            }
             SenderMsg::FileBegin { ndx } => {
-                if let Some(entry) = state.indexed_entry(ndx).cloned() {
-                    state.begin_full(dc_tx, ndx, entry).await;
-                }
+                let entry = state
+                    .indexed_entry(ndx)
+                    .cloned()
+                    .ok_or_else(|| protocol("Unknown FileBegin index"))?;
+                state.begin_full(dc_tx, ndx, entry).await?;
             }
 
             // ── 数据流模式：目录 ──
             SenderMsg::CreateDir { entry } => {
-                if let Err(e) = validate_relative_path(entry.get_relative_path()) {
-                    warn!("[Receiver Remote] Rejecting unsafe relative path: {}", e);
-                    let _ = transport
+                let result = async {
+                    validate_relative_path(entry.get_relative_path())?;
+                    copy_namespace::create_dir_all(dest_storage.storage(), entry.path(), None).await?;
+                    copy_metadata::set_entry_metadata(dest_storage.storage(), &entry, None).await?;
+                    Ok::<_, AppError>(())
+                }
+                .await;
+                if let Err(error) = result {
+                    state.ledger.fail();
+                    transport
                         .send(ReceiverMsg::EntryError {
                             entry,
-                            reason: format!("{e}"),
+                            reason: error.to_string(),
                         })
-                        .await;
-                    return Ok(Route::Continue);
+                        .await?;
+                } else {
+                    progress.dirs_created.fetch_add(1, Ordering::Relaxed);
+                    transport.send(ReceiverMsg::EntrySuccess { entry }).await?;
                 }
-                if let Err(e) = copy_namespace::create_dir_all(dest_storage.storage(), entry.path(), None).await {
-                    warn!("[Receiver Remote] create_dir {:?}: {}", entry.get_relative_path(), e);
-                }
-                let _ = copy_metadata::set_entry_metadata(dest_storage.storage(), &entry, None).await;
-                progress.dirs_created.fetch_add(1, Ordering::Relaxed);
-                let _ = transport.send(ReceiverMsg::EntrySuccess { entry }).await;
             }
+            SenderMsg::CreateSymlink { ndx, target } => {
+                let item = state
+                    .indexed_entry(ndx)
+                    .filter(|item| item.get_is_symlink())
+                    .ok_or_else(|| protocol("Unknown symlink index"))?
+                    .clone();
+                let entry = item.entry.clone();
 
-            // ── 数据流模式：符号链接 ──
-            SenderMsg::CreateSymlink { entry, target } => {
-                if let Err(e) = validate_relative_path(entry.get_relative_path()) {
-                    warn!("[Receiver Remote] Rejecting unsafe relative path: {}", e);
-                    let _ = transport
-                        .send(ReceiverMsg::EntryError {
-                            entry,
-                            reason: format!("{e}"),
-                        })
-                        .await;
-                    if state.complete_unindexed() {
-                        info!("[Receiver Remote] All transfers complete");
+                validate_relative_path(entry.get_relative_path())?;
+                let cancel = CancellationToken::new();
+                if let Some((decision, observed)) = state.ledger.take_link(ndx) {
+                    copy_namespace::checked_link_target(&entry, &target)?;
+                    let reply = state
+                        .verify_link(
+                            transport,
+                            dest_storage,
+                            progress,
+                            &NdxEntry { ndx, entry: item },
+                            decision,
+                            &observed,
+                        )
+                        .await?;
+                    transport.send(reply).await?;
+                    if state.record_terminal(ndx) && state.is_complete() {
                         return Ok(Route::Done);
                     }
-                    return Ok(Route::Continue);
+                    return Ok(Route::Progress);
                 }
-                match copy_namespace::create_symlink(dest_storage.storage(), &entry, &target, None).await {
+                let create = copy_namespace::create_symlink(dest_storage.storage(), &entry, &target, Some(&cancel));
+                match run_metadata_operation(transport, &cancel, create).await? {
                     Ok(()) => {
                         progress.files_transferred.fetch_add(1, Ordering::Relaxed);
-                        let _ = transport.send(ReceiverMsg::EntrySuccess { entry }).await;
+                        transport.send(ReceiverMsg::Success { ndx }).await?;
                     }
-                    Err(e) => {
-                        error!(
-                            "[Receiver Remote] create_symlink {:?}: {}",
-                            entry.get_relative_path(),
-                            e
-                        );
-                        let _ = transport
-                            .send(ReceiverMsg::EntryError {
-                                entry,
-                                reason: format!("{e}"),
+                    Err(error) => {
+                        state.ledger.fail();
+                        transport
+                            .send(ReceiverMsg::Error {
+                                ndx,
+                                reason: error.to_string(),
                             })
-                            .await;
+                            .await?;
                     }
                 }
-                if state.complete_unindexed() {
-                    info!("[Receiver Remote] All transfers complete");
+                if state.record_terminal(ndx) && state.is_complete() {
                     return Ok(Route::Done);
                 }
             }
 
             // ── 数据流模式：文件数据块 → 转发给 disk-commit task 的 write_chunk_stream ──
+            // 空块没有推进目标写入，不能重置等待回发或下一条消息的时限。
+            SenderMsg::FileData { chunk, .. } if chunk.data.is_empty() => return Ok(Route::Ignored),
+            SenderMsg::DeltaData { data, .. } if data.is_empty() => return Ok(Route::Ignored),
             SenderMsg::FileData { ndx, chunk } => {
-                if let Err(error) = state.accept_full_chunk(transport, dc_tx, ndx, chunk).await {
-                    return Ok(Route::Failed(error));
-                }
+                state.accept_full_chunk(transport, dc_tx, ndx, chunk).await?;
             }
 
             // ── Delta token 接收：逐 token 转发给 disk-commit task（不再攒整文件 Vec，见
             //    issue #54 阶段 3），首个属于该 ndx 的 token 先触发一次 DeltaBegin ──
             SenderMsg::DeltaMatch { ndx, block_index } => {
-                if let Some(entry) = state.indexed_entry(ndx).cloned() {
-                    state.push_delta_match(dc_tx, ndx, &entry.entry, block_index).await;
-                } else {
-                    warn!("[Receiver Remote] DeltaMatch for unknown ndx {}", ndx);
-                }
+                let entry = state
+                    .indexed_entry(ndx)
+                    .cloned()
+                    .ok_or_else(|| protocol("Unknown DeltaMatch index"))?;
+                state.push_delta_match(dc_tx, ndx, &entry.entry, block_index).await?;
             }
             SenderMsg::DeltaData { ndx, data } => {
-                if let Some(entry) = state.indexed_entry(ndx).cloned() {
-                    if let Err(error) = state.accept_delta_data(transport, dc_tx, ndx, &entry.entry, data).await {
-                        return Ok(Route::Failed(error));
-                    }
-                } else {
-                    warn!("[Receiver Remote] DeltaData for unknown ndx {}", ndx);
-                }
+                let entry = state
+                    .indexed_entry(ndx)
+                    .cloned()
+                    .ok_or_else(|| protocol("Unknown DeltaData index"))?;
+                state
+                    .accept_delta_data(transport, dc_tx, ndx, &entry.entry, data)
+                    .await?;
             }
 
             // ── 文件结束：见过 FileBegin → 全量交 disk-commit task 收尾（读回 .part hash 校验 → 原子
@@ -128,23 +291,12 @@ impl RemoteReceiverSession {
             //    幂等补发 DeltaBegin），同样交 disk-commit task 三段式收尾。完成计数统一
             //    在 dc ack 回流时才 +1（session outcome policy 做 redo 决策，全量/delta 共用一份状态机）──
             SenderMsg::EndOfFile { ndx, source_hash } => {
-                if let Some(entry) = state.indexed_entry(ndx).cloned()
-                    && !state.commit_full(dc_tx, ndx, &entry.entry, &source_hash).await
-                {
-                    state.commit_delta(dc_tx, ndx, &entry.entry, &source_hash).await;
-                }
-            }
-
-            // ── ACL 跨进程 ──
-            SenderMsg::SetAcl { entry, acl_data } if self.session_config.enable_acl => {
-                let result = async {
-                    let acl = decode_acl(&acl_data)?;
-                    copy_metadata::apply_acl(dest_storage.storage(), entry.get_relative_path(), acl).await?;
-                    Ok::<_, AppError>(())
-                }
-                .await;
-                if let Err(e) = result {
-                    warn!("[Receiver Remote] set ACL {:?}: {}", entry.get_relative_path(), e);
+                let entry = state
+                    .indexed_entry(ndx)
+                    .cloned()
+                    .ok_or_else(|| protocol("Unknown EndOfFile index"))?;
+                if !state.commit_full(dc_tx, ndx, &entry.entry, &source_hash).await? {
+                    state.commit_delta(dc_tx, ndx, &entry.entry, &source_hash).await?;
                 }
             }
 
@@ -163,8 +315,8 @@ impl RemoteReceiverSession {
                     return Ok(Route::Done);
                 }
             }
-            _ => {}
+            _ => return Ok(Route::Ignored),
         }
-        Ok(Route::Continue)
+        Ok(Route::Progress)
     }
 }

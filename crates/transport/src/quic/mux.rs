@@ -12,20 +12,13 @@
 //! 帧头/帧体字节，永久错位该 stream 后续的帧边界。放到独立 task 里让每条 stream
 //! 的读循环各自跑到完整帧再转发，从根源上规避这个问题。
 //!
-//! fan-in channel 用**无界** `mpsc::unbounded_channel`：若改用有界 channel，某条 stream
-//! （典型如大文件 `Data` stream）密集写入把 channel 挤满后，会反过来拖慢其它 stream 的
-//! reader task 写入 channel（有界 channel 的发送方需要排队等待可用容量），重新引入
-//! 「大数据流阻塞控制消息」的问题，与本模块要解决的目标相悖。
+//! 反向消息由一个双槽队列背压。握手、鉴权结束后控制流只承载授信，
+//! 独立读任务就地更新额度，不等待被请求或回执占满的队列。
 //!
-//! Data 类消息（`FileData`/`DeltaData`/`TarPacked`）的应用层积压有界性，**不**由本模块
-//! 或 QUIC per-stream 接收窗口保证——早期版本这里曾声称"背压在 QUIC per-stream 窗口"，
-//! 该结论经核实是错误的：`reader_loop` 读到完整帧就立即转发进无界 channel，从不在
-//! QUIC 读取路径上阻塞，QUIC 窗口腾空与下游是否真正消费完全解耦（issue #59 核实）。
-//! 真正的有界性保证来自**应用层 credit 流控**（见 [`crate::flow_control`]）：
-//! `QuicSenderTransport::send()` 对 Data 类消息在写入本模块的物理 stream 之前先扣减
-//! 等量 credit，credit 耗尽时挂起在 `send()` 内部（不占用本模块任何 channel 容量），
-//! Receiver 消费后按半窗批量补授权。因此本模块的无界 fan-in channel 是安全的：能落到
-//! 这里的 Data 消息本就已经被上一层的 credit 窗口钉在有限常量以内。
+//! 接收端的清单流在上一帧出队后才读取下一帧。因 framing 对压缩前后均计入帧头标志并
+//! 限制到 256 MiB，清单预读至多占一帧的原始编码预算，反序列化对象及临时空间另计。
+//! 应用层取出时再按编号表和清单队列预算计费。数据流单独由字节授信控制（见
+//! [`crate::flow_control`]），回执和控制流不等清单出队。
 //!
 //! ## Stream 发起方不对称 + 延迟 accept（两个真实进程联调时踩过的坑）
 //!
@@ -58,29 +51,32 @@
 //! [`spawn_lazy_accept_file_list_and_data`]。
 
 // 外部 crate
+use crate::flow_control::{SenderCreditOutcome, SenderCreditState};
 use crate::message::{RemoteDestinationEvent, RemoteSourceEvent};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
+use std::sync::Arc;
 use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
 use tokio::sync::{Mutex, oneshot};
 use tokio::task::JoinHandle;
 use tracing::warn;
 
 // 内部模块
+use super::error::QuicTransportError;
 use super::framing;
 use crate::error::{Result, TransportError};
-use crate::message::{ReceiverMsg, SenderMsg};
+use crate::message::{ReceiverMsg, SenderMsg, TransferDecision};
 
 /// 逻辑 stream 分类，每类对应一条独立的 QUIC bidirectional stream
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum StreamKind {
-    /// 握手 / 鉴权 / `SessionConfig` / `TransferDone` 等控制消息
+    /// 握手、鉴权等控制消息
     Control,
-    /// 文件列表（`FilePage` 等）+ 传输请求（`TransferRequest` 等）+ 分类信号（`Classified`）
+    /// 会话配置、文件列表（`FilePage` 等）+ 传输请求（`TransferRequest` 等）+ 分类信号（`ClassifiedObservation`）
     FileList,
     /// 文件/目录/符号链接数据流
     Data,
-    /// Entry/NDX 级 ack + 进度上报
+    /// Entry/NDX 级 ack、镜像复核、清理结果及进度上报
     AckProgress,
 }
 
@@ -102,29 +98,33 @@ const CLIENT_INITIATED: [StreamKind; 3] = [StreamKind::Control, StreamKind::File
 /// `SenderMsg` 按 variant 归类到对应的逻辑 stream（永远落在 [`CLIENT_INITIATED`] 三类之一）
 pub(crate) fn sender_stream_kind(msg: &SenderMsg) -> StreamKind {
     match msg {
-        SenderMsg::Handshake(_)
-        | SenderMsg::Auth { .. }
-        | SenderMsg::SessionConfig(_)
-        | SenderMsg::TransferDone
-        | SenderMsg::EntryError { .. } => StreamKind::Control,
+        SenderMsg::Handshake(_) | SenderMsg::Auth { .. } | SenderMsg::EntryError { ndx: None, .. } => {
+            StreamKind::Control
+        }
 
-        SenderMsg::FilePage(_)
+        SenderMsg::SessionConfig(_)
+        | SenderMsg::FilePage(_)
         | SenderMsg::FileListError { .. }
-        | SenderMsg::FileListDone
+        | SenderMsg::MirrorInventoryDone { .. }
+        | SenderMsg::FileListDone { .. }
         | SenderMsg::Advertisement(_)
         | SenderMsg::RemoteSource(RemoteSourceEvent::Offer { .. }) => StreamKind::FileList,
 
-        SenderMsg::CopyEntry { .. }
+        // 保证数据与传输结束、清理复核响应有序。
+        SenderMsg::TransferDone | SenderMsg::MirrorTransferDone
+        | SenderMsg::SourceStatus { .. }
+        | SenderMsg::CopyEntry { .. }
         | SenderMsg::CreateDir { .. }
         | SenderMsg::CreateSymlink { .. }
         | SenderMsg::WriteDeleteMarker { .. }
+        // 源读取失败终止当前文件，必须先于下一文件的数据到达。
+        | SenderMsg::EntryError { ndx: Some(_), .. }
         | SenderMsg::FileBegin { .. }
         | SenderMsg::FileData { .. }
         | SenderMsg::EndOfFile { .. }
         | SenderMsg::DeltaData { .. }
         | SenderMsg::DeltaMatch { .. }
         | SenderMsg::TarPacked { .. }
-        | SenderMsg::SetAcl { .. }
         | SenderMsg::RemoteSource(
             RemoteSourceEvent::Payload { .. }
             | RemoteSourceEvent::Completed { .. }
@@ -137,12 +137,21 @@ pub(crate) fn sender_stream_kind(msg: &SenderMsg) -> StreamKind {
 /// `ReceiverMsg` 按 variant 归类到对应的逻辑 stream
 pub(crate) fn receiver_stream_kind(msg: &ReceiverMsg) -> StreamKind {
     match msg {
-        ReceiverMsg::HandshakeAck(_) | ReceiverMsg::AuthResult { .. } => StreamKind::Control,
+        ReceiverMsg::HandshakeAck(_) | ReceiverMsg::AuthResult { .. } | ReceiverMsg::CreditGrant { .. } => {
+            StreamKind::Control
+        }
+
+        // 本地创建的目录版本在 Success 前完成分类，避免先释放编号再处理分类。
+        ReceiverMsg::ClassifiedObservation {
+            decision: TransferDecision::FullTransfer,
+            ..
+        } => StreamKind::AckProgress,
 
         ReceiverMsg::TransferRequest { .. }
+        | ReceiverMsg::BasisProgress { .. }
+        | ReceiverMsg::ListingProgress { .. }
         | ReceiverMsg::DeltaTransferRequest { .. }
         | ReceiverMsg::MetadataUpdateRequest { .. }
-        | ReceiverMsg::Classified { .. }
         | ReceiverMsg::ClassifiedObservation { .. }
         | ReceiverMsg::CopySkipped { .. }
         | ReceiverMsg::RequestsDone
@@ -150,15 +159,20 @@ pub(crate) fn receiver_stream_kind(msg: &ReceiverMsg) -> StreamKind {
             RemoteDestinationEvent::TransferRequested { .. } | RemoteDestinationEvent::PayloadRequested { .. },
         ) => StreamKind::FileList,
 
-        ReceiverMsg::EntrySuccess { .. }
+        // 复核后的链接分类、清理明细和最终 AllDone 必须在同一有序流上。
+        ReceiverMsg::Classified { .. }
+        | ReceiverMsg::VerifiedLink { .. }
+        | ReceiverMsg::CheckSource { .. }
+        | ReceiverMsg::TargetPreserved { .. }
+        | ReceiverMsg::EntrySuccess { .. }
         | ReceiverMsg::EntryError { .. }
         | ReceiverMsg::TarSuccess { .. }
         | ReceiverMsg::Success { .. }
         | ReceiverMsg::Redo { .. }
         | ReceiverMsg::Error { .. }
         | ReceiverMsg::Progress(_)
+        | ReceiverMsg::DirectoriesFinalized { .. }
         | ReceiverMsg::AllDone
-        | ReceiverMsg::CreditGrant { .. }
         | ReceiverMsg::RemoteDestination(RemoteDestinationEvent::Terminal(_)) => StreamKind::AckProgress,
     }
 }
@@ -177,37 +191,41 @@ pub(crate) enum StreamSlot {
 /// 返回：`send_streams`（长度 4，下标见 [`StreamKind::index`]，`send()` 据此路由）、
 /// 统一的接收 channel、各 reader task 的 `JoinHandle`。
 pub(crate) async fn sender_setup(
-    conn: &quinn::Connection,
-) -> Result<(
-    Vec<Mutex<StreamSlot>>,
-    UnboundedReceiver<ReceiverMsg>,
-    Vec<JoinHandle<()>>,
-)> {
+    conn: &quinn::Connection, credit: Arc<SenderCreditState>,
+) -> Result<(Vec<Mutex<StreamSlot>>, mpsc::Receiver<ReceiverMsg>, Vec<JoinHandle<()>>)> {
     let mut send_streams = Vec::with_capacity(CLIENT_INITIATED.len() + 1);
     let mut recv_streams = Vec::with_capacity(CLIENT_INITIATED.len());
     for kind in CLIENT_INITIATED {
         let (s, r) = conn
             .open_bi()
             .await
-            .map_err(|e| TransportError::StreamSetupFailed(format!("open_bi({kind:?}): {e}")))?;
+            .map_err(|source| QuicTransportError::ConnectionError {
+                stage: match kind {
+                    StreamKind::Control => "open control stream",
+                    StreamKind::FileList => "open file list stream",
+                    StreamKind::Data => "open data stream",
+                    StreamKind::AckProgress => "open acknowledgement stream",
+                },
+                source,
+            })?;
         send_streams.push(Mutex::new(StreamSlot::Ready(s)));
-        recv_streams.push(r);
+        // Data 只承载 SenderMsg。和 AckProgress 的反方向一样，丢弃未使用的
+        // 读半流，避免对端结束该方向时误关仍在传输最终确认的连接。
+        if kind != StreamKind::Data {
+            recv_streams.push((kind, r));
+        }
     }
 
-    let (tx, rx) = mpsc::unbounded_channel::<ReceiverMsg>();
+    let (tx, rx) = mpsc::channel::<ReceiverMsg>(2);
     let mut reader_tasks = Vec::with_capacity(CLIENT_INITIATED.len() + 1);
-    for (idx, stream) in recv_streams.into_iter().enumerate() {
+    for (kind, stream) in recv_streams {
         let t = tx.clone();
-        reader_tasks.push(tokio::spawn(reader_loop::<ReceiverMsg>(
-            stream,
-            t,
-            CLIENT_INITIATED[idx],
-        )));
+        reader_tasks.push(tokio::spawn(reader_loop(stream, t, kind, conn.clone(), credit.clone())));
     }
 
     // AckProgress：Receiver 侧是同步 open_bi（见 receiver_setup），不依赖任何应用层消息，
     // 这里放到后台只是为了写法统一，实际很快就会就绪。
-    let ack_slot = spawn_lazy_accept::<ReceiverMsg>(conn.clone(), StreamKind::AckProgress, tx, &mut reader_tasks);
+    let ack_slot = spawn_lazy_accept(conn.clone(), StreamKind::AckProgress, tx, credit, &mut reader_tasks);
     send_streams.push(Mutex::new(ack_slot));
 
     Ok((send_streams, rx, reader_tasks))
@@ -222,23 +240,33 @@ pub(crate) async fn sender_setup(
 /// 统一的接收 channel、各 reader task 的 `JoinHandle`。
 pub(crate) async fn receiver_setup(
     conn: &quinn::Connection,
-) -> Result<(
-    Vec<Mutex<StreamSlot>>,
-    UnboundedReceiver<SenderMsg>,
-    Vec<JoinHandle<()>>,
-)> {
-    let (tx, rx) = mpsc::unbounded_channel::<SenderMsg>();
+) -> Result<(Vec<Mutex<StreamSlot>>, UnboundedReceiver<Incoming>, Vec<JoinHandle<()>>)> {
+    let (tx, rx) = mpsc::unbounded_channel::<Incoming>();
     let mut reader_tasks = Vec::with_capacity(CLIENT_INITIATED.len() + 1);
 
     // Control：同步 accept，握手消息几乎立即到达
-    let (control_send, control_recv) = conn
-        .accept_bi()
+    let (control_send, control_recv) =
+        conn.accept_bi()
+            .await
+            .map_err(|source| QuicTransportError::ConnectionError {
+                stage: "accept control stream",
+                source,
+            })?;
+    // 对端可能一直不给 AckProgress 开流额度。所有可取消的等待结束后再启动读任务，
+    // 否则初始化超时后没有传输对象负责回收这些持有连接的任务。
+    let (ack_send, _ack_recv_unused) = conn
+        .open_bi()
         .await
-        .map_err(|e| TransportError::StreamSetupFailed(format!("accept_bi({:?}): {e}", StreamKind::Control)))?;
-    reader_tasks.push(tokio::spawn(reader_loop::<SenderMsg>(
+        .map_err(|source| QuicTransportError::ConnectionError {
+            stage: "open acknowledgement stream",
+            source,
+        })?;
+
+    reader_tasks.push(tokio::spawn(receiver_loop(
         control_recv,
         tx.clone(),
         StreamKind::Control,
+        conn.clone(),
     )));
 
     // FileList/Data：Sender 要到文件列表/数据传输阶段才会第一次写入，同步 accept 会在
@@ -248,13 +276,6 @@ pub(crate) async fn receiver_setup(
     // 顺序 yield"，两个 task 并发调用时哪个 task 拿到哪条物理 stream 完全不确定，曾经
     // 导致 FileList/Data 被错误对调、形成死锁（两个真实子进程联调时发现）。
     let (file_list_slot, data_slot) = spawn_lazy_accept_file_list_and_data(conn.clone(), tx, &mut reader_tasks);
-
-    // AckProgress：本端发起，不需要等待对端；反方向没有任何 SenderMsg 会写入，
-    // 对应的 RecvStream 直接丢弃即可（Drop 会发 STOP_SENDING，但 Sender 本来就不会往这写）。
-    let (ack_send, _ack_recv_unused) = conn
-        .open_bi()
-        .await
-        .map_err(|e| TransportError::StreamSetupFailed(format!("open_bi({:?}): {e}", StreamKind::AckProgress)))?;
 
     let send_streams = vec![
         Mutex::new(StreamSlot::Ready(control_send)),
@@ -274,12 +295,10 @@ pub(crate) async fn receiver_setup(
 /// 仅 Sender 侧的 `AckProgress` 满足：它是该连接上唯一一个后台异步 accept 的 stream）。
 /// 若有多条 stream 都需要后台异步 accept，必须用同一个 task 顺序调用（见
 /// [`spawn_lazy_accept_file_list_and_data`] 的文档说明原因）。
-fn spawn_lazy_accept<T>(
-    conn: quinn::Connection, kind: StreamKind, tx: UnboundedSender<T>, reader_tasks: &mut Vec<JoinHandle<()>>,
-) -> StreamSlot
-where
-    T: DeserializeOwned + Send + 'static,
-{
+fn spawn_lazy_accept(
+    conn: quinn::Connection, kind: StreamKind, tx: mpsc::Sender<ReceiverMsg>, credit: Arc<SenderCreditState>,
+    reader_tasks: &mut Vec<JoinHandle<()>>,
+) -> StreamSlot {
     let (deliver_tx, deliver_rx) = oneshot::channel::<quinn::SendStream>();
     reader_tasks.push(tokio::spawn(async move {
         match conn.accept_bi().await {
@@ -287,7 +306,7 @@ where
                 // 发送半部分先交付，接收半部分再开始读循环：保证 send_routed() 需要用到
                 // 该 stream 时（必然是先从这条 stream 收到过消息之后），oneshot 早已就绪。
                 let _ = deliver_tx.send(send);
-                reader_loop::<T>(recv, tx, kind).await;
+                reader_loop(recv, tx, kind, conn, credit).await;
             }
             Err(e) => warn!("[QUIC mux] accept {:?} stream failed: {e}", kind),
         }
@@ -305,19 +324,28 @@ where
 /// 导致 `FileList` 的 `send_routed()` 永远等不到对应的 stream 被 accept，死锁。
 /// 因此改为在**同一个**后台 task 里，严格按 `[FileList, Data]` 顺序依次
 /// `accept_bi()`（与 Sender 侧 `open_bi()` 的顺序一致），每条 stream 一 accept 完成
-/// 就立即交付发送半部分 + 单独 spawn 对应的 `reader_loop`（不阻塞去 accept 下一条）。
+/// 就立即交付发送半部分。列表流由独立的已登记任务读取，不阻塞接收数据流。
 fn spawn_lazy_accept_file_list_and_data(
-    conn: quinn::Connection, tx: UnboundedSender<SenderMsg>, reader_tasks: &mut Vec<JoinHandle<()>>,
+    conn: quinn::Connection, tx: UnboundedSender<Incoming>, reader_tasks: &mut Vec<JoinHandle<()>>,
 ) -> (StreamSlot, StreamSlot) {
     let (file_list_tx, file_list_rx) = oneshot::channel::<quinn::SendStream>();
     let (data_tx, data_rx) = oneshot::channel::<quinn::SendStream>();
+
+    // 在连接初始化时登记读任务，确保提前释放接收端时也能中止等待下一帧的列表读取。
+    let (list_reader_tx, list_reader_rx) = oneshot::channel();
+    let list_conn = conn.clone();
+    let list_tx = tx.clone();
+    reader_tasks.push(tokio::spawn(async move {
+        if let Ok(recv) = list_reader_rx.await {
+            receiver_loop(recv, list_tx, StreamKind::FileList, list_conn).await;
+        }
+    }));
 
     reader_tasks.push(tokio::spawn(async move {
         match conn.accept_bi().await {
             Ok((send, recv)) => {
                 let _ = file_list_tx.send(send);
-                let t = tx.clone();
-                tokio::spawn(reader_loop::<SenderMsg>(recv, t, StreamKind::FileList));
+                let _ = list_reader_tx.send(recv);
             }
             Err(e) => {
                 warn!("[QUIC mux] accept {:?} stream failed: {e}", StreamKind::FileList);
@@ -328,7 +356,7 @@ fn spawn_lazy_accept_file_list_and_data(
         match conn.accept_bi().await {
             Ok((send, recv)) => {
                 let _ = data_tx.send(send);
-                reader_loop::<SenderMsg>(recv, tx, StreamKind::Data).await;
+                receiver_loop(recv, tx, StreamKind::Data, conn).await;
             }
             Err(e) => warn!("[QUIC mux] accept {:?} stream failed: {e}", StreamKind::Data),
         }
@@ -337,25 +365,82 @@ fn spawn_lazy_accept_file_list_and_data(
     (StreamSlot::Pending(file_list_rx), StreamSlot::Pending(data_rx))
 }
 
-/// 单条物理 stream 的读循环：读到完整帧就转发进 channel，stream 结束或出错则退出
-async fn reader_loop<T>(mut stream: quinn::RecvStream, tx: UnboundedSender<T>, kind: StreamKind)
-where
-    T: DeserializeOwned + Send + 'static,
-{
-    loop {
-        match framing::read_msg::<T>(&mut stream).await {
-            Ok(Some(msg)) => {
-                if tx.send(msg).is_err() {
+/// 清单帧出队时唤醒该流的读任务，其他流不需要等待。
+pub(crate) struct Incoming {
+    msg: SenderMsg,
+    dequeued: Option<oneshot::Sender<()>>,
+}
+
+impl Incoming {
+    pub(super) fn into_msg(self) -> SenderMsg {
+        if let Some(dequeued) = self.dequeued {
+            let _ = dequeued.send(());
+        }
+        self.msg
+    }
+}
+
+/// 每次为清单预留完整的最大帧预算，上一帧出队前不开始读取或解压下一帧。
+async fn receiver_loop(
+    mut stream: quinn::RecvStream, tx: UnboundedSender<Incoming>, kind: StreamKind, conn: quinn::Connection,
+) {
+    while let Some(msg) = read_required(&mut stream, kind, &conn).await {
+        if kind == StreamKind::FileList {
+            let (dequeued, wait) = oneshot::channel();
+            let frame = Incoming {
+                msg,
+                dequeued: Some(dequeued),
+            };
+            if tx.send(frame).is_err() {
+                return;
+            }
+            tokio::select! {
+                result = wait => if result.is_err() { return; },
+                _ = conn.closed() => return,
+            }
+        } else if tx.send(Incoming { msg, dequeued: None }).is_err() {
+            return;
+        }
+    }
+}
+
+/// 发送端回包不等应用消费，授信过滤任务必须持续读取。
+async fn reader_loop(
+    mut stream: quinn::RecvStream, tx: mpsc::Sender<ReceiverMsg>, kind: StreamKind, conn: quinn::Connection,
+    credit: Arc<SenderCreditState>,
+) {
+    while let Some(msg) = read_required(&mut stream, kind, &conn).await {
+        match credit.apply_incoming(msg) {
+            SenderCreditOutcome::Consumed(outcome) => {
+                if outcome.discarded > 0 {
+                    warn!(discarded = outcome.discarded, applied = outcome.applied, "丢弃超额授信");
+                }
+            }
+            SenderCreditOutcome::Forward(other) => {
+                if tx.send(other).await.is_err() {
                     break;
                 }
             }
-            Ok(None) => break,
-            Err(e) => {
-                warn!("[QUIC mux] {:?} stream read error: {e}", kind);
-                break;
-            }
         }
     }
+    credit.close();
+}
+
+async fn read_required<T: DeserializeOwned>(
+    stream: &mut quinn::RecvStream, kind: StreamKind, conn: &quinn::Connection,
+) -> Option<T> {
+    match framing::read_msg(stream).await {
+        Ok(Some(msg)) => return Some(msg),
+        Ok(None) => {}
+        Err(e) => warn!("[QUIC mux] {:?} stream read error: {e}", kind),
+    }
+
+    // 必需流无法重建。关闭连接唤醒其余 reader 和等待 accept 的任务，
+    // 让接收队列在已转发的完整帧消费完后结束，同时解除发送端的授信等待。
+    if conn.close_reason().is_none() {
+        conn.close(1u32.into(), b"required stream ended");
+    }
+    None
 }
 
 /// 按消息类别把 `msg` 写到 `send_streams` 中对应的物理 stream；若该 stream 仍处于
@@ -379,7 +464,5 @@ pub(crate) async fn send_routed<T: Serialize>(
     let StreamSlot::Ready(stream) = &mut *guard else {
         unreachable!("上面已确保此时必为 Ready")
     };
-    framing::write_msg(stream, msg)
-        .await
-        .map_err(|e| TransportError::SendFailed(format!("{e}")))
+    framing::write_msg(stream, msg).await.map_err(TransportError::from)
 }

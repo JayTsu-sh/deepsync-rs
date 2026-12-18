@@ -85,7 +85,7 @@ fn wire_v14_sender_messages() {
         },
         &FILE_DATA_V14,
     );
-    assert_wire_bytes(SenderMsg::TransferDone, &TRANSFER_DONE_V14);
+    assert_wire_bytes(SenderMsg::TransferDone, &TRANSFER_DONE_V17);
 }
 
 #[test]
@@ -99,6 +99,7 @@ fn wire_v14_receiver_messages() {
     );
     assert_wire_bytes(ReceiverMsg::Success { ndx: 7 }, &[12, 14]);
     assert_wire_bytes(ReceiverMsg::AllDone, &[16]);
+    assert_wire_bytes(ReceiverMsg::DirectoriesFinalized { count: 3 }, &[22, 3]);
 }
 
 const FILE_PAGE_V14: [u8; 152] = [
@@ -111,4 +112,4 @@ const FILE_PAGE_V14: [u8; 152] = [
 
 const FILE_DATA_V14: [u8; 9] = [11, 14, 251, 0, 1, 3, 97, 98, 99];
 
-const TRANSFER_DONE_V14: [u8; 1] = [18];
+const TRANSFER_DONE_V17: [u8; 1] = [17];

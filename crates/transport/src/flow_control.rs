@@ -149,7 +149,7 @@ impl ReceiverCreditState {
     }
 
     /// Records a bounded-sink acceptance and owns delivery of any resulting wire grant.
-    pub async fn accepted(&mut self, transport: &(dyn ReceiverTransport + 'static), bytes: u64) -> Result<()> {
+    pub async fn accepted(&mut self, transport: &dyn ReceiverTransport, bytes: u64) -> Result<()> {
         if let ReceiverCreditOutcome::Grant(message) = self.record_accepted(bytes)? {
             transport.send(message).await?;
         }
@@ -157,7 +157,7 @@ impl ReceiverCreditState {
     }
 
     /// 在单次传输终态返还未达阈值的额度，并保留连接。
-    pub async fn flush(&mut self, transport: &(dyn ReceiverTransport + 'static)) -> Result<()> {
+    pub async fn flush(&mut self, transport: &dyn ReceiverTransport) -> Result<()> {
         if let Some(message) = self.take_pending_grant() {
             transport.send(message).await?;
         }

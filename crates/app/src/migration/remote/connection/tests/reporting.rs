@@ -1,4 +1,5 @@
 use super::*;
+use data_mover::storage::NamespaceReadPolicy;
 
 #[test]
 fn classification_to_stats_message_maps_full_transfer_to_new() {
@@ -284,4 +285,75 @@ async fn statistic_consumer_progress_callback_matches_local_incremental_copy_pay
             other => panic!("expected ProgressDetail::Incremental, got {other:?}"),
         }
     }
+}
+
+#[tokio::test]
+async fn failed_advertisement_collects_retained_entries_before_returning() -> Result<()> {
+    let dir = tempdir()?;
+    let root = dir.path().to_str().unwrap();
+    let source = Arc::new(create_storage(root, None, false).await?);
+    let checkpoint = dir.path().join("checkpoint");
+    let (tx, rx) = async_channel::bounded(1);
+    tx.send(NdxEvent::Error {
+        path: "sub".into(),
+        reason: Box::new(AppError::ObservationScanIncomplete { entry_failures: 1 }),
+    })
+    .await
+    .unwrap();
+    let pages = DirectoryPages::new(rx);
+    let (sender, peer) = create_in_process_pair();
+    let stats = test_stats_consumer();
+    let cancel = CancellationToken::new();
+    let session = RemoteSenderSession::new(RemoteSenderSessionDeps {
+        idle_timeout: Duration::from_secs(2),
+        transport: &sender,
+        src_storage: &source,
+        walkdir_iter: &pages,
+        mirror: Some((
+            root,
+            NamespaceReadPolicy {
+                operation_timeout: Duration::from_secs(2),
+                recovery_window: Duration::ZERO,
+                retry_interval: Duration::from_millis(100),
+            },
+        )),
+        qos: None,
+        checkpoint_path: &checkpoint,
+        stats_consumer: &stats,
+    });
+    let reply = async {
+        assert!(matches!(peer.recv().await, Some(SenderMsg::FileListError { .. })));
+        peer.send(ReceiverMsg::EntryError {
+            entry: dummy_entry("failed", false, 3),
+            reason: "destination write failed".into(),
+        })
+        .await
+        .unwrap();
+        let code = TargetRetentionReason::IncompleteEnumeration;
+        for retention in [
+            TargetRetention::entry(dummy_entry("old", false, 3).path(), code),
+            TargetRetention::source_range(code),
+        ] {
+            peer.send(ReceiverMsg::TargetPreserved {
+                retention,
+                reason: "inventory failed".into(),
+            })
+            .await
+            .unwrap();
+        }
+    };
+    let (result, ()) = tokio::join!(session.run(&cancel), reply);
+    assert!(matches!(result, Err(AppError::SenderSessionStage { source, .. })
+        if matches!(*source, AppError::ObservationScanIncomplete { entry_failures: 1 })));
+    let mut stats = stats.lock().await;
+    assert_eq!(stats.to_report(true).target_preserved_count, 1);
+    let batch = stats.callback.outbox.prepare_batch().unwrap();
+    assert!(
+        batch
+            .events
+            .iter()
+            .any(|event| event.message.contains("destination write failed"))
+    );
+    assert!(!stats.callback.diagnostics_incomplete);
+    Ok(())
 }

@@ -72,3 +72,6 @@ async fn report_skip(
 #[cfg(test)]
 #[path = "selection_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+pub(crate) use tests::content_history;

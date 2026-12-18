@@ -8,15 +8,16 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use rustls::pki_types::CertificateDer;
 use tokio::sync::Mutex;
-use tokio::sync::mpsc::{self, UnboundedReceiver};
+use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 use tracing::info;
 
 // 内部模块
 use super::cert;
+use super::error::QuicTransportError;
 use super::mux;
 use crate::error::{Result, TransportError};
-use crate::flow_control::{DEFAULT_CREDIT_WINDOW_BYTES, SenderCreditOutcome, SenderCreditState, credit_cost};
+use crate::flow_control::{DEFAULT_CREDIT_WINDOW_BYTES, SenderCreditState, credit_cost};
 use crate::message::{ReceiverMsg, SenderMsg};
 use crate::traits::SenderTransport;
 
@@ -28,16 +29,11 @@ use crate::traits::SenderTransport;
 ///   命中）发送前先扣减应用层 credit（见 `flow_control`），不足则挂起等待 Receiver 授信
 /// - `recv()` 从**已过滤掉 `CreditGrant`** 的 channel 读取，不会看到该 variant
 ///
-/// `CreditGrant` 的过滤/补授不放在 `recv()` 里（见 `connect_with_credit_window` 文档
-/// 「credit-grant 过滤 task」小节）：真实调用方（`process_requests_and_acks`）是唯一的
-/// `recv()` 消费者，且在同一个循环里内联调用 `send()` 处理请求——若 `send()` 卡在
-/// `credit.acquire()` 里，这个任务就没有机会转回去 `recv()` 读到解锁自己的 `CreditGrant`，
-/// 会自己把自己锁死（两个真实子进程联调 `tests/remote_process_e2e.rs` 大文件用例时
-/// 实际触发过：Sender 单任务的 send/recv 是严格顺序的，不是两个并发协程）。
+/// 控制流读任务直接应用授信，发送数据时无需并发调用 recv。
 pub struct QuicSenderTransport {
     conn: quinn::Connection,
     send_streams: Vec<Mutex<mux::StreamSlot>>,
-    incoming_rx: Mutex<UnboundedReceiver<ReceiverMsg>>,
+    incoming_rx: Mutex<mpsc::Receiver<ReceiverMsg>>,
     reader_tasks: Vec<JoinHandle<()>>,
     credit: Arc<SenderCreditState>,
 }
@@ -68,77 +64,40 @@ pub async fn connect(
 /// 仅供 crate 内测试触发 credit 窗口耗尽/授信解阻塞路径，不对外暴露——v1 不提供配置项
 /// （见 `flow_control` 模块文档）。
 ///
-/// ## credit-grant 过滤 task
-///
-/// `mux::sender_setup` 返回的 `incoming_rx` 混杂了全部 4 类 `ReceiverMsg`（含
-/// `CreditGrant`），这里立即 spawn 一个独立后台 task 把它接管：`CreditGrant` 就地
-/// `credit.grant()` 消费掉，其余消息转发进一个新的 channel 交给 `QuicSenderTransport::
-/// recv()`（`send()` 看不到、也不需要看到 `CreditGrant`）。这个 task 完全独立于任何
-/// 调用方是否在调 `recv()`——`send()` 挂在 `credit.acquire()` 里等待补授时，正是靠这个
-/// 后台 task 持续读 AckProgress 物理 stream 才能收到并应用 grant，不依赖调用方主动
-/// 转回来 `recv()`（该假设在真实 Sender 主循环里不成立，见结构体文档）。
 pub(crate) async fn connect_with_credit_window(
     addr: SocketAddr, server_name: &str, server_cert: Option<CertificateDer<'static>>, window_bytes: u64,
 ) -> Result<QuicSenderTransport> {
     let client_config = if let Some(cert) = server_cert {
-        cert::build_client_config_with_ca(cert)
-            .map_err(|e| TransportError::SendFailed(format!("client config (ca): {e}")))?
+        cert::build_client_config_with_ca(cert)?
     } else {
         tracing::warn!(
             "[QUIC Sender] WARNING: TLS 服务端证书验证已禁用！\
              存在 MITM 攻击风险。请使用 --tls-server-cert 提供服务端证书。"
         );
-        cert::build_client_config_insecure()
-            .map_err(|e| TransportError::SendFailed(format!("client config (insecure): {e}")))?
+        cert::build_client_config_insecure()?
     };
 
-    let mut endpoint = quinn::Endpoint::client(
-        "[::]:0"
-            .parse()
-            .map_err(|e: std::net::AddrParseError| TransportError::SendFailed(format!("bind: {e}")))?,
-    )
-    .map_err(|e| TransportError::SendFailed(format!("endpoint: {e}")))?;
-
+    let mut endpoint =
+        quinn::Endpoint::client(SocketAddr::from(([0u16; 8], 0))).map_err(|source| QuicTransportError::IoError {
+            stage: "bind client endpoint",
+            source,
+        })?;
     endpoint.set_default_client_config(client_config);
 
     info!("[QUIC Sender] Connecting to {}...", addr);
     let conn = endpoint
         .connect(addr, server_name)
-        .map_err(|e| TransportError::SendFailed(format!("connect: {e}")))?
+        .map_err(QuicTransportError::ConnectError)?
         .await
-        .map_err(|e| TransportError::SendFailed(format!("handshake: {e}")))?;
+        .map_err(|source| QuicTransportError::ConnectionError {
+            stage: "client handshake",
+            source,
+        })?;
 
     info!("[QUIC Sender] Connected to {}", addr);
 
-    let (send_streams, mut raw_incoming_rx, mut reader_tasks) = mux::sender_setup(&conn).await?;
     let credit = Arc::new(SenderCreditState::new(window_bytes)?);
-
-    // credit-grant 过滤 task：见本函数文档。独立于调用方是否在调 recv()，持续把
-    // CreditGrant 应用到 credit 上，其余消息转发给真正暴露给调用方的 channel。
-    let (app_tx, app_rx) = mpsc::unbounded_channel::<ReceiverMsg>();
-    let filter_credit = credit.clone();
-    reader_tasks.push(tokio::spawn(async move {
-        while let Some(msg) = raw_incoming_rx.recv().await {
-            match filter_credit.apply_incoming(msg) {
-                SenderCreditOutcome::Consumed(outcome) => {
-                    if outcome.discarded > 0 {
-                        tracing::warn!(
-                            "[QUIC Sender] discarded {} excess credit bytes (applied {})",
-                            outcome.discarded,
-                            outcome.applied
-                        );
-                    }
-                }
-                SenderCreditOutcome::Forward(other) => {
-                    if app_tx.send(other).is_err() {
-                        break;
-                    }
-                }
-            }
-        }
-        filter_credit.close();
-    }));
-
+    let (send_streams, app_rx, reader_tasks) = mux::sender_setup(&conn, credit.clone()).await?;
     Ok(QuicSenderTransport {
         conn,
         send_streams,
@@ -150,9 +109,16 @@ pub(crate) async fn connect_with_credit_window(
 
 #[async_trait]
 impl SenderTransport for QuicSenderTransport {
+    async fn closed(&self) -> TransportError {
+        TransportError::QuicClosed(self.conn.closed().await)
+    }
+
     async fn send(&self, msg: SenderMsg) -> Result<()> {
         if let Some(bytes) = credit_cost(&msg) {
-            self.credit.acquire(bytes).await?;
+            self.credit
+                .acquire(bytes)
+                .await
+                .map_err(|error| self.conn.close_reason().map_or(error, TransportError::QuicClosed))?;
         }
         let kind = mux::sender_stream_kind(&msg);
         mux::send_routed(&self.send_streams, kind, &msg).await
@@ -244,7 +210,7 @@ mod tests {
             // Control / FileList / Data 由 Sender 发起，依次 accept；AckProgress 由本端
             // open_bi（见 quic::mux 模块文档：Sender 侧 AckProgress 是 accept_bi，
             // 这里作为手工 Receiver harness 要反过来 open_bi）。
-            let (_ctrl_send, _ctrl_recv) = conn.accept_bi().await.unwrap();
+            let (mut ctrl_send, _ctrl_recv) = conn.accept_bi().await.unwrap();
             let (_fl_send, _fl_recv) = conn.accept_bi().await.unwrap();
             let (_data_send, mut data_recv) = conn.accept_bi().await.unwrap();
             let (mut ack_send, _ack_recv) = conn.open_bi().await.unwrap();
@@ -259,8 +225,14 @@ mod tests {
             // 此刻第二条 FileData 应该还没发出（Sender 卡在 credit.acquire() 里），
             // 给测试主体一点时间断言这一点后再授信解除阻塞
             tokio::time::sleep(Duration::from_millis(300)).await;
+            // 填满反向回执队列，发送端不读回执仍能取得信用。
+            for ndx in 0..32 {
+                framing::write_msg(&mut ack_send, &ReceiverMsg::Success { ndx })
+                    .await
+                    .unwrap();
+            }
             framing::write_msg(
-                &mut ack_send,
+                &mut ctrl_send,
                 &ReceiverMsg::CreditGrant {
                     bytes: TINY_WINDOW,
                     ndx: None,
@@ -500,7 +472,19 @@ mod tests {
         )
         .await
         .expect("peer disconnect must wake a send blocked on credit");
-        assert!(result.is_err());
+        use quinn::ConnectionError;
+        assert!(
+            matches!(
+                result,
+                Err(TransportError::QuicClosed(ConnectionError::ApplicationClosed(_)))
+            ),
+            "{result:?}"
+        );
+        let cause = sender.closed().await;
+        assert!(
+            matches!(cause, TransportError::QuicClosed(ConnectionError::ApplicationClosed(_))),
+            "{cause:?}"
+        );
         receiver_handle.await.unwrap();
     }
 }

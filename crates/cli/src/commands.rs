@@ -336,14 +336,13 @@ pub async fn sync_cmd(
             None => None,
         };
 
-        return send(&job, remote_addr, tls_cert_bytes.as_deref(), token.as_deref())
-            .await
-            .map_err(CliError::AppError);
+        return run_interruptible(ctrl_c(), |cancel| {
+            send(&job, remote_addr, tls_cert_bytes.as_deref(), token.as_deref(), cancel)
+        })
+        .await;
     }
 
-    sync(job, CancellationToken::new(), &config, None).await?;
-
-    Ok(())
+    run_interruptible(ctrl_c(), |cancel| sync(job, cancel, &config, None)).await
 }
 
 /// Show the configuration file
@@ -472,7 +471,9 @@ pub async fn gui_cmd(host: &str, port: u16) -> Result<()> {
 /// 监听 QUIC 连接，接收 Sender 的分页文件列表，比较后请求传输。
 /// 生成的 TLS 证书写入 `tls_cert_out`，Sender 侧通过 `--tls-server-cert` 加载以防 MITM。
 #[cfg(feature = "remote")]
-pub async fn serve_cmd(listen: &str, dest_path: &str, tls_cert_out: &str, token: &Option<String>) -> Result<()> {
+pub async fn serve_cmd(
+    listen: &str, dest_path: &str, tls_cert_out: &str, token: &Option<String>, exclusive_target: bool,
+) -> Result<()> {
     info!(
         "Starting Receiver daemon on {}, dest: {}",
         listen,
@@ -484,7 +485,14 @@ pub async fn serve_cmd(listen: &str, dest_path: &str, tls_cert_out: &str, token:
         .parse()
         .map_err(|e| CliError::InvalidParameter(format!("Invalid listen address: {e}")))?;
 
-    serve(listen_addr, dest_path, Path::new(tls_cert_out), token.as_deref()).await?;
+    serve(
+        listen_addr,
+        dest_path,
+        Path::new(tls_cert_out),
+        token.as_deref(),
+        exclusive_target,
+    )
+    .await?;
     Ok(())
 }
 
