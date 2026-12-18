@@ -22,7 +22,7 @@ use data_mover::{
         DeleteTreeTerminalFailure, NamespaceReadFailure, PurgeFailure, StorageRoleFailure,
     },
     tar_pack::TarFailure,
-    transfer::{DirectPatchError, TransferFailure, TransferOutcome, TransferValueError},
+    transfer::{DirectPatchError, TransferFailure, TransferOutcome, TransferPhase, TransferSide, TransferValueError},
     traversal::{
         FailureScope, ObservationFailure, ScanSetupError, TraversalConfigurationError, TraversalTerminalFailure,
     },
@@ -34,6 +34,8 @@ pub enum StorageError {
     NamespaceRead(#[from] NamespaceReadFailure),
     #[error(transparent)]
     MetadataVerification(#[from] MetadataVerificationError),
+    #[error("软链接原值与扫描记录不一致: {path}")]
+    SymlinkTargetChanged { path: StoragePath },
     #[error("目标发布状态与复制结果不一致，禁止删源: {path}")]
     TargetPublicationChanged {
         path: StoragePath,
@@ -52,6 +54,24 @@ pub enum StorageError {
         side: NativeIntegritySide,
         #[source]
         source: StorageRoleFailure,
+    },
+    #[error("无法解析配置的源根，保留镜像目标 {path}，{source}")]
+    MirrorRootResolution {
+        path: StoragePath,
+        #[source]
+        source: std::io::Error,
+    },
+    #[error("源根绑定无法确认，保留镜像目标 {path}，原因：{}", .source.as_ref().map_or_else(|| "源根缺失、已变化或不支持绑定核验".into(), ToString::to_string))]
+    MirrorRootUnconfirmed {
+        path: StoragePath,
+        #[source]
+        source: Option<NamespaceReadFailure>,
+    },
+    #[error("镜像清理中断，目标删除未确认 {path}，{source}")]
+    TargetPurgeInterrupted {
+        path: StoragePath,
+        #[source]
+        source: PurgeFailure,
     },
     #[error("源端受保护清理失败，保留未确认删除的源项: {path}: {source}; {}", role_diagnostic(.source.source.as_ref()))]
     SourcePurgeRefused {
@@ -228,7 +248,7 @@ pub enum StorageError {
     DeleteTraversal(#[from] DeleteTreeTerminalFailure),
     #[error("删除未完成，已确认 {} 项、{} 目录、{} 失败。{source}{}", .confirmed.deleted_entries,
         .confirmed.deleted_directories, .confirmed.entry_failures,
-        .additional.as_ref().map(|e| format!("。会话收尾失败 {e}")).unwrap_or_default())]
+        .additional.as_ref().map_or_else(String::new, |e| format!("。会话收尾失败 {e}")))]
     DeleteIncomplete {
         confirmed: DeleteTreeCompletion,
         #[source]
@@ -254,7 +274,32 @@ pub enum StorageError {
     #[error(transparent)]
     Archive(Box<TarFailure>),
 }
+// 在途写入取消可能已生效。只有后端能排除未知结果时，才能归档为正常取消。
+fn failure_evidence(cause: &StorageRoleFailure) -> (FailureClass, Transience) {
+    match cause {
+        StorageRoleFailure::Entry(error) => (error.class(), error.transience()),
+        StorageRoleFailure::Session(error) => (error.class(), error.transience()),
+    }
+}
+
+fn confirmed_write_cancellation(cause: &StorageRoleFailure) -> bool {
+    let (class, evidence) = failure_evidence(cause);
+    class == FailureClass::Cancelled && evidence != Transience::Unknown
+}
+
 impl StorageError {
+    pub(crate) fn purge_result_unknown(&self) -> bool {
+        let (Self::SourcePurgeRefused { source, .. } | Self::TargetPurgeInterrupted { source, .. }) = self else {
+            return false;
+        };
+        iter::once(source.source.as_ref())
+            .chain(source.additional.iter().map(|(_, cause)| cause))
+            .any(|cause| {
+                let (class, evidence) = failure_evidence(cause);
+                evidence == Transience::Unknown || matches!(class, FailureClass::Connectivity | FailureClass::Timeout)
+            })
+    }
+
     pub(crate) fn published_data(&self) -> Option<&TransferOutcome> {
         match self {
             Self::PublishedDataMetadata { data, .. } => Some(data),
@@ -277,38 +322,53 @@ impl StorageError {
                 if error.class() == FailureClass::NotFound)
     }
     pub fn is_cancelled(&self) -> bool {
+        if let Self::Transfer(failure) = self {
+            // 仅认领明确的源端读取消。目标发布、检查点或清理有疑问时保留传输失败。
+            return failure.phase() == TransferPhase::Transfer
+                && failure.side() == TransferSide::Source
+                && failure.cleanup_failure().is_none()
+                && failure.metadata_failure().is_none()
+                && matches!(
+                    std::error::Error::source(failure.as_ref()).and_then(|e| e.downcast_ref::<StorageRoleFailure>()),
+                    Some(StorageRoleFailure::Entry(cause)) if cause.class() == FailureClass::Cancelled
+                );
+        }
         if let Self::DeleteIncomplete { source, additional, .. } = self {
             return source.is_cancelled() && additional.as_deref().is_none_or(Self::is_cancelled);
         }
-        if let Self::LinkMetadataWrite {
-            source: StorageRoleFailure::Entry(error),
-            unconfirmed: false,
-            ..
-        } = self
-        {
-            return error.class() == FailureClass::Cancelled && error.transience() != Transience::Unknown;
+        if let Self::MetadataApplication(error) = self {
+            // 取消令牌也会使当前类别标为取消；逐项核对存储证据，保留并发拒绝和此前的故障。
+            return error.failures().iter().all(|failure| {
+                failure.kind() == ApplicationFailureKind::Cancelled
+                    && failure.storage_error().is_none_or(confirmed_write_cancellation)
+            });
         }
         matches!(
             self,
             Self::Cancelled | Self::MetadataVerification(MetadataVerificationError::Cancelled)
-        ) || matches!(self, Self::MetadataApplication(error) if error.kind() == ApplicationFailureKind::Cancelled)
-            || matches!(self, Self::NamespaceRead(NamespaceReadFailure::Cancelled { .. }))
-            || matches!(self,
+        ) || matches!(
+            self,
+            Self::NamespaceRead(NamespaceReadFailure::Cancelled { .. })
+                | Self::MirrorRootUnconfirmed {
+                    source: Some(NamespaceReadFailure::Cancelled { .. }),
+                    ..
+                }
+        ) || matches!(self,
                 Self::Role(StorageRoleFailure::Entry(error))
-                | Self::IntegrityComparison { source: StorageRoleFailure::Entry(error), .. }
+                | Self::LinkMetadataWrite { source: StorageRoleFailure::Entry(error), unconfirmed: false, .. }
                 | Self::TargetPersistenceUnconfirmed { source: StorageRoleFailure::Entry(error), .. }
+                if error.class() == FailureClass::Cancelled && error.transience() != Transience::Unknown)
+            || matches!(self,
+                Self::IntegrityComparison { source: StorageRoleFailure::Entry(error), .. }
                 | Self::SourceCleanupContentUnverified { source: StorageRoleFailure::Entry(error), .. }
                 if error.class() == FailureClass::Cancelled)
             || matches!(self,
                 Self::IntegrityComparison { source: StorageRoleFailure::Session(error), .. }
                 | Self::SourceCleanupContentUnverified { source: StorageRoleFailure::Session(error), .. }
                 if error.class() == FailureClass::Cancelled)
-            || matches!(self, Self::SourcePurgeRefused { source, .. } if
+            || matches!(self, Self::SourcePurgeRefused { source, .. } | Self::TargetPurgeInterrupted { source, .. } if
             iter::once(source.source.as_ref()).chain(source.additional.iter().map(|(_, cause)| cause))
-            .any(|cause| match cause {
-                StorageRoleFailure::Entry(cause) => cause.class() == FailureClass::Cancelled,
-                StorageRoleFailure::Session(cause) => cause.class() == FailureClass::Cancelled,
-            }))
+            .all(confirmed_write_cancellation))
             || matches!(self, Self::HistoryCleanupVerification { source, .. } | Self::IntegrityLinkRead { source, .. } if source.is_cancelled())
             || matches!(self, Self::DirectPatch(error) if error.is_cancelled())
     }

@@ -7,7 +7,7 @@ use db::catalogue::CopyCatalogueEntry;
 
 use super::{SourceCleanupCheck, content, verification};
 use crate::error::{AppError, CopyStep, Result, StorageError};
-use crate::migration::file_copy::metadata::captured_metadata_plan;
+use crate::migration::file_copy::metadata::{MetadataUse, copied_metadata_plan};
 use crate::storage_factory::StorageContext;
 
 #[derive(Default)]
@@ -145,6 +145,9 @@ impl HistoryCleanup {
                 }
                 .into());
             }
+            if check.cancel.is_cancelled() {
+                return Err(StorageError::Cancelled.into());
+            }
             source
                 .storage()
                 .namespace()?
@@ -222,7 +225,7 @@ async fn verify_target(
         })?;
     let target_version = SourceVersion::Id(version.into());
     let marker = view.version().is_some_and(VersionRecord::is_delete_marker);
-    let mut descriptor = captured_metadata_plan(target.storage(), view)?
+    let mut descriptor = copied_metadata_plan(target.storage(), view, MetadataUse::Publication)?
         .verify_published(
             target.storage(),
             view.entry.path(),

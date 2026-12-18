@@ -16,6 +16,7 @@ pub enum TargetDeletionOutcome {
     AlreadyAbsent,
     Preserved,
     Failed,
+    Unknown,
 }
 
 impl TargetDeletionOutcome {
@@ -44,6 +45,7 @@ pub enum TargetRetentionReason {
     BaselineUnavailable,
     StaleEvidence,
     TargetPersistenceUnconfirmed,
+    TargetNotExclusive,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]

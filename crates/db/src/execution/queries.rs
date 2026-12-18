@@ -3,8 +3,12 @@ use super::recovery::{RequestSafety, ScanDatabaseExecution};
 use crate::execution::transport::build_client;
 use crate::{ClickHouseConfig, DatabaseError, Result, execution::base_client, schema::identifier};
 use clickhouse::{Client, error::Error, query::Query};
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
 use std::{future::Future, panic::Location, time::Duration};
-use tokio::{select, time::sleep};
+use tokio::{select, task::spawn_blocking, time::sleep};
 use tokio_util::sync::CancellationToken;
 use tracing::warn;
 use uuid::Uuid;
@@ -59,6 +63,42 @@ pub(crate) fn check_scan_cancellation() -> Result<()> {
         Err(DatabaseError::ScanCancelled)
     } else {
         Ok(())
+    }
+}
+
+/// 将执行令牌带入阻塞线程。取消和工作线程争用唯一启动权，排队取消不等线程池空闲。
+/// 若操作已启动，等待它在 I/O 边界检查取消，保留已经发生的独立错误。
+pub(crate) async fn run_blocking_with_cancellation<T: Send + 'static>(
+    work: impl FnOnce() -> Result<T> + Send + 'static,
+) -> Result<T> {
+    check_scan_cancellation()?;
+    let Ok(cancel) = SCAN_CANCELLATION.try_with(Clone::clone) else {
+        return spawn_blocking(work).await?;
+    };
+    let claimed = Arc::new(AtomicBool::new(false));
+    let started = Arc::clone(&claimed);
+    let token = cancel.clone();
+    let mut task = spawn_blocking(move || {
+        if started.swap(true, Ordering::AcqRel) {
+            return Err(DatabaseError::ScanCancelled);
+        }
+        SCAN_CANCELLATION.sync_scope(token, || {
+            check_scan_cancellation()?;
+            let result = work()?;
+            check_scan_cancellation()?;
+            Ok(result)
+        })
+    });
+    select! {
+        result = &mut task => result?,
+        () = cancel.cancelled() => {
+            if !claimed.swap(true, Ordering::AcqRel) {
+                task.abort();
+                return Err(DatabaseError::ScanCancelled);
+            }
+            task.await??;
+            Err(DatabaseError::ScanCancelled)
+        }
     }
 }
 

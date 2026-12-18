@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use task_model::integrity::IntegrityOutcome;
 use task_model::integrity::IntegritySummary;
 use task_model::observation::{EntryProgress, EntryStatistics, ObservedView};
-use task_model::{EntryChange, StorageEntryMessage};
+use task_model::{EntryChange, StorageEntryMessage, TargetDeletionOutcome};
 use tracing::trace;
 
 // 内部模块
@@ -418,7 +418,11 @@ impl IncrementalStats {
                     EntryChange::Changed(_) => self.changed.add(&progress),
                 }
             }
-            StorageEntryMessage::TargetDeletion { entry, outcome, .. } if outcome.confirms_absence() => {
+            StorageEntryMessage::TargetDeletion {
+                entry,
+                outcome: TargetDeletionOutcome::Deleted,
+                ..
+            } => {
                 self.deleted.add(entry.as_ref());
             }
             StorageEntryMessage::Deleted(entry) => {

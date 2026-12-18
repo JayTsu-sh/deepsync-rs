@@ -21,7 +21,7 @@ mod observation;
 pub use observation::observe_path;
 #[cfg(test)]
 pub(crate) use observation::observe_path_with_plan;
-pub(crate) use observation::observe_path_with_read_policy;
+pub(crate) use observation::{observation_plan, observe_path_with_read_policy};
 mod packaging;
 mod persisted;
 mod recovery;

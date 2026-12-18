@@ -15,7 +15,9 @@ use crate::observed_fixtures::observation;
 use crate::scan::observe_path;
 use crate::storage_factory::{CreateStorageOptions, create_storage};
 use data_mover::model::{BackendKind, EntryKind};
+use std::fs::{File, FileTimes};
 use std::path::Path;
+use std::time::UNIX_EPOCH;
 
 #[tokio::test]
 async fn skipped_slash_object_never_reaches_source_purge() -> Result<()> {
@@ -73,6 +75,16 @@ async fn confirmed_entry_cleanup_is_idempotent() -> Result<()> {
         None,
     )
     .await?;
+    // 即使内容相同，修改时间不符也不能删源。仅访问时间变化时允许重复确认。
+    let file = File::open(destination_root.path().join("file"))?;
+    let modified = file.metadata()?.modified()?;
+    file.set_times(FileTimes::new().set_modified(UNIX_EPOCH))?;
+    assert!(matches!(
+        remove_entry(&storage, &target, &entry).await,
+        Err(AppError::StorageError(StorageError::MetadataVerification(_)))
+    ));
+    assert!(root.path().join("file").try_exists()?);
+    file.set_times(FileTimes::new().set_modified(modified).set_accessed(UNIX_EPOCH))?;
     remove_entry(&storage, &target, &entry).await?;
     remove_entry(&storage, &target, &entry).await?;
     assert!(!root.path().join("file").exists());

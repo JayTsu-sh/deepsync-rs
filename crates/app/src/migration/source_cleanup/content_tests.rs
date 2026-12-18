@@ -8,13 +8,17 @@ use std::{
     time::Duration,
 };
 
+use super::remove_confirmed_sources;
 use async_trait::async_trait;
 use bytes::Bytes;
 use data_mover::integrity::IntegritySide as NativeIntegritySide;
 use data_mover::model::{EntryOperationFailure, FailureClass, Operation, StoragePath, Transience};
 use data_mover::storage::{ByteStream, ReadRequest, ReadSource, SourceDescriptor, StorageBuilder, StorageRoleFailure};
+use db::{DatabaseError, catalogue::CopyCatalogueEntry};
 use futures::stream;
+use task_model::observation::ObservedItem;
 use tokio::sync::Notify;
+use tokio::time::timeout;
 use tokio_util::sync::CancellationToken;
 
 use super::{SourceCleanupCheck, remove_entry};
@@ -118,7 +122,7 @@ async fn full_verification_keeps_source_when_existing_target_has_equal_size_and_
 }
 
 #[tokio::test]
-async fn quick_verification_reads_no_payload_and_full_verification_reads_both_empty_and_nonempty_files() -> Result<()> {
+async fn without_current_publication_both_modes_read_empty_and_nonempty_files() -> Result<()> {
     for full in [false, true] {
         for payload in [b"".as_slice(), b"payload".as_slice()] {
             let source_root = tempfile::tempdir()?;
@@ -134,8 +138,8 @@ async fn quick_verification_reads_no_payload_and_full_verification_reads_both_em
             let target_reads = probe(&mut target, ReadBehavior::Pass)?;
             let check = full_check().with_content_verification(full);
             remove_entry(&source, &target, &entry, &check, None).await?;
-            assert_eq!(source_reads.reads.load(Ordering::SeqCst), usize::from(full));
-            assert_eq!(target_reads.reads.load(Ordering::SeqCst), usize::from(full));
+            assert_eq!(source_reads.reads.load(Ordering::SeqCst), 1);
+            assert_eq!(target_reads.reads.load(Ordering::SeqCst), 1);
             assert!(!source_root.path().join("file").exists());
             assert_eq!(std::fs::read(target_root.path().join("file"))?, payload);
         }
@@ -338,5 +342,42 @@ async fn real_existing_s3_content_verification_gates_source_removal() -> Result<
             }
         }
     }
+    Ok(())
+}
+
+#[tokio::test]
+async fn query_failure_interrupts_target_verification_and_preserves_source() -> Result<()> {
+    let source_root = tempfile::tempdir()?;
+    let target_root = tempfile::tempdir()?;
+    std::fs::write(source_root.path().join("file"), b"payload")?;
+    let source = create_storage(&source_root.path().to_string_lossy(), CreateStorageOptions::default()).await?;
+    let mut target = create_storage(&target_root.path().to_string_lossy(), CreateStorageOptions::default()).await?;
+    let entry = Arc::new(observe_path(source.storage(), Path::new("file")).await?);
+    copy_file(&source, &target, &entry, CopyOptions::default(), None).await?;
+    let reader = probe(&mut target, ReadBehavior::Stall)?;
+    let cleanup = remove_confirmed_sources(
+        |sender| async move {
+            sender
+                .send(CopyCatalogueEntry {
+                    completion: ObservedItem::from(entry).into(),
+                    history_segment: 0,
+                    history_index: 0,
+                    history_records: 0,
+                    history_complete: true,
+                })
+                .await
+                .unwrap();
+            reader.entered.notified().await;
+            Err(DatabaseError::ConfigError("query interrupted".into()))
+        },
+        Arc::new(source),
+        Arc::new(target),
+        full_check(),
+    );
+    let error = timeout(Duration::from_secs(2), cleanup).await.unwrap().unwrap_err();
+    assert!(!error.is_confirmed_cancellation());
+    assert!(error.to_string().contains("query interrupted"), "{error}");
+    assert_eq!(std::fs::read(source_root.path().join("file"))?, b"payload");
+    assert_eq!(std::fs::read(target_root.path().join("file"))?, b"payload");
     Ok(())
 }

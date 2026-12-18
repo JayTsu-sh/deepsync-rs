@@ -136,9 +136,8 @@ pub struct SyncJobConfig {
     pub progress_callback_url: Option<CallbackEndpoint>,
     /// 文件写入模式，由 CLI 参数优先级显式确定。
     pub transfer_mode: TransferMode,
-    /// `--delete-target`：仅 `--remote` 双进程模式生效，控制是否清理目标端多余文件
-    /// （目标端存在但源端已不存在的条目）。本地模式的孤儿清理由 DB diff 驱动、
-    /// 须经策略及源端存在性确认，不受此远程开关影响。
+    /// 单进程为清理授权，调用方须保证从上次发布至本轮结束目标始终独占；
+    /// 双进程只表示清理请求，接收端独立声明独占。
     pub delete_target: bool,
     pub concurrency: Option<usize>,
 }

@@ -1,10 +1,14 @@
 //! 增量 worker 取消后不再取队列，也不把未开始条目虚构为复制失败。
 use std::{path::Path, sync::Arc, time::Duration};
 
-use data_mover::model::ObservedEntry;
+use data_mover::{model::ObservedEntry, qos::QosManager};
 use task_model::{SourceCleanupPolicy, TransferMode};
 use tempfile::TempDir;
-use tokio::{sync::mpsc, task::JoinHandle, time::timeout};
+use tokio::{
+    sync::mpsc,
+    task::{JoinHandle, yield_now},
+    time::timeout,
+};
 use tokio_util::sync::CancellationToken;
 
 use super::*;
@@ -28,9 +32,19 @@ struct Worker {
 }
 
 async fn worker() -> TestResult<Worker> {
+    worker_for_file(None).await
+}
+
+async fn worker_for_file(length: Option<u64>) -> TestResult<Worker> {
     let source = TempDir::new()?;
     let target = TempDir::new()?;
     std::fs::write(source.path().join("file"), b"retained source")?;
+    if let Some(length) = length {
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(source.path().join("file"))?
+            .set_len(length)?;
+    }
     let storage = create_storage(&source.path().to_string_lossy(), CreateStorageOptions::default()).await?;
     let entry = Arc::new(observe_path(storage.storage(), Path::new("file")).await?);
     let command = SyncJobConfig {
@@ -67,9 +81,13 @@ async fn worker() -> TestResult<Worker> {
         broadcaster,
         CopyOptions {
             cancel: Some(cancel.clone()),
+            qos: length
+                .map(|_| QosManager::try_new(Some("4MiB/s"), 1.0, None))
+                .transpose()?,
             ..Default::default()
         },
         None,
+        tar_pack::test_policy(),
         HistoryCopyPolicy {
             active_entry_limit: 1,
             target_history: Some(false),
@@ -150,5 +168,52 @@ async fn incremental_cancel_preserves_the_metadata_failure_already_reported() ->
     ));
     assert!(result.is_err_and(|error| error.is_reported_copy_failure()));
     assert!(worker.messages.try_recv().is_err());
+    Ok(())
+}
+
+#[tokio::test]
+async fn cancellation_during_incremental_read_does_not_send_to_a_stopped_consumer() -> TestResult {
+    let mut worker = worker_for_file(Some(32 * 1024 * 1024)).await?;
+    worker
+        .sender
+        .send(StorageEntryMessage::New(worker.entry.clone().into()))
+        .await?;
+    let result = timeout(Duration::from_secs(5), async {
+        while !worker.target.path().join("file").exists() {
+            yield_now().await;
+        }
+        worker.messages.close();
+        worker.cancel.cancel();
+        worker.task.await
+    })
+    .await??;
+    assert!(
+        result.as_ref().is_err_and(AppError::is_confirmed_cancellation),
+        "{result:?}"
+    );
+    assert!(worker.messages.try_recv().is_err());
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn missing_symlink_emits_one_incremental_failure() -> TestResult {
+    let mut worker = worker().await?;
+    let source = worker._source.path();
+    let link = source.join("link");
+    std::os::unix::fs::symlink("file", &link)?;
+    let storage = create_storage(&source.to_string_lossy(), CreateStorageOptions::default()).await?;
+    let entry = Arc::new(observe_path(storage.storage(), Path::new("link")).await?);
+    std::fs::remove_file(link)?;
+    worker
+        .sender
+        .send(StorageEntryMessage::New(entry.clone().into()))
+        .await?;
+    drop(worker.sender);
+    assert!(timeout(Duration::from_secs(2), worker.task).await??.is_err());
+    assert!(
+        matches!(worker.messages.recv().await, Some(StorageEntryMessage::CopyChangeFailed {entry: item,..}) if item.entry.path()==entry.path())
+    );
+    assert!(worker.messages.recv().await.is_none());
     Ok(())
 }

@@ -29,6 +29,8 @@ use crate::{
 
 // 全局关联探测与实际回读必须使用同一组候选条件。
 pub(super) const MISSING_TARGET: &str = "current_state = ? AND copy_path_confirmed";
+// 共享目标保留的旧路径仍须独立复核，已失效的内容不能参与改名。
+pub(super) const RENAME_SOURCE: &str = "current_state = ? AND copy_path_confirmed AND copy_data_confirmed";
 pub(super) const RENAME_OBSERVATION: &str = "current_state = ? AND (? OR NOT copy_path_confirmed)";
 
 #[cfg(test)]
@@ -472,7 +474,7 @@ impl JoinStrategy {
         let columns = &*FILE_SCAN_COLUMNS_LIST;
         let placeholders = vec!["?"; batch_size].join(",");
         format!(
-            "SELECT {columns} FROM {base} FINAL WHERE {MISSING_TARGET}{facts} AND file_handle IN ({placeholders})
+            "SELECT {columns} FROM {base} FINAL WHERE {RENAME_SOURCE}{facts} AND file_handle IN ({placeholders})
              ORDER BY length(splitByChar('/',relative_path)),relative_path,file_handle"
         )
     }

@@ -94,7 +94,7 @@ impl ClickHouseDatabase {
                     startsWith(operation_type, '{COPY_CHANGE_FAILURE_PREFIX}')
                     OR operation_type IN ('source_deleted','deletion_unconfirmed'),comment,NULL) AS reason
              FROM {table}
-             WHERE copy_execution_id=? AND is_regular_file AND
+             WHERE copy_execution_id=? AND (is_regular_file OR operation_type IN ('source_deleted','deletion_unconfirmed')) AND
              (operation_type IN ('new','data_changed','metadata_changed','both_changed','rename','source_deleted','deletion_unconfirmed')
               OR startsWith(operation_type, '{COPY_CHANGE_FAILURE_PREFIX}'))"
         );

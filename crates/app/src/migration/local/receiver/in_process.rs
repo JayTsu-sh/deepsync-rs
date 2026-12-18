@@ -22,7 +22,7 @@ use crate::{
     error::{AppError, Result, StorageError},
     migration::file_copy::{
         CopiedPublication, VersionFailureContext,
-        metadata::{captured_metadata_plan, set_item_metadata},
+        metadata::{MetadataUse, copied_metadata_plan, set_item_metadata},
         namespace as copy_namespace,
     },
     migration::local::sender::copy_queue::CopyCommand,
@@ -116,6 +116,19 @@ impl LocalCopyReceiver {
                 CopyCommand::CopyEntry { entry } => {
                     let _guard = AtomicCounterGuard::increment(&executor.active);
                     let completion = executor.execute(LocalCopyWork { entry, control: None }).await;
+                    if executor
+                        .config
+                        .cancel
+                        .as_ref()
+                        .is_some_and(CancellationToken::is_cancelled)
+                        && completion
+                            .result
+                            .as_ref()
+                            .is_err_and(AppError::is_confirmed_cancellation)
+                    {
+                        commands.close();
+                        return failure.map_or(completion.result.map(drop), Err);
+                    }
                     if let Err(error) = executor.publish(completion).await {
                         if !error.is_reported_copy_failure() {
                             return Err(error);
@@ -189,7 +202,11 @@ impl LocalCopyExecutor {
                             phase_proof = LocalCopyPhaseProof::established();
                             if work.entry.metadata().failures().next().is_some() {
                                 let item = ObservedItem::from(work.entry.clone());
-                                match captured_metadata_plan(self.destination.storage(), item.view()) {
+                                match copied_metadata_plan(
+                                    self.destination.storage(),
+                                    item.view(),
+                                    MetadataUse::Publication,
+                                ) {
                                     Err(source @ StorageError::SourceMetadataAcquisitionFailed { .. }) => {
                                         Err(source.into())
                                     }
@@ -279,7 +296,7 @@ impl LocalCopyExecutor {
             if entry.metadata().failures().next().is_some() {
                 let before = self.confirm_directory(entry, identity).await;
                 // 只在源事实已失败时提前编译；正常路径不重复编译或额外回源。
-                match captured_metadata_plan(self.destination.storage(), item.view()) {
+                match copied_metadata_plan(self.destination.storage(), item.view(), MetadataUse::Publication) {
                     Err(source @ StorageError::SourceMetadataAcquisitionFailed { .. }) => {
                         // 未执行任何目标属性写；仍须复核prepare对应的真实目标身份。
                         let confirmed = match before {

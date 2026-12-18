@@ -36,7 +36,7 @@ use utils::app_config::AppConfig;
 
 use super::{
     LocalMigration,
-    storage::{collect_controlled_receivers, create_storage_pair_with_retry},
+    storage::{MountOptions, collect_controlled_receivers, create_storage_pair_with_retry},
 };
 use crate::{
     broadcast::BroadcastForwarder,
@@ -321,7 +321,10 @@ async fn startup_source_failure_during_mount(known_fact: bool, startup_failure: 
             &semaphore,
             "must-not-open-source",
             "must-not-open-target",
-            None,
+            MountOptions {
+                block_size: None,
+                source_timeout: Duration::from_secs(10),
+            },
             "blocked mount",
             Some(&blocked),
         )

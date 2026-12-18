@@ -198,9 +198,12 @@ pub enum Commands {
         #[arg(long, default_value_t = false)]
         resume: bool,
 
-        /// Delete files/directories on the destination that no longer exist on the source.
-        /// Only effective in `--remote` (dual-process) mode.
-        #[cfg(feature = "remote")]
+        /// 单进程增量声明旧目标自上次发布起一直归本任务独占，允许移除或移动旧目标。
+        #[arg(long, requires = "delete_target")]
+        #[cfg_attr(feature = "remote", arg(conflicts_with = "remote"))]
+        exclusive_target: bool,
+
+        /// 清理已确认源端缺失的旧目标。单进程须同时声明 --exclusive-target。
         #[arg(long, default_value_t = false)]
         delete_target: bool,
     },

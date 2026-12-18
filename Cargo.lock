@@ -2011,6 +2011,7 @@ dependencies = [
  "siphasher",
  "smol_str",
  "task-model",
+ "tempfile",
  "thiserror 2.0.20",
  "tokio",
  "tokio-util",

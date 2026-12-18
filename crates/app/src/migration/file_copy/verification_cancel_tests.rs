@@ -1,10 +1,18 @@
 //! 发布后只读校验取消必须保留数据和有类型错误，不能归为需要清理目标的数据失败。
 
+#[cfg(unix)]
+use std::os::unix::fs::{MetadataExt, symlink};
 use std::{future::pending, path::Path, sync::Arc, time::Duration};
 
+#[cfg(unix)]
+use super::{metadata::update_link, namespace::create_symlink};
 use async_trait::async_trait;
 use data_mover::metadata::{ApplicationFailureKind, MetadataVerificationError};
+#[cfg(unix)]
+use data_mover::model::{FailureClass, SymlinkTarget};
 use data_mover::model::{MetadataCapabilities, MetadataObservations, ObservationPlan, ObservedEntry, StoragePath};
+#[cfg(unix)]
+use data_mover::storage::{ListRequest, ListingStream, Namespace};
 use data_mover::storage::{Metadata, MetadataMutation, StorageBuilder, StorageRoleFailure};
 use serde::Deserialize;
 use task_model::{
@@ -412,5 +420,163 @@ async fn real_metadata_only_cancellation_preserves_data_and_target_versions() ->
             elapsed.as_millis()
         );
     }
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn same_link_without_bound_metadata_is_preserved_and_reported() -> TestResult {
+    let src = tempfile::tempdir()?;
+    let dst = tempfile::tempdir()?;
+    let raw = Path::new("../missing");
+    let link = dst.path().join("link");
+    symlink(raw, src.path().join("link"))?;
+    symlink(raw, &link)?;
+    let original = dst.path().join("original");
+    std::fs::hard_link(&link, &original)?;
+    let source = create_storage(&src.path().to_string_lossy(), CreateStorageOptions::default()).await?;
+    let mut target = create_storage(&dst.path().to_string_lossy(), CreateStorageOptions::default()).await?;
+    let entry = observe_path(source.storage(), Path::new("link")).await?;
+    stall_verification(&mut target)?;
+    let result = create_symlink(target.storage(), &entry, raw, None).await;
+    let Err(StorageError::LinkMetadataWrite {
+        completed: 0,
+        unconfirmed: false,
+        source: StorageRoleFailure::Entry(error),
+        ..
+    }) = result
+    else {
+        return Err(format!("缺少绑定能力时应保留链接并报告拒绝原因 {result:?}").into());
+    };
+    assert_eq!(error.class(), FailureClass::Unsupported);
+    assert_eq!(std::fs::read_link(&link)?, raw);
+    assert_eq!(link.symlink_metadata()?.nlink(), 2);
+    Ok(())
+}
+
+#[cfg(unix)]
+struct StalledLinkRead {
+    inner: Arc<dyn Namespace>,
+    cancel_after_create: CancellationToken,
+    entered: Arc<Notify>,
+}
+#[cfg(unix)]
+#[async_trait]
+impl Namespace for StalledLinkRead {
+    fn list(&self, req: ListRequest) -> ListingStream {
+        self.inner.list(req)
+    }
+    async fn create_directory(&self, path: &StoragePath) -> Result<(), StorageRoleFailure> {
+        self.inner.create_directory(path).await?;
+        self.cancel_after_create.cancel();
+        Ok(())
+    }
+    async fn read_link(&self, _: &StoragePath) -> Result<SymlinkTarget, StorageRoleFailure> {
+        self.entered.notify_one();
+        pending().await
+    }
+}
+#[cfg(unix)]
+#[tokio::test]
+async fn same_link_read_stops_when_cancelled() -> TestResult {
+    let src = tempfile::tempdir()?;
+    let dst = tempfile::tempdir()?;
+    symlink("../missing", src.path().join("link"))?;
+    symlink("../missing", dst.path().join("link"))?;
+    let source = create_storage(&src.path().to_string_lossy(), CreateStorageOptions::default()).await?;
+    let mut target = create_storage(&dst.path().to_string_lossy(), CreateStorageOptions::default()).await?;
+    let entry = observe_path(source.storage(), Path::new("link")).await?;
+    let original = target.storage();
+    let descriptor = original.namespace()?.stat(entry.path(), true).await?;
+    let entered = Arc::new(Notify::new());
+    let ns = StalledLinkRead {
+        cancel_after_create: CancellationToken::new(),
+        inner: original.namespace()?,
+        entered: entered.clone(),
+    };
+    target.roles = StorageBuilder::new(original.identity().clone(), original.capabilities().clone())
+        .read_source(original.read_source()?)
+        .namespace(Arc::new(ns))
+        .staged_destination(original.staged_destination()?)
+        .metadata(original.metadata()?)
+        .build()?;
+    let cancel = CancellationToken::new();
+    let worker = update_link(target.storage(), &entry, &descriptor, &cancel);
+    tokio::pin!(worker);
+    tokio::select! {
+        () = entered.notified() => {},
+        result = &mut worker => panic!("链接读取提前结束 {result:?}"),
+        () = sleep(Duration::from_secs(3)) => panic!("等待链接读取超时"),
+    }
+    cancel.cancel();
+    assert!(matches!(
+        timeout(Duration::from_secs(1), &mut worker).await?,
+        Err(StorageError::Cancelled)
+    ));
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn incremental_cancellation_stops_link_read_and_nested_directory_creation() -> TestResult {
+    let src = tempfile::tempdir()?;
+    let dst = tempfile::tempdir()?;
+    symlink("../missing", src.path().join("link"))?;
+    std::fs::create_dir_all(src.path().join("parent/child"))?;
+    let mut source = create_storage(&src.path().to_string_lossy(), CreateStorageOptions::default()).await?;
+    let mut target = create_storage(&dst.path().to_string_lossy(), CreateStorageOptions::default()).await?;
+    let link = Arc::new(observe_path(source.storage(), Path::new("link")).await?);
+    let dir = Arc::new(observe_path(source.storage(), Path::new("parent/child")).await?);
+    let entered = Arc::new(Notify::new());
+    let cancel = CancellationToken::new();
+    for context in [&mut source, &mut target] {
+        let original = context.storage();
+        let ns = StalledLinkRead {
+            inner: original.namespace()?,
+            entered: entered.clone(),
+            cancel_after_create: cancel.clone(),
+        };
+        context.roles = StorageBuilder::new(original.identity().clone(), original.capabilities().clone())
+            .read_source(original.read_source()?)
+            .namespace(Arc::new(ns))
+            .staged_destination(original.staged_destination()?)
+            .metadata(original.metadata()?)
+            .build()?;
+    }
+    let mut events = BroadcastForwarder::new(4);
+    let mut received = events.subscribe();
+    let mut copy = EntryCopy {
+        job_id: "",
+        job_dir: "",
+        enable_acl: false,
+        is_source_reserved: true,
+        events: &events,
+        options: CopyOptions {
+            cancel: Some(cancel.clone()),
+            ..Default::default()
+        },
+    };
+    let error = copy
+        .apply(&dir, &source, &target, EntryScope::Content)
+        .await
+        .err()
+        .ok_or("expected cancellation")?;
+    assert!(error.is_confirmed_cancellation());
+    assert!(dst.path().join("parent").exists());
+    assert!(!dst.path().join("parent/child").exists());
+    let cancel = CancellationToken::new();
+    copy.options.cancel = Some(cancel.clone());
+    let (_, result) = timeout(Duration::from_secs(2), async {
+        tokio::join!(
+            async {
+                entered.notified().await;
+                cancel.cancel();
+            },
+            copy.apply(&link, &source, &target, EntryScope::Content)
+        )
+    })
+    .await?;
+    assert!(result.is_err_and(|error| error.is_confirmed_cancellation()));
+    assert!(received.try_recv().is_err());
     Ok(())
 }

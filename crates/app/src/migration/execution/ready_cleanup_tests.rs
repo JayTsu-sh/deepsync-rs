@@ -12,7 +12,7 @@ use clickhouse::Client;
 use db::catalogue::CopyChangeArchiveCoverage;
 use db::{ClickHouseConfig, ClickHouseDatabase, DatabaseError};
 use task_model::{
-    SourceCleanupPolicy,
+    GenerationCommitResult, SourceCleanupPolicy,
     migration::{CopyGenerationPhase, MigrationMode},
 };
 use tokio::{
@@ -193,7 +193,7 @@ async fn case(config: &ClickHouseConfig, deployment: &str, name: &str) -> Result
     }
     control(&format!("finish/{deployment}/{name}")).await?;
     println!("ready cleanup deployment={deployment} case={name} full=true final_report_saved=true base_empty=true");
-    Ok(())
+    restart_after_move(config, command, name).await
 }
 
 async fn incremental_case(config: &ClickHouseConfig, deployment: &str, name: &str) -> Result<()> {
@@ -314,6 +314,56 @@ async fn incremental_case(config: &ClickHouseConfig, deployment: &str, name: &st
     println!(
         "ready cleanup deployment={deployment} case={name} incremental=true phase={:?}",
         generation.phase
+    );
+    restart_after_move(config, migration, name).await
+}
+
+/// 旧执行已结束且代理已解除故障。复用 job 和两端路径，用新执行验证删源后的全量选择。
+async fn restart_after_move(config: &ClickHouseConfig, mut command: SyncJobConfig, name: &str) -> Result<()> {
+    command.source_cleanup = match name {
+        "success" | "incremental_reject" | "incremental_stall" => SourceCleanupPolicy::Retain,
+        "reject" | "incremental_disconnect" => SourceCleanupPolicy::DeleteSelectedReady,
+        _ => return Ok(()),
+    };
+    let source = Path::new(&command.src_path);
+    if name != "success" {
+        std::fs::write(source.join("fresh"), b"next generation")?;
+    }
+    // 只统计本轮真实存在的文件。上轮已搬走的文件即使没有确认行，也不属于本轮。
+    let mut count = 0;
+    let mut bytes = 0;
+    for entry in std::fs::read_dir(source)? {
+        let metadata = entry?.metadata()?;
+        assert!(metadata.is_file());
+        count += 1;
+        bytes += metadata.len();
+    }
+    timeout(Duration::from_secs(40), LocalMigration::new(command.clone()).run())
+        .await
+        .map_err(|_| AppError::ConfigError("owned move restart timed out".into()))??;
+    let database = ClickHouseDatabase::connect(config, &command.job_id).await?;
+    let generation = database
+        .latest_copy_generation()
+        .await?
+        .ok_or_else(|| AppError::ConfigError("restart generation missing".into()))?;
+    assert_eq!(generation.phase, CopyGenerationPhase::Completed);
+    assert_eq!(generation.plan.mode, MigrationMode::Full);
+    assert_eq!(generation.request.source_cleanup, command.source_cleanup);
+    assert_eq!(
+        database.get_count("base").await?,
+        if command.source_cleanup.retains_source() {
+            count
+        } else {
+            0
+        }
+    );
+    let report = saved_report(config, &command, &generation.request.execution_id).await?;
+    assert!(report.is_final && report.diagnostics_complete);
+    assert_eq!(report.migration, Some(generation.report()));
+    assert_eq!(report.generation_commit_result, Some(GenerationCommitResult::Committed));
+    assert_eq!(report.task_error_count, 0);
+    assert!(
+        matches!(report.detail, ProgressDetail::Full { transferred_bytes, error_count: 0, .. } if transferred_bytes == bytes)
     );
     Ok(())
 }

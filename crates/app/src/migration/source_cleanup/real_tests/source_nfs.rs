@@ -122,10 +122,10 @@ async fn directory(
     let name = "app-source-directory";
     std::fs::create_dir(root.join(name))?;
     let local_entry = observe_path(local.storage(), Path::new(name)).await?;
-    assert!(prepare_directory(&local_entry, source).await?);
+    assert!(prepare_directory(&local_entry, source, None).await?);
     seed(local, source, root, "app-source-directory/child", b"child payload").await?;
     let entry = observe_path(source.storage(), Path::new(name)).await?;
-    assert!(prepare_directory(&entry, target).await?);
+    assert!(prepare_directory(&entry, target, None).await?);
     let child = copy(source, target, "app-source-directory/child", false).await?;
     set_entry_metadata(target.storage(), &entry, None).await?;
     assert!(matches!(

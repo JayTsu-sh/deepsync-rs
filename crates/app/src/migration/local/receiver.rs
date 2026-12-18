@@ -54,10 +54,10 @@ pub(crate) async fn process_entry_on_receiver(
         if config.cancel.as_ref().is_some_and(CancellationToken::is_cancelled) {
             return Err(StorageError::Cancelled.into());
         }
-        if prepare_directory(entry, dest_storage).await? {
+        if prepare_directory(entry, dest_storage, config.cancel.as_ref()).await? {
             Ok(None)
         } else if entry.get_is_symlink() {
-            let target_path = copy_namespace::read_symlink(src_storage.storage(), entry)
+            let target_path = copy_namespace::read_symlink(src_storage.storage(), entry, config.cancel.as_ref())
                 .await
                 .map_err(|e| AppError::copy_entry_failure(CopyStep::ReadSourceLink, relative_path, e))?;
             copy_namespace::create_symlink(dest_storage.storage(), entry, &target_path, config.cancel.as_ref())

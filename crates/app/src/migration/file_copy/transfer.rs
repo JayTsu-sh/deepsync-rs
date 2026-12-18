@@ -12,7 +12,7 @@ use data_mover::transfer::{
 use task_model::TransferMode;
 use task_model::observation::{EntryStatistics, ObservedItem};
 
-use super::metadata::captured_metadata_plan;
+use super::metadata::{MetadataUse, copied_metadata_plan};
 use super::{CopyOptions, transfer_policy};
 use crate::error::storage::{Result, StorageError};
 use crate::storage_factory::StorageContext;
@@ -157,7 +157,7 @@ async fn execute_file(
     };
     let view = item.view().payload();
     // 获取／计划错误延后返回，仍尝试复制可读取的数据；两个阶段失败时保留全部原因。
-    let metadata = captured_metadata_plan(destination.storage(), view).map(Arc::new);
+    let metadata = copied_metadata_plan(destination.storage(), view, MetadataUse::Publication).map(Arc::new);
     let result = execute_native(
         source,
         destination,

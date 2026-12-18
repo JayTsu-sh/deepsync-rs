@@ -533,7 +533,7 @@ impl RemoteSessionState {
                 }
                 continue;
             }
-            if let Err(error) = copy_namespace::create_dir_all(dest.storage(), &subdir.entry.entry).await {
+            if let Err(error) = copy_namespace::create_dir_all(dest.storage(), subdir.entry.entry.path(), None).await {
                 warn!(
                     "[Receiver Remote] create_dir {:?}: {}",
                     subdir.entry.get_relative_path(),
@@ -946,7 +946,7 @@ impl RemoteReceiverSession {
                     continue;
                 }
                 if !keeps_history && !dest_storage.storage().holds_directory_objects() && nf.entry.get_is_dir() {
-                    copy_namespace::create_dir_all(dest_storage.storage(), &nf.entry.entry).await?;
+                    copy_namespace::create_dir_all(dest_storage.storage(), nf.entry.entry.path(), None).await?;
                     progress.dirs_created.fetch_add(1, Ordering::Relaxed);
                     transport
                         .send(ReceiverMsg::ClassifiedObservation {
@@ -1092,7 +1092,7 @@ impl RemoteReceiverSession {
                             .await;
                         continue;
                     }
-                    if let Err(e) = copy_namespace::create_dir_all(dest_storage.storage(), &entry).await {
+                    if let Err(e) = copy_namespace::create_dir_all(dest_storage.storage(), entry.path(), None).await {
                         warn!("[Receiver Remote] create_dir {:?}: {}", entry.get_relative_path(), e);
                     }
                     let _ = copy_metadata::set_entry_metadata(dest_storage.storage(), &entry, None).await;

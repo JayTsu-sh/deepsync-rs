@@ -273,3 +273,11 @@ async fn cancelled_empty_file_list_is_not_successful_enumeration() -> TestResult
     assert!(error.as_ref().is_some_and(StorageError::is_cancelled), "{error:?}");
     Ok(())
 }
+
+#[tokio::test]
+async fn cancellation_cannot_mask_an_independent_worker_failure() {
+    let stopped = tokio::spawn(async { Err(StorageError::Cancelled.into()) });
+    let failed = tokio::spawn(async { Err(AppError::ConsumerError("write failed".into())) });
+    let result = super::finish_phase(vec![stopped, failed]).await;
+    assert!(matches!(result, Err(AppError::ConsumerError(message)) if message == "write failed"));
+}

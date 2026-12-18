@@ -236,8 +236,8 @@ pub async fn sync_cmd(
     iops: Option<u32>, block_size: &Option<String>, #[cfg(feature = "remote")] delta_size_threshold: &Option<String>,
     file_list: &Option<String>, packaged: bool, package_depth: Option<usize>,
     #[cfg(feature = "remote")] remote: &Option<String>, #[cfg(feature = "remote")] tls_server_cert: &Option<String>,
-    #[cfg(feature = "remote")] token: &Option<String>, raw_command_line: String, resume: bool,
-    #[cfg(feature = "remote")] delete_target: bool,
+    #[cfg(feature = "remote")] token: &Option<String>, raw_command_line: String, resume: bool, exclusive_target: bool,
+    delete_target: bool,
 ) -> Result<()> {
     let config = AppConfig::fetch()?;
 
@@ -261,6 +261,16 @@ pub async fn sync_cmd(
         config.sync.peak_qos_rate.unwrap_or(2.0)
     };
     let effective_block_size = block_size.as_ref().or(config.sync.block_size.as_ref()).cloned();
+
+    #[cfg(feature = "remote")]
+    let local = remote.is_none();
+    #[cfg(not(feature = "remote"))]
+    let local = true;
+    if local && delete_target && (!exclusive_target || !config.database.enabled || file_list.is_some() || packaged) {
+        return Err(CliError::InvalidParameter(
+            "单进程 --delete-target 仅用于有库、非清单、非打包的增量任务，须同时声明 --exclusive-target".into(),
+        ));
+    }
 
     // 双进程模式提示
     #[cfg(feature = "remote")]
@@ -303,10 +313,7 @@ pub async fn sync_cmd(
         raw_command_line,
         progress_callback_url: None,
         transfer_mode: TransferMode::from_resume(resume),
-        #[cfg(feature = "remote")]
         delete_target,
-        #[cfg(not(feature = "remote"))]
-        delete_target: false,
         concurrency: None,
     };
 
