@@ -159,7 +159,7 @@ fn aligned_mtime(nanos: i128, precision: TimePrecision) -> Result<StorageTimesta
     let value = nanos
         .checked_sub(nanos.rem_euclid(precision.quantum_nanos()))
         .ok_or_else(|| operation("timestamp out of range at destination precision"))?;
-    StorageTimestamp::new(value, precision).map_err(|error| operation(error.to_string()))
+    Ok(StorageTimestamp::new(value, precision)?)
 }
 
 #[test]
