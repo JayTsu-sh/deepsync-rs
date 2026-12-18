@@ -115,6 +115,9 @@ pub enum DatabaseError {
     },
     #[error("Scan database operation cancelled before starting another request")]
     ScanCancelled,
+    #[cfg(feature = "lab-fault-injection")]
+    #[error("Lab failure after durable events, before base update")]
+    LabScanAfterEvents,
     #[error("System clock is before the epoch: {0}")]
     SystemClock(#[from] std::time::SystemTimeError),
     #[error("Integer conversion failed: {0}")]

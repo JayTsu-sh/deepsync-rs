@@ -4,9 +4,11 @@
 
 use app::{
     callback::CallbackEndpoint,
+    error::AppError,
     scan::{ScanRequest, scan},
 };
 use clickhouse::{Client, query::Query, sql::Identifier};
+use db::DatabaseError;
 use std::{
     collections::BTreeSet,
     fs,
@@ -1131,4 +1133,81 @@ async fn scan_generation_callback_entrypoint() -> Result {
     )
     .await;
     result.map_err(Into::into)
+}
+
+#[tokio::test]
+#[ignore = "requires ClickHouse and DEEPSYNC_LAB_SCAN_FAIL_AFTER_EVENTS=1"]
+async fn incremental_scan_preserves_the_database_fault_after_durable_events() -> Result {
+    assert_eq!(std::env::var("DEEPSYNC_LAB_SCAN_FAIL_AFTER_EVENTS")?, "1");
+    let name = format!(
+        "ts_scan_fault_{}",
+        SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos()
+    );
+    client("default")
+        .query(&format!("CREATE DATABASE {name}"))
+        .execute()
+        .await?;
+    let _guard = DatabaseGuard(name.clone());
+    let work = tempfile::tempdir()?;
+    let source = work.path().join("source");
+    fs::create_dir(&source)?;
+    fs::write(source.join("victim"), b"original")?;
+    let config = work.path().join("config.toml");
+    write_scan_config(&config, &name, 16)?;
+    let app = AppConfig::load(
+        Some(include_str!("../../cli/src/resources/default_config.toml")),
+        Some(&config),
+    )?;
+    let path = source.to_string_lossy();
+    let jobs = work.path().join("jobs");
+    let job_dir = jobs.to_string_lossy();
+    let run = || {
+        scan(
+            ScanRequest {
+                startup: None,
+                resume: false,
+                job_id: "resume_case",
+                job_dir: &job_dir,
+                path: &path,
+                depth: 0,
+                include: &None,
+                exclude: &None,
+                command: "scan".into(),
+                cancel: CancellationToken::new(),
+                callback_url: None,
+                concurrency: None,
+            },
+            app.clone(),
+        )
+    };
+    run().await?;
+    fs::remove_file(source.join("victim"))?;
+    fs::write(source.join("added"), b"new")?;
+    let result = run().await;
+    assert!(
+        matches!(result, Err(AppError::DatabaseError(DatabaseError::LabScanAfterEvents))),
+        "{result:?}"
+    );
+    let database = client(&name);
+    assert_eq!(
+        count(
+            &database,
+            "SELECT count() FROM incremental_resume_case FINAL WHERE operation_type='deleted'"
+        )
+        .await?,
+        0
+    );
+    assert_eq!(
+        count(&database, "SELECT toUInt64(scan_state) FROM state_resume_case FINAL").await?,
+        1
+    );
+    assert_eq!(
+        count(
+            &database,
+            "SELECT count() FROM incremental_resume_case FINAL WHERE operation_type='new' AND relative_path='added'"
+        )
+        .await?,
+        1
+    );
+    Ok(())
 }
