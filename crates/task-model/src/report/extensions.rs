@@ -187,9 +187,16 @@ impl<'de> Visitor<'de> for DistributionVisitor {
             };
             // 旧库的 lower 只转换 ASCII。归并仍在候选集内的同名项，不展开历史数组。
             if legacy && entry.extension.len() <= MAX_EXTENSION_KEY_BYTES {
-                let key = entry.extension.to_lowercase();
-                folded |= key != entry.extension;
-                entry.extension = key;
+                if entry.extension.is_ascii() {
+                    if entry.extension.bytes().any(|byte| byte.is_ascii_uppercase()) {
+                        folded = true;
+                        entry.extension.make_ascii_lowercase();
+                    }
+                } else {
+                    let key = entry.extension.to_lowercase();
+                    folded |= key != entry.extension;
+                    entry.extension = key;
+                }
                 if folded && let Some(previous) = top.iter_mut().find(|e| e.extension == entry.extension) {
                     add_totals(previous, &entry).map_err(A::Error::custom)?;
                     if truncated {

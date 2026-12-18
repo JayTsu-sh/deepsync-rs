@@ -99,6 +99,16 @@ fn legacy_extension_keys_merge_before_ranking_and_obey_the_lowercase_byte_limit(
     );
     assert!(!entries[0].approximate);
 
+    let mut ascii = report.clone();
+    ascii["extension_stats"][1]["extension"] = json!("txt");
+    ascii["extension_stats"][2]["extension"] = json!("TXT");
+    let entries = read(ascii)?.extension_stats.unwrap();
+    assert_eq!(entries.len(), 2);
+    assert_eq!(
+        (entries[0].extension.as_str(), entries[0].count, entries[0].total_size),
+        ("txt", 2, 10)
+    );
+
     report["extension_stats"][0]["extension"] = json!("İ".repeat(342));
     let entries = read(report)?.extension_stats.unwrap();
     assert_eq!(entries.len(), 2);
