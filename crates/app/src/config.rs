@@ -17,6 +17,9 @@ use crate::callback::CallbackEndpoint;
 use crate::error::Result;
 use crate::scan::ScanType;
 
+mod file_list;
+pub(crate) use file_list::FileList;
+
 /// Redacts credentials from storage-URL arguments embedded in a recorded command line.
 #[must_use]
 pub fn redact_command_line(command: &str) -> String {
@@ -77,7 +80,7 @@ pub struct ScanConfig {
     pub include_tags: bool,
     pub observation_plan: Option<ObservationPlan>,
     pub metadata_scope: MetadataScope,
-    pub file_list: Option<String>,
+    pub(crate) file_list: Option<FileList>,
     pub packaged: bool,
     pub package_depth: usize,
 }
@@ -142,9 +145,9 @@ pub struct SyncJobConfig {
 
 /// 初始化扫描配置
 #[allow(clippy::too_many_arguments)]
-pub fn initialize_scan_config(
+pub(crate) fn initialize_scan_config(
     job_id: &str, path: &str, depth: u32, scan_type: ScanType, r#match: &Option<String>, exclude: &Option<String>,
-    concurrency: usize, include_tags: bool, file_list: &Option<String>, packaged: bool, package_depth: usize,
+    concurrency: usize, include_tags: bool, file_list: Option<FileList>, packaged: bool, package_depth: usize,
 ) -> Result<ScanConfig> {
     let scan_config = ScanConfig {
         job_id: job_id.to_string(),
@@ -160,7 +163,7 @@ pub fn initialize_scan_config(
         include_tags,
         observation_plan: None,
         metadata_scope: MetadataScope::default(),
-        file_list: file_list.clone(),
+        file_list,
         packaged,
         package_depth,
     };
@@ -218,7 +221,7 @@ mod redaction_tests {
                 &exclude,
                 1,
                 false,
-                &None,
+                None,
                 false,
                 0,
             );
@@ -244,7 +247,7 @@ mod redaction_tests {
                 &None,
                 1,
                 false,
-                &None,
+                None,
                 false,
                 0,
             )?;

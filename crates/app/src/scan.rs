@@ -2,6 +2,7 @@
 use std::{num::NonZeroUsize, time::Duration};
 
 use data_mover::filter::parse_filter_expression;
+use data_mover::storage::NamespaceReadPolicy;
 #[cfg(feature = "license")]
 use licensing::{get_global_license, verify::quick_verify};
 use tokio_util::sync::CancellationToken;
@@ -78,15 +79,24 @@ pub async fn scan(request: ScanRequest<'_>, mut config: AppConfig) -> Result<()>
     }
 }
 
+pub(crate) fn read_policy(config: &ScanConfig) -> NamespaceReadPolicy {
+    NamespaceReadPolicy {
+        operation_timeout: Duration::from_secs(config.operation_timeout_secs),
+        recovery_window: Duration::from_secs(config.recovery_window_secs),
+        retry_interval: Duration::from_millis(100),
+    }
+}
+
 fn walk_options(depth: u32, include: Option<&str>, exclude: Option<&str>, config: &ScanConfig) -> Result<WalkOptions> {
+    let policy = read_policy(config);
     Ok(WalkOptions {
         depth: NonZeroUsize::new(depth as usize).map(NonZeroUsize::get),
         match_expressions: include.map(parse_filter_expression).transpose()?,
         exclude_expressions: exclude.map(parse_filter_expression).transpose()?,
         concurrency: config.concurrency,
         include_tags: config.include_tags,
-        operation_timeout: Some(Duration::from_secs(config.operation_timeout_secs)),
-        recovery_window: Some(Duration::from_secs(config.recovery_window_secs)),
+        operation_timeout: Some(policy.operation_timeout),
+        recovery_window: Some(policy.recovery_window),
         ..WalkOptions::default()
     })
 }

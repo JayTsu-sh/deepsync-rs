@@ -15,7 +15,7 @@ use data_mover::{
     traversal::{
         Checkpoint, DirectoryStatistics, FailureScope, Resumable, ScanFailure, ScanFailureSignal, TraversalItem,
         TraversalOrder, TraversalOutcome, TraversalRecoveryResume, TraversalRecoveryStatus, TraversalRequest,
-        TraversalResume, TraversalSession, TraversalSource, TraversalTerminalFailure,
+        TraversalResume, TraversalSession, TraversalTerminalFailure,
     },
 };
 use std::{
@@ -68,13 +68,13 @@ impl StorageContext {
         let mut request = self.traversal_request(None, options, false)?;
         request.consumer_completion_budget = Some(budget);
         request.consumer_max_inflight = window;
-        let (source, failure) = ScanFailureSignal::source(&self.roles, options.operation_timeout)?;
-        Ok((source.traverse(request), failure))
+        let execution = self.start_traversal(request, options)?;
+        Ok((execution.session, execution.failure))
     }
 
     fn traversal(&self, sub: Option<&Path>, options: &WalkOptions, blocks: bool) -> Result<TraversalSession> {
-        let (source, _) = ScanFailureSignal::source(&self.roles, options.operation_timeout)?;
-        Ok(source.traverse(self.traversal_request(sub, options, blocks)?))
+        let request = self.traversal_request(sub, options, blocks)?;
+        Ok(self.start_traversal(request, options)?.session)
     }
 
     /// 产品显式选择扫描顺序及恢复语义；不由 backend 或数据库开关推断。
@@ -552,7 +552,7 @@ pub struct WalkOptions {
     pub metadata_scope: MetadataScope,
     /// 单个远程存储操作的等待上限；独立于自动恢复，不包含消费者背压。
     pub operation_timeout: Option<std::time::Duration>,
-    /// 调用方显式选择的故障恢复窗口；None 直接报告失败，不自动重连。
+    /// 仅 scan_source 可启用恢复窗口。普通、受控和编号遍历均拒绝重放。
     pub recovery_window: Option<std::time::Duration>,
     pub depth: Option<usize>,
     pub match_expressions: Option<FilterExpression>,

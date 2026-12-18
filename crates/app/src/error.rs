@@ -4,11 +4,13 @@ use std::fmt::{Display, Formatter};
 use std::fs::TryLockError;
 use std::num::TryFromIntError;
 use std::path::{Path, PathBuf};
+use std::str::Utf8Error;
 use std::time::SystemTimeError;
 
 // 外部crate
 use data_mover::error::StorageError as DataMoverStorageError;
-use data_mover::model::{BackendKind, SnapshotDecodeError};
+use data_mover::model::{BackendKind, ModelValueError, SnapshotDecodeError};
+use data_mover::storage::endpoint::EndpointError;
 use data_mover::transfer::{TransferFailure, TransferValueError};
 use data_mover::traversal::TraversalTerminalFailure;
 use db::error::DatabaseError;
@@ -383,6 +385,26 @@ pub enum AppError {
         source: Box<AppError>,
     },
 
+    #[error("文件清单第 {line} 行无效，需要 UTF-8 编码，{source}")]
+    FileListEncoding {
+        line: usize,
+        #[source]
+        source: Utf8Error,
+    },
+    #[error("文件清单端点配置无效，{0}")]
+    FileListEndpoint(#[source] EndpointError),
+    #[error("文件清单第 {line} 行无效，{source}")]
+    FileListComponent {
+        line: usize,
+        #[source]
+        source: EndpointError,
+    },
+    #[error("文件清单第 {line} 行无效，{source}")]
+    FileListPath {
+        line: usize,
+        #[source]
+        source: ModelValueError,
+    },
     /// 配置错误
     #[error("Configuration error: {0}")]
     ConfigError(String),
@@ -446,6 +468,11 @@ impl AppError {
             _ => false,
         }
     }
+    /// 任务终态同时要求用户请求和执行层确认。内部停止信号不代表用户取消。
+    pub fn is_user_cancellation(&self, requested: bool) -> bool {
+        requested && self.is_confirmed_cancellation()
+    }
+
     /// 仅识别执行层确认的取消。调用方还需核实取消来自用户请求。
     pub fn is_confirmed_cancellation(&self) -> bool {
         match self {

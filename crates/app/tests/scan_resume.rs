@@ -1,5 +1,6 @@
 //! Real CLI termination and restart against ClickHouse.
 #![cfg(feature = "lab-fault-injection")]
+#![recursion_limit = "256"]
 
 use app::{
     callback::CallbackEndpoint,

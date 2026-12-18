@@ -11,8 +11,14 @@ use tokio_util::sync::CancellationToken;
 use tracing::debug;
 
 pub(crate) async fn remove_tree(
-    storage: &Storage, sub: Option<&Path>, concurrency: usize, mut progress: impl FnMut(&DeleteTreeCompletion),
+    storage: &Storage, sub: Option<&Path>, concurrency: usize, cancel: &CancellationToken,
+    mut progress: impl FnMut(&DeleteTreeCompletion),
 ) -> Result<DeleteTreeCompletion> {
+    if cancel.is_cancelled() {
+        return Err(StorageError::Cancelled);
+    }
+    let stop = cancel.child_token();
+    let _guard = stop.clone().drop_guard();
     let mut session = delete_tree(
         storage,
         DeleteTreeRequest {
@@ -20,7 +26,7 @@ pub(crate) async fn remove_tree(
             delete_root: true,
             max_inflight_operations: NonZeroUsize::new(concurrency).unwrap_or(NonZeroUsize::MIN),
             max_buffered_items: NonZeroUsize::new(128).unwrap_or(NonZeroUsize::MIN),
-            cancel: CancellationToken::new(),
+            cancel: stop,
         },
     )
     .map_err(StorageError::from)?;
@@ -36,11 +42,8 @@ pub(crate) async fn remove_tree(
         }
         progress(&counts);
     }
-    let result = finish(session.finish().await);
-    if let Some(error) = failure {
-        return Err(error);
-    }
-    result
+    // 取消后原生层会丢弃尚未交付的回执，已收到的成功数只能作为下界。
+    finish(counts, failure, session.finish().await)
 }
 
 fn record(counts: &mut DeleteTreeCompletion, item: DeleteTreeItem) -> Result<()> {
@@ -61,11 +64,30 @@ fn record(counts: &mut DeleteTreeCompletion, item: DeleteTreeItem) -> Result<()>
     }
 }
 
-fn finish(outcome: std::result::Result<DeleteTreeOutcome, DeleteTreeTerminalFailure>) -> Result<DeleteTreeCompletion> {
-    match outcome? {
-        DeleteTreeOutcome::Cancelled => Err(StorageError::Cancelled),
-        DeleteTreeOutcome::Completed(receipt) => Ok(receipt),
-    }
+fn finish(
+    confirmed: DeleteTreeCompletion, first: Option<StorageError>,
+    outcome: std::result::Result<DeleteTreeOutcome, DeleteTreeTerminalFailure>,
+) -> Result<DeleteTreeCompletion> {
+    let terminal = match outcome {
+        Err(error) => Some(StorageError::from(error)),
+        Ok(DeleteTreeOutcome::Cancelled) => Some(StorageError::Cancelled),
+        Ok(DeleteTreeOutcome::Completed(receipt))
+            if receipt != confirmed || (receipt.entry_failures > 0 && first.is_none()) =>
+        {
+            Some(StorageError::DeleteReceiptMismatch(receipt))
+        }
+        Ok(DeleteTreeOutcome::Completed(_)) => None,
+    };
+    let (source, additional) = match (first, terminal) {
+        (None, None) => return Ok(confirmed),
+        (None, Some(error)) => (error, None),
+        (Some(entry), terminal) => (entry, terminal.map(Box::new)),
+    };
+    Err(StorageError::DeleteIncomplete {
+        confirmed,
+        source: Box::new(source),
+        additional,
+    })
 }
 
 #[cfg(test)]

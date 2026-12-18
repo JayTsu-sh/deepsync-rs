@@ -250,9 +250,13 @@ async fn namespace_symlinks_and_recursive_delete_use_storage_roles() -> TestResu
     );
     let directory = observe_path(storage.storage(), Path::new("a")).await?;
     let mut latest = None;
-    let done = deletion::remove_tree(storage.storage(), Some(directory.get_relative_path()), 4, |counts| {
-        latest = Some(*counts)
-    })
+    let done = deletion::remove_tree(
+        storage.storage(),
+        Some(directory.get_relative_path()),
+        4,
+        &CancellationToken::new(),
+        |counts| latest = Some(*counts),
+    )
     .await?;
     assert_eq!(latest, Some(done));
     assert_eq!(

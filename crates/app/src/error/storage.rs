@@ -1,4 +1,5 @@
-use std::iter;
+use crate::storage_factory::StorageRole;
+use std::{iter, time::Duration};
 
 use data_mover::error::StorageError as NativeStorageError;
 use data_mover::integrity::{IntegrityIgnored, IntegritySide as NativeIntegritySide};
@@ -14,11 +15,11 @@ use crate::integrity_check::{MismatchDataField, MismatchMetaField};
 use data_mover::traversal::RemoteScanFailure;
 use data_mover::{
     metadata::{ApplicationFailureKind, MetadataApplicationFailure, MetadataPlanError},
-    model::{BackendKind, EntryOperationFailure, FailureClass, ModelValueError, StoragePath},
+    model::{BackendKind, EntryOperationFailure, FailureClass, ModelValueError, StoragePath, Transience},
     probes::ProbeFailure,
     storage::{
-        BackendConnectError, CapabilityUnavailable, CreateDirectoryAllFailure, DeleteTreeTerminalFailure,
-        NamespaceReadFailure, PurgeFailure, StorageRoleFailure,
+        BackendConnectError, CapabilityUnavailable, CreateDirectoryAllFailure, DeleteTreeCompletion,
+        DeleteTreeTerminalFailure, NamespaceReadFailure, PurgeFailure, StorageRoleFailure,
     },
     tar_pack::TarFailure,
     transfer::{DirectPatchError, TransferFailure, TransferOutcome, TransferValueError},
@@ -148,6 +149,26 @@ pub enum StorageError {
         #[source]
         source: StorageRoleFailure,
     },
+    #[error("无法读取软链接原值 {path}, side={side:?}: {source}")]
+    IntegrityLinkRead {
+        path: StoragePath,
+        side: NativeIntegritySide,
+        #[source]
+        source: Box<StorageError>,
+    },
+    #[error("写入软链接自身属性失败 {path}，已确认 {completed} 项，结果未知 {unconfirmed}，{source}，{}", role_diagnostic(.source))]
+    LinkMetadataWrite {
+        path: StoragePath,
+        completed: usize,
+        unconfirmed: bool,
+        #[source]
+        source: StorageRoleFailure,
+    },
+    #[error("软链接观察缺失、身份变化或编码不可比 {path}, side={side:?}")]
+    IntegrityLinkUnavailable {
+        path: StoragePath,
+        side: NativeIntegritySide,
+    },
     #[error("Data mismatch: {0:?}")]
     MismatchData(Vec<MismatchDataField>),
     #[error("Metadata mismatch: {0:?}")]
@@ -181,6 +202,12 @@ pub enum StorageError {
     Capability(#[from] CapabilityUnavailable),
     #[error(transparent)]
     BackendConnect(#[from] BackendConnectError),
+    #[error("{role:?} {backend:?} storage open timed out after {limit:?}")]
+    StorageOpenTimeout {
+        role: StorageRole,
+        backend: BackendKind,
+        limit: Duration,
+    },
     #[error(transparent)]
     TransferValue(#[from] TransferValueError),
     #[error("{0}{diagnostic}", diagnostic = traversal_diagnostic_suffix(.0))]
@@ -199,6 +226,17 @@ pub enum StorageError {
     TraversalObservation(Box<ObservationFailure>),
     #[error(transparent)]
     DeleteTraversal(#[from] DeleteTreeTerminalFailure),
+    #[error("删除未完成，已确认 {} 项、{} 目录、{} 失败。{source}{}", .confirmed.deleted_entries,
+        .confirmed.deleted_directories, .confirmed.entry_failures,
+        .additional.as_ref().map(|e| format!("。会话收尾失败 {e}")).unwrap_or_default())]
+    DeleteIncomplete {
+        confirmed: DeleteTreeCompletion,
+        #[source]
+        source: Box<StorageError>,
+        additional: Option<Box<StorageError>>,
+    },
+    #[error("删除会话回执与逐项结果不一致，收到 {0:?}")]
+    DeleteReceiptMismatch(DeleteTreeCompletion),
     #[error(transparent)]
     Json(#[from] serde_json::Error),
     #[error(transparent)]
@@ -239,6 +277,17 @@ impl StorageError {
                 if error.class() == FailureClass::NotFound)
     }
     pub fn is_cancelled(&self) -> bool {
+        if let Self::DeleteIncomplete { source, additional, .. } = self {
+            return source.is_cancelled() && additional.as_deref().is_none_or(Self::is_cancelled);
+        }
+        if let Self::LinkMetadataWrite {
+            source: StorageRoleFailure::Entry(error),
+            unconfirmed: false,
+            ..
+        } = self
+        {
+            return error.class() == FailureClass::Cancelled && error.transience() != Transience::Unknown;
+        }
         matches!(
             self,
             Self::Cancelled | Self::MetadataVerification(MetadataVerificationError::Cancelled)
@@ -260,7 +309,7 @@ impl StorageError {
                 StorageRoleFailure::Entry(cause) => cause.class() == FailureClass::Cancelled,
                 StorageRoleFailure::Session(cause) => cause.class() == FailureClass::Cancelled,
             }))
-            || matches!(self, Self::HistoryCleanupVerification { source, .. } if source.is_cancelled())
+            || matches!(self, Self::HistoryCleanupVerification { source, .. } | Self::IntegrityLinkRead { source, .. } if source.is_cancelled())
             || matches!(self, Self::DirectPatch(error) if error.is_cancelled())
     }
 }

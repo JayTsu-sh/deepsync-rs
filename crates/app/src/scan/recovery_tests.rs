@@ -125,7 +125,11 @@ async fn a_caller_can_select_a_recovery_window_without_inheriting_the_scan_budge
         ..WalkOptions::default()
     };
     let mut execution = storage
-        .start_traversal(TraversalRequest::new(StoragePath::root()), &options)
+        .start_traversal_with_resume(
+            TraversalRequest::new(StoragePath::root()),
+            &options,
+            TraversalRecoveryResume::RestartRoot,
+        )
         .unwrap();
     assert!(execution.recovery.is_some());
     timeout(Duration::from_secs(1), async {
@@ -138,4 +142,16 @@ async fn a_caller_can_select_a_recovery_window_without_inheriting_the_scan_budge
         execution.failure.failure().unwrap().kind,
         RemoteScanFailureKind::OperationTimedOut
     );
+}
+
+#[tokio::test]
+async fn ordinary_walk_cannot_enable_replay_without_a_resume_consumer() {
+    let mut storage = storage();
+    storage.reconnect_config = Some(reconnect_config());
+    let options = WalkOptions {
+        operation_timeout: Some(Duration::from_millis(10)),
+        recovery_window: Some(Duration::from_millis(60)),
+        ..WalkOptions::default()
+    };
+    assert!(storage.walkdir(None, options).await.is_err());
 }

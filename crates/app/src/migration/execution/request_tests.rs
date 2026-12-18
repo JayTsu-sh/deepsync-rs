@@ -40,8 +40,7 @@ async fn begin_job_copy(database: &ClickHouseDatabase, job: &SyncJobConfig) -> R
         &plan,
         &AppConfig::fetch()?,
         Uuid::new_v4().to_string(),
-    )
-    .await?;
+    )?;
     begin_copy_catalogue(database, &request).await
 }
 

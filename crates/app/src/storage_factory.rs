@@ -7,11 +7,13 @@ use data_mover::storage::{
     NfsBackendConfig, S3BackendConfig, Storage,
 };
 use data_mover::storage::{HdfsConfig, HdfsKerberosCredentials};
+use std::time::Duration;
 use std::{
     num::NonZeroUsize,
     path::{Path, PathBuf},
 };
-use tokio::fs::create_dir_all;
+use tokio::{fs::create_dir_all, time::timeout};
+use tokio_util::sync::CancellationToken;
 use utils::app_config::{AppConfig, HdfsClientConfig, StorageConfig};
 
 use crate::error::{AppError, Result};
@@ -69,6 +71,24 @@ pub async fn create_storage_for_role(
         create_storage_options(storage_type, block_size, ensure_dir, role, &storage)?,
     )
     .await?)
+}
+
+/// 仅限打开已有端点。创建目录等带副作用的初始化不能在这里超时丢弃。
+pub(crate) async fn open_existing(
+    path: &str, block_size: Option<u64>, role: StorageRole, limit: Duration, cancel: &CancellationToken,
+) -> Result<StorageContext> {
+    let backend = backend_kind_from_location(path);
+    let open = create_storage_for_role(path, block_size, false, role);
+    tokio::select! {
+        biased;
+        () = cancel.cancelled() => Err(StorageError::Cancelled.into()),
+        result = async {
+            if backend == BackendKind::Local {
+                return open.await;
+            }
+            timeout(limit, open).await.map_err(|_| StorageError::StorageOpenTimeout { role, backend, limit })?
+        } => result,
+    }
 }
 
 /// 统一存储工厂使用的类型化选项。
@@ -209,13 +229,37 @@ pub fn canonicalize_path(value: &str) -> std::io::Result<String> {
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
+    use crate::error::Result;
     use data_mover::model::BackendKind;
     use std::collections::HashMap;
     use std::path::PathBuf;
+    use tokio::time::timeout;
 
     use utils::app_config::{HdfsClientConfig, HdfsKerberosConfig, StorageConfig, StorageRoleConfig};
 
     use super::{StorageRole, create_storage_options};
+
+    #[tokio::test]
+    async fn open_existing_limits_silent_remote_initialization() -> Result<()> {
+        use crate::error::{AppError, StorageError};
+        use std::time::Duration;
+        use tokio::net::TcpListener;
+        use tokio_util::sync::CancellationToken;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let address = listener.local_addr()?;
+        let url = format!("s3://fixture:fixture-only@deadline.{address}/source");
+        let budget = Duration::from_millis(500);
+        let result = super::open_existing(&url, None, StorageRole::Source, budget, &CancellationToken::new()).await;
+        assert!(
+            matches!(result, Err(AppError::StorageError(StorageError::StorageOpenTimeout {
+            role: StorageRole::Source, backend: BackendKind::S3, limit
+        })) if limit == budget)
+        );
+        // 监听队列中确实有请求，避免仅验证了 URL 解析。
+        assert!(timeout(budget, listener.accept()).await.is_ok());
+        Ok(())
+    }
 
     #[test]
     fn hdfs_options_select_credentials_for_the_requested_role() {
