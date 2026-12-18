@@ -5,6 +5,7 @@ use serde::{
     de::{Error as DeError, MapAccess, Visitor, value::MapAccessDeserializer},
     ser::SerializeStruct,
 };
+use std::cmp::Reverse;
 use std::collections::{BTreeSet, HashMap};
 use std::fmt;
 use task_model::report::{EXTENSION_TOP_N, ExtensionStatEntry, MAX_EXTENSION_KEY_BYTES as MAX_KEY_BYTES};
@@ -158,18 +159,11 @@ impl<'de> Deserialize<'de> for ExtensionStats {
                         return Err(A::Error::custom("unsupported extension statistics checkpoint"));
                     }
                 };
-                if let Some(key) = first {
-                    stats.record(&key, size, count);
-                } else {
-                    stats.record_omitted(size, count);
-                }
+                let mut ranking = BTreeSet::new();
+                stats.record_legacy(&mut ranking, first, size, count);
                 while let Some(BoundedKey(key)) = map.next_key()? {
                     let (size, count): (i64, usize) = map.next_value()?;
-                    if let Some(key) = key {
-                        stats.record(&key, size, count);
-                    } else {
-                        stats.record_omitted(size, count);
-                    }
+                    stats.record_legacy(&mut ranking, key, size, count);
                 }
                 Ok(stats)
             }
@@ -200,14 +194,64 @@ impl ExtensionStats {
     /// 旧查询排除了 NULL 后缀。只在确认过的普通文件快照上补齐缺失量。
     pub(super) fn restore_empty_suffix(&mut self, bytes: i64, count: usize) {
         if self.legacy && bytes >= self.totals.0 && self.totals.0 >= 0 && count > self.totals.1 {
-            self.record("", bytes - self.totals.0, count - self.totals.1);
+            let mut ranking = self
+                .candidates
+                .iter()
+                .filter(|(key, _)| !key.is_empty())
+                .map(|(key, value)| (Reverse(value.weight), key.clone()))
+                .collect();
+            self.record_legacy(
+                &mut ranking,
+                Some(String::new()),
+                bytes - self.totals.0,
+                count - self.totals.1,
+            );
         }
     }
 
-    fn record_omitted(&mut self, size: i64, count: usize) {
+    // 旧映射的值已按后缀汇总。只按实际字节排名，不能继承被淘汰项的估计权重。
+    // 空后缀还需合并旧查询遗漏的 NULL，保留它直到对账结束。
+    fn record_legacy(
+        &mut self, ranking: &mut BTreeSet<(Reverse<i64>, String)>, key: Option<String>, size: i64, count: usize,
+    ) {
         self.totals.0 += size;
         self.totals.1 += count;
-        self.approximate = true;
+        let Some(key) = key
+            .map(|key| key.to_lowercase())
+            .filter(|key| key.len() <= MAX_KEY_BYTES)
+        else {
+            self.approximate = true;
+            return;
+        };
+        if let Some(value) = self.candidates.get_mut(&key) {
+            ranking.remove(&(Reverse(value.weight), key.clone()));
+            value.add(size, count);
+            if !key.is_empty() {
+                ranking.insert((Reverse(value.weight), key));
+            }
+            return;
+        }
+        if self.candidates.len() == CAPACITY {
+            self.approximate = true;
+            let Some((Reverse(bytes), suffix)) = ranking.last() else {
+                return;
+            };
+            if !key.is_empty() && (size < *bytes || (size == *bytes && key >= *suffix)) {
+                return;
+            }
+            self.candidates.remove(suffix);
+            ranking.pop_last();
+        }
+        if !key.is_empty() {
+            ranking.insert((Reverse(size), key.clone()));
+        }
+        self.candidates.insert(
+            key,
+            Candidate {
+                weight: size,
+                observed: (size, count),
+            },
+        );
     }
 
     pub(super) fn record(&mut self, ext: &str, size: i64, count: usize) {
@@ -391,6 +435,42 @@ mod tests {
         assert!(report.iter().all(|e| e.approximate));
         assert_eq!(report.iter().map(|e| e.count).sum::<usize>(), 4098);
         assert_eq!(report.iter().map(|e| e.total_size).sum::<i64>(), 14096);
+        Ok(())
+    }
+
+    #[test]
+    fn legacy_totals_rank_by_bytes_and_suffix_in_either_input_order() -> serde_json::Result<()> {
+        let mut pairs = (0..CAPACITY).map(|i| format!(r#""k{i:03}":[2,1]"#)).collect::<Vec<_>>();
+        pairs.push(r#""z":[1,1]"#.into());
+        for _ in 0..2 {
+            let mut stats: ExtensionStats = serde_json::from_str(&format!("{{{}}}", pairs.join(",")))?;
+            assert_eq!(stats.totals, (513, 257));
+            for (i, (key, value)) in stats.top(EXTENSION_TOP_N).into_iter().enumerate() {
+                assert_eq!(key, &format!("k{i:03}"));
+                assert_eq!(value, &(2, 1));
+            }
+            stats.restore_empty_suffix(514, 258);
+            assert_eq!(stats.report()[0].extension, "k000");
+            assert_eq!(stats.totals, (514, 258));
+            assert_eq!(stats.candidates.len(), CAPACITY);
+            pairs.reverse();
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn legacy_restore_keeps_empty_suffix_and_merges_case_variants() -> serde_json::Result<()> {
+        let mut pairs = vec![r#""":[1,1],"Ä":[7,1],"ä":[3,2]"#.to_owned()];
+        pairs.extend((0..512).map(|i| format!(r#""k{i:03}":[2,1]"#)));
+        let mut stats: ExtensionStats = serde_json::from_str(&format!("{{{}}}", pairs.join(",")))?;
+        stats.restore_empty_suffix(1045, 517);
+        let report = stats.report();
+        assert_eq!(report[0].extension, "");
+        assert_eq!((report[0].total_size, report[0].count), (11, 2));
+        assert_eq!(report[1].extension, "ä");
+        assert_eq!((report[1].total_size, report[1].count), (10, 3));
+        assert_eq!(report.iter().map(|e| e.total_size).sum::<i64>(), 1045);
+        assert_eq!(report.iter().map(|e| e.count).sum::<usize>(), 517);
         Ok(())
     }
 
