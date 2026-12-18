@@ -376,7 +376,26 @@ pub async fn ace_copy_cmd(
 pub async fn rm_cmd(path: &str) -> Result<()> {
     info!("执行删除命令，路径: {}", redact_storage_url(path));
 
-    delete_tree(path).await?;
+    let cancel = CancellationToken::new();
+    let deletion = delete_tree(path, &cancel);
+    tokio::pin!(deletion);
+    tokio::select! {
+        biased;
+        signal = ctrl_c() => {
+            // 原生会话停止调度后仍需等待已发出的删除收尾。
+            cancel.cancel();
+            let outcome = deletion.await;
+            match (signal, outcome) {
+                (Err(source), Err(deletion)) => return Err(CliError::DeleteSignalFailure {
+                    source,
+                    deletion: Box::new(deletion),
+                }),
+                (Err(source), Ok(_)) => return Err(source.into()),
+                (Ok(()), result) => { result?; }
+            }
+        }
+        result = &mut deletion => { result?; }
+    }
 
     Ok(())
 }

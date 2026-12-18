@@ -5,7 +5,8 @@ use std::sync::{
     atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
 };
 
-use super::pipeline::{PipelineConfig, cleanup_check, read_policy};
+use super::pipeline::{PipelineConfig, cleanup_check};
+use crate::scan::read_policy;
 use db::ClickHouseDatabase;
 use task_model::migration::MigrationMode;
 use tokio::sync::Semaphore;
@@ -38,7 +39,7 @@ use crate::scan::source::WalkOptions;
 use crate::storage_factory::{StorageRole, create_storage_for_role};
 use crate::task_stream::{combine_copy_results, finish_copy_phase};
 use data_mover::model::BackendKind;
-use std::{num::NonZeroUsize, time::Duration};
+use std::num::NonZeroUsize;
 use tokio::task::JoinSet;
 
 /// 大文件日志阈值（512 MiB）
@@ -88,7 +89,7 @@ impl LocalMigration {
                         filter_time_anchor: scan_config.filter_time_anchor,
                         observation_plan: scan_config.observation_plan,
                         metadata_scope: scan_config.metadata_scope,
-                        operation_timeout: Some(Duration::from_secs(app_config.scan.operation_timeout_secs)),
+                        operation_timeout: Some(read_policy(&app_config.scan).operation_timeout),
                         match_expressions: scan_config.match_expressions.clone(),
                         exclude_expressions: scan_config.exclude_expressions.clone(),
                         concurrency: scan_config.concurrency,
@@ -104,7 +105,7 @@ impl LocalMigration {
             Some(
                 DirectoryWalker::new(scan_config)
                     .with_cancellation(Some(task_cancel.clone()))
-                    .with_file_list_read_policy(read_policy(app_config))
+                    .with_read_policy(read_policy(&app_config.scan))
                     .walk()
                     .await?,
             )

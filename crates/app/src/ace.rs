@@ -44,7 +44,7 @@ async fn copy_directory_aces(
         exclude,
         concurrency,
         false, // include_tags参数，暂设为false
-        &None, // file_list参数，暂设为None
+        None,  // file_list参数，暂设为None
         false, // packaged
         0,     // package_depth
     )?;
@@ -221,7 +221,7 @@ async fn list_directory_security_info(
         exclude,
         app_config.scan.concurrency,
         false, // include_tags参数，暂设为false
-        &None, // file_list参数，暂设为None
+        None,  // file_list参数，暂设为None
         false, // packaged
         0,     // package_depth
     )?;

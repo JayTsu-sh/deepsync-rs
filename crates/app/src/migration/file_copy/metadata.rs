@@ -180,6 +180,43 @@ pub(crate) async fn set_metadata(
     Ok(())
 }
 
+/// 校验修复只提交要更新的字段。软链接不请求 chmod，绑定后端处理组合参数里的 mode。
+/// 调用方负责复核名称、原值和属性。
+pub(crate) async fn apply_link_metadata(
+    storage: &Storage, path: &StoragePath, expected: EntryIdentityKey, owner: Option<(u32, u32)>,
+    modified: Option<StorageTimestamp>, cancel: &CancellationToken,
+) -> Result<()> {
+    let mut mutations = Vec::new();
+    if let Some((uid, gid)) = owner {
+        mutations.push(MetadataMutation::NumericOwnership(OwnershipMode {
+            uid,
+            gid,
+            mode: 0o777,
+        }));
+    }
+    if modified.is_some() {
+        mutations.push(MetadataMutation::Timestamps(TimestampMetadata {
+            accessed: None,
+            modified,
+            created: None,
+        }));
+    }
+    storage
+        .metadata()?
+        .apply_bound_entry(EntryKind::Symlink, path, expected, mutations, cancel.clone())
+        .await
+        .map_err(|failure| match failure.error {
+            None => StorageError::Cancelled,
+            Some(error) => StorageError::LinkMetadataWrite {
+                path: path.clone(),
+                completed: failure.completed,
+                unconfirmed: failure.write_unconfirmed,
+                source: error,
+            },
+        })?;
+    Ok(())
+}
+
 pub(crate) async fn set_entry_metadata(
     storage: &Storage, entry: &ObservedEntry, cancel: Option<CancellationToken>,
 ) -> Result<()> {

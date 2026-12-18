@@ -215,6 +215,8 @@ pub(crate) fn consumer(endpoint: &CallbackEndpoint) -> Arc<Mutex<StatisticConsum
 
 #[tokio::test]
 #[cfg(target_os = "linux")]
+// fork 到 exec 之间可能短暂继承其他线程持有的作业锁。
+#[serial_test::serial(job_lease_fork)]
 async fn callback_client_initialization_failure_keeps_diagnostics_pending() {
     // 仅在子进程中清空系统根证书来源，避免影响并行测试的 HTTP 客户端。
     const CHILD: &str = "DEEPSYNC_TEST_EMPTY_ROOTS";
@@ -714,6 +716,7 @@ async fn direct_callback_preserves_entire_overflow_after_final_rejection() {
 
 #[cfg(target_os = "linux")]
 #[tokio::test]
+#[serial_test::serial(job_lease_fork)]
 async fn rejected_remote_final_preserves_files_after_consumer_drop() {
     const CHILD: &str = "DEEPSYNC_TEST_REMOTE_FILES";
     let Ok(case) = env::var(CHILD) else {

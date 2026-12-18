@@ -2,7 +2,8 @@
 
 use std::{mem, sync::Arc, time::Instant};
 
-use super::pipeline::{PipelineConfig, cleanup_check, read_policy};
+use super::pipeline::{PipelineConfig, cleanup_check};
+use crate::scan::read_policy;
 use db::{ClickHouseDatabase, INCREMENTAL_SCAN_TABLE_BASE_NAME};
 use task_model::StorageEntryMessage;
 use task_model::migration::{MigrationMode, TargetCleanupPolicy};
@@ -83,7 +84,7 @@ impl LocalMigration {
                     .copy_database_execution()
                     .map(|execution| execution.token().clone()),
             )
-            .with_file_list_read_policy(read_policy(app_config))
+            .with_read_policy(read_policy(&app_config.scan))
             .walk()
             .await?;
 
@@ -382,7 +383,7 @@ impl LocalMigration {
                     &dest_storage_phase_b,
                     is_source_reserved,
                     copy,
-                    SourceAbsenceCheck::for_execution(read_policy(app_config), cancel),
+                    SourceAbsenceCheck::for_execution(read_policy(&app_config.scan), cancel),
                 )
                 .await?;
             }

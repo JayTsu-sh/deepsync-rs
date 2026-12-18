@@ -8,6 +8,7 @@ pub use data_mover::storage::DeleteTreeCompletion;
 pub(crate) use progress::remove_tree;
 
 use std::time::Duration;
+use tokio_util::sync::CancellationToken;
 
 // 外部crate
 use data_mover::redact_storage_url;
@@ -15,13 +16,14 @@ use indicatif::{ProgressBar, ProgressStyle};
 use tracing::info;
 use utils::prelude::AppConfig;
 
-use crate::storage_factory::{StorageRole, create_storage_for_role};
+use crate::scan::read_policy;
+use crate::storage_factory::{StorageRole, open_existing};
 
 // 内部模块
-use crate::error::{AppError, Result};
+use crate::error::{AppError, Result, StorageError};
 
 /// 删除指定路径下的所有文件和目录，并实时显示进度
-pub async fn delete_tree(path: &str) -> Result<DeleteTreeCompletion> {
+pub async fn delete_tree(path: &str, cancel: &CancellationToken) -> Result<DeleteTreeCompletion> {
     // 本地文件名允许空白。URL 和 Windows 路径可能在解析时丢失首尾空白，拒绝歧义输入。
     let trimmed = path.trim();
     let ambiguous_url =
@@ -34,7 +36,18 @@ pub async fn delete_tree(path: &str) -> Result<DeleteTreeCompletion> {
 
     info!("开始删除路径: {}", redact_storage_url(path));
 
-    let storage = create_storage_for_role(path, None, false, StorageRole::Destination).await?;
+    if cancel.is_cancelled() {
+        return Err(StorageError::Cancelled.into());
+    }
+    let config = AppConfig::fetch()?;
+    let storage = open_existing(
+        path,
+        None,
+        StorageRole::Destination,
+        read_policy(&config.scan).operation_timeout,
+        cancel,
+    )
+    .await?;
 
     let pb = ProgressBar::new_spinner();
     pb.set_style(
@@ -43,8 +56,8 @@ pub async fn delete_tree(path: &str) -> Result<DeleteTreeCompletion> {
     );
     pb.enable_steady_tick(Duration::from_secs(2));
 
-    let concurrency = AppConfig::fetch()?.delete.concurrency;
-    let result = progress::remove_tree(storage.storage(), None, concurrency, |counts| {
+    let concurrency = config.delete.concurrency;
+    let result = progress::remove_tree(storage.storage(), None, concurrency, cancel, |counts| {
         pb.set_message(format!(
             "{} 文件, {} 目录, {} 失败",
             counts.deleted_entries, counts.deleted_directories, counts.entry_failures
@@ -87,8 +100,19 @@ mod tests {
             "hdfs://example/re\nport",
             "hdfs://example/re\rport",
         ] {
-            assert!(matches!(delete_tree(input).await, Err(AppError::ConfigError(_))));
+            assert!(matches!(
+                delete_tree(input, &CancellationToken::new()).await,
+                Err(AppError::ConfigError(_))
+            ));
         }
+    }
+
+    #[tokio::test]
+    async fn pre_cancelled_deletion_never_opens_storage() {
+        let stop = CancellationToken::new();
+        stop.cancel();
+        let result = delete_tree("missing", &stop).await;
+        assert!(result.is_err_and(|e| e.is_confirmed_cancellation()));
     }
 
     #[cfg(unix)]
@@ -109,7 +133,7 @@ mod tests {
             fs::create_dir(dir)?;
             fs::write(dir.join("item"), b"payload")?;
         }
-        let receipt = delete_tree(&requested.to_string_lossy()).await?;
+        let receipt = delete_tree(&requested.to_string_lossy(), &CancellationToken::new()).await?;
         assert_eq!(receipt.deleted_entries, 1);
         assert_eq!(fs::read(neighbour.join("item"))?, b"payload");
         assert!(!requested.join("item").exists());

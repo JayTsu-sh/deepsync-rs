@@ -9,7 +9,7 @@ use data_mover::{
     },
 };
 
-use crate::error::storage::Result;
+use crate::error::storage::{Result, StorageError};
 use crate::scan::source::WalkOptions;
 use crate::storage_factory::StorageContext;
 
@@ -23,19 +23,29 @@ impl StorageContext {
     pub(crate) fn start_traversal(
         &self, request: TraversalRequest, options: &WalkOptions,
     ) -> Result<TraversalExecution> {
-        self.start_traversal_with_resume(request, options, TraversalRecoveryResume::Checkpoint)
+        // 普通枚举没有回滚副作用或重建编号的协议，禁止在交付后从根重放。
+        if options.recovery_window.is_some() {
+            return Err(StorageError::ConfigError(
+                "Traversal recovery requires a scan resume consumer".into(),
+            ));
+        }
+        self.traverse_once(request, options)
+    }
+
+    fn traverse_once(&self, request: TraversalRequest, options: &WalkOptions) -> Result<TraversalExecution> {
+        let (source, failure) = ScanFailureSignal::source(&self.roles, options.operation_timeout)?;
+        Ok(TraversalExecution {
+            session: source.traverse(request),
+            failure,
+            recovery: None,
+        })
     }
 
     pub(crate) fn start_traversal_with_resume(
         &self, request: TraversalRequest, options: &WalkOptions, resume: TraversalRecoveryResume,
     ) -> Result<TraversalExecution> {
         let Some((config, recovery_window)) = self.reconnect_config.clone().zip(options.recovery_window) else {
-            let (source, failure) = ScanFailureSignal::source(&self.roles, options.operation_timeout)?;
-            return Ok(TraversalExecution {
-                session: source.traverse(request),
-                failure,
-                recovery: None,
-            });
+            return self.traverse_once(request, options);
         };
         let reconnect: TraversalReconnect = Arc::new(move || {
             let config = (*config).clone();

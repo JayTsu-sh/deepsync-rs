@@ -7,12 +7,14 @@ use data_mover::storage::{CopiedAclTarget, CopiedMetadataTarget, CopiedValueTarg
 use data_mover::time_util::now_secs;
 use task_model::metadata::MetadataScope;
 
-use crate::error::Result;
+use crate::config::FileList;
+use crate::error::{AppError, Result};
 use crate::storage_factory::StorageContext;
 
 #[derive(Clone, Debug)]
 pub(crate) struct MigrationPlan {
     pub filter_time_anchor: i64,
+    pub file_list: Option<FileList>,
     pub observation: ObservationPlan,
     pub scope: MetadataScope,
     pub additional_reads: Vec<MetadataRead>,
@@ -127,6 +129,14 @@ pub(crate) struct MetadataRead {
 }
 
 impl MigrationPlan {
+    pub(crate) fn selected_list<'a>(plan: Option<&'a Self>, path: Option<&str>) -> Result<Option<&'a FileList>> {
+        let list = plan.and_then(|plan| plan.file_list.as_ref());
+        if path != list.map(|list| list.selection().path.as_str()) {
+            return Err(AppError::ConfigError("文件清单与准入计划不符".into()));
+        }
+        Ok(list)
+    }
+
     pub async fn compile(source: &StorageContext, destination: &StorageContext, acl: bool) -> Result<Self> {
         // HDFS 保护配置的目标根目录，其路径身份也会随子项写入改变。
         let root_metadata = destination.storage().kind() != BackendKind::Hdfs
@@ -208,6 +218,7 @@ impl MigrationPlan {
         Self {
             root_metadata: false,
             filter_time_anchor: now_secs(),
+            file_list: None,
             observation,
             scope: MetadataScope::default(),
             additional_reads,

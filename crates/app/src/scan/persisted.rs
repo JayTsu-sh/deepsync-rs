@@ -8,7 +8,7 @@ use super::source::{ScanSourceMode, WalkOptions};
 use super::{
     ScanRequest,
     cancellation::{self, ScanCancellation},
-    walk_options,
+    read_policy, walk_options,
 };
 use crate::storage_factory::{StorageContext, canonicalize_path};
 use data_mover::traversal::{Resumable, TraversalOrder};
@@ -25,7 +25,7 @@ use crate::{
     config::{JobType, initialize_consumer_config},
     consumer::{ConsumerManager, TaskStatistics},
     error::{AppError, Result},
-    storage_factory::{StorageRole, create_storage_for_role},
+    storage_factory::{StorageRole, open_existing},
 };
 
 mod batch;
@@ -71,7 +71,7 @@ pub(super) async fn run_persisted(request: ScanRequest<'_>, config: AppConfig) -
         let storage = select! {
             biased;
             _=cancel.cancelled()=>return Err(AppError::ObservationScanCancelled),
-            storage=create_storage_for_role(&source, None, false, StorageRole::Source)=>storage?,
+            storage = open_existing(&source, None, StorageRole::Source, read_policy(&config.scan).operation_timeout, cancellation.token()) => storage?,
         };
         let options = walk_options(depth, include.as_deref(), exclude.as_deref(), &config.scan)?;
         // 只持久化源身份和有效扫描选项的摘要，不保存凭据。

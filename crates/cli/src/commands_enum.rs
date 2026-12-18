@@ -164,7 +164,7 @@ pub enum Commands {
         #[arg(long, value_parser = validate_delta_size_threshold)]
         delta_size_threshold: Option<String>,
 
-        /// File containing list of files to sync
+        /// File containing list of files to sync (single-process only)
         #[arg(long, value_name = "FILE")]
         file_list: Option<String>,
 

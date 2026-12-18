@@ -1,7 +1,5 @@
 //! 编译复制请求并开启代次，数据库执行作用域负责监控与取消。
 
-use std::fs::File;
-
 use crate::migration::plan::MigrationPlan;
 use crate::storage_factory::StorageContext;
 use blake3::Hasher;
@@ -12,10 +10,10 @@ use data_mover::{
 use db::ClickHouseDatabase;
 use db::CopyGenerationStatus;
 use task_model::migration::{
-    CopyBinding, CopyContract, CopyRequestDescriptor, CopyRuntimeSettings, CopySelection, FileSelection,
-    NamespaceBinding, PathMapping, VerificationLevel,
+    CopyBinding, CopyContract, CopyRequestDescriptor, CopyRuntimeSettings, CopySelection, NamespaceBinding,
+    PathMapping, VerificationLevel,
 };
-use tokio::task::spawn_blocking;
+
 use tracing::info;
 use utils::app_config::AppConfig;
 
@@ -26,37 +24,32 @@ use crate::{
 
 pub(super) use crate::job_execution::CopyDatabaseExecution;
 
+pub(super) fn validate_file_list_options(job: &SyncJobConfig) -> Result<()> {
+    if job.file_list.is_some() && (job.r#match.is_some() || job.exclude.is_some() || job.packaged) {
+        return Err(AppError::ConfigError(
+            "文件清单暂不支持同时使用过滤或打包，已拒绝扩大选择".into(),
+        ));
+    }
+    Ok(())
+}
+
 /// 选择摘要固定过滤表达式和清单内容，运行时并发与限速不参与计算。
-async fn compile_selection(job: &SyncJobConfig, metadata: &MigrationPlan) -> Result<CopySelection> {
+fn compile_selection(job: &SyncJobConfig, metadata: &MigrationPlan) -> Result<CopySelection> {
+    validate_file_list_options(job)?;
     let include = job.r#match.as_deref().map(parse_filter_expression).transpose()?;
     let exclude = job.exclude.as_deref().map(parse_filter_expression).transpose()?;
     let relative_time = include
         .iter()
         .chain(exclude.iter())
         .any(FilterExpression::has_relative_time_condition);
-    if job.file_list.is_some()
-        && (include.is_some() || exclude.is_some() || job.packaged || !metadata.scope.latest_version_only)
-    {
+    if job.file_list.is_some() && !metadata.scope.latest_version_only {
         return Err(AppError::ConfigError(
-            "文件清单暂不支持同时使用过滤、打包或历史目标；已拒绝，避免扩大选择或遗漏历史".into(),
+            "文件清单暂不支持历史目标；已拒绝，避免扩大选择或遗漏历史".into(),
         ));
     }
     let native_filter = DslTraversalFilter::new(include, exclude);
-    let file_list = if let Some(path) = job.file_list.clone() {
-        Some(
-            spawn_blocking(move || -> Result<FileSelection> {
-                let mut digest = Hasher::new();
-                digest.update_reader(File::open(&path)?)?;
-                Ok(FileSelection {
-                    path,
-                    digest: digest.finalize().to_hex().to_string(),
-                })
-            })
-            .await??,
-        )
-    } else {
-        None
-    };
+    let file_list =
+        MigrationPlan::selected_list(Some(metadata), job.file_list.as_deref())?.map(|list| list.selection().clone());
     let mut definition = Hasher::new();
     definition.update(b"deepsync/copy-selection/v1\0");
     definition.update(native_filter.selection_key());
@@ -73,11 +66,11 @@ async fn compile_selection(job: &SyncJobConfig, metadata: &MigrationPlan) -> Res
     })
 }
 
-pub(crate) async fn compile_copy_request(
+pub(crate) fn compile_copy_request(
     job: &SyncJobConfig, source: &StorageContext, target: &StorageContext, metadata: &MigrationPlan,
     config: &AppConfig, execution_id: String,
 ) -> Result<CopyRequestDescriptor> {
-    let selection = compile_selection(job, metadata).await?;
+    let selection = compile_selection(job, metadata)?;
     let namespace = |storage: &StorageContext| {
         let identity = storage.storage().identity();
         NamespaceBinding {
@@ -200,6 +193,8 @@ mod tests {
     }
 
     #[test]
+    // 此用例断言最后一个描述符关闭后可以立即重取锁，不能与创建子进程的测试重叠。
+    #[serial_test::serial(job_lease_fork)]
     fn same_database_job_cannot_be_recovered_while_running_in_another_directory() -> Result<()> {
         let first = tempfile::tempdir()?;
         let second = tempfile::tempdir()?;
@@ -216,6 +211,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial(job_lease_fork)]
     fn directory_lock_failure_releases_the_job_identity_lock() -> Result<()> {
         let directory = tempfile::tempdir()?;
         let job = job(directory.path());

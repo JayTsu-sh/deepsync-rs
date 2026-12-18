@@ -117,6 +117,11 @@ pub async fn send(
         if !config.source_cleanup.retains_source() {
             return Err(AppError::RemoteSourceCleanupUnavailable);
         }
+        if config.file_list.is_some() {
+            return Err(AppError::ConfigError(
+                "双进程模式不支持 --file-list，已拒绝扩大迁移范围".into(),
+            ));
+        }
         if config.packaged {
             return Err(AppError::ConfigError("双进程模式不支持打包迁移".into()));
         }

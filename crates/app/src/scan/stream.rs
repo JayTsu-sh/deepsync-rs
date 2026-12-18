@@ -1,5 +1,5 @@
 //! 不落库扫描的轻量通道；与持久化通道共享取消及故障域。
-use super::statistics::scan_capabilities;
+use super::{read_policy, statistics::scan_capabilities};
 use crate::error::StorageError;
 use crate::scan::source::{ResumableScan, ResumableScanItem, ScanSourceMode};
 use crate::{
@@ -7,7 +7,7 @@ use crate::{
     consumer::{ConsumerManager, TaskStatistics},
     error::{AppError, Result},
     scan::{ScanRequest, cancellation::ScanCancellation, progress::ScanProgress, walk_options},
-    storage_factory::{StorageRole, create_storage_for_role},
+    storage_factory::{StorageRole, open_existing},
 };
 use data_mover::{
     model::ObservedEntry,
@@ -20,7 +20,13 @@ use utils::app_config::AppConfig;
 pub(super) async fn run(request: ScanRequest<'_>, config: AppConfig) -> Result<()> {
     let cancel = ScanCancellation::new(request.cancel.clone());
     let storage = cancel
-        .interrupt(create_storage_for_role(request.path, None, false, StorageRole::Source))
+        .interrupt(open_existing(
+            request.path,
+            None,
+            StorageRole::Source,
+            read_policy(&config.scan).operation_timeout,
+            cancel.token(),
+        ))
         .await??;
     let options = walk_options(
         request.depth,
