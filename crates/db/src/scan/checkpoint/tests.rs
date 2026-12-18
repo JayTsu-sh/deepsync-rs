@@ -223,13 +223,14 @@ async fn finalizing_seals_publish_each_cut_and_defer_collection_until_completion
     let store = ScanStore::new(&config, "job").unwrap();
     let mut state = ScanResumeState {
         id: 1,
-        schema_version: 1,
+        schema_version: ScanResumeState::SCHEMA_VERSION,
         version: 1,
         request_key: "checkpoint".into(),
         generation: 1,
         incremental: true,
         phase: RUNNING,
         event_time: 41,
+        filter_time_anchor: 0,
         observed_entries: 10,
         checkpoint: vec![1],
         statistics: String::new(),

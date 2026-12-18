@@ -17,7 +17,7 @@ use crate::execution::queries::{ScanExecute, execute_request, idempotent_insert_
 use crate::execution::read::QuorumRead;
 use crate::execution::recovery::RequestSafety;
 use crate::scan::model::{ABANDONED, ScanResumeState};
-use crate::schema::columns::FILE_SCAN_COLUMNS_DEFINITION;
+use crate::schema::columns::{FILE_SCAN_COLUMNS_DEFINITION, SCAN_RESUME_COLUMNS_DEFINITION};
 use crate::schema::records::IncrementalStorageEntryRecord;
 use crate::{DatabaseError, Result, get_incremental_scan_base_table_name, get_scan_base_table_name};
 
@@ -41,10 +41,7 @@ impl ClickHouseDatabase {
         let table = self.resume_table();
         self.execute(
             &format!(
-                "CREATE TABLE IF NOT EXISTS {table} (id UInt8, schema_version UInt8, version UInt64, \
-             request_key String, generation UInt8, incremental Bool, phase UInt8, event_time Int64, \
-             observed_entries UInt64, checkpoint Array(UInt8), statistics String DEFAULT '', \
-             baseline_snapshot String DEFAULT '', checkpoint_snapshot String DEFAULT '') \
+                "CREATE TABLE IF NOT EXISTS {table} ({SCAN_RESUME_COLUMNS_DEFINITION}) \
              ENGINE = ReplacingMergeTree(version) ORDER BY id SETTINGS {SINGLE_WRITE_SETTINGS}"
             ),
             &[],
@@ -52,10 +49,7 @@ impl ClickHouseDatabase {
         .await?;
         match self
             .sync_client
-            .query(&format!(
-                "SELECT id, schema_version, version, request_key, generation, incremental, phase, \
-             event_time, observed_entries, checkpoint, statistics, baseline_snapshot, checkpoint_snapshot FROM {table} ORDER BY version DESC LIMIT 1"
-            ))
+            .query(&format!("SELECT ?fields FROM {table} ORDER BY version DESC LIMIT 1"))
             .fetch_quorum_one::<ScanResumeState>()
             .await
         {
@@ -301,13 +295,14 @@ mod tests {
     fn state() -> ScanResumeState {
         ScanResumeState {
             id: 1,
-            schema_version: 1,
+            schema_version: ScanResumeState::SCHEMA_VERSION,
             version: 7,
             request_key: "source-options".into(),
             generation: 1,
             incremental: true,
             phase: RUNNING,
             event_time: 42,
+            filter_time_anchor: 0,
             observed_entries: 100,
             checkpoint: vec![1, 2, 3],
             statistics: String::new(),
@@ -321,8 +316,22 @@ mod tests {
         let mut value = state();
         assert!(value.validate("source-options").is_ok());
         assert!(value.validate("other-options").is_err());
-        value.schema_version = 2;
+        value.schema_version = 1;
         assert!(value.validate("source-options").is_err());
+    }
+
+    #[test]
+    fn resume_accepts_a_rolled_back_clock_but_rejects_impossible_filter_times() {
+        let mut value = state();
+        value.event_time = 12_000_000_001;
+        for anchor in [0, 10, 12] {
+            value.filter_time_anchor = anchor;
+            assert!(value.validate("source-options").is_ok());
+        }
+        for anchor in [-1, 13, i64::MAX] {
+            value.filter_time_anchor = anchor;
+            assert!(value.validate("source-options").is_err());
+        }
     }
 
     #[test]

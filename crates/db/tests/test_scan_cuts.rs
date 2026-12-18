@@ -203,13 +203,14 @@ async fn exercise(fixture: &Fixture) -> Result<()> {
     let baseline = store.capture_scan_baseline().await?;
     let mut state = ScanResumeState {
         id: 1,
-        schema_version: 1,
+        schema_version: ScanResumeState::SCHEMA_VERSION,
         version: 1,
         request_key: "cut-test".into(),
         generation: 1,
         incremental: false,
         phase: RUNNING,
         event_time: 1,
+        filter_time_anchor: 0,
         observed_entries: 0,
         checkpoint: vec![],
         statistics: String::new(),
@@ -366,13 +367,14 @@ async fn exercise_special_statistics(fixture: &Fixture) -> Result<()> {
     let epoch = i64::try_from(SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos())?;
     let state = ScanResumeState {
         id: 1,
-        schema_version: 1,
+        schema_version: ScanResumeState::SCHEMA_VERSION,
         version: 1,
         request_key: "typed-statistics".into(),
         generation: 1,
         incremental: true,
         phase: RUNNING,
         event_time: epoch,
+        filter_time_anchor: 0,
         observed_entries: 0,
         checkpoint: vec![],
         statistics: String::new(),
@@ -481,13 +483,14 @@ async fn exercise_final_pages(fixture: &Fixture) -> Result<()> {
     assert_eq!(first.event_time, epoch);
     let mut state = ScanResumeState {
         id: 1,
-        schema_version: 1,
+        schema_version: ScanResumeState::SCHEMA_VERSION,
         version: 1,
         request_key: "pages".into(),
         generation: first.generation,
         incremental: false,
         phase: RUNNING,
         event_time: epoch,
+        filter_time_anchor: 0,
         observed_entries: 0,
         checkpoint: vec![],
         statistics: String::new(),

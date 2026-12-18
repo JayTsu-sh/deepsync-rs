@@ -258,13 +258,14 @@ mod clickhouse_integration_tests {
         let generation = database.begin_scan_generation().await.unwrap();
         let mut state = ScanResumeState {
             id: 1,
-            schema_version: 1,
+            schema_version: ScanResumeState::SCHEMA_VERSION,
             version: 1,
             request_key: "binding".into(),
             generation,
             incremental: true,
             phase: RUNNING,
             event_time: 123_456_789,
+            filter_time_anchor: 0,
             observed_entries: 10,
             checkpoint: vec![1, 2, 3],
             statistics: String::new(),
@@ -403,13 +404,14 @@ mod clickhouse_integration_tests {
         let generation = store.begin_scan_generation(10).await.unwrap().generation;
         let state = ScanResumeState {
             id: 1,
-            schema_version: 1,
+            schema_version: ScanResumeState::SCHEMA_VERSION,
             version: 1,
             request_key: "cache".into(),
             generation,
             incremental: true,
             phase: 0,
             event_time: 10,
+            filter_time_anchor: 0,
             observed_entries: 0,
             checkpoint: Vec::new(),
             statistics: String::new(),
@@ -543,13 +545,14 @@ mod clickhouse_integration_tests {
         store.load_resume_state().await.unwrap();
         let mut state = ScanResumeState {
             id: 1,
-            schema_version: 1,
+            schema_version: ScanResumeState::SCHEMA_VERSION,
             version: 1,
             request_key: "native-single".into(),
             generation: store.begin_scan_generation(10).await.unwrap().generation,
             incremental: false,
             phase: 0,
             event_time: 10,
+            filter_time_anchor: 0,
             observed_entries: 0,
             checkpoint: Vec::new(),
             statistics: String::new(),
@@ -732,13 +735,14 @@ mod clickhouse_integration_tests {
         database.load_resume_state().await.unwrap();
         let state = ScanResumeState {
             id: 1,
-            schema_version: 1,
+            schema_version: ScanResumeState::SCHEMA_VERSION,
             version: 1,
             request_key: "old-active".into(),
             generation: 1,
             incremental: false,
             phase: 0,
             event_time: 123,
+            filter_time_anchor: 0,
             observed_entries: 1,
             checkpoint: vec![1],
             statistics: String::new(),

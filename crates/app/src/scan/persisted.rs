@@ -2,13 +2,13 @@
 use super::statistics::scan_capabilities;
 use crate::consumer::batch::PathBatch;
 use crate::job_execution::JobLease;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 use super::source::{ScanSourceMode, WalkOptions};
 use super::{
     ScanRequest,
     cancellation::{self, ScanCancellation},
-    read_policy, walk_options,
+    read_policy, scan_time, walk_options,
 };
 use crate::storage_factory::{StorageContext, canonicalize_path};
 use data_mover::traversal::{Resumable, TraversalOrder};
@@ -73,7 +73,7 @@ pub(super) async fn run_persisted(request: ScanRequest<'_>, config: AppConfig) -
             _=cancel.cancelled()=>return Err(AppError::ObservationScanCancelled),
             storage = open_existing(&source, None, StorageRole::Source, read_policy(&config.scan).operation_timeout, cancellation.token()) => storage?,
         };
-        let options = walk_options(depth, include.as_deref(), exclude.as_deref(), &config.scan)?;
+        let mut options = walk_options(depth, include.as_deref(), exclude.as_deref(), &config.scan)?;
         // 只持久化源身份和有效扫描选项的摘要，不保存凭据。
         let identity = storage.storage().identity();
         let request_key = request_key(
@@ -134,6 +134,8 @@ pub(super) async fn run_persisted(request: ScanRequest<'_>, config: AppConfig) -
             initialize_report(consumers, &state, &storage, options.include_tags).await?;
             state
         };
+        // 选择条件已校验。用同一基准构建遍历过滤器和断点指纹，根重启复用该请求。
+        options.filter_time_anchor = Some(state.filter_time_anchor);
         info!(
             load_ms = (loaded - initializing).as_millis(),
             prepare_ms = loaded.elapsed().as_millis(),
@@ -233,17 +235,19 @@ async fn begin_generation(
     cancel.operation(database.initialize()).await?;
     cancel.operation(database.prepare_incremental()).await?;
     let baseline_snapshot = cancel.operation(database.capture_scan_baseline()).await?;
-    let now = i64::try_from(SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos())?;
+    let clock = scan_time()?;
+    let now = i64::try_from(clock.as_nanos())?;
     let start = cancel.operation(database.begin_scan_generation(now)).await?;
     let mut fresh = ScanResumeState {
         id: 1,
-        schema_version: 1,
+        schema_version: ScanResumeState::SCHEMA_VERSION,
         version: start.previous_version,
         request_key,
         generation: start.generation,
         incremental,
         phase: RUNNING,
         event_time: start.event_time,
+        filter_time_anchor: i64::try_from(clock.as_secs())?,
         observed_entries: 0,
         checkpoint: Vec::new(),
         statistics: String::new(),
