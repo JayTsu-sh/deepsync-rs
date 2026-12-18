@@ -256,6 +256,18 @@ pub struct ExtensionStatEntry {
     pub count: usize,
 }
 
+impl ExtensionStatEntry {
+    pub fn other(total_size: i64, count: usize, approximate: bool) -> Self {
+        Self {
+            extension: "(others)".into(),
+            total_size,
+            count,
+            approximate,
+            is_other: true,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TimeRangeStatEntry {
     pub range: String,

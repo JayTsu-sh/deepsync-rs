@@ -19,6 +19,8 @@ pub struct ExtensionStats {
     legacy: bool,
     // 派生索引，恢复后首次需要淘汰时重建。
     weights: BTreeSet<(i64, String)>,
+    // 仅用于更新索引，不写入检查点。
+    lookup: (i64, String),
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -215,40 +217,66 @@ impl ExtensionStats {
             self.approximate = true;
             return;
         }
-        let key = ext.to_lowercase();
+        let key = &mut self.lookup.1;
+        if ext.is_ascii() {
+            key.clear();
+            key.push_str(ext);
+            key.make_ascii_lowercase();
+        } else {
+            *key = ext.to_lowercase();
+        }
         if key.len() > MAX_KEY_BYTES {
             self.approximate = true;
             return;
         }
-        // 容量溢出前不维护淘汰索引。恢复后也只在首次溢出时构建。
-        if self.weights.is_empty() && (self.candidates.len() < CAPACITY || self.candidates.contains_key(&key)) {
-            let value = self.candidates.entry(key).or_default();
+        if let Some(value) = self.candidates.get_mut(key.as_str()) {
+            self.lookup.0 = value.weight;
             value.add(size, count);
+            // 取出索引原有的字符串，更新权重后原样放回。
+            if !self.weights.is_empty()
+                && size != 0
+                && let Some((_, indexed)) = self.weights.take(&self.lookup)
+            {
+                self.weights.insert((value.weight, indexed));
+            }
             return;
         }
+        if self.candidates.len() < CAPACITY {
+            self.candidates.insert(
+                key.clone(),
+                Candidate {
+                    weight: size,
+                    observed: (size, count),
+                },
+            );
+            return;
+        }
+        self.approximate = true;
+        if size == 0 {
+            return;
+        }
+        // 恢复后首次需要淘汰时才重建索引。
         if self.weights.is_empty() {
             self.weights
                 .extend(self.candidates.iter().map(|(key, value)| (value.weight, key.clone())));
         }
-        let value = if let Some(value) = self.candidates.get_mut(&key) {
-            self.weights.remove(&(value.weight, key.clone()));
-            value
-        } else {
-            self.approximate = true;
-            if size == 0 {
-                return;
-            }
-            let Some((weight, evicted)) = self.weights.pop_first() else {
-                return;
-            };
-            self.candidates.remove(&evicted);
-            self.candidates.entry(key.clone()).or_insert(Candidate {
-                weight,
-                observed: (0, 0),
-            })
+        let Some((weight, mut indexed)) = self.weights.pop_first() else {
+            return;
         };
-        value.add(size, count);
-        self.weights.insert((value.weight, key));
+        let Some((mut stored, _)) = self.candidates.remove_entry(&indexed) else {
+            return;
+        };
+        stored.clone_from(key);
+        indexed.clone_from(key);
+        let weight = weight + size;
+        self.candidates.insert(
+            stored,
+            Candidate {
+                weight,
+                observed: (size, count),
+            },
+        );
+        self.weights.insert((weight, indexed));
     }
 
     fn exact_with_precision(top: Vec<(String, i64, u64)>, totals: (i64, u64), approximate: bool) -> Self {
@@ -304,13 +332,7 @@ impl ExtensionStats {
             });
         }
         if count > 0 || total_size != 0 {
-            entries.push(ExtensionStatEntry {
-                extension: "(others)".into(),
-                total_size,
-                count,
-                is_other: true,
-                approximate: self.approximate,
-            });
+            entries.push(ExtensionStatEntry::other(total_size, count, self.approximate));
         }
         entries
     }
@@ -331,6 +353,24 @@ mod tests {
         assert_eq!(report.len(), EXTENSION_TOP_N + 1);
         let rest = &report[EXTENSION_TOP_N];
         assert_eq!((rest.is_other, rest.total_size, rest.count), (true, 3, 0));
+    }
+
+    #[test]
+    fn repeated_ascii_hits_reuse_the_index_key_and_update_eviction_order() {
+        let mut stats = ExtensionStats::default();
+        for i in 0..=CAPACITY {
+            stats.record(&format!("x{i:03}"), 1, 1);
+        }
+        let key = (1, String::from("x001"));
+        let original = stats.weights.get(&key).map(|(_, k)| k.as_ptr());
+        assert!(original.is_some());
+        stats.record("X001", 10, 1);
+        stats.record("x001", 0, 1);
+        stats.record("another", 1, 1);
+        assert_eq!(stats.weights.get(&(11, key.1)).map(|(_, k)| k.as_ptr()), original);
+        assert!(!stats.candidates.contains_key("x002"));
+        assert_eq!(stats.candidates["x001"].observed, (11, 3));
+        assert_eq!(stats.weights.len(), CAPACITY);
     }
 
     #[test]

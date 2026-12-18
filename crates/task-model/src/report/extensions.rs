@@ -165,13 +165,7 @@ impl<'de> Visitor<'de> for DistributionVisitor {
 
     fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Distribution, A::Error> {
         let mut top: Vec<ExtensionStatEntry> = Vec::with_capacity(EXTENSION_TOP_N + 1);
-        let mut other = ExtensionStatEntry {
-            extension: "(others)".into(),
-            count: 0,
-            total_size: 0,
-            approximate: false,
-            is_other: true,
-        };
+        let mut other = ExtensionStatEntry::other(0, 0, false);
         let mut truncated = false;
         let mut empty = None;
         let mut legacy = true;
