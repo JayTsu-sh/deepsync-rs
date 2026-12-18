@@ -1,5 +1,6 @@
 use crate::scan::observe_path_with_read_policy;
 use data_mover::model::ObservationPlan;
+use data_mover::redact_storage_url;
 use data_mover::storage::NamespaceReadPolicy;
 // 标准库
 use std::sync::{Arc, Mutex};
@@ -93,7 +94,8 @@ impl DirectoryWalker {
             // 先实例化存储，再调用实例方法遍历目录
             info!(
                 "Attempting to create storage for directory walk with concurrency: {}, path: {}",
-                self.config.concurrency, self.config.path
+                self.config.concurrency,
+                redact_storage_url(&self.config.path)
             );
             let storage = self.source_storage().await?;
             let walkdir_iter = storage
