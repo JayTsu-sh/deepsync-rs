@@ -199,6 +199,8 @@ mod tests {
     }
 
     #[test]
+    // 此用例断言最后一个描述符关闭后可以立即重取锁，不能与创建子进程的测试重叠。
+    #[serial_test::serial(job_lease_fork)]
     fn same_database_job_cannot_be_recovered_while_running_in_another_directory() -> Result<()> {
         let first = tempfile::tempdir()?;
         let second = tempfile::tempdir()?;
@@ -215,6 +217,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial(job_lease_fork)]
     fn directory_lock_failure_releases_the_job_identity_lock() -> Result<()> {
         let directory = tempfile::tempdir()?;
         let job = job(directory.path());
