@@ -75,6 +75,14 @@ impl Default for CallbackState {
 }
 
 impl CallbackState {
+    // 双进程由发送端汇总并投递，扫描和单进程回调不启用本地暂存。
+    #[cfg(any(feature = "remote", test))]
+    pub(crate) fn remote() -> Self {
+        let mut state = Self::default();
+        state.journal.remote_direct = true;
+        state
+    }
+
     pub(crate) fn with_database(database: Option<ClickHouseDatabase>) -> Self {
         Self {
             journal: DiagnosticJournal::new(database),

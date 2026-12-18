@@ -373,3 +373,59 @@ fn seed_delta_basis(dest_dir: &std::path::Path, name: &str, size: usize) {
 mod classification;
 mod reporting;
 mod retry;
+
+#[tokio::test]
+async fn direct_callback_task_failure_after_interrupted_spill_is_event_514() {
+    use crate::consumer::stats::{
+        delivery::tests::{Reply, consumer, server},
+        diagnostics::tests::interrupt_direct_append,
+    };
+    use task_model::report::ProgressReport;
+    let sink = server(vec![Reply::Ack; 10]).await;
+    let shared = consumer(&sink.endpoint);
+    let resume = interrupt_direct_append(&shared).await;
+    resume.send(()).unwrap();
+    record_remote_task_failure(&shared, "connection failed".into()).await;
+    StatisticConsumer::send_final_callback(&shared, None).await;
+    let reports = sink
+        .bodies
+        .lock()
+        .await
+        .iter()
+        .map(|body| serde_json::from_str::<ProgressReport>(body).unwrap())
+        .collect::<Vec<_>>();
+    let summary = reports.last().unwrap();
+    assert_eq!(summary.task_error_count, 1);
+    assert!(summary.diagnostics_complete);
+    let events = reports
+        .iter()
+        .filter_map(|report| report.diagnostics.as_ref())
+        .flat_map(|batch| batch.events.iter())
+        .collect::<Vec<_>>();
+    assert!(events.iter().map(|event| event.sequence).eq(1..=514));
+    assert_eq!(events.last().unwrap().message, "connection failed");
+}
+
+#[tokio::test]
+async fn direct_callback_cancel_during_spill_retry_cannot_report_complete() {
+    use crate::consumer::stats::{
+        delivery::tests::{Reply, consumer, server},
+        diagnostics::tests::interrupt_direct_append,
+    };
+    use task_model::report::ProgressReport;
+    let sink = server(vec![Reply::Ack; 10]).await;
+    let shared = consumer(&sink.endpoint);
+    let resume = interrupt_direct_append(&shared).await;
+    tokio::select! {
+        biased;
+        () = record_remote_task_failure(&shared, "connection failed".into()) => panic!("expected suspended retry"),
+        () = std::future::ready(()) => {}
+    }
+    resume.send(()).unwrap();
+    StatisticConsumer::send_final_callback(&shared, None).await;
+    let bodies = sink.bodies.lock().await;
+    let summary: ProgressReport = serde_json::from_str(bodies.last().unwrap()).unwrap();
+    assert_eq!(summary.task_error_count, 1);
+    assert!(summary.diagnostics.is_none());
+    assert!(!summary.diagnostics_complete);
+}

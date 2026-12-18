@@ -99,7 +99,7 @@ pub async fn send(
         migration: None,
         pb_handle: None,
         scan_snapshot: None,
-        callback: CallbackState::default(),
+        callback: CallbackState::remote(),
     }));
     let callback_guard = StatisticConsumer::begin(stats_consumer.clone()).await;
 

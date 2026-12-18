@@ -5,19 +5,20 @@ use super::super::{FullStats, ProgressBar, StatsKind};
 use super::*;
 use crate::config::JobType;
 use clickhouse::Client as DatabaseClient;
+use data_mover::model::StoragePath;
 use db::ClickHouseConfig;
-#[cfg(target_os = "linux")]
-use std::process::Command;
 use std::time::SystemTime;
 use std::{env, thread};
+#[cfg(target_os = "linux")]
+use std::{fs, process::Command};
 use task_model::diagnostics::{CallbackAck, DiagnosticBatch};
 use task_model::report::ProgressReport;
-use task_model::{ErrorEvent, StorageEntryMessage};
+use task_model::{ErrorEvent, StorageEntryMessage, TargetRetention, TargetRetentionReason};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpStream},
     runtime::Builder,
-    sync::Notify,
+    sync::{Notify, mpsc},
     task::JoinHandle,
 };
 use utils::app_config::ClickHouseMode;
@@ -575,5 +576,215 @@ async fn real_final_delivery_archives_exact_payload_without_delivery_error_or_du
             usize::from(saved_record.is_some()),
             elapsed.as_millis()
         );
+    }
+}
+
+#[tokio::test]
+async fn refused_direct_callback_does_not_turn_planned_retention_into_task_failure() {
+    verify_direct_callback_retention(66, vec![Reply::Refuse; 100], 66).await;
+}
+
+#[tokio::test]
+async fn recovered_direct_callback_drains_backlog_before_overflow() {
+    let mut replies = vec![Reply::Ack; 12];
+    replies[0] = Reply::Refuse;
+    verify_direct_callback_retention(578, replies, 66).await;
+}
+
+#[tokio::test]
+async fn full_direct_callback_queue_can_recover_without_omissions() {
+    let mut replies = vec![Reply::Refuse; 7];
+    replies.push(Reply::Ack);
+    verify_direct_callback_retention(513, replies, 449).await;
+}
+
+async fn verify_direct_callback_retention(count: usize, replies: Vec<Reply>, pending: usize) {
+    let sink = server(replies).await;
+    let shared = consumer(&sink.endpoint);
+    shared.lock().await.callback = CallbackState::remote();
+    record_retention(&shared, count).await;
+    let state = shared.lock().await;
+    assert_eq!(state.callback.target_preserved_count, count as u64);
+    assert_eq!(state.callback.task_error_count, 0);
+    assert_eq!(state.callback.outbox.pending_len(), pending);
+    assert!(!state.callback.outbox.has_omissions());
+    let requests = sink.bodies.lock().await;
+    assert!(!requests.is_empty());
+    let report: ProgressReport = serde_json::from_str(&requests[0]).unwrap();
+    assert!(!report.diagnostics_complete);
+
+    if requests.len() > 1 {
+        let retry: ProgressReport = serde_json::from_str(&requests[1]).unwrap();
+        assert!(report.diagnostics.is_some());
+        assert_eq!(report.diagnostics, retry.diagnostics);
+    }
+    drop(requests);
+    drop(state);
+    let (tx, rx) = mpsc::channel(1);
+    drop(tx);
+    StatisticConsumer::process(shared.clone(), rx).await.unwrap();
+    let state = shared.lock().await;
+    assert_eq!(state.callback.task_error_count, 0);
+    assert_eq!(state.callback.outbox.pending_len(), pending);
+}
+
+async fn record_retention(shared: &Arc<Mutex<StatisticConsumer>>, count: usize) {
+    for index in 0..count {
+        let item = StoragePath::new(format!("old-{index}")).unwrap();
+        StatisticConsumer::record_message(
+            shared,
+            &StorageEntryMessage::TargetPreserved {
+                retention: Box::new(TargetRetention::entry(&item, TargetRetentionReason::FilteredSelection)),
+                reason: "filtered target".into(),
+            },
+        )
+        .await
+        .unwrap();
+    }
+}
+
+#[tokio::test]
+async fn direct_callback_replays_overflow_in_order_after_eight_refusals() {
+    let mut replies = vec![Reply::Refuse; 8];
+    replies.extend(vec![Reply::Ack; 12]);
+    let sink = server(replies).await;
+    let shared = consumer(&sink.endpoint);
+    shared.lock().await.callback = CallbackState::remote();
+    record_retention(&shared, 641).await;
+    StatisticConsumer::send_final_callback(&shared, None).await;
+    let reports = sink
+        .bodies
+        .lock()
+        .await
+        .iter()
+        .map(|raw| serde_json::from_str::<ProgressReport>(raw).unwrap())
+        .collect::<Vec<_>>();
+    assert!(reports.last().unwrap().diagnostics_complete);
+    assert!(reports[..9].iter().all(|r| r.diagnostics == reports[0].diagnostics));
+    let events = reports[8..]
+        .iter()
+        .filter_map(|r| r.diagnostics.as_ref())
+        .flat_map(|batch| {
+            assert_eq!(batch.omitted_count, 0);
+            &batch.events
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(events.len(), 641);
+    for (index, event) in events.iter().enumerate() {
+        assert_eq!(event.sequence, index as u64 + 1);
+        assert_eq!(event.path.as_deref(), Some(format!("old-{index}").as_str()));
+    }
+    let state = shared.lock().await;
+    assert_eq!(state.callback.target_preserved_count, 641);
+    assert_eq!(state.callback.task_error_count, 0);
+}
+
+#[tokio::test]
+async fn direct_callback_preserves_entire_overflow_after_final_rejection() {
+    let mut replies = vec![Reply::Refuse; 12];
+    replies.extend(vec![Reply::Ack; 10]);
+    let sink = server(replies).await;
+    let shared = consumer(&sink.endpoint);
+    shared.lock().await.callback = CallbackState::remote();
+    record_retention(&shared, 513).await;
+    StatisticConsumer::send_final_callback(&shared, None).await;
+    {
+        let state = shared.lock().await;
+        assert!(state.callback.outbox.has_spooled());
+        assert_eq!(state.callback.outbox.pending_len(), 0);
+        assert_eq!(state.callback.task_error_count, 0);
+    }
+    StatisticConsumer::send_final_callback(&shared, None).await;
+    let requests = sink.bodies.lock().await;
+    assert!(requests[8..12].iter().all(|raw| raw == &requests[8]));
+    let reports = requests[12..]
+        .iter()
+        .map(|raw| serde_json::from_str::<ProgressReport>(raw).unwrap())
+        .collect::<Vec<_>>();
+    assert!(reports.last().unwrap().diagnostics_complete);
+    assert!(
+        reports
+            .iter()
+            .filter_map(|r| r.diagnostics.as_ref())
+            .flat_map(|b| b.events.iter().map(|event| event.sequence))
+            .eq(1..=513)
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn rejected_remote_final_preserves_files_after_consumer_drop() {
+    const CHILD: &str = "DEEPSYNC_TEST_REMOTE_FILES";
+    let Ok(case) = env::var(CHILD) else {
+        for case in ["1", "66", "512", "stall", "success", "disabled", "scan"] {
+            let root = tempfile::tempdir().unwrap();
+            let output = Command::new(env::current_exe().unwrap())
+                .arg("rejected_remote_final_preserves_files_after_consumer_drop")
+                .env(CHILD, case)
+                .env("TMPDIR", root.path())
+                .output()
+                .unwrap();
+            let log = String::from_utf8_lossy(&output.stdout);
+            assert!(output.status.success() && log.contains("1 passed"), "{case}: {log}");
+        }
+        return;
+    };
+    let stalled = case == "stall";
+    if let Ok(count) = if stalled { Ok(1) } else { case.parse::<usize>() } {
+        let attempts = count / 64 + 4;
+        let sink = server(vec![if stalled { Reply::Stall } else { Reply::Refuse }; attempts]).await;
+        let shared = consumer(&sink.endpoint);
+        shared.lock().await.callback = CallbackState::remote();
+        record_retention(&shared, count).await;
+        StatisticConsumer::end_with_database(shared, None, None, stalled).await;
+        let bodies = sink.bodies.lock().await;
+        assert_eq!(bodies.len(), attempts);
+        let last = bodies.last().unwrap();
+        assert!(bodies.iter().rev().take(4).all(|body| body == last));
+        let report: ProgressReport = serde_json::from_str(last).unwrap();
+        let directory = fs::read_dir(env::temp_dir())
+            .unwrap()
+            .next()
+            .expect("missing remote diagnostics")
+            .unwrap()
+            .path();
+        let manifest: serde_json::Value =
+            serde_json::from_slice(&fs::read(directory.join("manifest.json")).unwrap()).unwrap();
+        assert_eq!(manifest["first_pending"], 0);
+        assert_eq!(manifest["end_exclusive"], count.div_ceil(64));
+        let mut sequence = Vec::new();
+        for index in 0..count.div_ceil(64) {
+            let batch: DiagnosticBatch =
+                serde_json::from_slice(&fs::read(directory.join(format!("{index:020}.json"))).unwrap()).unwrap();
+            if index == 0 {
+                assert_eq!(Some(&batch), report.diagnostics.as_ref());
+            }
+            sequence.extend(batch.events.iter().map(|event| event.sequence));
+        }
+        assert!(sequence.into_iter().eq(1..=count as u64));
+    } else {
+        let sink = server(vec![if case == "success" { Reply::Ack } else { Reply::Refuse }; 4]).await;
+        let shared = consumer(&sink.endpoint);
+        {
+            let mut state = shared.lock().await;
+            if case == "scan" {
+                state.stats = StatsKind::Full(FullStats::new(
+                    JobType::Scan,
+                    "scan".into(),
+                    String::new(),
+                    String::new(),
+                ));
+            } else {
+                state.callback = CallbackState::remote();
+                if case == "disabled" {
+                    state.callback_url = None;
+                }
+            }
+        }
+        if case != "scan" {
+            record_retention(&shared, 1).await;
+        }
+        StatisticConsumer::send_final_callback(&shared, None).await;
+        assert!(fs::read_dir(env::temp_dir()).unwrap().next().is_none());
     }
 }
