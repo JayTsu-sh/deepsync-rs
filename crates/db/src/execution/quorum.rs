@@ -10,6 +10,10 @@ use tokio::sync::OnceCell;
 pub(crate) struct WriteQuorum(Arc<OnceCell<&'static str>>);
 
 impl WriteQuorum {
+    pub(crate) fn is_single_replica(&self) -> bool {
+        self.0.get() == Some(&"1")
+    }
+
     pub(crate) async fn client(&self, client: &Client, cluster: &str, database: &str) -> Result<Client> {
         // 同一执行只共享查询成功的策略，不共享可取消连接或批次去重身份。
         let setting = self.0.get_or_try_init(|| resolve(client, cluster, database)).await?;

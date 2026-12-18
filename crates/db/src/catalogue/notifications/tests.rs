@@ -64,8 +64,9 @@ async fn notification_ddl_invalidates_cached_single_replica_registration() -> Re
         if cached {
             mock.add(handlers::provide([(1u64, 1u64)]));
             mock.add(handlers::provide([0u64]));
-            let write = database.catalogue_write_guard().await;
-            write.client(&database.sync_client).await?;
+            let mut write = database.catalogue_write_guard().await;
+            mock.add(handlers::provide([(1u64, 1u64, 1u64, 1u64, 0u64)]));
+            write.client(&database.sync_client, "state").await?;
         }
         mock.add(handlers::provide(Vec::<(String, String)>::new()));
         let local = mock.add(handlers::record_ddl());
@@ -83,6 +84,7 @@ async fn notification_ddl_invalidates_cached_single_replica_registration() -> Re
         // 冲突不能被缓存。注册恢复后重新探测，后续 ACK 复用成功的决策。
         mock.add(handlers::provide([(1u64, 1u64)]));
         mock.add(handlers::provide([0u64]));
+        mock.add(handlers::provide([(1u64, 1u64, 1u64, 1u64, 0u64)]));
         let archived = mock.add(handlers::record::<NotificationRecord>());
         let acked = mock.add(handlers::record::<NotificationRecord>());
         database.archive_notifications(&[record(1)?]).await?;
@@ -92,6 +94,66 @@ async fn notification_ddl_invalidates_cached_single_replica_registration() -> Re
         let rows: Vec<NotificationRecord> = acked.collect().await;
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].delivery_revision, 1);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn single_replica_writes_require_registration_for_the_target_on_every_shard() -> Result<()> {
+    let mock = Mock::new();
+    let database = mocked_catalogue(&mock, Some("solo".into()))?;
+    let mut write = database.catalogue_write_guard().await;
+    mock.add(handlers::provide([(1u64, 1u64)]));
+    mock.add(handlers::provide([0u64]));
+    // 全库探测没有发现冲突也不能证明目标存在、分片完整、路径独立且副本数正确。
+    for evidence in [
+        (0u64, 0u64, 0u64, 0u64, 0u64),
+        (2, 1, 1, 1, 0),
+        (2, 2, 1, 2, 0),
+        (2, 2, 2, 1, 0),
+        (2, 2, 2, 2, 1),
+    ] {
+        mock.add(handlers::provide([evidence]));
+        assert!(matches!(
+            write.client(&database.sync_client, "state").await,
+            Err(DatabaseError::ConfigError(_))
+        ));
+    }
+    mock.add(handlers::provide([(2u64, 2u64, 2u64, 2u64, 0u64)]));
+    write.client(&database.sync_client, "state").await?;
+    write.client(&database.sync_client, "state").await?;
+    mock.add(handlers::provide([(2u64, 2u64, 2u64, 2u64, 1u64)]));
+    assert!(write.client(&database.sync_client, "base").await.is_err());
+    drop(write);
+    mock.add(handlers::record_ddl());
+    mock.add(handlers::record_ddl());
+    database.drop_catalogue_table("state").await?;
+    mock.add(handlers::provide([(2u64, 1u64, 1u64, 1u64, 0u64)]));
+    let mut write = database.catalogue_write_guard().await;
+    assert!(write.client(&database.sync_client, "state").await.is_err());
+    Ok(())
+}
+
+#[tokio::test]
+async fn drop_needs_no_quorum_probe_and_temporary_tables_reuse_topology() -> Result<()> {
+    let mock = Mock::new();
+    let database = mocked_catalogue(&mock, Some("solo".into()))?;
+    for table in ["exclude_a", "exclude_b"] {
+        let public = mock.add(handlers::record_ddl());
+        let local = mock.add(handlers::record_ddl());
+        database.drop_catalogue_table(table).await?;
+        assert!(public.query().await.contains("DROP TABLE IF EXISTS"));
+        assert!(local.query().await.contains("__catalogue_"));
+        let local = mock.add(handlers::record_ddl());
+        let public = mock.add(handlers::record_ddl());
+        database.create_catalogue_exclusions(table).await?;
+        assert!(!local.query().await.contains("IF NOT EXISTS"));
+        assert!(!public.query().await.contains("IF NOT EXISTS"));
+        if table == "exclude_a" {
+            mock.add(handlers::provide([(1u64, 1u64)]));
+            mock.add(handlers::provide([0u64]));
+        }
+        database.write_catalogue_exclusions(table, &[]).await?;
     }
     Ok(())
 }
@@ -412,6 +474,41 @@ async fn real_archive_faults_keep_unknown_outcomes_and_replay_without_losing_eve
             .is_empty()
     );
     println!("readonly_archive=confirmed_refusal network_classification=false");
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires an isolated ClickHouse cluster with one replica per shard"]
+async fn real_archive_rejects_a_preexisting_physical_table_on_an_unrelated_keeper_path() -> Result<()> {
+    let (config, _guard) = isolated_database().await?;
+    let cluster = config
+        .cluster_name()?
+        .ok_or_else(|| DatabaseError::ConfigError("cluster required".into()))?;
+    let database = ClickHouseDatabase::new(&config, "foreign")?;
+    let table = database.notification_table();
+    let local = format!("__catalogue_{table}");
+    database
+        .sync_client
+        .query(&format!(
+            "CREATE TABLE {local} ON CLUSTER `{cluster}` ({DEFINITION}) \
+         ENGINE = ReplicatedReplacingMergeTree('/foreign/{}/{{shard}}', '{{replica}}', delivery_revision) \
+         ORDER BY (round_id, attempt_id, sequence, kind, record_id)",
+            config.database
+        ))
+        .execute()
+        .await?;
+    let result = database.archive_notifications(&[record(1)?]).await;
+    assert!(
+        matches!(result, Err(DatabaseError::ConfigError(ref message)) if message.contains("registered replica")),
+        "{result:?}"
+    );
+    let rows = database
+        .sync_client
+        .query(&format!("SELECT count() FROM {table}"))
+        .fetch_one::<u64>()
+        .await?;
+    assert_eq!(rows, 0);
+    database.drop_catalogue_table(&table).await?;
     Ok(())
 }
 

@@ -3,7 +3,7 @@ use task_model::{GenerationCommitResult, migration::CopyGeneration};
 use tokio::sync::{Mutex, MutexGuard, RwLock, RwLockReadGuard};
 
 use super::ClickHouseDatabase;
-use crate::execution::WriteQuorum;
+use super::layout::CatalogueWrites;
 use crate::{DatabaseError, Result};
 
 #[derive(Default)]
@@ -40,7 +40,7 @@ impl CopyFactRange {
 #[derive(Default)]
 pub(super) struct CatalogueLifecycle {
     state: Mutex<ScanGenerationLifecycle>,
-    pub writes: Mutex<WriteQuorum>,
+    pub writes: Mutex<CatalogueWrites>,
     /// 只约束 base 事实；通知、代次记录和最终报告不受清理屏障限制。
     pub base_closed: RwLock<bool>,
 }
