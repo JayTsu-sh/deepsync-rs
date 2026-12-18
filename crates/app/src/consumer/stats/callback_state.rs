@@ -69,7 +69,7 @@ impl SavedStatistics {
         let permit = select! {
             biased;
             () = cancel.cancelled() => return Err(AppError::ObservationScanCancelled),
-            result = READERS.acquire() => result.map_err(|_| AppError::ScanError("checkpoint reader stopped".into()))?,
+            result = READERS.acquire() => result.map_err(AppError::CheckpointReaderClosed)?,
         };
         let token = cancel.clone();
         let input = mem::take(json);
