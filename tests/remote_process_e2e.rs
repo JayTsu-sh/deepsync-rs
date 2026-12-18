@@ -835,6 +835,7 @@ fn check_orphan_cleanup(exclusive: bool) {
         .arg(&config_path)
         .arg("serve")
         .args(exclusive.then_some("--exclusive-target"))
+        .args(["--token", "mirror-test-only"])
         .arg("--listen")
         .arg(&listen_addr)
         .arg("--tls-cert-out")
@@ -860,6 +861,7 @@ fn check_orphan_cleanup(exclusive: bool) {
         .arg("--tls-server-cert")
         .arg(&cert_path)
         .arg("--delete-target")
+        .args(["--token", "mirror-test-only"])
         .arg(&src_dir)
         .arg(&dest_dir);
     sender_cmd.assert().success();
@@ -969,6 +971,7 @@ fn test_remote_process_e2e_delete_target_preserves_existing_subdir() {
         .arg(&config_path)
         .arg("serve")
         .arg("--exclusive-target")
+        .args(["--token", "mirror-test-only"])
         .arg("--listen")
         .arg(&listen_addr)
         .arg("--tls-cert-out")
@@ -994,6 +997,7 @@ fn test_remote_process_e2e_delete_target_preserves_existing_subdir() {
         .arg("--tls-server-cert")
         .arg(&cert_path)
         .arg("--delete-target")
+        .args(["--token", "mirror-test-only"])
         .arg(&src_dir)
         .arg(&dest_dir);
     sender_cmd.assert().success();
@@ -1855,6 +1859,7 @@ fn test_remote_process_e2e_partial_failure_exit_zero_with_nonzero_report() {
         .arg(&config_path)
         .arg("serve")
         .arg("--exclusive-target")
+        .args(["--token", "mirror-test-only"])
         .arg("--listen")
         .arg(&listen_addr)
         .arg("--tls-cert-out")
@@ -1886,6 +1891,7 @@ fn test_remote_process_e2e_partial_failure_exit_zero_with_nonzero_report() {
         .arg("--id")
         .arg("remote_partial_failure_e2e")
         .arg("--delete-target")
+        .args(["--token", "mirror-test-only"])
         .arg("--remote")
         .arg(&listen_addr)
         .arg("--tls-server-cert")
@@ -1956,5 +1962,37 @@ fn remote_rejects_ambiguous_selection_before_connecting() {
             .failure();
         let error = String::from_utf8_lossy(&output.get_output().stderr);
         assert!(error.contains(expected), "{error}");
+    }
+}
+
+#[test]
+#[serial]
+fn exclusive_receiver_requires_nonblank_token_before_startup() {
+    for token in [None, Some(""), Some("  ")] {
+        let tmp = tempfile::tempdir().unwrap();
+        fs::write(tmp.path().join("config.toml"), "[database]\nenabled = false\n").unwrap();
+        let mut cmd = AssertCommand::new(cargo_bin("deepsync"));
+        cmd.current_dir(tmp.path()).timeout(Duration::from_secs(4)).args([
+            "-c",
+            "config.toml",
+            "serve",
+            "--exclusive-target",
+            "--listen",
+            "127.0.0.1:0",
+            "--tls-cert-out",
+            "receiver.crt",
+        ]);
+        if let Some(value) = token {
+            cmd.args(["--token", value]);
+        }
+        let assertion = cmd.arg("dest").assert().failure();
+        let output = assertion.get_output();
+        assert!(output.status.code().is_some());
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains("--token"),
+            "{output:?}"
+        );
+        assert!(!tmp.path().join("receiver.crt").exists());
+        assert!(!tmp.path().join("dest").exists());
     }
 }

@@ -49,6 +49,8 @@ async fn mirror(root: &Path, fault: Fault) -> (Output, Output) {
         .args([
             "serve",
             "--exclusive-target",
+            "--token",
+            "mirror-test-only",
             "--listen",
             &address,
             "--tls-cert-out",
@@ -80,6 +82,8 @@ async fn mirror(root: &Path, fault: Fault) -> (Output, Output) {
             "relay.crt",
             "--enable-integrity-check",
             "--delete-target",
+            "--token",
+            "mirror-test-only",
             "src",
             "dest",
         ])

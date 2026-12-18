@@ -44,6 +44,11 @@ use crate::scan::read_policy;
 pub async fn serve(
     listen_addr: SocketAddr, dest_path: &str, tls_cert_out: &Path, token: Option<&str>, exclusive_target: bool,
 ) -> Result<()> {
+    if exclusive_target && token.is_none_or(|value| value.trim().is_empty()) {
+        return Err(AppError::ConfigError(
+            "serve --exclusive-target 需要非空的 --token".into(),
+        ));
+    }
     let operation_timeout = read_policy(&AppConfig::fetch()?.scan).operation_timeout;
     let dest_storage = Arc::new(create_storage_for_role(dest_path, None, true, StorageRole::Destination).await?);
     info!("Created destination storage for: {}", redact_storage_url(dest_path));

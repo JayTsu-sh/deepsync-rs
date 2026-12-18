@@ -217,7 +217,7 @@ pub enum Commands {
         listen: String,
 
         /// Declare that no other writer can modify this destination during the entire session.
-        /// Without this guarantee, mirror cleanup retains and reports old targets.
+        /// Requires a nonblank --token. Without exclusivity, mirror cleanup retains and reports old targets.
         #[arg(long)]
         exclusive_target: bool,
 
