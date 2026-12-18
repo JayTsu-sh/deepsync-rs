@@ -2157,8 +2157,8 @@ async fn first_binding_does_not_wait_for_a_silent_or_late_retry() -> Result<()> 
         };
         let start = Instant::now();
         let result = tokio::select! {
-            result=timeout(Duration::from_secs(5),ScanStore::preflight_binding(&config,"bind_retry",true)?)=>result.expect("retry exceeded recovery window"),
-            result=reply=>panic!("unexpected server exit {result:?}"),
+            result = timeout(Duration::from_secs(5), ScanStore::preflight_binding(&config, "bind_retry", true)?) => result.map_err(|_| DatabaseError::ConfigError("retry exceeded recovery window".into()))?,
+            result = reply => panic!("unexpected server exit {result:?}"),
         };
         assert!(
             matches!(result, Err(DatabaseError::ScanRequestFailed { .. })),
