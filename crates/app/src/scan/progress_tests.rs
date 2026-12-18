@@ -389,3 +389,61 @@ async fn incomplete_directory_updates_live_statistics_without_becoming_a_checkpo
     }
     Ok(())
 }
+
+#[tokio::test]
+async fn replay_of_mixed_entries_matches_uninterrupted_scan_in_every_counter()
+-> std::result::Result<(), Box<dyn std::error::Error>> {
+    async fn scan(restart: bool) -> Result<ScanCounts> {
+        let manager = manager().await?;
+        let statistics = manager.task_statistics();
+        let mut progress = ScanProgress::new(TraversalOrder::Blocks, ScanCounts::default(), None);
+        let mut first = block("a", 190, 1, true);
+        first.scanned.symlinks = 9;
+        first.retained.symlinks = 7;
+        first.filtered.symlinks = 2;
+        first.scanned.unknown = 1;
+        first.failed.unknown = 1;
+        progress
+            .push(first, &statistics, &ScanCancellation::new(Default::default()))
+            .await?;
+        let prefix = progress.checkpoint_counts()?.clone();
+        progress.confirm(vec![1]);
+        if restart {
+            let mut partial = block("b", 90, 1, false);
+            partial.scanned.symlinks = 10;
+            partial.filtered.symlinks = 10;
+            progress
+                .push(partial, &statistics, &ScanCancellation::new(Default::default()))
+                .await?;
+            assert_eq!(statistics.scanned_entries().await, 300);
+            assert!(progress.checkpoint_counts().is_err());
+            progress
+                .resumed(
+                    &TraversalResume {
+                        attempt: 2,
+                        checkpoint: Some(Checkpoint::from_bytes(vec![1].into())),
+                    },
+                    &statistics,
+                )
+                .await?;
+            assert_eq!(statistics.snapshot().await.unwrap().counts, prefix);
+        }
+        let mut last = block("b", 780, 1, true);
+        last.scanned.symlinks = 20;
+        last.filtered.symlinks = 12;
+        last.retained.symlinks = 8;
+        progress
+            .push(last, &statistics, &ScanCancellation::new(Default::default()))
+            .await?;
+        let counts = statistics.snapshot().await.unwrap().counts;
+        assert_eq!(&counts, progress.checkpoint_counts()?);
+        Ok(counts)
+    }
+    let resumed = scan(true).await?;
+    assert_eq!(resumed, scan(false).await?);
+    assert_eq!(resumed.scanned.total(), 1000);
+    assert_eq!(resumed.filtered.symlinks, 14);
+    assert_eq!(resumed.retained.symlinks, 15);
+    assert_eq!(resumed.failed.unknown, 1);
+    Ok(())
+}
