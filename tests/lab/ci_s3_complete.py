@@ -40,7 +40,7 @@ def remote_receiver(cli, work, target):
 
 
 def main(binary, clickhouse_port):
-    os.environ.update(LAB_S3_ACCESS_KEY="ci-test", LAB_S3_SECRET_KEY="isolated-ci-only",
+    os.environ.update(LAB_S3_ACCESS_KEY="ci-test", LAB_S3_SECRET_KEY="isolated+/ci=only",
                       NO_PROXY="127.0.0.1", S3_IGNORE_SUBDOMAIN_BUCKETNAME="true")
     os.environ.pop("S3_OPERATION_TIMEOUT", None)
     logging.getLogger("werkzeug").setLevel(logging.ERROR)

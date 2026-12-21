@@ -51,8 +51,14 @@ class Relay(http.server.BaseHTTPRequestHandler):
                     self.server.attempts += 1
             response = upstream.getresponse()
             if complete and self.server.drop_reply and response.status == 200:
-                # 后端已提交，客户端没有收到响应头或正文，必须走发布核验。
+                # 后端已提交。分别模拟丢掉整个回复、只收到 200 与空白保活后断开。
                 response.read()
+                if self.server.drop_xml:
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/event-stream")
+                    self.send_header("Connection", "close")
+                    self.end_headers()
+                    self.wfile.write(b" \n")
                 self.server.dropped.set()
                 self.close_connection = True
                 return
@@ -81,11 +87,12 @@ class Relay(http.server.BaseHTTPRequestHandler):
 
 
 @contextmanager
-def proxy(endpoint, delay, drop_reply, handler=Relay):
+def proxy(endpoint, delay, drop_reply, handler=Relay, *, drop_xml=False):
     with http.server.ThreadingHTTPServer(("127.0.0.1", 0), handler) as server:
         server.endpoint, server.delay = endpoint, delay
         server.attempts, server.lock, server.delivered = 0, threading.Lock(), threading.Event()
         server.drop_reply, server.dropped = drop_reply, threading.Event()
+        server.drop_xml = drop_xml
         thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.05})
         thread.start()
         try:
@@ -96,8 +103,8 @@ def proxy(endpoint, delay, drop_reply, handler=Relay):
 
 
 def sync(args, port, job, *, receiver=None):
-    credentials = ":".join(urllib.parse.quote(os.environ[name], safe="")
-                           for name in ("LAB_S3_ACCESS_KEY", "LAB_S3_SECRET_KEY"))
+    # split_s3_url 原样提取凭据。百分号编码会改变含 +、/ 或 = 的密钥。
+    credentials = os.environ["LAB_S3_ACCESS_KEY"] + ":" + os.environ["LAB_S3_SECRET_KEY"]
     target = f"s3://{credentials}@{args.bucket}.127.0.0.1:{port}/{args.prefix}"
     cli = [str(args.binary.resolve()), "-c", str(args.config.resolve())]
     cmd = [*cli, "sync", "--id", job, "--enable-integrity-check"]
