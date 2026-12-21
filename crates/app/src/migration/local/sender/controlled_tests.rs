@@ -1604,6 +1604,16 @@ fn terminal_replay_conflict_keeps_the_original_network_failure() -> TestResult {
             "源目录扫描连接中断",
         )?)),
     };
+    let permanent = BackendSessionFailure::new(
+        Operation::Traverse,
+        FailureClass::Connectivity,
+        Transience::Permanent,
+        "重连永久失败",
+    )?;
+    assert!(matches!(
+        remote_scan_terminal(first.clone(), Some(TraversalTerminalFailure::Session(permanent.clone()))),
+        StorageError::RemoteScanRecovery {source: TraversalTerminalFailure::Session(actual), ..} if actual == permanent
+    ));
     let cause = EntryOperationFailure::new(
         path,
         Operation::Traverse,

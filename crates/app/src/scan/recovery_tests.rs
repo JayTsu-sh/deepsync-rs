@@ -181,7 +181,9 @@ async fn controlled_walk_uses_the_supplied_window_and_keeps_the_first_timeout() 
         recovery_window: Some(Duration::from_millis(60)),
         ..WalkOptions::default()
     };
-    let (mut session, failure) = storage
+    let TraversalExecution {
+        mut session, failure, ..
+    } = storage
         .consumer_traversal(&options, NonZeroUsize::new(1024 * 1024).unwrap(), NonZeroUsize::MIN)
         .unwrap();
     timeout(Duration::from_secs(1), async {

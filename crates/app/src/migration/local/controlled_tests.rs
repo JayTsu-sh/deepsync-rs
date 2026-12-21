@@ -334,10 +334,10 @@ async fn startup_source_failure_during_mount(known_fact: bool, startup_failure: 
             reason: "blocked mount unexpectedly admitted",
         })
     });
-    timeout(Duration::from_secs(1), scan.1.failed()).await.unwrap();
+    timeout(Duration::from_secs(1), scan.failure.failed()).await.unwrap();
     let collected = timeout(
         Duration::from_millis(500),
-        collect_controlled_receivers(mounts, &scan.1, &cancel),
+        collect_controlled_receivers(mounts, &scan.failure, &cancel),
     )
     .await;
     if collected.is_err() {

@@ -33,12 +33,12 @@ use crate::migration::local::sender::{SenderWorkerConfig, sender_worker};
 use crate::migration::plan::MigrationPlan;
 use crate::migration::root::CopyRootMetadata;
 use crate::migration::source_cleanup::ReadyCleanupStage;
+use crate::scan::TraversalExecution;
 use crate::scan::source::{WalkDirAsyncIterator, WalkOptions};
 use crate::storage_factory::StorageContext;
 use crate::storage_factory::{StorageRole, open_existing};
 use crate::task_stream::finish_copy_phase;
 use data_mover::model::BackendKind;
-use data_mover::traversal::{ScanFailureSignal, TraversalSession};
 use std::num::NonZeroUsize;
 use tokio::task::JoinSet;
 
@@ -47,7 +47,7 @@ const LARGE_FILE_LOG_THRESHOLD: u64 = 512 * 1024 * 1024;
 
 enum FullInput {
     Controlled {
-        session: (TraversalSession, ScanFailureSignal),
+        session: TraversalExecution,
         source: Arc<StorageContext>,
         destination: Arc<StorageContext>,
     },
@@ -202,7 +202,7 @@ impl LocalMigration {
                 };
                 let mut mounts = JoinSet::new();
                 for id in 0..copy_concurrency.max(1) {
-                    if session.1.failure().is_some() {
+                    if session.failure.failure().is_some() {
                         task_cancel.cancel();
                     }
                     if task_cancel.is_cancelled() {
@@ -229,7 +229,8 @@ impl LocalMigration {
                         Result::Ok(executor)
                     });
                 }
-                let (executors, mount_failure) = collect_controlled_receivers(mounts, &session.1, &task_cancel).await;
+                let (executors, mount_failure) =
+                    collect_controlled_receivers(mounts, &session.failure, &task_cancel).await;
                 mount_completed.store(true, Ordering::Release);
                 let result = controlled::run(
                     session,

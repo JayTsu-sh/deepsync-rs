@@ -25,6 +25,7 @@ pub(crate) use observation::{observation_plan, observe_path_with_read_policy};
 mod packaging;
 mod persisted;
 mod recovery;
+pub(crate) use recovery::TraversalExecution;
 #[cfg(all(test, feature = "remote"))]
 pub(crate) use recovery::tests::storage as stalled_storage;
 pub mod source;

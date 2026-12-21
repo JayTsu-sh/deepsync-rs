@@ -1,5 +1,6 @@
 use super::observation::{HistorySequence, ObservationValidation, observation_plan, tags_required};
 use crate::error::storage::{Result, StorageError, operation};
+use crate::scan::TraversalExecution;
 use crate::storage_factory::{StorageContext, path};
 use data_mover::filter::FilterExpression;
 use data_mover::model::{ObservationMode, ObservationPlan};
@@ -64,12 +65,11 @@ impl StorageContext {
     }
     pub(crate) fn consumer_traversal(
         &self, options: &WalkOptions, budget: NonZeroUsize, window: NonZeroUsize,
-    ) -> Result<(TraversalSession, ScanFailureSignal)> {
+    ) -> Result<TraversalExecution> {
         let mut request = self.traversal_request(None, options, false)?;
         request.consumer_completion_budget = Some(budget);
         request.consumer_max_inflight = window;
-        let execution = self.start_traversal(request, options, Some(TraversalRecoveryResume::RestartRoot))?;
-        Ok((execution.session, execution.failure))
+        self.start_traversal(request, options, Some(TraversalRecoveryResume::RestartRoot))
     }
 
     /// 产品显式选择扫描顺序及恢复语义；不由 backend 或数据库开关推断。
