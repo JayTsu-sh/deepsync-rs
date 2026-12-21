@@ -68,7 +68,7 @@ impl StorageContext {
         let mut request = self.traversal_request(None, options, false)?;
         request.consumer_completion_budget = Some(budget);
         request.consumer_max_inflight = window;
-        let execution = self.start_traversal(request, options, None)?;
+        let execution = self.start_traversal(request, options, Some(TraversalRecoveryResume::RestartRoot))?;
         Ok((execution.session, execution.failure))
     }
 

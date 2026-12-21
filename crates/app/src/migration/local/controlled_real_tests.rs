@@ -221,6 +221,7 @@ async fn exercise_with_transfer(
             metadata_scope: plan.scope,
             concurrency: 2,
             operation_timeout: Some(Duration::from_secs(2)),
+            recovery_window: Some(Duration::from_secs(3)),
             ..WalkOptions::default()
         },
         NonZeroUsize::new(16 * 1024 * 1024).unwrap(),

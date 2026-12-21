@@ -84,7 +84,7 @@ impl LocalMigration {
         } else {
             None
         };
-        // 直接受控扫描没有安全的目录 cursor 续接；不套用 RestartRoot 恢复。
+        // 受控遍历只在当前会话内恢复源端读取，不重发已经交给复制端的工作。
         let input = if let Some((source, destination)) = controlled_source {
             // 本地文件系统可预取多个有界分支，保持复制 worker 数量独立。
             let window = if cfg!(unix)
@@ -102,6 +102,7 @@ impl LocalMigration {
                     observation_plan: scan_config.observation_plan,
                     metadata_scope: scan_config.metadata_scope,
                     operation_timeout: Some(policy.operation_timeout),
+                    recovery_window: Some(policy.recovery_window),
                     match_expressions: scan_config.match_expressions.clone(),
                     exclude_expressions: scan_config.exclude_expressions.clone(),
                     concurrency: scan_config.concurrency,

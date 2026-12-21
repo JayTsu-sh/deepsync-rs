@@ -10,10 +10,12 @@ use std::{
     },
 };
 
-use data_mover::traversal::ScanFailureSignal;
 use data_mover::{
-    model::{EntryIdentityKey, EntryKind, MetadataObservationFailure, ObservedEntry, StoragePath},
-    traversal::{ObservationFailure, TraversalItem, TraversalOutcome, TraversalSession, TraversalTerminalFailure},
+    model::{EntryIdentityKey, EntryKind, FailureClass, MetadataObservationFailure, ObservedEntry, StoragePath},
+    traversal::{
+        ObservationFailure, RemoteScanFailure, RemoteScanFailureKind, ScanFailureSignal, TraversalItem,
+        TraversalOutcome, TraversalSession, TraversalTerminalFailure,
+    },
 };
 use task_model::{ErrorEvent, StorageEntryMessage};
 use tokio::task::{Id, JoinError, JoinSet};
@@ -225,7 +227,7 @@ pub(crate) async fn run(
     let terminal = terminal.unwrap_or(Err(TraversalTerminalFailure::Internal));
     coordinator.flush_prepared_failures().await;
     if let Some(failure) = source_guard.failure() {
-        return Err(StorageError::from(failure).into());
+        return Err(remote_scan_terminal(failure, terminal.err()).into());
     }
     if let Err(error) = &terminal {
         match error {
@@ -249,6 +251,27 @@ pub(crate) async fn run(
         Ok(TraversalOutcome::Completed(_)) if !coordinator.cancel.is_cancelled() => Ok(()),
         Ok(_) => Err(StorageError::Cancelled.into()),
         Err(error) => Err(error.into()),
+    }
+}
+
+fn remote_scan_terminal(failure: RemoteScanFailure, terminal: Option<TraversalTerminalFailure>) -> StorageError {
+    let classification = match &terminal {
+        Some(TraversalTerminalFailure::Session(error)) => Some(error.class()),
+        Some(TraversalTerminalFailure::ConsumerSource(error)) => Some(error.class()),
+        _ => None,
+    };
+    let repeated = matches!(
+        (failure.kind, classification),
+        (_, Some(FailureClass::Cancelled))
+            | (RemoteScanFailureKind::ConnectionLost, Some(FailureClass::Connectivity))
+            | (RemoteScanFailureKind::OperationTimedOut, Some(FailureClass::Timeout))
+    );
+    match terminal {
+        Some(source) if !repeated => StorageError::RemoteScanRecovery {
+            first: Box::new(failure),
+            source,
+        },
+        _ => failure.into(),
     }
 }
 

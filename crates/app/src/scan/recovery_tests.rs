@@ -13,7 +13,7 @@ use data_mover::{
     },
     traversal::RemoteScanFailureKind,
 };
-use std::{result::Result as StdResult, sync::Arc, time::Duration};
+use std::{num::NonZeroUsize, result::Result as StdResult, sync::Arc, time::Duration};
 use tokio::time::timeout;
 use tokio_util::sync::CancellationToken;
 
@@ -169,5 +169,29 @@ async fn numbered_inventory_preserves_the_native_timeout() {
         matches!(item, Some(Err(StorageError::RemoteScan(ref error)))
         if error.kind == RemoteScanFailureKind::OperationTimedOut),
         "{item:?}"
+    );
+}
+
+#[tokio::test]
+async fn controlled_walk_uses_the_supplied_window_and_keeps_the_first_timeout() {
+    let mut storage = storage();
+    storage.reconnect_config = Some(reconnect_config());
+    let options = WalkOptions {
+        operation_timeout: Some(Duration::from_millis(10)),
+        recovery_window: Some(Duration::from_millis(60)),
+        ..WalkOptions::default()
+    };
+    let (mut session, failure) = storage
+        .consumer_traversal(&options, NonZeroUsize::new(1024 * 1024).unwrap(), NonZeroUsize::MIN)
+        .unwrap();
+    timeout(Duration::from_secs(1), async {
+        while session.next_item(&mut Vec::new()).await.is_some() {}
+    })
+    .await
+    .unwrap();
+    assert!(session.finish().await.is_err());
+    assert_eq!(
+        failure.failure().unwrap().kind,
+        RemoteScanFailureKind::OperationTimedOut
     );
 }
