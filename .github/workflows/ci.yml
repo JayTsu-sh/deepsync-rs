@@ -29,6 +29,24 @@ jobs:
       - name: CLI and remote process E2E (serial)
         run: cargo test --locked --test selection_cli --test deletion_cli --test extension_cli --test remote_process_e2e -- --test-threads=1
 
+      - name: S3 slow Complete (single and remote CLI without database)
+        timeout-minutes: 8
+        run: |
+          python3 -m venv "$RUNNER_TEMP/slow-complete"
+          "$RUNNER_TEMP/slow-complete/bin/pip" install 'moto[server]==5.1.17'
+          "$RUNNER_TEMP/slow-complete/bin/python" tests/lab/ci_s3_complete.py target/debug/deepsync
+      - name: S3 publication and source cleanup (single CLI and ClickHouse)
+        timeout-minutes: 8
+        run: |
+          container=$(docker run --detach --rm -p 127.0.0.1::8123 -e CLICKHOUSE_SKIP_USER_SETUP=1 clickhouse/clickhouse-server:26.3-alpine)
+          trap 'docker stop "$container" >/dev/null' EXIT
+          address=$(docker port "$container" 8123/tcp)
+          # 连接重置可重试。永久 HTTP 错误直接检查状态码，避免把鉴权失败当作启动延迟。
+          status=$(curl --silent --show-error --output "$RUNNER_TEMP/clickhouse-ping" --write-out '%{http_code}' \
+            --retry 45 --retry-delay 1 --retry-all-errors --max-time 5 --retry-max-time 60 "http://$address/ping")
+          [[ "$status" == 200 ]] || { echo "ClickHouse readiness returned HTTP $status"; exit 1; }
+          "$RUNNER_TEMP/slow-complete/bin/python" tests/lab/ci_s3_complete.py target/debug/deepsync --clickhouse-port "${address##*:}"
+
   web:
     runs-on: ubuntu-latest
     defaults:

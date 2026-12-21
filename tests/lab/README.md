@@ -654,10 +654,15 @@ reconciliation; unknown outcomes are omitted and unconfirmed exit codes remain n
 
 Dispatch Release validation from `main`. It defaults to the dispatch commit.
 A supplied branch, commit or tag must resolve to a commit reachable from
-`main` and include `TS-SINGLE lifecycle contract v7`. The job checks the
+`main` and include `TS-SINGLE lifecycle contract v7`, `tests/lab/run-s3-complete.sh`
+and `tests/lab/s3_complete.py`. The job checks the
 selected checkout before starting lab checks or fixture setup. Version 7
 requires `target/release/deepsync` and the `deepsync-single-matrix` evidence
 root. A v6 checkout can still produce the old binary and evidence paths.
+Release runs the slow Complete test with the default-feature CLI, then builds
+the all-features binary for the matrix, checksum and release validation artifact.
+The opt-in profiling build needs Tokio tracing configuration, and
+the licensed build needs its own runtime credentials.
 
 Enforcing the dispatch ref at runner admission requires GitHub runner-group
 policy that allows only trusted workflow paths pinned to protected refs.
@@ -900,3 +905,11 @@ The fixture uses a 1 s detection limit and a 3 s recovery budget. The
 migration default is 30 s for detection. Validate NFS and ClickHouse failures
 separately. See the [file-list measurements](../../docs/archive/validation/lab-2026-11.md#nfs-file-list-recovery)
 for the original timing and cleanup results.
+
+## S3 慢合并
+
+- CI 用 `moto[server]==5.1.17` 提供进程内 S3，先运行 `python3 tests/lab/ci_s3_complete.py target/debug/deepsync`。真实 CLI 通过 Direct 上传 12 MiB，Complete 返回响应头后静默 44 秒。另一次写入使用独立前缀，服务端成功后丢弃整个响应，核验发布结果并确认没有重复提交。第三项用同一 CLI 启动 `serve` 与 `sync --remote --resume`，双方 `scan.operation_timeout_secs` 均为 90 秒，覆盖 44 秒静默。此时尚未启动数据库。
+- Nightly 和 Release 在 `prepare-run.sh` 后、共享实验室锁内执行 `bash tests/lab/run-s3-complete.sh "$RUN_ID"`。与相邻门禁一样，共享锁最多等待 10800 秒。获锁后单独限制运行时间为 20 分钟，仍受 job 总时限约束。用本轮 NFSv3 目录创建带运行标识的 4 GiB 文件，通过 `sync --resume --enable-integrity-check` 复制到未开启版本控制的 RustFS 桶。检查目标前缀为空后才启用清理，退出时只清理本轮专用前缀，NFS 源由既有 `cleanup-run.sh` 清理。
+- 各条路径都通过仅监听回环地址的代理转发真实 SDK 请求。网关成功返回响应头后，代理延迟发送最终 XML（实验室 70 秒）。必须恰好一次 Complete、慢响应连接保留到正文送达、CLI 汇总一份普通文件且无跳过或错误、源文件内容不变、目标大小和 SHA-256 一致且无残留上传。代理按块转发，独立回读不经过代理。仅检查退出码或目标存在会漏掉客户端提前断开后通过目标复核恢复的情况。
+- 上述慢响应测试保留源并关闭数据库。CI 另起仅映射到回环地址的临时 ClickHouse 26.3 单机容器，再次执行 `python3 tests/lab/ci_s3_complete.py target/debug/deepsync --clickhouse-port "$port"`，只运行单进程删源验收。本地须使用独占测试实例，允许默认用户建库和删库。脚本为本轮生成随机库名并在退出时删除该库。
+- 额外十项测试启用删源，Direct 和 `--resume` 分别覆盖提交后丢完整回复、提交后仅收到 HTTP 200 和空白就断开、提交前断连且旧目标内容不同、上传消失且相同内容旧目标仍在时 HTTP 200 内嵌 InternalError 或缺少 Code 的 Error。核对 `generations_*` 和 `notifications_*` 中的执行身份、代次、状态、提交结果和字节数。前两种应提交、计入 12 MiB 并删除源。其余应失败、计入 0 字节并保留源和旧目标。所有终态要求在途字节为零。扫描性能工作流只比较扫描，不作为迁移性能证据。

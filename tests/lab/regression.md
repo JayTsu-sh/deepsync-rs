@@ -135,11 +135,11 @@ V4.1 闪断和丢回复恢复；v3 对已经发送的删源请求保留不确定
 回归通过，使用本机 rustc 1.98.1；SDK 另使用 Rust 1.95.0 完成规定 Rust 检查。
 本轮实验前缀、私有服务和工作节点产物均已清理。并发源修改、统一任务故障预算、整轮
 CLI／ClickHouse／callback、NFSv4.0／4.2／pNFS、掉电及吞吐／RSS 仍不在上述验收范围。
-当前源清理仍位于数据库收尾后；本轮没有解除该屏障。
+该历史验证发生在源清理仍位于数据库收尾后的版本。
 
 ### NFS 元数据计划的实际请求审计
 
-在锁定的 data-mover-rs（`c52c210`）仓库根目录运行。将 `APP_LIB_TEST_BINARY` 设为预编译的 app lib 测试程序绝对路径，
+在 Cargo.lock 锁定的 data-mover-rs 仓库根目录运行。将 `APP_LIB_TEST_BINARY` 设为预编译的 app lib 测试程序绝对路径，
 `NFS_SOURCE_URL` 设为已准备好的独占 NFS 源 URL（路径须匹配 `/srv/nfs/v4:/ci/nightly-nfs-direct-[A-Za-z0-9_-]+`），
 `NFS_TARGET_URL` 设为独立的 NFS 目标 URL。两个前缀不得重叠。
 
@@ -170,25 +170,26 @@ SourceMetadataAcquisitionFailed 的 ACL／PermissionDenied 原因；目标数据
 ### S3 目标持久化与已复制项删源
 
 `migration::source_cleanup::real_tests::target_s3::real_target_s3_persistence_gates_unchanged_source_removal`
-是 app lib ignored 真实用例，使用 data-mover 的[隔离 RustFS runner](https://github.com/JayTsu-sh/data-mover-rs/blob/c52c2100a8d248b157cfaea7d91984dd0b5bc045/tests/lab/run-source-purge-local.py)。在对应版本的 data-mover-rs 仓库根目录执行
-`python3 tests/lab/run-source-purge-local.py --namespace-persistence`，并以
-`LAB_S3_PURGE_TEST_BINARY` 指定编译好的 app lib 测试程序，`LAB_S3_PURGE_TEST_NAME` 指定上述精确名称。
+是 app lib ignored 真实用例，使用
+`python3 tests/lab/run-source-content-local.py --binary <app-lib-test-binary> --persistence`。
+没有本轮发布凭据时，持久化确认成功后还要读回目标内容。原生存储层的
+`--namespace-persistence` 只测持久化，要求零数据 GET，不适合直接运行当前应用用例。
 先用 `--list` 确认测试存在，防止过滤为空被当作通过。runner 创建独占版本化桶和前缀，
 播种三份相同内容的目标版本及哨兵；Local 源文件与既有目标一致，用于模拟本轮跳过数据的项。
 测试只在 Namespace::persist_observed 调用前启用代理故障，前面的目标属性校验正常运行。
 
-锁定 data-mover fbf59c0 后，成功、权限拒绝、持续断连、静默超时、取消、闪断恢复和超时恢复
-7 类场景通过。只有目标确认成功才删除 Local 源项；持久化拒绝保留源内容，错误携带
+以 data-mover `252d94d` 和隔离 RustFS 复验，成功、权限拒绝、持续断连、静默超时、取消、闪断恢复和超时恢复
+7 类场景通过。只有目标确认并核对内容后才删除 Local 源项。持久化拒绝时保留源内容，错误携带
 TargetPersistenceUnconfirmed 及 PermissionDenied／Connectivity／Timeout／Cancelled。
-断连约 6 ms、静默检测约 1 s、取消约 256 ms；瞬时失败保留源后，用例显式恢复代理并重试才删除；不冒充应用自动重试已验收。
-独立 boto3 检查确认各前缀的三个原版本与哨兵保持不变，代理累计数据 GET 和写操作均为零。
-原生存储 role 的另 7 类真实回归通过；S3 库 408 项测试通过（2 项 ignored），完整 make ci 通过。
+瞬时失败保留源，用例显式恢复代理并重试后才删除。成功和两项恢复场景各读取一次固定最新版本的目标，
+持续失败和取消未读取数据。独立 boto3 检查确认各前缀的三个原版本与哨兵保持不变，代理未发生写操作。
+
+历史验证（data-mover `fbf59c0`）中，原生存储 role 的另 7 类真实回归通过。S3 库 408 项测试通过（2 项 ignored），完整 make ci 通过。
 应用 workspace 检查、Clippy、测试和 16 项串行远程进程回归通过（本机 Rust 1.98.1，保留已有警告）；
 最终 workspace 测试程序另复跑同一物理矩阵通过。容器、网络命名空间和 tmpfs 随 runner 退出清理，未修改防火墙或共享服务。
 
 本用例不执行整轮 CLI、数据库或外部 callback，不覆盖非版本化真实目标、其他 S3 厂商、
-NAS 桶持久化、掉电、全历史永久删除、统一网络预算或整轮吞吐／RSS。已有目标的内容由独立
-夹具核验，此用例验证删源门槛，不冒充完整数据复制／全量数据校验。当前删源仍等待数据库收尾。
+NAS 桶持久化、掉电、全历史永久删除、统一网络预算或整轮吞吐／RSS。此用例验证已有目标的删源门槛，未执行完整数据复制。迁移在目标就绪后可受保护地删源，入库异步进行。结合[慢合并测试](README.md#s3-慢合并)分别核对目标、源、代次和终态报告。
 
 ### 全量 worker 的共享失败与初始化取消
 
@@ -222,7 +223,7 @@ runner 先用 --list 确认测试存在，然后创建独占 RustFS 容器、桶
 `migration::source_cleanup::content_tests` 在旧实现复现相同长度、相同 mtime 的坏目标被放行并删源。
 修复后，显式全量校验复用原生完整性比较，绑定原始源观察及已确认目标身份，
 检查实际源读取量和两端 BLAKE3；源／目标读取失败保留原始类型、出错侧与诊断。
-新增 5 项确定性测试覆盖内容损坏、quick 零内容读取、空／非空文件的 full 双端读取、
+确定性测试覆盖内容损坏、没有本轮发布凭据时 quick 和 full 对空／非空文件的双端读取、
 双方同时短读、源／目标读取权限／连接／取消错误及读取中取消，原有清理测试继续通过。
 全量复制沿用传输阶段的数据校验，增量删源补齐跳过／仅修改属性条目；
 两种清理入口都接入既有复制执行的取消信号。
@@ -231,8 +232,8 @@ runner 先用 --list 确认测试存在，然后创建独占 RustFS 容器、桶
 运行精确 ignored 用例
 `migration::source_cleanup::content_tests::real_existing_s3_content_verification_gates_source_removal`。
 独占 RustFS 的 9 类验证包括 quick、full、相同大小的错误内容、403、持续断连、
-静默超时、取消、闪断后显式重试及超时后显式重试。quick 零数据 GET，正常 full 一次
-固定最新版本 ID 的 GET；断连约 15 ms、配置的静默检测约 1 秒、取消约 270 ms。
+静默超时、取消、闪断后显式重试及超时后显式重试。本组没有本轮发布凭据，quick 与正常 full 均执行一次
+固定最新版本 ID 的 GET。
 重试由用例显式恢复代理后发起，不作为产品自动恢复已验收的证据。
 父进程用独立 boto3 检查三个版本的内容／身份及哨兵未改变，无修改请求和未完成上传，
 测试进程退出后连接全部关闭；源文件只在相应校验成功后删除。
@@ -900,3 +901,7 @@ ignored 条目保留。初次额外真实夹具修正了 SELECT 位于 HTTP body
 `/tmp/terrasync-history-data-perf/`，程序 `/tmp/run_history_data_local_perf.py` 与复测脚本，
 变更前 SHA-256 `6a0511a748c6bbfb625af15d9c6f5954dfafe22409ee48b386769af17a712cd6`，
 变更后 `f1d75f8d40a117eaf592d948576472185ffe66547a8f98b093e69174d9a0f6e6`。
+
+### S3 Complete 响应静默
+
+运行入口与断言见 [S3 慢合并](README.md#s3-慢合并)。CI 覆盖 Direct，夜测和发布验证覆盖 NFSv3 到 S3 的断点续传模式。

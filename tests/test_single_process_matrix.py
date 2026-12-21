@@ -429,6 +429,7 @@ class SingleProcessMatrixTest(unittest.TestCase):
             for filename in (
                 "run-single-process-matrix.sh", "with-hdfs-tunnel.sh", "reconcile-single-process-matrix.sh",
                 "single-matrix-evidence.py", "single-process-matrix-common.sh", "common.sh",
+                "run-s3-complete.sh", "s3_complete.py",
                 LIFECYCLE_PATH.name, VALIDATOR_PATH.name, OPERATION_PATH.name,
             ):
                 shutil.copy2(ROOT / "tests/lab" / filename, lab)

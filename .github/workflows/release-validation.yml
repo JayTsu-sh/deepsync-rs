@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       ref:
-        description: Branch, commit, or tag with TS-SINGLE lifecycle contract v7 (defaults to the dispatch commit)
+        description: Branch, commit, or tag with TS-SINGLE v7 and S3 slow Complete tests (defaults to the dispatch commit)
         required: false
 
 permissions:
@@ -45,6 +45,10 @@ jobs:
       - name: Verify release ref supports the matrix lifecycle
         shell: bash
         run: |
+          if [[ ! -r tests/lab/run-s3-complete.sh || ! -r tests/lab/s3_complete.py ]]; then
+            echo '::error::Select a release ref containing the S3 slow Complete regression.'
+            exit 2
+          fi
           lifecycle=tests/lab/run-and-reconcile-single-process-matrix.sh
           if [[ ! -x "$lifecycle" || ! -x tests/lab/run-single-process-matrix.sh ||
                 ! -x tests/lab/reconcile-single-process-matrix.sh || ! -x tests/lab/validate-single-process-matrix.py ||
@@ -73,6 +77,13 @@ jobs:
       - name: TS-SINGLE matrix contract
         run: python3 -m unittest tests/test_single_process_matrix.py
       - run: flock --wait 10800 /tmp/terrasync-lab-tests.lock cargo test --locked --test extension_cli --test remote_process_e2e --no-fail-fast -- --test-threads=1
+      - name: Build the default release CLI for runtime validation
+        run: |
+          cargo build --release --locked --bin deepsync
+          target/release/deepsync --version
+      - name: NFSv3 to S3 slow multipart completion (4 GiB)
+        timeout-minutes: 205
+        run: flock --wait 10800 /tmp/terrasync-lab-tests.lock timeout --kill-after=60s 20m bash tests/lab/run-s3-complete.sh "$RUN_ID"
       - run: cargo build --release --all-features --locked
       - name: TS-SINGLE 64-cell matrix
         id: single_matrix
