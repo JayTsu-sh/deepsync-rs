@@ -41,7 +41,7 @@ jobs:
           container=$(docker run --detach --rm -p 127.0.0.1::8123 -e CLICKHOUSE_SKIP_USER_SETUP=1 clickhouse/clickhouse-server:26.3-alpine)
           trap 'docker stop "$container" >/dev/null' EXIT
           address=$(docker port "$container" 8123/tcp)
-          curl --retry 30 --retry-delay 1 --retry-connrefused --fail "http://$address/ping"
+          curl --fail --retry 45 --retry-delay 1 --retry-all-errors --max-time 5 --retry-max-time 60 "http://$address/ping"
           "$RUNNER_TEMP/slow-complete/bin/python" tests/lab/ci_s3_complete.py target/debug/deepsync --clickhouse-port "${address##*:}"
 
   web:
