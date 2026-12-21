@@ -10,10 +10,10 @@ use std::{
     },
 };
 
-use data_mover::traversal::ScanFailureSignal;
 use data_mover::{
-    model::{EntryIdentityKey, EntryKind, MetadataObservationFailure, ObservedEntry, StoragePath},
-    traversal::{ObservationFailure, TraversalItem, TraversalOutcome, TraversalSession, TraversalTerminalFailure},
+    model::{EntryIdentityKey, EntryKind, FailureClass, MetadataObservationFailure, ObservedEntry, StoragePath},
+    storage::StorageRoleFailure,
+    traversal::{ObservationFailure, RemoteScanFailure, TraversalItem, TraversalOutcome, TraversalTerminalFailure},
 };
 use task_model::{ErrorEvent, StorageEntryMessage};
 use tokio::task::{Id, JoinError, JoinSet};
@@ -25,6 +25,7 @@ use crate::{
     migration::local::receiver::{
         LocalCopyCompletion, LocalCopyExecutor, LocalCopyOutcome, LocalCopyPhase, LocalCopyPhaseProof, LocalCopyWork,
     },
+    scan::TraversalExecution,
 };
 
 pub(crate) struct ControlledCopyCounters {
@@ -144,7 +145,7 @@ struct Coordinator {
 
 /// 并发上限就是可用 executor 数量；不创建等待 permit 的无限 task。
 pub(crate) async fn run(
-    scan: (TraversalSession, ScanFailureSignal), executors: Vec<LocalCopyExecutor>, reporter: LocalCopyExecutor,
+    scan: TraversalExecution, executors: Vec<LocalCopyExecutor>, reporter: LocalCopyExecutor,
     counters: ControlledCopyCounters, budget: DirectoryBudget, cancel: CancellationToken,
 ) -> Result<()> {
     if budget.count == 0 || budget.bytes == 0 {
@@ -170,7 +171,11 @@ pub(crate) async fn run(
         failure: None,
         source_failure: None,
     };
-    let (session, source_guard) = scan;
+    let TraversalExecution {
+        session,
+        failure: source_guard,
+        recovery,
+    } = scan;
     let mut session = Some(session);
     let mut terminal = None;
     let mut ended = false;
@@ -225,7 +230,11 @@ pub(crate) async fn run(
     let terminal = terminal.unwrap_or(Err(TraversalTerminalFailure::Internal));
     coordinator.flush_prepared_failures().await;
     if let Some(failure) = source_guard.failure() {
-        return Err(StorageError::from(failure).into());
+        // 未启用恢复时，守卫会为原始故障合成停止错误。
+        if recovery.is_none() {
+            return Err(StorageError::from(failure).into());
+        }
+        return Err(remote_scan_terminal(failure, terminal.err()).into());
     }
     if let Err(error) = &terminal {
         match error {
@@ -249,6 +258,27 @@ pub(crate) async fn run(
         Ok(TraversalOutcome::Completed(_)) if !coordinator.cancel.is_cancelled() => Ok(()),
         Ok(_) => Err(StorageError::Cancelled.into()),
         Err(error) => Err(error.into()),
+    }
+}
+
+fn remote_scan_terminal(failure: RemoteScanFailure, terminal: Option<TraversalTerminalFailure>) -> StorageError {
+    let repeated = match (&failure.source, &terminal) {
+        (first, Some(TraversalTerminalFailure::Session(last))) => {
+            last.class() == FailureClass::Cancelled
+                || matches!(first, Some(StorageRoleFailure::Session(original)) if original == last)
+        }
+        (first, Some(TraversalTerminalFailure::ConsumerSource(last))) => {
+            last.class() == FailureClass::Cancelled
+                || matches!(first, Some(StorageRoleFailure::Entry(original)) if original == last.as_ref())
+        }
+        _ => false,
+    };
+    match terminal {
+        Some(source) if !repeated => StorageError::RemoteScanRecovery {
+            first: Box::new(failure),
+            source,
+        },
+        _ => failure.into(),
     }
 }
 

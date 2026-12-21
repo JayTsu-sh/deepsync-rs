@@ -23,7 +23,7 @@ impl StorageContext {
     pub(super) fn start_traversal(
         &self, request: TraversalRequest, options: &WalkOptions, resume: Option<TraversalRecoveryResume>,
     ) -> Result<TraversalExecution> {
-        // 只有能处理 Resumed 的扫描消费者才可以选择重放。
+        // 普通扫描由消费者处理 Resumed，受控遍历由库在原会话内校验前缀并续读。
         let recovery = match (options.recovery_window, resume) {
             (Some(_), None) => {
                 return Err(StorageError::ConfigError(

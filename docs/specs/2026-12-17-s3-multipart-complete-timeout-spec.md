@@ -34,7 +34,7 @@ data-mover 全量测试初次运行有两项失败，同样复现于基线 `c52c
 [完整测试结果与逐轮证据](evidence/2026-12-17-s3-multipart-complete-validation.md)记录本机和 fork 的结果。
 
 - [data-mover CI](https://github.com/charkywj/data-mover-rs/actions/runs/49989924866) 在 `4e99d9c` 全绿。上述两项本地基线失败在 GitHub Linux runner 均通过，无需修改断言或测试超时。
-- [DeepSync CI](https://github.com/charkywj/deepsync-rs/actions/runs/49998547164) 在 fork `main` 的 `3ce433e` 全绿。该提交通过 fork URL 拉取准确的 data-mover 修复 `184cb32`。该结果对应历史分叉版本。当前依赖从上游仓库锁定到 [data-mover #201](https://github.com/JayTsu-sh/data-mover-rs/pull/201) 的 `1e179ca`，合入主线后需核对最终提交。
+- [DeepSync CI](https://github.com/charkywj/deepsync-rs/actions/runs/49998547164) 在 fork `main` 的 `3ce433e` 全绿。该提交通过 fork URL 拉取准确的 data-mover 修复 `184cb32`。该结果对应历史分叉版本。当前依赖从上游仓库锁定到 [data-mover #201](https://github.com/JayTsu-sh/data-mover-rs/pull/201) 的 `73f735c`，合入主线后需核对最终提交。
 - [DeepSync Nightly](https://github.com/charkywj/deepsync-rs/actions/runs/49989989534) 的 4 GiB 门禁通过。日志记录一次 Complete、70 秒正文静默、4294967296 字节及 SHA-256 校验。之后的 64 格矩阵因 fork 缺少 CIFS 凭据失败。
 - [data-mover Nightly](https://github.com/charkywj/data-mover-rs/actions/runs/49989985970) 的全量 Rust 测试通过。真实 HDFS 连通性检查及清理报 `No route to host`，性能基线步骤未执行。
 - [DeepSync Release 首轮](https://github.com/charkywj/deepsync-rs/actions/runs/49993299356) 用全特性 CLI 运行验收，在发送 Complete 前退出。当时单独构建默认特性的 Release CLI 用于运行验收和制品。当前流程先用默认特性验证慢合并，再按主线配置构建全特性制品。
