@@ -82,8 +82,8 @@ jobs:
           cargo build --release --locked --bin deepsync
           target/release/deepsync --version
       - name: NFSv3 to S3 slow multipart completion (4 GiB)
-        timeout-minutes: 25
-        run: flock --wait 300 /tmp/terrasync-lab-tests.lock bash tests/lab/run-s3-complete.sh "$RUN_ID"
+        timeout-minutes: 205
+        run: flock --wait 10800 /tmp/terrasync-lab-tests.lock timeout --kill-after=60s 20m bash tests/lab/run-s3-complete.sh "$RUN_ID"
       - run: cargo build --release --all-features --locked
       - name: TS-SINGLE 64-cell matrix
         id: single_matrix

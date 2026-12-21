@@ -9,7 +9,7 @@ import urllib.parse
 import uuid
 import xml.etree.ElementTree as ET
 
-from s3_complete import Relay, is_complete, proxy, run, sync
+from s3_complete import Relay, Reply, is_complete, proxy, run, sync
 
 
 class Fault(Enum):
@@ -88,7 +88,8 @@ def exercise(case, client, port, database, fault, data):
     payload.parent.mkdir(exist_ok=True)
     payload.write_bytes(data)
     obj = dict(Bucket=case.bucket, Key=case.prefix + "/payload")
-    success = fault in (Fault.COMMITTED, Fault.LOST_XML)
+    reply = {Fault.COMMITTED: Reply.DROP, Fault.LOST_XML: Reply.DROP_XML}.get(fault, Reply.DELIVER)
+    success = reply is not Reply.DELIVER
     previous = b"x" * len(data) if fault is Fault.DISCONNECT else data
     if fault.embedded:
         # 用同一客户端预置相同分片的旧目标，验证合并请求的复合 ETag 确实与旧值相同。
@@ -98,8 +99,7 @@ def exercise(case, client, port, database, fault, data):
     elif not success:
         client.put_object(**obj, Body=previous)
     configure(case.config, database, port)
-    with proxy(case.endpoint, 0, success, Relay if success else RejectComplete,
-               drop_xml=fault is Fault.LOST_XML) as server:
+    with proxy(case.endpoint, 0, reply, Relay if success else RejectComplete) as server:
         server.fault = fault
         server.abort = lambda upload_id: client.abort_multipart_upload(**obj, UploadId=upload_id)
         result = sync(case, server.server_port, job)

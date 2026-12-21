@@ -1,6 +1,7 @@
 """Run the real sync CLI through a loopback delay on the final S3 XML only."""
 import argparse
 from contextlib import contextmanager, nullcontext
+from enum import Enum, auto
 import hashlib
 import http.client
 import http.server
@@ -21,6 +22,12 @@ from botocore.config import Config
 def is_complete(method, path):
     query = urllib.parse.parse_qs(urllib.parse.urlsplit(path).query)
     return method == "POST" and "uploadId" in query
+
+
+class Reply(Enum):
+    DELIVER = auto()
+    DROP = auto()
+    DROP_XML = auto()
 
 
 class Relay(http.server.BaseHTTPRequestHandler):
@@ -50,10 +57,10 @@ class Relay(http.server.BaseHTTPRequestHandler):
                 with self.server.lock:
                     self.server.attempts += 1
             response = upstream.getresponse()
-            if complete and self.server.drop_reply and response.status == 200:
+            if complete and response.status == 200 and self.server.reply is not Reply.DELIVER:
                 # 后端已提交。分别模拟丢掉整个回复、只收到 200 与空白保活后断开。
                 response.read()
-                if self.server.drop_xml:
+                if self.server.reply is Reply.DROP_XML:
                     self.send_response(200)
                     self.send_header("Content-Type", "text/event-stream")
                     self.send_header("Connection", "close")
@@ -87,12 +94,11 @@ class Relay(http.server.BaseHTTPRequestHandler):
 
 
 @contextmanager
-def proxy(endpoint, delay, drop_reply, handler=Relay, *, drop_xml=False):
+def proxy(endpoint, delay, reply, handler=Relay):
     with http.server.ThreadingHTTPServer(("127.0.0.1", 0), handler) as server:
         server.endpoint, server.delay = endpoint, delay
         server.attempts, server.lock, server.delivered = 0, threading.Lock(), threading.Event()
-        server.drop_reply, server.dropped = drop_reply, threading.Event()
-        server.drop_xml = drop_xml
+        server.reply, server.dropped = reply, threading.Event()
         thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.05})
         thread.start()
         try:
@@ -124,7 +130,7 @@ def run(args, *, drop_reply=False, receiver=None):
     client = boto3.client("s3", endpoint_url="http://" + args.endpoint, aws_access_key_id=access,
                           aws_secret_access_key=secret, region_name="us-east-1",
                           config=Config(s3={"addressing_style": "path"}, proxies={}))
-    with proxy(args.endpoint, args.delay, drop_reply) as server:
+    with proxy(args.endpoint, args.delay, Reply.DROP if drop_reply else Reply.DELIVER) as server:
         result = sync(args, server.server_port, "slow_complete", receiver=receiver)
         expected = server.dropped if drop_reply else server.delivered
         if result.returncode or server.attempts != 1 or not expected.is_set():
