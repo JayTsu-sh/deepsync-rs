@@ -20,9 +20,14 @@ jobs:
       - run: cargo fmt --all -- --check
       - run: cargo check --workspace --all-targets --locked
       - run: cargo clippy --workspace --all-targets --locked
-      - run: cargo test --workspace --exclude deepsync-rs --locked --no-fail-fast
+      - name: Workspace tests with isolated callback spool check
+        run: |
+          # 512 条明细和清单共用 200 ms 收尾预算，单独运行以免并行测试抢占写盘线程。
+          spool_test=consumer::stats::delivery::tests::rejected_remote_final_preserves_files_after_consumer_drop
+          cargo test --workspace --exclude deepsync-rs --locked --lib -- --exact "$spool_test"
+          cargo test --workspace --exclude deepsync-rs --locked --no-fail-fast -- --exact --skip "$spool_test"
       - name: CLI and remote process E2E (serial)
-        run: cargo test --locked --test deletion_cli --test remote_process_e2e -- --test-threads=1
+        run: cargo test --locked --test selection_cli --test deletion_cli --test extension_cli --test remote_process_e2e -- --test-threads=1
 
       - name: S3 slow Complete regression (real CLI, loopback S3)
         timeout-minutes: 8
@@ -51,6 +56,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v5
+      - name: Scan performance report and gate contract
+        run: python3 -m unittest discover -s tests/lab -p "test_scan_performance.py"
       - name: HDFS attempt lifecycle contract
         run: python3 -m unittest discover -s tests -p "test_hdfs*.py"
       - name: TS-SINGLE matrix contract

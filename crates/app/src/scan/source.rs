@@ -15,7 +15,7 @@ use data_mover::{
     traversal::{
         Checkpoint, DirectoryStatistics, FailureScope, Resumable, ScanFailure, ScanFailureSignal, TraversalItem,
         TraversalOrder, TraversalOutcome, TraversalRecoveryResume, TraversalRecoveryStatus, TraversalRequest,
-        TraversalResume, TraversalSession, TraversalSource, TraversalTerminalFailure,
+        TraversalResume, TraversalSession, TraversalTerminalFailure,
     },
 };
 use std::{
@@ -68,13 +68,8 @@ impl StorageContext {
         let mut request = self.traversal_request(None, options, false)?;
         request.consumer_completion_budget = Some(budget);
         request.consumer_max_inflight = window;
-        let (source, failure) = ScanFailureSignal::source(&self.roles, options.operation_timeout)?;
-        Ok((source.traverse(request), failure))
-    }
-
-    fn traversal(&self, sub: Option<&Path>, options: &WalkOptions, blocks: bool) -> Result<TraversalSession> {
-        let (source, _) = ScanFailureSignal::source(&self.roles, options.operation_timeout)?;
-        Ok(source.traverse(self.traversal_request(sub, options, blocks)?))
+        let execution = self.start_traversal(request, options, None)?;
+        Ok((execution.session, execution.failure))
     }
 
     /// 产品显式选择扫描顺序及恢复语义；不由 backend 或数据库开关推断。
@@ -99,7 +94,7 @@ impl StorageContext {
                 TraversalRecoveryResume::RestartRoot
             }
         };
-        let scan = self.start_traversal_with_resume(request, options, recovery_resume)?;
+        let scan = self.start_traversal(request, options, Some(recovery_resume))?;
         Ok(ResumableScan {
             session: scan.session,
             guard: scan.failure,
@@ -114,17 +109,19 @@ impl StorageContext {
     }
 
     /// 枚举已由父页处理其自身对象的目录；只返回直接子条目。
-    pub async fn read_directory(&self, directory: &Path, include_tags: bool) -> Result<WalkDirAsyncIterator> {
-        self.walkdir_with_root_policy(
-            Some(directory),
-            WalkOptions {
-                depth: Some(1),
-                include_tags,
-                ..Default::default()
-            },
-            false,
-        )
-        .await
+    pub async fn read_directory(
+        &self, directory: &Path, include_tags: bool, include_acl: bool, operation_timeout: std::time::Duration,
+    ) -> Result<WalkDirAsyncIterator> {
+        let mut options = WalkOptions {
+            depth: Some(1),
+            operation_timeout: Some(operation_timeout),
+            include_tags,
+            ..Default::default()
+        };
+        if include_acl {
+            options.capture_acl(&self.roles)?;
+        }
+        self.walkdir_with_root_policy(Some(directory), options, false).await
     }
 
     async fn walkdir_with_root_policy(
@@ -136,7 +133,7 @@ impl StorageContext {
             .traversal_request(sub, &options, false)?
             .report_root_directory_object(report_root);
         let cancel = request.cancel.clone();
-        let scan = self.start_traversal(request, &options)?;
+        let scan = self.start_traversal(request, &options, None)?;
         let mut session = scan.session;
         let guard = scan.failure;
         let recovery = scan.recovery;
@@ -297,9 +294,15 @@ impl StorageContext {
     }
     /// 交付原生目录块；历史顺序和必需事实在编号／传输前完成准入。
     pub fn directory_inventory(&self, options: &WalkOptions) -> Result<DirectoryInventory> {
+        let validation = validation_for(&self.roles, options)?;
+        let request = self.traversal_request(None, options, true)?;
+        let cancel = request.cancel.clone();
+        let execution = self.start_traversal(request, options, None)?;
         Ok(DirectoryInventory {
-            validation: validation_for(&self.roles, options)?,
-            session: self.traversal(None, options, true)?,
+            validation,
+            cancel,
+            guard: execution.failure,
+            session: execution.session,
             histories: HistorySequence::default(),
             ended: false,
         })
@@ -322,6 +325,8 @@ pub(crate) async fn deliver(
 }
 /// 有界原生目录流，不持有 NDX、wire 页或整棵目录的观察。
 pub struct DirectoryInventory {
+    cancel: CancellationToken,
+    guard: ScanFailureSignal,
     validation: ObservationValidation,
     session: TraversalSession,
     histories: HistorySequence,
@@ -333,14 +338,16 @@ impl DirectoryInventory {
         if self.ended {
             return None;
         }
-        match self.session.next_item(&mut Vec::new()).await {
-            Some(TraversalItem::Resumed(event)) => {
-                self.histories = HistorySequence::default();
-                Some(Ok(TraversalItem::Resumed(event)))
-            }
+        let item = self.session.next_item(&mut Vec::new()).await;
+        if let Some(failure) = self.guard.failure() {
+            self.ended = true;
+            return Some(Err(failure.into()));
+        }
+        match item {
             Some(TraversalItem::Entry(entry)) => match self.histories.check(&entry, self.validation) {
                 Ok(()) => Some(Ok(TraversalItem::Entry(entry))),
                 Err(error) => {
+                    self.cancel.cancel();
                     self.ended = true;
                     Some(Err(error))
                 }
@@ -357,7 +364,12 @@ impl DirectoryInventory {
         }
     }
 
-    pub async fn finish(self) -> std::result::Result<TraversalOutcome, TraversalTerminalFailure> {
+    pub async fn finish(mut self) -> std::result::Result<TraversalOutcome, TraversalTerminalFailure> {
+        // 编号或投递中止后先取消原生生产者，再读到 EOF 并等它收尾。
+        if !self.ended || self.guard.failure().is_some() || !self.histories.is_complete() {
+            self.cancel.cancel();
+        }
+        while self.session.next_item(&mut Vec::new()).await.is_some() {}
         self.session.finish().await
     }
 }
@@ -464,7 +476,7 @@ impl ResumableScan {
             return Err(failure.into());
         }
         let outcome = result?;
-        if partial {
+        if partial && matches!(outcome, TraversalOutcome::Completed(_)) {
             return Err(operation("scan ended with an incomplete version history"));
         }
         Ok(outcome)
@@ -476,7 +488,7 @@ impl ResumableScan {
 mod stopping_tests {
     use super::*;
     use crate::storage_factory::{CreateStorageOptions, create_storage};
-    use data_mover::traversal::TraversalTerminalFailure;
+    use data_mover::traversal::{TraversalProducer, TraversalTerminalFailure};
     use std::{
         num::NonZeroUsize,
         sync::{
@@ -486,9 +498,7 @@ mod stopping_tests {
     };
     use tokio::time::{Duration, sleep};
 
-    #[tokio::test]
-    async fn stopping_partial_history_waits_for_the_source_without_cancelling_its_parent() {
-        let parent = CancellationToken::new();
+    async fn partial_scan(parent: &CancellationToken) -> (ResumableScan, TraversalProducer) {
         let cancel = parent.child_token();
         let (producer, session) = TraversalSession::bounded(NonZeroUsize::new(1).unwrap(), cancel.clone());
         let directory = tempfile::tempdir().unwrap();
@@ -503,6 +513,22 @@ mod stopping_tests {
             validation: ObservationValidation::new(false, MetadataScope::default()),
             cancel: cancel.clone(),
         };
+        (scan, producer)
+    }
+
+    #[tokio::test]
+    async fn cancelled_partial_history_is_not_a_corrupt_history() {
+        let (mut scan, producer) = partial_scan(&CancellationToken::new()).await;
+        producer.finish(Ok(TraversalOutcome::Cancelled));
+        assert!(scan.next().await.is_none());
+        assert!(matches!(scan.finish().await, Ok(TraversalOutcome::Cancelled)));
+    }
+
+    #[tokio::test]
+    async fn stopping_partial_history_waits_for_the_source_without_cancelling_its_parent() {
+        let parent = CancellationToken::new();
+        let (scan, producer) = partial_scan(&parent).await;
+        let cancel = scan.cancel.clone();
         let finished = Arc::new(AtomicBool::new(false));
         let flag = finished.clone();
         let source = tokio::spawn(async move {
@@ -538,7 +564,7 @@ pub struct WalkOptions {
     pub metadata_scope: MetadataScope,
     /// 单个远程存储操作的等待上限；独立于自动恢复，不包含消费者背压。
     pub operation_timeout: Option<std::time::Duration>,
-    /// 调用方显式选择的故障恢复窗口；None 直接报告失败，不自动重连。
+    /// 仅 `scan_source` 可启用恢复窗口。普通、受控和编号遍历均拒绝重放。
     pub recovery_window: Option<std::time::Duration>,
     pub depth: Option<usize>,
     pub match_expressions: Option<FilterExpression>,
@@ -570,6 +596,15 @@ impl Default for WalkOptions {
 }
 
 impl WalkOptions {
+    pub(crate) fn capture_acl(&mut self, storage: &Storage) -> Result<()> {
+        let plan = match self.observation_plan {
+            Some(plan) => plan,
+            None => observation_plan(tags_required(storage, self.include_tags)?),
+        };
+        self.observation_plan = Some(plan.with_acl(ObservationMode::BestEffort));
+        Ok(())
+    }
+
     pub(crate) fn dsl_filter(&self) -> DslTraversalFilter {
         let filter = DslTraversalFilter::new(self.match_expressions.clone(), self.exclude_expressions.clone());
         match self.filter_time_anchor {

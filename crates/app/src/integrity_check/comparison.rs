@@ -1,12 +1,15 @@
 use crate::error::storage::operation;
 use crate::error::storage::{Result, StorageError};
+use crate::scan::observe_path_with_read_policy;
 use crate::storage_factory::StorageContext;
 use data_mover::integrity::MtimePrecision as NativeMtimePrecision;
 use data_mover::integrity::{
-    self, IntegrityDifference, IntegrityIgnored, IntegrityMode, IntegrityOptions, IntegrityPlan, IntegrityRequest,
+    self, IntegrityDifference, IntegrityIgnored, IntegrityInput, IntegrityMode, IntegrityOptions, IntegrityPlan,
+    IntegrityRequest, IntegritySide as NativeSide,
 };
-use data_mover::model::EntryKind;
 use data_mover::model::ObservedEntry;
+use data_mover::model::{EntryKind, ObservationPlan};
+use data_mover::storage::NamespaceReadPolicy;
 use data_mover::storage::PrincipalIdentity;
 use std::time::Duration;
 use task_model::ObservedEntryExt;
@@ -89,6 +92,8 @@ pub struct IntegrityCheckOptions {
     pub mode: IntegrityCheckMode,
     pub mtime_precision: MtimePrecision,
     pub mtime_tolerance: Duration,
+    pub operation_timeout: Duration,
+    pub recovery_window: Duration,
 }
 
 impl IntegrityCheckOptions {
@@ -98,6 +103,8 @@ impl IntegrityCheckOptions {
             mode,
             mtime_precision: MtimePrecision::Exact,
             mtime_tolerance: Duration::ZERO,
+            operation_timeout: Duration::from_secs(30),
+            recovery_window: Duration::from_secs(3),
         }
     }
 
@@ -119,24 +126,63 @@ pub async fn compare_entry(
     src: &StorageContext, dest: &StorageContext, entry: &ObservedEntry, options: IntegrityCheckOptions,
     cancel: Option<&CancellationToken>,
 ) -> Result<()> {
-    compare_with_required_metadata(src, dest, entry, options, cancel, &[]).await
+    let token = cancel.cloned().unwrap_or_default();
+    let target = if entry.get_is_symlink() && options.mode == IntegrityCheckMode::Full {
+        link_destination(dest, entry, options, &token).await?
+    } else {
+        None
+    };
+    compare_with_required_metadata(src, dest, entry, options, &token, &[], target.as_ref()).await
+}
+
+/// 点查取得链接原值，原生比较随后复核双方观察的身份。只有初始 stat 缺失才退回路径查询，
+/// 让原生比较在报告缺失前先检查源端是否也已变化。
+pub(super) async fn link_destination(
+    dest: &StorageContext, entry: &ObservedEntry, options: IntegrityCheckOptions, cancel: &CancellationToken,
+) -> Result<Option<ObservedEntry>> {
+    let policy = NamespaceReadPolicy {
+        operation_timeout: options.operation_timeout,
+        recovery_window: options.recovery_window,
+        retry_interval: Duration::from_millis(100),
+    };
+    match observe_path_with_read_policy(
+        dest.storage(),
+        entry.get_relative_path(),
+        Some(ObservationPlan::default()),
+        policy,
+        cancel,
+    )
+    .await
+    {
+        Ok(target) => Ok(Some(target)),
+        Err(StorageError::FileNotFound(_)) => Ok(None),
+        Err(source) => Err(StorageError::IntegrityLinkRead {
+            path: entry.path().clone(),
+            side: NativeSide::Destination,
+            source: Box::new(source),
+        }),
+    }
 }
 
 /// 修复复核时要求原有差异字段仍可比较，不能将缺乏证据当成已一致。
 pub(super) async fn compare_with_required_metadata(
     src: &StorageContext, dest: &StorageContext, entry: &ObservedEntry, options: IntegrityCheckOptions,
-    cancel: Option<&CancellationToken>, required: &[MismatchMetaField],
+    cancel: &CancellationToken, required: &[MismatchMetaField], target: Option<&ObservedEntry>,
 ) -> Result<()> {
-    let cancel = cancel.cloned().unwrap_or_default();
     if cancel.is_cancelled() {
         return Err(StorageError::Cancelled);
     }
+    let check_link = options.mode == IntegrityCheckMode::Full && entry.kind() == EntryKind::Symlink;
+    let link_target = target.and_then(ObservedEntry::symlink_target);
+    let destination_path = target
+        .cloned()
+        .map_or_else(|| IntegrityInput::Path(entry.path().clone()), IntegrityInput::from);
     let report = integrity::compare(IntegrityRequest {
         source: src.storage().clone(),
         // 复核扫描时的源观察，避免把已删除或替换的源项归因到目标。
         source_path: entry.clone(),
         destination: dest.storage().clone(),
-        destination_path: entry.path().clone(),
+        destination_path,
         plan: IntegrityPlan::default(),
         options: IntegrityOptions {
             mode: match options.mode {
@@ -237,6 +283,23 @@ pub(super) async fn compare_with_required_metadata(
             }
         }
     }
+    if check_link
+        && !data
+            .iter()
+            .any(|field| matches!(field, MismatchDataField::EntryKind { .. }))
+    {
+        let unavailable = |side| StorageError::IntegrityLinkUnavailable {
+            path: entry.path().clone(),
+            side,
+        };
+        let original = entry.symlink_target().ok_or_else(|| unavailable(NativeSide::Source))?;
+        let target = link_target
+            .filter(|target| target.encoding() == original.encoding())
+            .ok_or_else(|| unavailable(NativeSide::Destination))?;
+        if original != target {
+            data.push(MismatchDataField::Content { offset: 0 });
+        }
+    }
     if !data.is_empty() && !metadata.is_empty() {
         return Err(StorageError::MismatchDataAndMeta { data, metadata });
     }
@@ -282,7 +345,7 @@ mod tests {
         )
         .await?;
         let entry = observe_path(source.storage(), Path::new("nested")).await?;
-        copy_namespace::create_dir_all(destination.storage(), &entry).await?;
+        copy_namespace::create_dir_all(destination.storage(), entry.path(), None).await?;
         copy_metadata::set_entry_metadata(destination.storage(), &entry, None).await?;
         compare_entry(
             &source,

@@ -158,13 +158,13 @@ pub enum Commands {
         block_size: Option<String>,
 
         /// 超过此大小时跳过 delta 并全量传输，例如 512MiB、1GiB。
-        /// Checkpoint 默认 512MiB；Direct 默认不限制文件大小。
+        /// Checkpoint 默认 512MiB。Direct 默认无配置门槛，两种模式均检查目标大小，超过 262144 个签名时改用全量。
         /// 仅用于 --remote 双进程模式。
         #[cfg(feature = "remote")]
         #[arg(long, value_parser = validate_delta_size_threshold)]
         delta_size_threshold: Option<String>,
 
-        /// File containing list of files to sync
+        /// File containing list of files to sync (single-process only)
         #[arg(long, value_name = "FILE")]
         file_list: Option<String>,
 
@@ -198,9 +198,12 @@ pub enum Commands {
         #[arg(long, default_value_t = false)]
         resume: bool,
 
-        /// Delete files/directories on the destination that no longer exist on the source.
-        /// Only effective in `--remote` (dual-process) mode.
-        #[cfg(feature = "remote")]
+        /// 单进程增量声明旧目标自上次发布起一直归本任务独占，允许移除或移动旧目标。
+        #[arg(long, requires = "delete_target")]
+        #[cfg_attr(feature = "remote", arg(conflicts_with = "remote"))]
+        exclusive_target: bool,
+
+        /// 清理已确认源端缺失的旧目标。单进程须同时声明 --exclusive-target，远端由接收端声明。
         #[arg(long, default_value_t = false)]
         delete_target: bool,
     },
@@ -213,6 +216,11 @@ pub enum Commands {
         #[arg(long, default_value = "0.0.0.0:9876")]
         listen: String,
 
+        /// Declare that no other writer can modify this destination during the entire session.
+        /// Requires a nonblank --token. Without exclusivity, mirror cleanup retains and reports old targets.
+        #[arg(long)]
+        exclusive_target: bool,
+
         /// Destination storage path (supports Local/NFS/S3/CIFS URLs)
         #[arg(value_parser = validate_storage_path)]
         dest_path: String,
@@ -222,7 +230,7 @@ pub enum Commands {
         #[arg(long, default_value = "server.crt")]
         tls_cert_out: String,
 
-        /// Auth token required from connecting Senders. Unset means no auth check (open access).
+        /// Auth token required from connecting Senders. Only nonexclusive sessions can omit this to allow open access.
         #[arg(long)]
         token: Option<String>,
     },
@@ -284,7 +292,7 @@ pub enum Commands {
         #[arg(long, default_value_t = false)]
         quick: bool,
 
-        /// 尝试修复文件及目录的 uid/gid/mode，以及目录和软链接的 mtime，回读确认结果
+        /// 尝试修复文件及目录的 uid/gid/mode，以及目录的 mtime 和 Linux 本地软链接自身的 uid/gid/mtime，回读确认结果
         #[arg(long, default_value_t = false)]
         auto_fix: bool,
 

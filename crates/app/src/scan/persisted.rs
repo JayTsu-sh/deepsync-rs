@@ -1,44 +1,46 @@
 //! 检查点扫描：先确认结果与事件持久化，再将 opaque 游标写入 ClickHouse。
 use super::statistics::scan_capabilities;
-use crate::consumer::batch::{PathBatch, observation_path_bytes};
+use crate::consumer::batch::PathBatch;
+use crate::consumer::stats::callback_state::SavedStatistics;
 use crate::job_execution::JobLease;
-use std::{
-    mem::take,
-    sync::Arc,
-    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
-};
+use std::time::{Duration, Instant};
 
 use super::source::{ScanSourceMode, WalkOptions};
 use super::{
-    ScanRequest,
+    ScanRequest, ScanStep, ScanType,
     cancellation::{self, ScanCancellation},
-    walk_options,
+    scan_time, walk_options,
 };
+use crate::storage_factory::read_policy;
 use crate::storage_factory::{StorageContext, canonicalize_path};
-use data_mover::model::ObservedEntry;
 use data_mover::traversal::{Resumable, TraversalOrder};
 use db::scan::{
     COMPLETED, FINALIZING, RUNNING, ScanEventStatistics, ScanEventSummary, ScanFinalEvent, ScanRecovery,
     ScanResumeState, ScanResumeStatistics, ScanStore,
 };
 use task_model::GenerationCommitResult;
-use tokio::{join, select, task::spawn_blocking};
-use tracing::{Level, info, warn};
-use utils::app_config::{AppConfig, DatabaseConfig};
+use tokio::{join, select};
+#[cfg(test)]
+use tokio_util::sync::CancellationToken;
+use tracing::info;
+use utils::app_config::AppConfig;
 
 use crate::{
     config::{JobType, initialize_consumer_config},
     consumer::{ConsumerManager, TaskStatistics},
     error::{AppError, Result},
-    storage_factory::{StorageRole, create_storage_for_role},
+    storage_factory::{StorageRole, open_existing},
 };
 
+mod batch;
+mod checkpoint;
 mod input;
 mod pipeline;
 mod workers;
 
 pub(super) async fn run_persisted(request: ScanRequest<'_>, config: AppConfig) -> Result<()> {
     let ScanRequest {
+        startup,
         job_id,
         job_dir,
         path,
@@ -57,7 +59,6 @@ pub(super) async fn run_persisted(request: ScanRequest<'_>, config: AppConfig) -
             "Persisted scanning requires enabled ClickHouse storage".into(),
         ));
     }
-    tokio::fs::create_dir_all(job_dir).await?;
     let _lease = JobLease::acquire(Some(&config.database.clickhouse), job_id, job_dir)?;
     let mut database = ScanStore::new(&config.database.clickhouse, job_id)?;
     let queries = database.query_cancellation();
@@ -70,81 +71,105 @@ pub(super) async fn run_persisted(request: ScanRequest<'_>, config: AppConfig) -
     let mut report_generation = !resume;
     // 此 future 包含编排与批处理，堆上 pin 避免 CLI 与 Web 调用方嵌套大栈帧。
     let work = Box::pin(async {
-        let source = canonicalize_path(path)?;
-        let storage = select! {
-            biased;
-            _=cancel.cancelled()=>return Err(AppError::ObservationScanCancelled),
-            storage=create_storage_for_role(&source, None, false, StorageRole::Source)=>storage?,
-        };
-        let options = walk_options(depth, include.as_deref(), exclude.as_deref(), &config.scan)?;
-        // 只持久化源身份和有效扫描选项的摘要，不保存凭据。
-        let identity = storage.storage().identity();
-        let request_key = request_key(
-            identity.kind().as_str(),
-            identity.stable_id(),
-            depth,
-            include,
-            exclude,
-            options.include_tags,
-            resume,
-        )?;
-        let initializing = Instant::now();
-        cancellation.operation(database.ping()).await?;
-        let mut old = cancellation.operation(database.load_resume_state()).await?;
-        let loaded = Instant::now();
-        let resuming = resume && old.as_ref().is_some_and(ScanResumeState::active);
-        let incremental = if let Some(state) = old.as_ref().filter(|_| resuming) {
-            state.validate(&request_key)?;
-            report_generation = true;
-            if state.needs_commit_reconciliation() {
-                outcome = GenerationCommitResult::PendingConfirmation;
+        // 单独轮询初始化，避免调试构建中初始化与扫描管道的临时变量叠加占用线程栈。
+        let (storage, options, mut state, consumers) = Box::pin(async {
+            let source = canonicalize_path(path)?;
+            let storage = select! {
+                biased;
+                _=cancel.cancelled()=>return Err(AppError::ObservationScanCancelled),
+                storage = open_existing(&source, None, StorageRole::Source, read_policy(&config.scan).operation_timeout, cancellation.token()) => storage?,
+            };
+            let mut options = walk_options(depth, include.as_deref(), exclude.as_deref(), &config.scan)?;
+            // 只持久化源身份和有效扫描选项的摘要，不保存凭据。
+            let identity = storage.storage().identity();
+            let request_key = request_key(
+                identity.kind().as_str(),
+                identity.stable_id(),
+                depth,
+                include,
+                exclude,
+                options.include_tags,
+                resume,
+            )?;
+            let initializing = Instant::now();
+            cancellation.operation(database.ping()).await?;
+            if let Some(startup) = startup.as_ref().filter(|s| s.reset) {
+                cancellation.operation(database.reset_scan()).await?;
+                startup.publish(ScanStep::ResetCleared, &cancellation).await?;
             }
-            state.incremental
-        } else {
-            report_generation = true;
-            settle_previous_generation(&database, old.as_mut(), &cancellation).await?;
-            cancellation.operation(database.has_baseline()).await?
-        };
-        consumer_config.job_type = if incremental {
-            JobType::IncrementalScan
-        } else {
-            JobType::Scan
-        };
-        // 扫描管道确认事实，manager 负责统计与终态交付。
-        let consumers = consumers.insert(ConsumerManager::statistics_only(&consumer_config)?);
+            let mut old = cancellation.operation(database.load_resume_state()).await?;
+            let loaded = Instant::now();
+            let resuming = resume && old.as_ref().is_some_and(ScanResumeState::active);
+            let incremental = if let Some(state) = old.as_ref().filter(|_| resuming) {
+                state.validate(&request_key)?;
+                report_generation = true;
+                if state.needs_commit_reconciliation() {
+                    outcome = GenerationCommitResult::PendingConfirmation;
+                }
+                state.incremental
+            } else {
+                report_generation = true;
+                settle_previous_generation(&database, old.as_mut(), &cancellation).await?;
+                cancellation.operation(database.has_baseline()).await?
+            };
+            if let Some(startup) = startup {
+                let plan = if incremental {
+                    ScanType::Incremental
+                } else {
+                    ScanType::Full
+                };
+                startup.publish(ScanStep::Plan(plan), &cancellation).await?;
+            }
+            consumer_config.job_type = if incremental {
+                JobType::IncrementalScan
+            } else {
+                JobType::Scan
+            };
+            // 扫描管道确认事实，manager 负责统计与终态交付。
+            let consumers = consumers.insert(ConsumerManager::statistics_only(&consumer_config)?);
 
-        let mut state = if let Some(state) = old.as_mut().filter(|_| resuming) {
-            initialize_report(consumers, state, &storage, options.include_tags).await?;
-            if !cancellation.operation(database.results_exist()).await? {
-                return Err(AppError::ScanError(
-                    "Saved scan results are missing; refusing to resume".into(),
-                ));
-            }
-            cancellation
-                .operation(database.recover_scan_generation(state, ScanRecovery::Resume, &mut outcome))
-                .await?;
-            if state.incremental && outcome == GenerationCommitResult::NotCommitted {
-                cancellation.operation(database.prepare_incremental()).await?;
-            }
+            let state = if let Some(mut state) = old.filter(|_| resuming) {
+                initialize_report(consumers, &mut state, &storage, options.include_tags, &cancellation).await?;
+                if !cancellation.operation(database.results_exist()).await? {
+                    return Err(AppError::ScanError(
+                        "Saved scan results are missing; refusing to resume".into(),
+                    ));
+                }
+                let recovery = cancellation
+                    .operation(database.recover_scan_generation(&mut state, ScanRecovery::Resume, &mut outcome))
+                    .await;
+                // 已确认未提交后，恢复快照、清理或取消仍可能返回错误。先撤销本次报告中的旧分布。
+                if outcome == GenerationCommitResult::NotCommitted {
+                    consumers.task_statistics().invalidate_scan_distributions().await;
+                }
+                recovery?;
+                if state.incremental && outcome == GenerationCommitResult::NotCommitted {
+                    cancellation.operation(database.prepare_incremental()).await?;
+                }
+                info!(
+                    entries = state.observed_entries,
+                    checkpoint = !state.checkpoint.is_empty(),
+                    "Resuming scan from acknowledged ClickHouse progress"
+                );
+                state
+            } else {
+                let mut state = begin_generation(&database, request_key, incremental, &cancellation).await?;
+                initialize_report(consumers, &mut state, &storage, options.include_tags, &cancellation).await?;
+                state
+            };
+            // 选择条件已校验。用同一基准构建遍历过滤器和断点指纹，根重启复用该请求。
+            options.filter_time_anchor = Some(state.filter_time_anchor);
             info!(
-                entries = state.observed_entries,
-                checkpoint = !state.checkpoint.is_empty(),
-                "Resuming scan from acknowledged ClickHouse progress"
+                load_ms = (loaded - initializing).as_millis(),
+                prepare_ms = loaded.elapsed().as_millis(),
+                incremental,
+                resuming,
+                "Scan generation ready"
             );
-            state.clone()
-        } else {
-            let state = begin_generation(&database, request_key, incremental, &cancellation).await?;
-            initialize_report(consumers, &state, &storage, options.include_tags).await?;
-            state
-        };
-        info!(
-            load_ms = (loaded - initializing).as_millis(),
-            prepare_ms = loaded.elapsed().as_millis(),
-            incremental,
-            resuming,
-            "Scan generation ready"
-        );
-        consumers.begin_lifecycle().await;
+            consumers.begin_lifecycle().await;
+            Ok::<_, AppError>((storage, options, state, consumers))
+        })
+        .await?;
         if outcome == GenerationCommitResult::Committed {
             info!("Recovered the previous scan's completed generation commit");
             finish_generation(&database, &mut state, &cancellation).await
@@ -168,13 +193,16 @@ pub(super) async fn run_persisted(request: ScanRequest<'_>, config: AppConfig) -
         Some(consumers) => consumers,
         None => ConsumerManager::statistics_only(&consumer_config)?,
     };
+    let cancelled = result
+        .as_ref()
+        .is_err_and(|error| error.is_user_cancellation(cancel.is_cancelled()));
     if let Err(AppError::ObservationScanIncomplete { entry_failures }) = &result {
         consumers
             .task_statistics()
             .finish_incomplete_scan(*entry_failures)
             .await;
     } else if let Err(error) = &result
-        && !matches!(error, AppError::ObservationScanCancelled)
+        && !cancelled
     {
         consumers.record_task_error(error).await;
     }
@@ -182,9 +210,7 @@ pub(super) async fn run_persisted(request: ScanRequest<'_>, config: AppConfig) -
         consumers.set_generation_commit_result(outcome).await;
     }
     let notifying = Instant::now();
-    consumers
-        .end_lifecycle(cancel.is_cancelled() && result.as_ref().is_err_and(AppError::is_confirmed_cancellation))
-        .await;
+    consumers.end_lifecycle(cancelled).await;
     info!(
         notification_ms = notifying.elapsed().as_millis(),
         "Scan lifecycle finished"
@@ -193,10 +219,13 @@ pub(super) async fn run_persisted(request: ScanRequest<'_>, config: AppConfig) -
 }
 
 async fn initialize_report(
-    consumers: &ConsumerManager, state: &ScanResumeState, storage: &StorageContext, include_tags: bool,
+    consumers: &ConsumerManager, state: &mut ScanResumeState, storage: &StorageContext, include_tags: bool,
+    cancel: &ScanCancellation,
 ) -> Result<()> {
     let consumers = consumers.task_statistics();
-    let restored = consumers.restore_statistics(&state.statistics).await;
+    let restored = consumers
+        .restore_statistics(&mut state.statistics, cancel.token())
+        .await;
     consumers
         .initialize_scan_statistics(scan_capabilities(storage, include_tags), Some(state.event_time))
         .await?;
@@ -219,6 +248,10 @@ async fn settle_previous_generation(
     database: &ScanStore, old: Option<&mut ScanResumeState>, cancel: &ScanCancellation,
 ) -> Result<()> {
     if let Some(state) = old.filter(|state| state.active()) {
+        // 重启同一作业也可能回写尚未确认提交的旧轮次。
+        if state.needs_commit_reconciliation() && !state.statistics.is_empty() {
+            SavedStatistics::read_bounded(&mut state.statistics, cancel.token()).await?;
+        }
         let mut outcome = GenerationCommitResult::NotCommitted;
         cancel
             .operation(database.recover_scan_generation(state, ScanRecovery::Restart, &mut outcome))
@@ -236,17 +269,19 @@ async fn begin_generation(
     cancel.operation(database.initialize()).await?;
     cancel.operation(database.prepare_incremental()).await?;
     let baseline_snapshot = cancel.operation(database.capture_scan_baseline()).await?;
-    let now = i64::try_from(SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos())?;
+    let clock = scan_time()?;
+    let now = i64::try_from(clock.as_nanos())?;
     let start = cancel.operation(database.begin_scan_generation(now)).await?;
     let mut fresh = ScanResumeState {
         id: 1,
-        schema_version: 1,
+        schema_version: ScanResumeState::SCHEMA_VERSION,
         version: start.previous_version,
         request_key,
         generation: start.generation,
         incremental,
         phase: RUNNING,
         event_time: start.event_time,
+        filter_time_anchor: i64::try_from(clock.as_secs())?,
         observed_entries: 0,
         checkpoint: Vec::new(),
         statistics: String::new(),
@@ -302,7 +337,7 @@ async fn run(
     let finalizing = Instant::now();
     let (statistics, snapshot) = final_statistics(database, state, consumers, batch_size, &cancel).await?;
     cancel.check()?;
-    consumers.reconcile_scan_statistics(statistics).await;
+    consumers.reconcile_scan_statistics(statistics).await?;
     cancel.check()?;
     state.statistics = consumers.statistics_checkpoint().await?;
     state.phase = FINALIZING;
@@ -340,103 +375,7 @@ async fn complete_manifest(database: &ScanStore, state: &mut ScanResumeState, ca
 async fn finish_generation(database: &ScanStore, state: &mut ScanResumeState, cancel: &ScanCancellation) -> Result<()> {
     complete_manifest(database, state, cancel).await?;
     cancel.operation(database.cleanup_scan_snapshots(state)).await?;
-    if let Err(error) = cancel.operation(database.cleanup_resume_batch()).await {
-        warn!(%error, "Completed scan; deferred batch-table cleanup");
-    }
-    Ok(())
-}
-
-async fn flush_batch(
-    database: &mut ScanStore, state: &ScanResumeState, consumers: &TaskStatistics, batch: &mut Vec<Arc<ObservedEntry>>,
-    cancel: &ScanCancellation,
-) -> Result<()> {
-    cancel.check()?;
-    if batch.is_empty() {
-        return Ok(());
-    }
-    // 与 base 的主键顺序一致；排序只调整本批落盘顺序，不改变检查点推进边界。
-    if batch.len() >= 4096 {
-        // 大批次排序独占 CPU，将其移出 Tokio 的遍历与网络调度线程。
-        let mut sorting = take(batch);
-        let mut sorted = spawn_blocking(move || {
-            sort_batch(&mut sorting);
-            sorting
-        });
-        *batch = select! {
-            biased;
-            ()=cancel.cancelled()=>{
-                // 排队中的计算可撤销，已经运行的计算仍等待退出。
-                sorted.abort();
-                let _=sorted.await;
-                return Err(AppError::ObservationScanCancelled);
-            }
-            result=&mut sorted=>result?,
-        };
-    } else {
-        sort_batch(batch);
-    }
-    cancel.check()?;
-    let mut events = Vec::new();
-    // 与分发屏障使用相同的路径计量。仅在诊断时统计，不复制路径或快照。
-    let path_bytes = tracing::enabled!(Level::DEBUG).then(|| {
-        batch.iter().fold(0usize, |bytes, entry| {
-            bytes.saturating_add(observation_path_bytes(entry))
-        })
-    });
-    let writing = Instant::now();
-    tracing::debug!(
-        entries = batch.len(),
-        incremental = state.incremental,
-        path_bytes,
-        "Scan batch started"
-    );
-    if state.incremental {
-        database.begin_resume_batch(batch).await?;
-        cancel.check()?;
-        let comparing = Instant::now();
-        events = database.detect_resume_batch_events(batch).await?;
-        cancel.check()?;
-        tracing::debug!(
-            keys_ms = (comparing - writing).as_millis(),
-            compare_ms = comparing.elapsed().as_millis(),
-            events = events.len(),
-            "Scan batch compared"
-        );
-        database.write_resume_events(&events, state.event_time).await?;
-        cancel.check()?;
-        #[cfg(feature = "lab-fault-injection")]
-        if !events.is_empty() && std::env::var_os("DEEPSYNC_LAB_SCAN_FAIL_AFTER_EVENTS").is_some() {
-            return Err(AppError::ScanError(
-                "Lab failure after durable events, before base update".into(),
-            ));
-        }
-        database.write_candidate_observations(batch, &events).await?;
-    } else {
-        cancel.check()?;
-        database.write_observations(batch, false).await?;
-    }
-    tracing::debug!(
-        batch_ms = writing.elapsed().as_millis(),
-        entries = batch.len(),
-        events = events.len(),
-        "Scan batch acknowledged"
-    );
-    consumers.record_observed_events(&events).await;
-    let entries = batch.len();
-    drop(events);
-    batch.clear();
-    tracing::debug!(
-        entries,
-        elapsed_ms = writing.elapsed().as_millis(),
-        path_bytes,
-        "Scan batch references released"
-    );
-    Ok(())
-}
-
-fn sort_batch(batch: &mut [Arc<ObservedEntry>]) {
-    // 相同路径保留源交付顺序，保证重放或路径复用时最后观察到的记录生效。
-    batch.sort_by(|a, b| a.path().as_str().cmp(b.path().as_str()));
+    cancel.await_completion(database.cleanup_resume_batch()).await
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -534,45 +473,67 @@ async fn flush_final_events(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use data_mover::model::{BackendIdentity, BackendKind, EntryKind, IdentityStrength, SourceIdentity, StoragePath};
+    use clickhouse::test::{Mock, handlers};
+    use reqwest::StatusCode;
 
-    #[test]
-    #[allow(clippy::unwrap_used)]
-    fn batch_sort_preserves_delivery_order_when_a_path_is_replayed() {
-        let backend = BackendIdentity::new(BackendKind::Nfs, "replayed-path").unwrap();
-        let mut batch: Vec<_> = (0_u64..1000)
-            .map(|index| {
-                let path = if index % 2 == 0 { "a" } else { "b" };
-                let identity = SourceIdentity::new(
-                    backend.clone(),
-                    IdentityStrength::StableWithinBackend,
-                    index.to_le_bytes(),
-                )
-                .unwrap();
-                Arc::new(
-                    ObservedEntry::new(
-                        StoragePath::new(path).unwrap(),
-                        EntryKind::File,
-                        Some(index),
-                        None,
-                        identity,
-                    )
-                    .unwrap(),
-                )
-            })
-            .collect();
-        sort_batch(&mut batch);
-        for path in ["a", "b"] {
-            let observed: Vec<_> = batch
-                .iter()
-                .filter(|entry| entry.path().as_str() == path)
-                .map(|entry| entry.size().unwrap())
-                .collect();
-            assert!(
-                observed.windows(2).all(|pair| pair[0] < pair[1]),
-                "same-path observations changed order"
-            );
+    fn cleanup_fixture() -> Result<(Mock, ScanStore, ScanResumeState)> {
+        let mock = Mock::new();
+        let mut config = AppConfig::load(
+            Some(include_str!("../../../cli/src/resources/default_config.toml")),
+            None,
+        )?
+        .database
+        .clickhouse;
+        config.dsn = mock.url().into();
+        let database = ScanStore::new(&config, "cleanup")?;
+        let state = ScanResumeState {
+            id: 1,
+            schema_version: ScanResumeState::SCHEMA_VERSION,
+            version: 1,
+            request_key: "scan".into(),
+            generation: 1,
+            incremental: false,
+            phase: FINALIZING,
+            event_time: 1,
+            filter_time_anchor: 0,
+            observed_entries: 0,
+            checkpoint: vec![],
+            statistics: String::new(),
+            baseline_snapshot: String::new(),
+            checkpoint_snapshot: String::new(),
+        };
+        mock.add(handlers::record_ddl());
+        mock.add(handlers::provide(Vec::<String>::new()));
+        Ok((mock, database, state))
+    }
+
+    #[tokio::test]
+    async fn cancellation_during_last_cleanup_acknowledgement_preserves_success() -> Result<()> {
+        let (mock, database, mut state) = cleanup_fixture()?;
+        mock.add(handlers::record_ddl());
+        mock.add(handlers::record_ddl());
+        let last = mock.add(handlers::record_ddl());
+        let user = CancellationToken::new();
+        let cancel = ScanCancellation::new(user.clone());
+        let finish = finish_generation(&database, &mut state, &cancel);
+        tokio::pin!(finish);
+        tokio::select! {
+            biased;
+            _ = last.query() => user.cancel(),
+            result = &mut finish => panic!("cleanup ended before the last acknowledgement: {result:?}"),
         }
+        finish.await
+    }
+
+    #[tokio::test]
+    async fn completed_manifest_does_not_hide_batch_cleanup_failure() -> Result<()> {
+        let (mock, database, mut state) = cleanup_fixture()?;
+        mock.add(handlers::failure(StatusCode::FORBIDDEN));
+        let cancel = ScanCancellation::new(CancellationToken::new());
+        let result = finish_generation(&database, &mut state, &cancel).await;
+        assert_eq!(state.phase, COMPLETED);
+        assert!(matches!(result, Err(AppError::DatabaseError(_))), "{result:?}");
+        Ok(())
     }
 
     #[test]
@@ -588,20 +549,4 @@ mod tests {
         assert_ne!(key, request_key("local", "root", 0, &None, &None, true, true)?);
         Ok(())
     }
-}
-
-/// 清理一个扫描作业的数据；表布局及其他作业隔离由数据库层负责。
-pub async fn clear_scan(job_id: &str, config: &DatabaseConfig) -> Result<()> {
-    if !config.enabled {
-        return Err(AppError::ConfigError("ClickHouse is not enabled".into()));
-    }
-    let store = ScanStore::new(&config.clickhouse, job_id)?;
-    store.clear_job().await?;
-    Ok(())
-}
-
-/// 根据持久化轮次识别执行类型，不能用作业目录是否存在来区分全量续扫和增量。
-pub async fn scan_execution_is_incremental(job_id: &str, config: &DatabaseConfig) -> Result<bool> {
-    let store = ScanStore::new(&config.clickhouse, job_id)?;
-    Ok(store.resume_execution_is_incremental().await?)
 }

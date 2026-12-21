@@ -114,6 +114,21 @@ impl ScanCuts {
         Ok(format!("{}.{}", database.replace('?', "??"), identifier(table)?))
     }
 
+    fn owns_snapshot(&self, table: &str) -> bool {
+        let Some(rest) = table.strip_prefix(&self.prefix) else {
+            return false;
+        };
+        let suffixes = if self.cluster.is_some() {
+            ["_base_local", "_events_local"]
+        } else {
+            ["_base", "_events"]
+        };
+        suffixes.iter().any(|suffix| {
+            rest.strip_suffix(suffix)
+                .is_some_and(|token| token.len() == 32 && token.bytes().all(|value| value.is_ascii_hexdigit()))
+        })
+    }
+
     fn source(&self, events: bool) -> String {
         let table = if events { "incremental" } else { "base" };
         match self.cluster {
@@ -254,7 +269,8 @@ impl ScanCuts {
         // 不依赖新版本的空分区 REPLACE 选项；恢复期间 working 仅供本执行访问。
         // 中途失败再次从同一不可变 cut 重建，空快照也可以准确清除未确认尾部。
         let partition = if self.cluster.is_some() { "?" } else { "tuple()" };
-        let query = self.client.query(&format!(
+        let drop_client = self.client.clone().with_option("max_partition_size_to_drop", "0");
+        let query = drop_client.query(&format!(
             "ALTER TABLE {source}{} DROP PARTITION {partition}",
             self.on_cluster()?
         ));
@@ -428,15 +444,24 @@ impl ScanCuts {
     /// manifest 确认之后清理未引用对象；清理失败不允许撤销已经确认的 checkpoint。
     pub(super) async fn cleanup(&self, keep: &[&str]) -> Result<()> {
         check_scan_cancellation()?;
+        let source = match &self.cluster {
+            Some(cluster) => format!("clusterAllReplicas({}, system.tables)", identifier(cluster)?),
+            None => "system.tables".to_owned(),
+        };
         let tables = self
             .client
-            .query("SELECT name FROM system.tables WHERE database=? AND startsWith(name,?)")
+            .query(&format!(
+                "SELECT DISTINCT name FROM {source} WHERE database=? AND startsWith(name,?)"
+            ))
             .bind(&self.database)
             .bind(&self.prefix)
             .fetch_quorum_all::<String>()
             .await?;
         let mut statements = Vec::new();
         for table in tables {
+            if !self.owns_snapshot(&table) {
+                continue;
+            }
             if keep
                 .iter()
                 .any(|token| !token.is_empty() && table.starts_with(&format!("{}{token}_", self.prefix)))
@@ -467,8 +492,23 @@ impl ScanCuts {
     async fn drop_snapshot(&self, statement: Option<&String>) -> Result<()> {
         if let Some(statement) = statement {
             // 仅处理无 manifest 引用且名称永不复用的 UUID 对象；重复 DROP 不会影响新 cut。
-            self.client.query(statement).execute_idempotent_scan().await?;
+            self.client
+                .clone()
+                .with_option("max_table_size_to_drop", "0")
+                .query(statement)
+                .execute_idempotent_scan()
+                .await?;
         }
+        Ok(())
+    }
+
+    pub(super) async fn drop_single_scan_table(&self, table: &str) -> Result<()> {
+        self.client
+            .clone()
+            .with_option("max_table_size_to_drop", "0")
+            .query(&format!("DROP TABLE IF EXISTS {}", self.qualified(table)?))
+            .execute_idempotent_scan()
+            .await?;
         Ok(())
     }
 }

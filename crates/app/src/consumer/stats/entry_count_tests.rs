@@ -424,10 +424,10 @@ fn display_and_reports_share_task_counts_and_rate_units() {
             (final_stats.regular_files, final_stats.symlinks, final_stats.dirs),
             (5, 1, 3)
         );
-        assert_eq!(
-            final_stats.extension_stats.is_none(),
-            matches!(job, JobType::IntegrityCheck)
-        );
+        // 本用例未建立扫描快照。只有复制任务在这一阶段有可发布的分布。
+        assert_eq!(final_stats.extension_stats.is_some(), copying);
+        assert_eq!(final_stats.time_range_stats.is_some(), copying);
+        assert_eq!(final_stats.file_size_range_stats.is_some(), copying);
         if matches!(job, JobType::IncrementalCopy | JobType::IncrementalScan) {
             assert!(matches!(
                 report.detail,

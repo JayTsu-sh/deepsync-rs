@@ -11,9 +11,9 @@ use tokio_util::sync::CancellationToken;
 
 use super::AsyncReceiver;
 use crate::{
-    config::initialize_scan_config,
+    config::{FileList, initialize_scan_config},
     dir_walker::DirectoryWalker,
-    error::{Result as AppResult, StorageError},
+    error::{AppError, Result as AppResult, StorageError},
     scan::ScanType,
     scan::source::{WalkDirAsyncIterator, WalkOptions},
     storage_factory::{StorageRole, create_storage_for_role},
@@ -43,13 +43,13 @@ async fn file_list_walk(
         &None,
         2,
         false,
-        &Some(selection.to_string_lossy().into_owned()),
+        Some(FileList::load(&selection.to_string_lossy(), &CancellationToken::new()).await?),
         false,
         0,
     )?;
     let iterator = DirectoryWalker::new(config)
         .with_cancellation(Some(cancel))
-        .with_file_list_read_policy(NamespaceReadPolicy {
+        .with_read_policy(NamespaceReadPolicy {
             operation_timeout: Duration::from_secs(1),
             recovery_window: Duration::from_secs(3),
             retry_interval: Duration::from_millis(10),
@@ -252,13 +252,32 @@ async fn file_list_backpressure_is_cancelled_and_joined_without_source_mutation(
 }
 
 #[tokio::test]
-async fn cancelled_empty_file_list_is_not_successful_enumeration() -> TestResult {
+async fn precancelled_empty_file_list_stops_before_producer_start() {
     let parent = CancellationToken::new();
     parent.cancel();
-    let (_root, iterator) = file_list_walk(0, parent).await?;
+    assert!(matches!(
+        file_list_walk(0, parent).await,
+        Err(AppError::StorageError(StorageError::Cancelled))
+    ));
+}
+
+#[tokio::test]
+async fn cancelled_empty_file_list_is_not_successful_enumeration() -> TestResult {
+    let parent = CancellationToken::new();
+    let (_root, iterator) = file_list_walk(0, parent.clone()).await?;
+    // 单线程运行时中，在新建的生产任务首次调度之前取消。
+    parent.cancel();
     assert!(iterator.next().await.is_none());
     timeout(Duration::from_secs(1), iterator.wait_for_producer()).await?;
     let error = iterator.take_error();
     assert!(error.as_ref().is_some_and(StorageError::is_cancelled), "{error:?}");
     Ok(())
+}
+
+#[tokio::test]
+async fn cancellation_cannot_mask_an_independent_worker_failure() {
+    let stopped = tokio::spawn(async { Err(StorageError::Cancelled.into()) });
+    let failed = tokio::spawn(async { Err(AppError::ConsumerError("write failed".into())) });
+    let result = super::finish_phase(vec![stopped, failed]).await;
+    assert!(matches!(result, Err(AppError::ConsumerError(message)) if message == "write failed"));
 }

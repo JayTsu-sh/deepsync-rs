@@ -1,39 +1,39 @@
 //! 远端 Receiver 按会话比较目标、接收数据并收束落盘结果。
 use super::file_diff::{SignatureCalculator, calculate_block_size};
-use crate::deletion;
-use crate::migration::file_copy::copied_tags_required;
 use crate::migration::file_copy::metadata as copy_metadata;
 use crate::migration::file_copy::namespace as copy_namespace;
 use crate::migration::file_copy::selection::unrepresentable_object;
+use crate::migration::file_copy::{copied_tags_required, reuse_link};
+use async_trait::async_trait;
 use data_mover::storage::read_current_range;
 use futures::StreamExt;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::num::NonZeroUsize;
 use std::path::{Component, Path};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-#[cfg(any(feature = "remote", test))]
 use std::time::Duration;
 use std::time::Instant;
 use task_model::TransferMode;
 use task_model::observation::ObservedItem;
 use task_model::{ObservedEntryExt, StorageEntryMessage};
+use tokio::time::{Instant as Deadline, sleep_until, timeout, timeout_at};
 use tokio_util::sync::CancellationToken;
 
 use crate::error::storage::Result as StorageResult;
+use crate::scan::source::WalkDirAsyncIterator;
 use crate::storage_factory::StorageContext;
+use crate::task_stream::{combine_copy_failures, combine_copy_results};
 use data_mover::model::{FailureClass, ObservedEntry};
 #[cfg(feature = "remote")]
 use data_mover::redact_storage_url;
 use tokio::sync::mpsc::{self, Receiver, Sender};
 #[cfg(feature = "remote")]
 use tokio::time::interval;
-use tracing::{debug, error, info, warn};
-use transport::acl::decode_acl;
+use tracing::{debug, info, warn};
 use transport::chunk::DataChunk;
-use transport::directory::DirPageResult;
-#[cfg(feature = "remote")]
-use transport::error::TransportError;
+use transport::directory::{DirPageResult, NdxEntry};
+use transport::error::{Result as TransportResult, TransportError};
 use transport::flow_control::{ReceiverCreditState, payload_credit_cost};
 use transport::message::{FeatureFlags, ProgressSnapshot, ReceiverMsg, SenderMsg, SessionConfig, TransferDecision};
 #[cfg(feature = "remote")]
@@ -41,15 +41,104 @@ use transport::message::{HandshakeResult, ProtocolHandshake};
 use transport::traits::ReceiverTransport;
 
 use super::disk_commit::{DcAck, DiskCommitMsg, FileOutcome, disk_commit_task};
-use super::inventory::NdxTable;
-use crate::byte_resume::is_part_file;
+use super::inventory::{NdxTable, protocol};
 use crate::error::{AppError, Result, StorageError};
 use crate::migration::settings::parse_size;
 
+mod cleanup;
+use cleanup::MirrorPlan;
 mod dest_index;
 mod ledger;
+mod payload;
 pub(crate) use dest_index::DestIndex;
 use ledger::TransferLedger;
+use payload::Route;
+
+/// 所有回发共用同一写入预算，包括由流控层触发的信用返还。
+struct SessionReceiver<'a> {
+    inner: &'a dyn ReceiverTransport,
+    budget: Duration,
+    payload_progress: Arc<std::sync::Mutex<Option<Deadline>>>,
+}
+
+#[cfg(feature = "remote")]
+impl SessionReceiver<'_> {
+    // 整个阶段共用一次预算，跳过无关帧不能刷新时限。
+    async fn setup<T>(&self, phase: &'static str, operation: impl Future<Output = Result<T>>) -> Result<T> {
+        match timeout(self.budget, operation).await {
+            Ok(result) => result,
+            Err(_) => {
+                let _ = self.close().await;
+                Err(AppError::RemoteSessionIdle { phase })
+            }
+        }
+    }
+}
+
+#[async_trait]
+impl ReceiverTransport for SessionReceiver<'_> {
+    async fn closed(&self) {
+        self.inner.closed().await;
+    }
+
+    async fn recv(&self) -> Option<SenderMsg> {
+        self.inner.recv().await
+    }
+
+    async fn send(&self, message: ReceiverMsg) -> TransportResult<()> {
+        // 发送端内联传输文件时不会读后续请求。只用实际处理的在途负载续期，
+        // 保持同一次写入，避免重发已经写到一半的帧。
+        let mut deadline = Deadline::now() + self.budget;
+        let mut write = std::pin::pin!(self.inner.send(message));
+        loop {
+            if let Ok(result) = timeout_at(deadline, &mut write).await {
+                return result;
+            }
+            let last = *self
+                .payload_progress
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(next) = last
+                .map(|time| time + self.budget)
+                .filter(|next| *next > Deadline::now())
+            {
+                deadline = next;
+                continue;
+            }
+            let _ = self.close().await;
+            return Err(TransportError::SendTimeout(self.budget));
+        }
+    }
+
+    async fn close(&self) -> TransportResult<()> {
+        self.inner.close().await
+    }
+}
+
+/// 对端断开时中止纯读取，等待已提交的写入，并优先保留未确认的写入错误。
+async fn run_metadata_operation(
+    transport: &dyn ReceiverTransport, cancel: &CancellationToken, operation: impl Future<Output = StorageResult<()>>,
+) -> Result<StorageResult<()>> {
+    // 已关闭时不启动新的写入。已轮询的操作仍须等待真实结果。
+    let operation = async {
+        if cancel.is_cancelled() {
+            return Err(StorageError::Cancelled);
+        }
+        operation.await
+    };
+    tokio::pin!(operation);
+    tokio::select! {
+        biased;
+        () = transport.closed() => {
+            cancel.cancel();
+            if let Err(error) = operation.await && !error.is_cancelled() {
+                return Err(error.into());
+            }
+            Err(TransportError::ChannelClosed.into())
+        }
+        result = &mut operation => Ok(result),
+    }
+}
 
 // ============================================================
 // Receiver 进度跟踪（原子计数器，支持多 Receiver 聚合）
@@ -115,18 +204,28 @@ impl ReceiverProgress {
 /// 未配置 token 时不校验，仍需完成 `Auth` 消息交换以保持协议阶段一致）。
 #[cfg(feature = "remote")]
 pub(crate) async fn receive(
-    transport: &(dyn ReceiverTransport + 'static), dest_storage: Arc<StorageContext>, expected_token: Option<&str>,
+    transport: &dyn ReceiverTransport, dest_storage: Arc<StorageContext>, expected_token: Option<&str>,
+    operation_timeout: Duration, exclusive_target: bool,
 ) -> Result<()> {
     info!("[Receiver Remote] Started, waiting for Handshake");
 
     // ── 阶段 -1: 协议握手（版本 + 能力协商），不兼容则回 reject 后立即中止 ──
-    let negotiated_features = recv_and_negotiate_handshake(transport, &dest_storage).await?;
+    let control = SessionReceiver {
+        inner: transport,
+        budget: operation_timeout,
+        payload_progress: Default::default(),
+    };
+    let negotiated_features = control
+        .setup("Handshake", recv_and_negotiate_handshake(&control, &dest_storage))
+        .await?;
 
     // ── 阶段 -0.5: Token 鉴权，失败则回 AuthResult{ok:false} 并断连、中止 ──
-    recv_and_check_auth(transport, expected_token).await?;
+    control
+        .setup("Auth", recv_and_check_auth(&control, expected_token))
+        .await?;
 
     // ── 阶段 0: 接收 SessionConfig ──
-    let session_config = recv_session_config(transport).await?;
+    let session_config = control.setup("SessionConfig", recv_session_config(transport)).await?;
     info!(
         "[Receiver Remote] SessionConfig: src_path={}, integrity={}, acl={}",
         redact_storage_url(&session_config.src_path),
@@ -160,19 +259,21 @@ pub(crate) async fn receive(
     };
 
     // ── 阶段 1+2: 文件列表与数据流合并处理，无阶段 barrier（见函数入口文档） ──
-    let session = RemoteReceiverSession::new(
+    let mut session = RemoteReceiverSession::new(
+        operation_timeout,
         dest_storage,
         session_config,
         negotiated_features,
         delta_size_threshold,
         progress.clone(),
     );
+    session.exclusive_target = exclusive_target;
     let run_result = session.run(transport, progress_rx).await;
 
     // 停止进度 reporter，发最终快照 + AllDone
     progress_reporter.abort();
     run_result?;
-    session.finish(transport, start_time).await;
+    session.finish(&control, start_time).await?;
     info!("[Receiver Remote] Completed");
     Ok(())
 }
@@ -183,7 +284,7 @@ pub(crate) async fn receive(
 /// 确保拒绝发生在任何 `FilePage` / `TransferRequest` / `CopyEntry` 之前。
 #[cfg(feature = "remote")]
 async fn recv_and_negotiate_handshake(
-    transport: &(dyn ReceiverTransport + 'static), destination: &StorageContext,
+    transport: &dyn ReceiverTransport, destination: &StorageContext,
 ) -> Result<FeatureFlags> {
     loop {
         match transport.recv().await {
@@ -221,9 +322,7 @@ async fn recv_and_negotiate_handshake(
 /// 配置了 token 时必须与 Sender 提供的值完全一致，否则回复失败并 `close()` 连接，
 /// 确保鉴权失败发生在 `SessionConfig` / 文件列表 / 数据阶段之前。
 #[cfg(feature = "remote")]
-async fn recv_and_check_auth(
-    transport: &(dyn ReceiverTransport + 'static), expected_token: Option<&str>,
-) -> Result<()> {
+async fn recv_and_check_auth(transport: &dyn ReceiverTransport, expected_token: Option<&str>) -> Result<()> {
     loop {
         match transport.recv().await {
             Some(SenderMsg::Auth { token }) => {
@@ -255,15 +354,13 @@ async fn recv_and_check_auth(
     }
 }
 
-/// 阶段 0：等待并返回 SessionConfig，忽略非预期消息
+/// 阶段 0：配置必须先于清单到达
 #[cfg(feature = "remote")]
-async fn recv_session_config(transport: &(dyn ReceiverTransport + 'static)) -> Result<SessionConfig> {
-    loop {
-        match transport.recv().await {
-            Some(SenderMsg::SessionConfig(config)) => return Ok(config),
-            Some(_) => warn!("[Receiver Remote] Expected SessionConfig, skipping"),
-            None => return Err(AppError::CopyError("Transport closed before SessionConfig".into())),
-        }
+async fn recv_session_config(transport: &dyn ReceiverTransport) -> Result<SessionConfig> {
+    match transport.recv().await {
+        Some(SenderMsg::SessionConfig(config)) => Ok(config),
+        Some(_) => Err(protocol("Expected SessionConfig before inventory")),
+        None => Err(AppError::CopyError("Transport closed before SessionConfig".into())),
     }
 }
 
@@ -307,38 +404,172 @@ enum ActiveTransfer {
     },
 }
 
+/// 横跨目标目录累计，空目录结束也是一步。没有新观察时不发送心跳。
+#[derive(Debug, Default)]
+struct ListingProgress {
+    steps: u64,
+    pending: bool,
+    next: Option<Deadline>,
+}
+
+impl ListingProgress {
+    async fn flush(&mut self, transport: &dyn ReceiverTransport, budget: Duration) -> Result<()> {
+        transport
+            .send(ReceiverMsg::ListingProgress { steps: self.steps })
+            .await?;
+        self.pending = false;
+        self.next = Some(Deadline::now() + (budget / 3).min(Duration::from_millis(250)));
+        Ok(())
+    }
+
+    async fn advance(&mut self, transport: &dyn ReceiverTransport, budget: Duration) -> Result<()> {
+        self.steps += 1;
+        self.pending = true;
+        if self.next.is_none_or(|next| Deadline::now() >= next) {
+            self.flush(transport, budget).await?;
+        }
+        Ok(())
+    }
+
+    // 下一项可能迟迟不到，定时补发已观察到的进度。无新观察时不重复续期。
+    async fn wait_for<T>(
+        &mut self, transport: &dyn ReceiverTransport, budget: Duration, read: impl Future<Output = T>,
+    ) -> Result<T> {
+        let mut read = std::pin::pin!(read);
+        if self.pending
+            && let Some(next) = self.next
+        {
+            tokio::select! {
+                biased;
+                () = sleep_until(next) => self.flush(transport, budget).await?,
+                result = &mut read => return Ok(result),
+            }
+        }
+        Ok(read.await)
+    }
+}
+
 /// 接收会话的在途传输、目录收尾和请求状态。
 #[derive(Debug, Default)]
 pub(crate) struct RemoteSessionState {
     ledger: TransferLedger,
+    last_activity: Option<Deadline>,
+    payload_progress: Arc<std::sync::Mutex<Option<Deadline>>>,
+    inventory: VecDeque<SenderMsg>,
+    inventory_bytes: usize,
+    list_done: bool,
+    mirror: MirrorPlan,
+    listing: ListingProgress,
     ndx_table: NdxTable,
-    created_dirs: Vec<Arc<ObservedEntry>>,
+    created_dirs: Vec<i32>,
+    finalized_dirs: u64,
     active_transfer: ActiveTransfer,
     credit: ReceiverCreditState,
     attempts: HashMap<i32, u8>,
 }
 
-impl RemoteSessionState {
-    pub(crate) async fn skip_unrepresentable(
-        &self, transport: &(dyn ReceiverTransport + 'static), destination: &StorageContext, ndx: i32,
-        entry: &ObservedItem,
-    ) -> Result<bool> {
-        let Some(reason) = unrepresentable_object(&entry.entry, destination) else {
-            return Ok(false);
-        };
-        // 历史段内所有版本共用一个 entry；只在首个版本报告一次跳过。
-        if entry.version_index.is_none_or(|index| index == 0) {
-            transport
-                .send(ReceiverMsg::CopySkipped {
-                    ndx,
-                    reason: reason.into(),
-                })
-                .await?;
+fn disk_worker_stopped() -> AppError {
+    AppError::CopyError("Disk worker stopped before completion".into())
+}
+
+// 普通目录的发送端索引在发布清单时即释放，标记对象的索引保留到接收端分类完成。
+fn directory_error(directory: &NdxEntry, reason: String) -> ReceiverMsg {
+    if directory.entry.entry.directory_marker_object().is_some() {
+        ReceiverMsg::Error {
+            ndx: directory.ndx,
+            reason,
         }
-        Ok(true)
+    } else {
+        ReceiverMsg::EntryError {
+            entry: directory.entry.entry.clone(),
+            reason,
+        }
     }
-    fn ingest_page(&mut self, page: &DirPageResult) {
-        self.ndx_table.ingest_page(page);
+}
+
+/// 只有实际读到的新字节才延长请求等待。读取失败可降级，断连和进度发送失败必须退出。
+async fn read_basis(
+    transport: &dyn ReceiverTransport, dest: &StorageContext, indexed: &NdxEntry, budget: Duration,
+    signatures: &mut SignatureCalculator, byte_limit: u64,
+) -> Result<StorageResult<bool>> {
+    let cancel = CancellationToken::new();
+    let _stop = cancel.clone().drop_guard();
+    let idle = |_| AppError::RemoteSessionIdle { phase: "basis read" };
+    let read = async {
+        let source = dest.storage().read_source()?;
+        let maximum = NonZeroUsize::new(dest.block_size() as usize).unwrap_or(NonZeroUsize::MIN);
+        let open = read_current_range(
+            source.as_ref(),
+            indexed.entry.entry.path().clone(),
+            None,
+            maximum,
+            cancel.clone(),
+        );
+        let step = (budget / 3).min(Duration::from_millis(250));
+        // 打开基准也消耗对端的等待时间，首块到达时不能重新开始节流。
+        let mut next_report = Deadline::now() + step;
+        let mut input = timeout(budget, open).await.map_err(idle)??;
+        let mut bytes = 0u64;
+        let mut reported = 0;
+        loop {
+            // 计时器到期时若还没有进展，下一块到达后立即报告。报告不重置本次读取时限。
+            let next = timeout(budget, input.next());
+            tokio::pin!(next);
+            let chunk = tokio::select! {
+                biased;
+                () = sleep_until(next_report), if bytes > reported => {
+                    transport.send(ReceiverMsg::BasisProgress { ndx:indexed.ndx,bytes }).await?;
+                    reported=bytes;
+                    next_report=Deadline::now()+step;
+                    next.await
+                }
+                result = &mut next => result,
+            }
+            .map_err(idle)?;
+            let Some(chunk) = chunk else {
+                return Ok::<_, AppError>(true);
+            };
+            let chunk = chunk?;
+            // 目录观察之后基准仍可被替换或扩展，追加签名前复核累计字节。
+            bytes = bytes.saturating_add(chunk.data.len() as u64);
+            if bytes > byte_limit {
+                return Ok(false);
+            }
+            signatures.push(&chunk.data);
+        }
+    };
+    tokio::select! {
+        biased;
+        () = transport.closed() => Err(TransportError::ChannelClosed.into()),
+        result = read => match result {
+            Err(AppError::StorageError(error)) => Ok(Err(error)),
+            other => other.map(Ok),
+        },
+    }
+}
+
+impl RemoteSessionState {
+    pub(crate) fn unrepresentable_reply(
+        &mut self, destination: &StorageContext, ndx: i32, entry: &ObservedItem,
+    ) -> Option<ReceiverMsg> {
+        let reason = unrepresentable_object(&entry.entry, destination)?;
+        self.ledger.fail();
+        // 历史段内所有版本共用一个 entry；只在首个版本报告一次跳过。
+        Some(if entry.version_index.is_none_or(|index| index == 0) {
+            ReceiverMsg::CopySkipped {
+                ndx,
+                reason: reason.into(),
+            }
+        } else {
+            ReceiverMsg::ClassifiedObservation {
+                ndx,
+                decision: TransferDecision::Skip,
+            }
+        })
+    }
+
+    fn ingest_page(&mut self, page: &DirPageResult) -> Result<()> {
+        self.ndx_table.ingest_page(page)
     }
 
     fn indexed_entry(&self, ndx: i32) -> Option<&ObservedItem> {
@@ -346,249 +577,45 @@ impl RemoteSessionState {
     }
 
     fn indexed_len(&self) -> usize {
-        self.ndx_table.len()
+        self.ndx_table.advertised()
     }
 
-    /// 处理不需要 delta implementation 的基础分类。返回该分类是否已完成处理。
-    async fn handle_base_classification(
-        &mut self, transport: &(dyn ReceiverTransport + 'static), dest: &StorageContext, progress: &ReceiverProgress,
-        ndx: i32, entry: &ObservedItem, decision: TransferDecision,
-    ) -> bool {
-        match decision {
-            TransferDecision::FullTransfer => {
-                let _ = transport.send(ReceiverMsg::TransferRequest { ndx, decision }).await;
-                self.ledger.record_request();
-                true
-            }
-            TransferDecision::MetadataOnly => {
-                if let Err(error) = copy_metadata::set_entry_metadata(dest.storage(), &entry.entry, None).await {
-                    let _ = transport
-                        .send(ReceiverMsg::EntryError {
-                            entry: Arc::clone(&entry.entry),
-                            reason: error.to_string(),
-                        })
-                        .await;
-                    return true;
-                }
-                progress
-                    .metadata_only
-                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                let _ = transport
-                    .send(ReceiverMsg::ClassifiedObservation { ndx, decision })
-                    .await;
-                true
-            }
-            TransferDecision::Skip => {
-                progress
-                    .files_skipped
-                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                let _ = transport
-                    .send(ReceiverMsg::ClassifiedObservation { ndx, decision })
-                    .await;
-                true
-            }
-            TransferDecision::DeltaTransfer | TransferDecision::Deleted => false,
-        }
-    }
-
-    /// 处理 changed entry 的 delta eligibility、basis signature 与 full fallback。
-    async fn handle_delta_classification(
-        &mut self, transport: &(dyn ReceiverTransport + 'static), dest: &Arc<StorageContext>, features: &FeatureFlags,
-        delta_size_threshold: u64, ndx: i32, entry: &ObservedItem, decision: TransferDecision,
-    ) -> bool {
-        if decision != TransferDecision::DeltaTransfer {
-            return false;
-        }
-
-        if !features.delta {
-            let _ = transport.send(ReceiverMsg::TransferRequest { ndx, decision }).await;
-            self.ledger.record_request();
-            return true;
-        }
-
-        let size = entry.get_size();
-        if size > delta_size_threshold {
-            info!(
-                "[Receiver Remote] {:?} size {} exceeds delta_size_threshold {} bytes, downgrading to full transfer",
-                entry.get_relative_path(),
-                size,
-                delta_size_threshold
-            );
-            let _ = transport.send(ReceiverMsg::TransferRequest { ndx, decision }).await;
-            self.ledger.record_request();
-            return true;
-        }
-
-        let block_size = calculate_block_size(size);
-        let mut sig_calc = SignatureCalculator::new(block_size);
-        let basis_read_result: StorageResult<()> = async {
-            let source = dest.storage().read_source()?;
-            let maximum = NonZeroUsize::new(dest.block_size() as usize).unwrap_or(NonZeroUsize::MIN);
-            let mut input = read_current_range(
-                source.as_ref(),
-                entry.entry.path().clone(),
-                None,
-                maximum,
-                CancellationToken::new(),
-            )
-            .await?;
-            while let Some(chunk) = input.next().await {
-                sig_calc.push(&chunk?.data);
-            }
-            Ok(())
-        }
-        .await;
-
-        match basis_read_result {
-            Ok(_) => {
-                let signatures = sig_calc.finish();
-                let _ = transport
-                    .send(ReceiverMsg::DeltaTransferRequest {
-                        ndx,
-                        block_size,
-                        signatures,
-                    })
-                    .await;
-            }
-            Err(error) => {
-                warn!(
-                    "[Receiver Remote] 读取 basis file {:?} 失败: {}, 降级全量传输",
-                    entry.get_relative_path(),
-                    error
-                );
-                let _ = transport.send(ReceiverMsg::TransferRequest { ndx, decision }).await;
-            }
-        }
-        self.ledger.record_request();
-        true
-    }
-
-    /// 处理一个文件页中的子目录与目标端 orphan，并登记会话结束时需要恢复 metadata 的目录。
-    pub(super) async fn handle_directory_lifecycle(
-        &mut self, transport: &(dyn ReceiverTransport + 'static), dest: &StorageContext, page: &DirPageResult,
-        dest_index: &mut DestIndex, delete_target: bool,
-    ) -> Result<()> {
-        for subdir in &page.subdirs {
-            dest_index.mark_matched(&subdir.entry.entry);
-            if self
-                .skip_unrepresentable(transport, dest, subdir.ndx, &subdir.entry)
-                .await?
-            {
-                continue;
-            }
-            if let Err(error) = validate_relative_path(subdir.entry.get_relative_path()) {
-                warn!("[Receiver Remote] Rejecting unsafe subdir path: {}", error);
-                let _ = transport
-                    .send(ReceiverMsg::EntryError {
-                        entry: Arc::clone(&subdir.entry.entry),
-                        reason: format!("{error}"),
-                    })
-                    .await;
-                continue;
-            }
-            if dest.storage().holds_directory_objects() {
-                if subdir.entry.entry.directory_marker_object().is_some() {
-                    let copy_tags = match copied_tags_required(dest) {
-                        Ok(value) => value,
-                        Err(error) => {
-                            let _ = transport
-                                .send(ReceiverMsg::EntryError {
-                                    entry: Arc::clone(&subdir.entry.entry),
-                                    reason: format!("{error}"),
-                                })
-                                .await;
-                            continue;
-                        }
-                    };
-                    let decision = dest_index.check_directory_marker(&subdir.entry.entry, copy_tags);
-                    if decision == TransferDecision::Skip {
-                        let _ = transport
-                            .send(ReceiverMsg::ClassifiedObservation {
-                                ndx: subdir.ndx,
-                                decision,
-                            })
-                            .await;
-                    } else {
-                        let _ = transport
-                            .send(ReceiverMsg::TransferRequest {
-                                ndx: subdir.ndx,
-                                decision,
-                            })
-                            .await;
-                        self.ledger.record_request();
-                    }
-                } else if delete_target && dest_index.has_directory_marker(&subdir.entry.entry) {
-                    if let Err(error) =
-                        copy_namespace::remove_directory_marker(dest.storage(), &subdir.entry.entry).await
-                    {
-                        let _ = transport
-                            .send(ReceiverMsg::EntryError {
-                                entry: Arc::clone(&subdir.entry.entry),
-                                reason: format!("{error}"),
-                            })
-                            .await;
-                    } else {
-                        dest_index.mark_directory_object_matched(&subdir.entry.entry);
-                    }
-                }
-                continue;
-            }
-            if let Err(error) = copy_namespace::create_dir_all(dest.storage(), &subdir.entry.entry).await {
-                warn!(
-                    "[Receiver Remote] create_dir {:?}: {}",
-                    subdir.entry.get_relative_path(),
-                    error
-                );
-                let _ = transport
-                    .send(ReceiverMsg::EntryError {
-                        entry: Arc::clone(&subdir.entry.entry),
-                        reason: format!("{error}"),
-                    })
-                    .await;
-                continue;
-            }
-            self.created_dirs.push(Arc::clone(&subdir.entry.entry));
-        }
-
-        if !delete_target {
-            return Ok(());
-        }
-        for orphan in dest_index.orphaned_entries() {
-            let path = orphan.get_relative_path();
-            if is_part_file(path) {
-                debug!("[Receiver Remote] Skipping in-progress part file: {:?}", path);
-                continue;
-            }
-            let result = if orphan.get_is_dir() {
-                info!("[Receiver Remote] Deleting orphaned dir: {:?}", path);
-                deletion::remove_tree(dest.storage(), Some(orphan.get_relative_path()), 4, |_| {})
-                    .await
-                    .map(|_| ())
-            } else {
-                info!("[Receiver Remote] Deleting orphaned file: {:?}", path);
-                copy_namespace::delete_file(dest.storage(), orphan.path()).await
+    fn classification_reply(
+        &mut self, progress: &ReceiverProgress, indexed: &NdxEntry, decision: TransferDecision,
+        result: StorageResult<()>,
+    ) -> ReceiverMsg {
+        let ndx = indexed.ndx;
+        if let Err(error) = result {
+            self.ledger.fail();
+            progress.error_count.fetch_add(1, Ordering::Relaxed);
+            return ReceiverMsg::Error {
+                ndx,
+                reason: error.to_string(),
             };
-            match result {
-                Ok(()) => {
-                    let _ = transport
-                        .send(ReceiverMsg::Classified {
-                            entry: orphan.clone(),
-                            decision: TransferDecision::Deleted,
-                        })
-                        .await;
-                }
-                Err(error) => {
-                    warn!("[Receiver Remote] delete {:?}: {}", path, error);
-                    let _ = transport
-                        .send(ReceiverMsg::EntryError {
-                            entry: orphan.clone(),
-                            reason: format!("{error}"),
-                        })
-                        .await;
-                }
-            }
         }
-        Ok(())
+        let counter = if decision == TransferDecision::MetadataOnly {
+            &progress.metadata_only
+        } else {
+            &progress.files_skipped
+        };
+        counter.fetch_add(1, Ordering::Relaxed);
+        // 链接复核可能在 RequestsDone 之后返回，用最终确认报告分类。
+        if indexed.entry.get_is_symlink() {
+            ReceiverMsg::VerifiedLink { ndx, decision }
+        } else {
+            ReceiverMsg::ClassifiedObservation { ndx, decision }
+        }
+    }
+
+    async fn verify_link(
+        &mut self, transport: &dyn ReceiverTransport, dest: &StorageContext, progress: &ReceiverProgress,
+        indexed: &NdxEntry, decision: TransferDecision, observed: &ObservedEntry,
+    ) -> Result<ReceiverMsg> {
+        let cancel = CancellationToken::new();
+        let update = decision == TransferDecision::MetadataOnly;
+        let operation = reuse_link(dest, &indexed.entry.entry, Some(observed), update, &cancel);
+        let result = run_metadata_operation(transport, &cancel, operation).await?;
+        Ok(self.classification_reply(progress, indexed, decision, result))
     }
 
     /// 枚举失败时放弃待回写的目录元数据，避免将不完整任务视为完成。
@@ -597,53 +624,82 @@ impl RemoteSessionState {
     }
 
     /// 在所有文件 durable outcome 完成后恢复目录 metadata。
-    async fn finalize_directories(&self, dest: &StorageContext) {
-        for entry in &self.created_dirs {
-            if let Err(error) = copy_metadata::set_entry_metadata(dest.storage(), entry, None).await {
-                warn!(
-                    "[Receiver Remote] 回写目录元数据 {:?} 失败: {}",
-                    entry.get_relative_path(),
-                    error
-                );
+    async fn finalize_directories(
+        &mut self, transport: &dyn ReceiverTransport, dest: &StorageContext, idle_timeout: Duration,
+    ) -> Result<()> {
+        let mut next_report = Deadline::now();
+        for ndx in self.created_dirs.iter().rev() {
+            let entry = &self
+                .ndx_table
+                .get(*ndx)
+                .ok_or_else(|| protocol("Missing directory metadata"))?
+                .entry;
+            let cancel = CancellationToken::new();
+            let update = copy_metadata::set_entry_metadata(dest.storage(), entry, Some(cancel.clone()));
+            if let Err(error) = run_metadata_operation(transport, &cancel, update).await? {
+                self.ledger.fail();
+                transport
+                    .send(ReceiverMsg::EntryError {
+                        entry: entry.clone(),
+                        reason: error.to_string(),
+                    })
+                    .await?;
+                continue;
+            }
+            self.finalized_dirs += 1;
+            if Deadline::now() >= next_report {
+                transport
+                    .send(ReceiverMsg::DirectoriesFinalized {
+                        count: self.finalized_dirs,
+                    })
+                    .await?;
+                next_report = Deadline::now() + (idle_timeout / 3).min(Duration::from_secs(1));
             }
         }
+        Ok(())
     }
 
-    async fn begin_full(&mut self, dc_tx: &Sender<DiskCommitMsg>, ndx: i32, entry: ObservedItem) -> bool {
+    async fn begin_full(&mut self, dc_tx: &Sender<DiskCommitMsg>, ndx: i32, entry: ObservedItem) -> Result<bool> {
+        self.ledger.check_payload(ndx)?;
         if self.ledger.terminated(ndx) {
             debug!("[Receiver Remote] dropping late FileBegin for terminated ndx {}", ndx);
-            return false;
+            return Ok(false);
         }
         if self.active_transfer != ActiveTransfer::Idle {
-            warn!("[Receiver Remote] rejecting FileBegin while another transfer is active");
-            return false;
+            return Err(protocol("Interleaved FileBegin"));
         }
         self.active_transfer = ActiveTransfer::Full { ndx };
-        let _ = dc_tx
+        dc_tx
             .send(DiskCommitMsg::FileBegin {
                 ndx,
                 entry: entry.into(),
             })
-            .await;
-        true
+            .await
+            .map_err(|_| disk_worker_stopped())?;
+        Ok(true)
     }
 
-    async fn push_full_chunk(&self, dc_tx: &Sender<DiskCommitMsg>, ndx: i32, chunk: DataChunk) -> bool {
+    async fn push_full_chunk(&self, dc_tx: &Sender<DiskCommitMsg>, ndx: i32, chunk: DataChunk) -> Result<bool> {
         if !matches!(self.active_transfer, ActiveTransfer::Full { ndx: active } if active == ndx) {
-            warn!("[Receiver Remote] rejecting FileData without an active full transfer");
-            return false;
+            if self.ledger.terminated(ndx) {
+                return Ok(false);
+            }
+            return Err(protocol("FileData outside active transfer"));
         }
-        dc_tx.send(DiskCommitMsg::FileChunk { ndx, chunk }).await.is_ok()
+        dc_tx
+            .send(DiskCommitMsg::FileChunk { ndx, chunk })
+            .await
+            .map_err(|_| disk_worker_stopped())?;
+        Ok(true)
     }
 
     /// Accepts one full-data chunk at the bounded disk-commit seam and returns
     /// credit only after that enqueue succeeds.
     async fn accept_full_chunk(
-        &mut self, transport: &(dyn ReceiverTransport + 'static), dc_tx: &Sender<DiskCommitMsg>, ndx: i32,
-        chunk: DataChunk,
+        &mut self, transport: &dyn ReceiverTransport, dc_tx: &Sender<DiskCommitMsg>, ndx: i32, chunk: DataChunk,
     ) -> Result<bool> {
         let bytes = payload_credit_cost(&chunk.data);
-        if !self.push_full_chunk(dc_tx, ndx, chunk).await {
+        if !self.push_full_chunk(dc_tx, ndx, chunk).await? {
             return Ok(false);
         }
         self.credit.accepted(transport, bytes).await?;
@@ -653,80 +709,75 @@ impl RemoteSessionState {
     /// 提交 active full transfer；返回 false 表示该 `EndOfFile` 应由 delta 路径处理。
     async fn commit_full(
         &mut self, dc_tx: &Sender<DiskCommitMsg>, ndx: i32, entry: &Arc<ObservedEntry>, source_hash: &Option<String>,
-    ) -> bool {
+    ) -> Result<bool> {
         if self.ledger.terminated(ndx)
             || !matches!(self.active_transfer, ActiveTransfer::Full { ndx: active_ndx } if active_ndx == ndx)
         {
-            return false;
+            return Ok(false);
         }
         self.active_transfer = ActiveTransfer::Idle;
-        let _ = dc_tx
+        dc_tx
             .send(DiskCommitMsg::FileCommit {
                 ndx,
                 entry: entry.clone(),
                 source_hash: source_hash.clone(),
             })
-            .await;
-        true
+            .await
+            .map_err(|_| disk_worker_stopped())?;
+        self.ledger.submitted(ndx);
+        Ok(true)
     }
 
     /// Lazily starts the delta stream for `ndx`. Repeated events for the same
     /// entry are idempotent; interleaved or full-transfer events are rejected.
     async fn ensure_delta_active(
         &mut self, dc_tx: &Sender<DiskCommitMsg>, ndx: i32, entry: &Arc<ObservedEntry>,
-    ) -> bool {
+    ) -> Result<bool> {
+        self.ledger.check_payload(ndx)?;
         if self.ledger.terminated(ndx) {
             debug!("[Receiver Remote] dropping late delta event for terminated ndx {}", ndx);
-            return false;
+            return Ok(false);
         }
         match self.active_transfer {
             ActiveTransfer::Idle => {
                 let block_size = calculate_block_size(entry.get_size());
-                let _ = dc_tx
+                dc_tx
                     .send(DiskCommitMsg::DeltaBegin {
                         ndx,
                         entry: entry.clone(),
                         block_size,
                     })
-                    .await;
+                    .await
+                    .map_err(|_| disk_worker_stopped())?;
                 self.active_transfer = ActiveTransfer::Delta { ndx };
-                true
+                Ok(true)
             }
-            ActiveTransfer::Delta { ndx: active_ndx } if active_ndx == ndx => true,
-            ActiveTransfer::Full { .. } => {
-                warn!("[Receiver Remote] rejecting delta event while a full transfer is active");
-                false
-            }
-            ActiveTransfer::Delta { ndx: active_ndx } => {
-                warn!(
-                    "[Receiver Remote] rejecting delta event for ndx {} while ndx {} is active",
-                    ndx, active_ndx
-                );
-                false
-            }
+            ActiveTransfer::Delta { ndx: active_ndx } if active_ndx == ndx => Ok(true),
+            _ => Err(protocol("Interleaved delta transfer")),
         }
     }
 
     async fn push_delta_match(
         &mut self, dc_tx: &Sender<DiskCommitMsg>, ndx: i32, entry: &Arc<ObservedEntry>, block_index: u32,
-    ) -> bool {
-        if !self.ensure_delta_active(dc_tx, ndx, entry).await {
-            return false;
+    ) -> Result<bool> {
+        if !self.ensure_delta_active(dc_tx, ndx, entry).await? {
+            return Ok(false);
         }
-        let _ = dc_tx
+        dc_tx
             .send(DiskCommitMsg::DeltaMatch {
                 entry: entry.clone(),
                 block_index,
             })
-            .await;
-        true
+            .await
+            .map_err(|_| disk_worker_stopped())?;
+        Ok(true)
     }
 
     async fn push_delta_data(
         &mut self, dc_tx: &Sender<DiskCommitMsg>, ndx: i32, entry: &Arc<ObservedEntry>, data: bytes::Bytes,
-    ) -> bool {
-        if !self.ensure_delta_active(dc_tx, ndx, entry).await {
-            return false;
+    ) -> Result<bool> {
+        if !self.ensure_delta_active(dc_tx, ndx, entry).await? {
+            return Ok(false);
         }
         dc_tx
             .send(DiskCommitMsg::DeltaData {
@@ -734,17 +785,18 @@ impl RemoteSessionState {
                 data,
             })
             .await
-            .is_ok()
+            .map_err(|_| disk_worker_stopped())?;
+        Ok(true)
     }
 
     /// Accepts delta literal data through the same bounded-sink credit transition
     /// as full-file chunks. Match tokens intentionally carry no byte credit.
     async fn accept_delta_data(
-        &mut self, transport: &(dyn ReceiverTransport + 'static), dc_tx: &Sender<DiskCommitMsg>, ndx: i32,
+        &mut self, transport: &dyn ReceiverTransport, dc_tx: &Sender<DiskCommitMsg>, ndx: i32,
         entry: &Arc<ObservedEntry>, data: bytes::Bytes,
     ) -> Result<bool> {
         let bytes = payload_credit_cost(&data);
-        if !self.push_delta_data(dc_tx, ndx, entry, data).await {
+        if !self.push_delta_data(dc_tx, ndx, entry, data).await? {
             return Ok(false);
         }
         self.credit.accepted(transport, bytes).await?;
@@ -754,19 +806,42 @@ impl RemoteSessionState {
     /// Commits a delta stream, lazily beginning it when it contains zero tokens.
     async fn commit_delta(
         &mut self, dc_tx: &Sender<DiskCommitMsg>, ndx: i32, entry: &Arc<ObservedEntry>, source_hash: &Option<String>,
-    ) -> bool {
-        if !self.ensure_delta_active(dc_tx, ndx, entry).await {
-            return false;
+    ) -> Result<bool> {
+        if !self.ensure_delta_active(dc_tx, ndx, entry).await? {
+            return Ok(false);
         }
         self.active_transfer = ActiveTransfer::Idle;
-        let _ = dc_tx
+        dc_tx
             .send(DiskCommitMsg::DeltaCommit {
                 ndx,
                 entry: entry.clone(),
                 source_hash: source_hash.clone(),
             })
-            .await;
-        true
+            .await
+            .map_err(|_| disk_worker_stopped())?;
+        self.ledger.submitted(ndx);
+        Ok(true)
+    }
+
+    // 落盘可能在 EOF 前失败。该编号的观察已释放，后续数据只消费信用，不再写入。
+    // 当前流的非空数据、差分匹配和首次结束才续期。源端读失败时 EntryError 替代 EOF。
+    async fn drain_failed_payload(
+        &mut self, transport: &dyn ReceiverTransport, ndx: i32, message: SenderMsg,
+    ) -> Result<bool> {
+        let full = matches!(self.active_transfer, ActiveTransfer::Full { ndx: active } if active == ndx);
+        let delta = matches!(self.active_transfer, ActiveTransfer::Delta { ndx: active } if active == ndx);
+        let (data, active) = match message {
+            SenderMsg::FileData { chunk, .. } => (chunk.data, full),
+            SenderMsg::DeltaData { data, .. } => (data, delta),
+            SenderMsg::DeltaMatch { .. } => return Ok(delta),
+            SenderMsg::EndOfFile { .. } | SenderMsg::EntryError { .. } if full || delta => {
+                self.active_transfer = ActiveTransfer::Idle;
+                return Ok(true);
+            }
+            _ => return Ok(false),
+        };
+        self.credit.accepted(transport, payload_credit_cost(&data)).await?;
+        Ok(active && !data.is_empty())
     }
 
     async fn abort_active_file(&mut self, dc_tx: &Sender<DiskCommitMsg>) {
@@ -775,6 +850,7 @@ impl RemoteSessionState {
     }
 
     async fn handle_source_failure(&mut self, dc_tx: &Sender<DiskCommitMsg>, ndx: Option<i32>) -> bool {
+        self.ledger.fail();
         match ndx {
             Some(ndx) => {
                 let first_terminal = self.record_terminal(ndx);
@@ -794,11 +870,11 @@ impl RemoteSessionState {
         }
     }
 
-    /// Stops disk commit, drains every durable outcome, then restores directory metadata.
+    /// 停止落盘任务并排空所有结果。目录属性要在清理之后恢复。
     async fn shutdown_disk_commit(
         &mut self, dc_tx: Sender<DiskCommitMsg>, dc_join: tokio::task::JoinHandle<Result<()>>,
-        ack_rx: &mut tokio::sync::mpsc::UnboundedReceiver<DcAck>, transport: &(dyn ReceiverTransport + 'static),
-        progress: &ReceiverProgress, dest: &StorageContext,
+        ack_rx: &mut tokio::sync::mpsc::UnboundedReceiver<DcAck>, transport: &dyn ReceiverTransport,
+        progress: &ReceiverProgress,
     ) -> Result<()> {
         let _ = dc_tx.send(DiskCommitMsg::Shutdown).await;
         drop(dc_tx);
@@ -806,9 +882,8 @@ impl RemoteSessionState {
             .await
             .map_err(|error| crate::error::AppError::CopyError(format!("disk-commit task join: {error}")))??;
         while let Ok(DcAck { ndx, outcome }) = ack_rx.try_recv() {
-            let _ = self.handle_file_outcome(transport, progress, ndx, outcome).await;
+            self.handle_file_outcome(transport, progress, ndx, outcome).await?;
         }
-        self.finalize_directories(dest).await;
         Ok(())
     }
 
@@ -819,9 +894,20 @@ impl RemoteSessionState {
     }
 
     async fn handle_file_outcome(
-        &mut self, transport: &(dyn ReceiverTransport + 'static), progress: &ReceiverProgress, ndx: i32,
-        outcome: FileOutcome,
-    ) -> bool {
+        &mut self, transport: &dyn ReceiverTransport, progress: &ReceiverProgress, ndx: i32, outcome: FileOutcome,
+    ) -> Result<bool> {
+        let Some(ack) = self.outcome_ack(progress, ndx, outcome) else {
+            return Ok(false);
+        };
+        transport.send(ack).await?;
+        self.ledger.disk_finished(ndx);
+        Ok(self.is_complete())
+    }
+
+    fn outcome_ack(&mut self, progress: &ReceiverProgress, ndx: i32, outcome: FileOutcome) -> Option<ReceiverMsg> {
+        if self.ledger.terminated(ndx) {
+            return None;
+        }
         let (ack, terminal) = match outcome {
             FileOutcome::Success => (ReceiverMsg::Success { ndx }, true),
             FileOutcome::HashMismatch => self.redo_or_error(ndx, "hash mismatch"),
@@ -829,21 +915,14 @@ impl RemoteSessionState {
             FileOutcome::HardError(reason) => (ReceiverMsg::Error { ndx, reason }, true),
         };
         if !terminal {
-            let _ = transport.send(ack).await;
-            return false;
+            return Some(ack);
         }
-        if !self.record_terminal(ndx) {
-            debug!(
-                "[Receiver Remote] ndx {} already terminated; dropping duplicate outcome",
-                ndx
-            );
-            return false;
-        }
+        self.record_terminal(ndx);
         if matches!(ack, ReceiverMsg::Error { .. }) {
+            self.ledger.fail();
             progress.error_count.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
-        let _ = transport.send(ack).await;
-        self.is_complete()
+        Some(ack)
     }
 
     fn redo_or_error(&mut self, ndx: i32, reason: &str) -> (ReceiverMsg, bool) {
@@ -863,16 +942,13 @@ impl RemoteSessionState {
     }
 
     fn record_terminal(&mut self, ndx: i32) -> bool {
+        self.attempts.remove(&ndx);
+        self.ndx_table.release(ndx);
         self.ledger.record_terminal(ndx)
     }
 
     fn complete_unindexed(&mut self) -> bool {
         self.ledger.record_unindexed_terminal();
-        self.ledger.is_complete()
-    }
-
-    fn observe_transfer_done(&mut self) -> bool {
-        self.ledger.observe_transfer_done();
         self.ledger.is_complete()
     }
 
@@ -887,6 +963,8 @@ impl RemoteSessionState {
 
 /// 一次已完成协议协商与鉴权的远端 Receiver 会话。
 struct RemoteReceiverSession {
+    exclusive_target: bool,
+    operation_timeout: Duration,
     dest_storage: Arc<StorageContext>,
     session_config: SessionConfig,
     negotiated_features: FeatureFlags,
@@ -894,12 +972,25 @@ struct RemoteReceiverSession {
     progress: Arc<ReceiverProgress>,
 }
 
+// 签名每项 20 字节。限制单次请求的签名数，同时保留 Direct 的 20 GiB 稀疏更新。
+fn basis_limits(size: u64, threshold: u64) -> (u32, u64) {
+    const MAX_SIGNATURES: u64 = 262_144;
+    let block_size = calculate_block_size(size);
+    let budget = size
+        .div_ceil(u64::from(block_size))
+        .saturating_mul(2)
+        .clamp(65_536, MAX_SIGNATURES);
+    (block_size, threshold.min(u64::from(block_size) * budget))
+}
+
 impl RemoteReceiverSession {
     fn new(
-        dest_storage: Arc<StorageContext>, session_config: SessionConfig, negotiated_features: FeatureFlags,
-        delta_size_threshold: u64, progress: Arc<ReceiverProgress>,
+        operation_timeout: Duration, dest_storage: Arc<StorageContext>, session_config: SessionConfig,
+        negotiated_features: FeatureFlags, delta_size_threshold: u64, progress: Arc<ReceiverProgress>,
     ) -> Self {
         Self {
+            exclusive_target: false,
+            operation_timeout,
             dest_storage,
             session_config,
             negotiated_features,
@@ -908,18 +999,234 @@ impl RemoteReceiverSession {
         }
     }
 
-    /// 控制流的 `TransferDone` 可能先于数据抵达。请求和落盘结果都已结清时才能结束。
-    async fn run(
-        &self, transport: &(dyn ReceiverTransport + 'static), progress_rx: Receiver<ProgressSnapshot>,
-    ) -> Result<()> {
+    /// 收到 `TransferDone` 后仍要等待所有请求和落盘结果。
+    async fn run(&self, transport: &dyn ReceiverTransport, progress_rx: Receiver<ProgressSnapshot>) -> Result<()> {
         self.run_with_state(transport, progress_rx, &mut RemoteSessionState::default())
             .await
     }
 
+    /// 需要对端供数时，发出请求和准备签名都不能阻塞前一个文件的接收。
+    async fn request_file(
+        &self, transport: &dyn ReceiverTransport, state: &mut RemoteSessionState, dc_tx: &Sender<DiskCommitMsg>,
+        indexed: &NdxEntry, decision: TransferDecision, basis_size: u64,
+    ) -> Result<bool> {
+        if !matches!(
+            decision,
+            TransferDecision::FullTransfer | TransferDecision::DeltaTransfer
+        ) {
+            return Ok(false);
+        }
+        let ndx = indexed.ndx;
+        let size = indexed.entry.get_size();
+        let mut request = ReceiverMsg::TransferRequest { ndx, decision };
+        let delta = decision == TransferDecision::DeltaTransfer && self.negotiated_features.delta;
+        let (block_size, byte_limit) = if delta {
+            basis_limits(size, self.delta_size_threshold)
+        } else {
+            (0, 0)
+        };
+        if delta && size > self.delta_size_threshold {
+            info!(
+                "[Receiver Remote] {:?} size {} exceeds delta_size_threshold {} bytes, downgrading to full transfer",
+                indexed.entry.get_relative_path(),
+                size,
+                self.delta_size_threshold
+            );
+        } else if delta && basis_size > byte_limit {
+            info!(ndx, basis_size, byte_limit, "差分基准超出签名预算，降级全量传输");
+        } else if delta {
+            let mut signatures = SignatureCalculator::new(block_size);
+            let read = read_basis(
+                transport,
+                &self.dest_storage,
+                indexed,
+                self.operation_timeout,
+                &mut signatures,
+                byte_limit,
+            );
+            match self.read_with_payload(transport, state, dc_tx, read).await? {
+                Ok(false) => info!(ndx, byte_limit, "读取差分基准时超出签名预算，降级全量传输"),
+                Ok(true) => {
+                    request = ReceiverMsg::DeltaTransferRequest {
+                        ndx,
+                        block_size,
+                        signatures: signatures.finish(),
+                    }
+                }
+                Err(error) => warn!(?error, ndx, "读取差分基准失败，降级全量传输"),
+            }
+        }
+        self.send_with_payload(transport, state, dc_tx, request).await?;
+        state.ledger.record_request(ndx);
+        Ok(true)
+    }
+
+    /// 清单或路由失败时停止后续层级，已提交的写入仍须等待结果。
+    async fn write_with_payload(
+        &self, transport: &dyn ReceiverTransport, state: &mut RemoteSessionState, dc_tx: &Sender<DiskCommitMsg>,
+        operation: impl AsyncFnOnce(CancellationToken) -> StorageResult<()>,
+    ) -> Result<StorageResult<()>> {
+        let cancel = CancellationToken::new();
+        let write = operation(cancel.clone());
+        tokio::pin!(write);
+        // 路由和写入可能在同一次轮询内完成。单独保存写结果，避免重复轮询。
+        let mut outcome = None;
+        let drive = async {
+            tokio::select! {
+                biased;
+                () = transport.closed() => Err(TransportError::ChannelClosed.into()),
+                result = &mut write => {
+                    outcome = Some(result);
+                    Ok(())
+                }
+            }
+        };
+        let routed = self.read_with_payload(transport, state, dc_tx, drive).await;
+        let written = if let Some(result) = outcome {
+            result
+        } else {
+            cancel.cancel();
+            write.await
+        };
+        match (routed, written) {
+            (Ok(()), result) => Ok(result),
+            (Err(route), Err(write)) if !write.is_cancelled() => Err(combine_copy_failures(route, [write.into()])),
+            (Err(route), _) => Err(route),
+        }
+    }
+
+    async fn create_directory_with_payload(
+        &self, transport: &dyn ReceiverTransport, state: &mut RemoteSessionState, dc_tx: &Sender<DiskCommitMsg>,
+        entry: &ObservedEntry,
+    ) -> Result<StorageResult<()>> {
+        self.write_with_payload(transport, state, dc_tx, async |cancel| {
+            copy_namespace::create_dir_all(self.dest_storage.storage(), entry.path(), Some(&cancel)).await
+        })
+        .await
+    }
+
+    /// 处理子目录并登记会话结束时需要恢复属性的目录。
+    async fn handle_directory_lifecycle(
+        &self, transport: &dyn ReceiverTransport, state: &mut RemoteSessionState, page: &DirPageResult,
+        dest_index: &mut DestIndex, dc_tx: &Sender<DiskCommitMsg>,
+    ) -> Result<()> {
+        let dest = &self.dest_storage;
+        for subdir in &page.subdirs {
+            dest_index.mark_matched(&subdir.entry.entry);
+            if let Some(reply) = state.unrepresentable_reply(dest, subdir.ndx, &subdir.entry) {
+                self.send_with_payload(transport, state, dc_tx, reply).await?;
+                continue;
+            }
+            if let Err(error) = validate_relative_path(subdir.entry.get_relative_path()) {
+                warn!("[Receiver Remote] Rejecting unsafe subdir path: {}", error);
+                state.ledger.fail();
+                self.send_with_payload(transport, state, dc_tx, directory_error(subdir, error.to_string()))
+                    .await?;
+                continue;
+            }
+            if dest.storage().holds_directory_objects() {
+                if subdir.entry.entry.directory_marker_object().is_some() {
+                    let copy_tags = match copied_tags_required(dest) {
+                        Ok(value) => value,
+                        Err(error) => {
+                            state.ledger.fail();
+                            self.send_with_payload(transport, state, dc_tx, directory_error(subdir, error.to_string()))
+                                .await?;
+                            continue;
+                        }
+                    };
+                    let decision = dest_index.check_directory_marker(&subdir.entry.entry, copy_tags);
+                    if decision == TransferDecision::Skip {
+                        self.send_with_payload(
+                            transport,
+                            state,
+                            dc_tx,
+                            ReceiverMsg::ClassifiedObservation {
+                                ndx: subdir.ndx,
+                                decision,
+                            },
+                        )
+                        .await?;
+                    } else {
+                        self.send_with_payload(
+                            transport,
+                            state,
+                            dc_tx,
+                            ReceiverMsg::TransferRequest {
+                                ndx: subdir.ndx,
+                                decision,
+                            },
+                        )
+                        .await?;
+                        state.ledger.record_request(subdir.ndx);
+                    }
+                } else if self.session_config.delete_target
+                    && let Some(marker) = dest_index.marker(&subdir.entry.entry)
+                {
+                    state.mirror.push(&marker);
+                    dest_index.mark_directory_object_matched(&subdir.entry.entry);
+                }
+                continue;
+            }
+            if let Err(error) = self
+                .create_directory_with_payload(transport, state, dc_tx, &subdir.entry.entry)
+                .await?
+            {
+                warn!(
+                    "[Receiver Remote] create_dir {:?}: {}",
+                    subdir.entry.get_relative_path(),
+                    error
+                );
+                state.ledger.fail();
+                self.send_with_payload(transport, state, dc_tx, directory_error(subdir, error.to_string()))
+                    .await?;
+                continue;
+            }
+            if subdir.entry.entry.directory_marker_object().is_some() {
+                self.send_with_payload(
+                    transport,
+                    state,
+                    dc_tx,
+                    ReceiverMsg::ClassifiedObservation {
+                        ndx: subdir.ndx,
+                        decision: TransferDecision::Skip,
+                    },
+                )
+                .await?;
+            }
+            state.created_dirs.push(subdir.ndx);
+        }
+
+        Ok(())
+    }
+
+    async fn handle_base_classification(
+        &self, transport: &dyn ReceiverTransport, state: &mut RemoteSessionState, dc_tx: &Sender<DiskCommitMsg>,
+        indexed: &NdxEntry, decision: TransferDecision,
+    ) -> Result<Option<ReceiverMsg>> {
+        let result = match decision {
+            TransferDecision::MetadataOnly => {
+                self.write_with_payload(transport, state, dc_tx, async |cancel| {
+                    copy_metadata::set_entry_metadata(self.dest_storage.storage(), &indexed.entry.entry, Some(cancel))
+                        .await
+                })
+                .await?
+            }
+            TransferDecision::Skip => Ok(()),
+            _ => return Ok(None),
+        };
+        Ok(Some(state.classification_reply(
+            &self.progress,
+            indexed,
+            decision,
+            result,
+        )))
+    }
+
     /// 逐项决定跳过、元数据更新、全量或差分传输，再处理当前目录的剩余目标。
     async fn classify_page(
-        &self, transport: &(dyn ReceiverTransport + 'static), state: &mut RemoteSessionState, page: &DirPageResult,
-        dest_index: &mut DestIndex, keeps_history: bool,
+        &self, transport: &dyn ReceiverTransport, state: &mut RemoteSessionState, page: &DirPageResult,
+        dest_index: &mut DestIndex, keeps_history: bool, dc_tx: &Sender<DiskCommitMsg>,
     ) -> Result<()> {
         let dest_storage = &self.dest_storage;
         let progress = &self.progress;
@@ -927,28 +1234,42 @@ impl RemoteReceiverSession {
         // 附带 decision 供 Sender 侧统计正确分类）或 Classified（MetadataOnly/Skip，
         // Receiver 本地执行/判定，此前零 wire 流量，见 issue #23）
         for nf in &page.files {
-            if state
-                .skip_unrepresentable(transport, dest_storage, nf.ndx, &nf.entry)
-                .await?
-            {
+            if let Some(reply) = state.unrepresentable_reply(dest_storage, nf.ndx, &nf.entry) {
+                self.send_with_payload(transport, state, dc_tx, reply).await?;
                 dest_index.mark_matched(&nf.entry.entry);
                 continue;
             }
             if let Some(version) = nf.entry.view().version() {
                 dest_index.mark_matched(&nf.entry.entry);
                 if !keeps_history && (!version.is_latest() || version.is_delete_marker()) {
+                    self.send_with_payload(
+                        transport,
+                        state,
+                        dc_tx,
+                        ReceiverMsg::ClassifiedObservation {
+                            ndx: nf.ndx,
+                            decision: TransferDecision::Skip,
+                        },
+                    )
+                    .await?;
                     continue;
                 }
                 if !keeps_history && !dest_storage.storage().holds_directory_objects() && nf.entry.get_is_dir() {
-                    copy_namespace::create_dir_all(dest_storage.storage(), &nf.entry.entry).await?;
+                    self.create_directory_with_payload(transport, state, dc_tx, &nf.entry.entry)
+                        .await??;
                     progress.dirs_created.fetch_add(1, Ordering::Relaxed);
-                    transport
-                        .send(ReceiverMsg::ClassifiedObservation {
+                    self.send_with_payload(
+                        transport,
+                        state,
+                        dc_tx,
+                        ReceiverMsg::ClassifiedObservation {
                             ndx: nf.ndx,
                             decision: TransferDecision::FullTransfer,
-                        })
+                        },
+                    )
+                    .await?;
+                    self.send_with_payload(transport, state, dc_tx, ReceiverMsg::Success { ndx: nf.ndx })
                         .await?;
-                    transport.send(ReceiverMsg::Success { ndx: nf.ndx }).await?;
                     continue;
                 }
             }
@@ -957,23 +1278,33 @@ impl RemoteReceiverSession {
             } else {
                 dest_index.check(&nf.entry.entry)
             };
-            if state
-                .handle_base_classification(transport, dest_storage, progress, nf.ndx, &nf.entry, decision)
-                .await
+            // 匹配的链接也先请求发送端复核原值。收到回包之前不能跳过或写入旧属性。
+            if nf.entry.get_is_symlink() && matches!(decision, TransferDecision::Skip | TransferDecision::MetadataOnly)
             {
+                let observed = dest_index
+                    .observed(&nf.entry.entry)
+                    .ok_or_else(|| protocol("Missing link observation"))?;
+                state.ledger.request_link(nf.ndx, decision, observed)?;
+                self.send_with_payload(
+                    transport,
+                    state,
+                    dc_tx,
+                    ReceiverMsg::TransferRequest { ndx: nf.ndx, decision },
+                )
+                .await?;
                 continue;
             }
-            if state
-                .handle_delta_classification(
-                    transport,
-                    dest_storage,
-                    &self.negotiated_features,
-                    self.delta_size_threshold,
-                    nf.ndx,
-                    &nf.entry,
-                    decision,
-                )
-                .await
+            if let Some(reply) = self
+                .handle_base_classification(transport, state, dc_tx, nf, decision)
+                .await?
+            {
+                self.send_with_payload(transport, state, dc_tx, reply).await?;
+                continue;
+            }
+            let basis_size = dest_index.observed(&nf.entry.entry).map_or(0, |entry| entry.get_size());
+            if self
+                .request_file(transport, state, dc_tx, nf, decision, basis_size)
+                .await?
             {
                 continue;
             }
@@ -984,21 +1315,29 @@ impl RemoteReceiverSession {
             );
         }
 
-        state
-            .handle_directory_lifecycle(
-                transport,
-                dest_storage,
-                page,
-                dest_index,
-                self.session_config.delete_target,
-            )
-            .await
+        self.handle_directory_lifecycle(transport, state, page, dest_index, dc_tx)
+            .await?;
+        if self.session_config.delete_target {
+            self.collect_mirror(transport, state, dc_tx, dest_index).await?;
+        }
+        // 每页按编号顺序建立目录回写计划，只保留未完成的请求和待回写目录。
+        for item in page.files.iter().chain(&page.subdirs) {
+            if !state.ledger.pending(item.ndx) && state.created_dirs.binary_search(&item.ndx).is_err() {
+                state.ndx_table.release(item.ndx);
+            }
+        }
+        Ok(())
     }
 
     async fn run_with_state(
-        &self, transport: &(dyn ReceiverTransport + 'static), mut progress_rx: Receiver<ProgressSnapshot>,
+        &self, transport: &dyn ReceiverTransport, mut progress_rx: Receiver<ProgressSnapshot>,
         state: &mut RemoteSessionState,
     ) -> Result<()> {
+        let transport = &SessionReceiver {
+            inner: transport,
+            budget: self.operation_timeout,
+            payload_progress: state.payload_progress.clone(),
+        };
         let dest_storage = &self.dest_storage;
         let session_config = &self.session_config;
         let progress = &self.progress;
@@ -1023,212 +1362,123 @@ impl RemoteReceiverSession {
             progress.clone(),
             disk_cancel.clone(),
         ));
-        let mut transport_closed = false;
-        let mut receive_failure = None;
 
-        loop {
-            // 同时处理 transport 消息和 progress 上报
-            tokio::select! {
-                Some(snapshot) = progress_rx.recv() => {
-                    let _ = transport.send(ReceiverMsg::Progress(snapshot)).await;
-                }
-                // 落盘结果由会话统一决定确认、重试或失败。
-                Some(DcAck { ndx, outcome }) = ack_rx.recv() => {
-                    if state.handle_file_outcome(transport, progress, ndx, outcome).await {
-                        break;
+        let mut ordinary_pages = 0u64;
+
+        // 消息处理失败也要在退出前取消、排空并等待磁盘任务。
+        let routed: Result<()> = async {
+            // 本地进度快照不代表对端还在推进协议。仅在等待下一条消息时计时。
+            // 进度和落盘回执发送期间都可能接收末项终态，重新等消息前统一复核账本。
+            while !state.is_complete() {
+                let deadline = *state.last_activity.get_or_insert_with(Deadline::now) + self.operation_timeout;
+                let message = tokio::select! {
+                    _ = sleep_until(deadline) => {
+                        return Err(AppError::RemoteSessionIdle {
+                            phase: if state.list_done { "transfer completion" } else { "inventory completion" },
+                        });
                     }
-                }
-                msg = transport.recv() => {
-                match msg {
-                // ── 文件列表：FilePage → DestIndex 比较 → 发 TransferRequest/DeltaTransferRequest ──
-                Some(SenderMsg::FilePage(page)) => {
-                    state.ingest_page(&page);
-
-                    let mut dest_index = match read_destination_index(dest_storage, &page.dir_path).await {
-                        Ok(index) => index,
-                        Err(error) => {
-                            receive_failure = Some(error);
-                            break;
-                        }
-                    };
-
-                    self.classify_page(transport, state, &page, &mut dest_index, keeps_history).await?;
-                }
-                Some(SenderMsg::FileListError { path, reason }) => {
-                    receive_failure = Some(AppError::CopyError(format!("Source listing failed at {path}: {reason}")));
-                    break;
-                }
-                Some(SenderMsg::FileListDone) => {
-                    info!(
-                        "[Receiver Remote] File list complete, {} entries indexed",
-                        state.indexed_len()
-                    );
-                    let _ = transport.send(ReceiverMsg::RequestsDone).await;
-                }
-
-                // ── 文件开始：标记走全量流式路径，交 disk-commit task 起 resume_prepare + write_chunk_stream ──
-                Some(SenderMsg::WriteDeleteMarker { ndx }) => {
-                    if let Some(entry) = state.indexed_entry(ndx).cloned() {
-                        dc_tx.send(DiskCommitMsg::WriteDeleteMarker { ndx, entry }).await
-                            .map_err(|_| AppError::CopyError("Disk commit task closed before delete marker".into()))?;
-                    }
-                }
-                Some(SenderMsg::FileBegin { ndx }) => {
-                    if let Some(entry) = state.indexed_entry(ndx).cloned() { state.begin_full(&dc_tx, ndx, entry).await; }
-                }
-
-                // ── 数据流模式：目录 ──
-                Some(SenderMsg::CreateDir { entry }) => {
-                    if let Err(e) = validate_relative_path(entry.get_relative_path()) {
-                        warn!("[Receiver Remote] Rejecting unsafe relative path: {}", e);
-                        let _ = transport
-                            .send(ReceiverMsg::EntryError { entry, reason: format!("{e}") })
-                            .await;
+                    Some(snapshot) = progress_rx.recv() => {
+                        self.send_with_payload(transport,state,&dc_tx,ReceiverMsg::Progress(snapshot)).await?;
                         continue;
                     }
-                    if let Err(e) = copy_namespace::create_dir_all(dest_storage.storage(), &entry).await {
-                        warn!("[Receiver Remote] create_dir {:?}: {}", entry.get_relative_path(), e);
+                    // 落盘结果由会话统一决定确认、重试或失败。
+                    ack = ack_rx.recv() => {
+                        let DcAck { ndx, outcome } = ack.ok_or_else(disk_worker_stopped)?;
+                        let Some(ack) = state.outcome_ack(progress,ndx,outcome) else {continue;};
+                        self.send_with_payload(transport,state,&dc_tx,ack).await?;
+                        state.ledger.disk_finished(ndx);
+                        state.last_activity = Some(Deadline::now());
+                        continue;
                     }
-                    let _ = copy_metadata::set_entry_metadata(dest_storage.storage(), &entry, None).await;
-                    progress.dirs_created.fetch_add(1, Ordering::Relaxed);
-                    let _ = transport.send(ReceiverMsg::EntrySuccess { entry }).await;
-                }
+                    msg = state.next_frame(transport) => msg?,
+                };
+                match message {
+                    // ── 文件列表：FilePage → DestIndex 比较 → 发 TransferRequest/DeltaTransferRequest ──
+                    Some(SenderMsg::FilePage(page)) => {
+                        if state.list_done {
+                            return Err(protocol("Page after inventory terminal"));
+                        }
+                        if session_config.delete_target {
+                            state.mirror.observe(&page)?;
+                        } else {
+                            ordinary_pages += 1;
+                        }
+                        let mut dest_index = self.read_destination_index(transport, state, &dc_tx, &page).await?;
 
-                // ── 数据流模式：符号链接 ──
-                Some(SenderMsg::CreateSymlink { entry, target }) => {
-                    if let Err(e) = validate_relative_path(entry.get_relative_path()) {
-                        warn!("[Receiver Remote] Rejecting unsafe relative path: {}", e);
-                        let _ = transport
-                            .send(ReceiverMsg::EntryError { entry, reason: format!("{e}") })
-                            .await;
-                        if state.complete_unindexed() {
+                        self.classify_page(transport, state, &page, &mut dest_index, keeps_history, &dc_tx)
+                            .await?;
+                    }
+                    Some(SenderMsg::FileListError { path, reason }) => {
+                        return Err(AppError::RemoteAdvertisementPeerFailed {
+                            diagnostic: format!("{path}: {reason}"),
+                        });
+                    }
+                    Some(terminal @ (SenderMsg::FileListDone { .. } | SenderMsg::MirrorInventoryDone { .. })) => {
+                        if state.list_done {
+                            return Err(protocol("Duplicate inventory terminal"));
+                        }
+                        match terminal {
+                            SenderMsg::MirrorInventoryDone { pages, entries } if session_config.delete_target => {
+                                state.mirror.close(pages, entries, state.indexed_len())?;
+                            }
+                            SenderMsg::FileListDone { pages, entries } if !session_config.delete_target => {
+                                if pages != ordinary_pages || entries != state.indexed_len() as u64 {
+                                    return Err(protocol("Invalid inventory terminal counts"));
+                                }
+                            }
+                            _ => return Err(protocol("Inventory scope differs from session intent")),
+                        }
+                        state.list_done = true;
+                        self.send_with_payload(transport, state, &dc_tx, ReceiverMsg::RequestsDone)
+                            .await?;
+                    }
+
+                    Some(terminal @ (SenderMsg::TransferDone | SenderMsg::MirrorTransferDone)) => {
+                        if matches!(terminal, SenderMsg::MirrorTransferDone) != session_config.delete_target
+                            || !state.list_done
+                        {
+                            return Err(protocol("Transfer terminal does not match inventory scope"));
+                        }
+                        let complete = state.ledger.observe_transfer_done()?;
+                        let (completed, requested) = state.counts();
+                        debug!(
+                            "[Receiver Remote] TransferDone received ({}/{} data transfers completed so far)",
+                            completed, requested
+                        );
+                        if complete {
                             info!("[Receiver Remote] All transfers complete");
                             break;
                         }
-                        continue;
                     }
-                    match copy_namespace::create_symlink(dest_storage.storage(), &entry, &target,None).await {
-                        Ok(()) => {
-                            progress.files_transferred.fetch_add(1, Ordering::Relaxed);
-                            let _ = transport.send(ReceiverMsg::EntrySuccess { entry }).await;
-                        }
-                        Err(e) => {
-                            error!("[Receiver Remote] create_symlink {:?}: {}", entry.get_relative_path(), e);
-                            let _ = transport
-                                .send(ReceiverMsg::EntryError { entry, reason: format!("{e}") })
-                                .await;
-                        }
-                    }
-                    if state.complete_unindexed() {
-                        info!("[Receiver Remote] All transfers complete");
-                        break;
-                    }
+                    Some(frame) => match self.route_payload(transport, state, &dc_tx, frame).await? {
+                        Route::Done => break,
+                        Route::Ignored => continue,
+                        Route::Progress => {}
+                    },
+                    None => return Err(protocol("Transport closed during file list/data phase")),
                 }
-
-                // ── 数据流模式：文件数据块 → 转发给 disk-commit task 的 write_chunk_stream ──
-                Some(SenderMsg::FileData { ndx, chunk }) => {
-                    if let Err(error) = state.accept_full_chunk(transport, &dc_tx, ndx, chunk).await {
-                        receive_failure = Some(error);
-                        break;
-                    }
-                }
-
-                // ── Delta token 接收：逐 token 转发给 disk-commit task（不再攒整文件 Vec，见
-                //    issue #54 阶段 3），首个属于该 ndx 的 token 先触发一次 DeltaBegin ──
-                Some(SenderMsg::DeltaMatch { ndx, block_index }) => {
-                    if let Some(entry) = state.indexed_entry(ndx).cloned() {
-                        state.push_delta_match(&dc_tx, ndx, &entry.entry, block_index).await;
-                    } else {
-                        warn!("[Receiver Remote] DeltaMatch for unknown ndx {}", ndx);
-                    }
-                }
-                Some(SenderMsg::DeltaData { ndx, data }) => {
-                    if let Some(entry) = state.indexed_entry(ndx).cloned() {
-                        if let Err(error) = state.accept_delta_data(transport, &dc_tx, ndx, &entry.entry, data).await {
-                            receive_failure = Some(error);
-                            break;
-                        }
-                    } else {
-                        warn!("[Receiver Remote] DeltaData for unknown ndx {}", ndx);
-                    }
-                }
-
-                // ── 文件结束：见过 FileBegin → 全量交 disk-commit task 收尾（读回 .part hash 校验 → 原子
-                //    rename）；否则是 delta 路径（含零 token 的空文件 delta，session state
-                //    幂等补发 DeltaBegin），同样交 disk-commit task 三段式收尾。完成计数统一
-                //    在 dc ack 回流时才 +1（session outcome policy 做 redo 决策，全量/delta 共用一份状态机）──
-                Some(SenderMsg::EndOfFile { ndx, source_hash }) => {
-                    if let Some(entry) = state.indexed_entry(ndx).cloned() {
-                        if !state.commit_full(&dc_tx, ndx, &entry.entry, &source_hash).await {
-                            state.commit_delta(&dc_tx, ndx, &entry.entry, &source_hash).await;
-                        }
-                    }
-                }
-
-                // ── ACL 跨进程 ──
-                Some(SenderMsg::SetAcl { entry, acl_data }) => {
-                    if session_config.enable_acl {
-                        let result = async {
-                            let acl = decode_acl(&acl_data)?;
-                            copy_metadata::apply_acl(dest_storage.storage(), entry.get_relative_path(), acl).await?;
-                            Ok::<_, AppError>(())
-                        }.await;
-                        if let Err(e) = result {
-                            warn!("[Receiver Remote] set ACL {:?}: {}", entry.get_relative_path(), e);
-                        }
-                    }
-                }
-
-                Some(SenderMsg::TransferDone) => {
-                    let complete = state.observe_transfer_done();
-                    let (completed, requested) = state.counts();
-                    debug!(
-                        "[Receiver Remote] TransferDone received ({}/{} data transfers completed so far)",
-                        completed, requested
-                    );
-                    if complete {
-                        info!("[Receiver Remote] All transfers complete");
-                        break;
-                    }
-                }
-                // ── Sender 自检失败（源读/符号链接读失败）：中止正在写入的文件（丢弃 .part，
-                //    dc 不发 ack）。Sender 已在本地自增 error_count，这里只完成该 ndx 的
-                //    计数、不回发 ReceiverMsg::Error（避免与 Sender 自增重复）；按 ndx 去重
-                //    防止与 dc task 独立上报的终态重复计数（[1]）──
-                Some(SenderMsg::EntryError { path, reason, ndx }) => {
-                    warn!("[Receiver Remote] Sender EntryError {:?}: {} — 中止该文件", path, reason);
-                    let should_break = state.handle_source_failure(&dc_tx, ndx).await;
-                    if should_break {
-                        info!("[Receiver Remote] All transfers complete");
-                        break;
-                    }
-                }
-                Some(_) => {}
-                None => {
-                    transport_closed = true;
-                    break;
-                }
-            }} // close match + select! msg arm
-            } // close select!
-        } // close loop
-
-        if receive_failure.is_some() || transport_closed {
-            disk_cancel.cancel();
-            if receive_failure.is_some() {
-                progress.error_count.fetch_add(1, Ordering::Relaxed);
+                state.last_activity = Some(Deadline::now());
             }
-            // 先通知对端停止，再收尾已开始的磁盘任务；失败不能触发目录完成元数据。
+            Ok(())
+        }
+        .await;
+        if routed.is_err() {
+            disk_cancel.cancel();
+            progress.error_count.fetch_add(1, Ordering::Relaxed);
+            // 已收集的候选仍未进入清理，不能仅用范围事件替代已知路径。
+            if session_config.delete_target {
+                state.mirror.report_incomplete(transport, self.operation_timeout).await;
+            }
             let _ = transport.close().await;
             state.abort_active_file(&dc_tx).await;
             state.discard_directory_metadata();
         }
         let shutdown_result = state
-            .shutdown_disk_commit(dc_tx, dc_join, &mut ack_rx, transport, progress, dest_storage)
+            .shutdown_disk_commit(dc_tx, dc_join, &mut ack_rx, transport, progress)
             .await;
-        // Connection-local residual credit is meaningless after every terminal path,
-        // including a disk-commit shutdown failure.
+        // 即使落盘任务退出失败，连接上的剩余信用也必须清零。
         state.discard_residual_credit();
-        if let Some(error) = receive_failure {
+        if let Err(error) = routed {
             if let Err(cleanup_error) = shutdown_result {
                 warn!(%cleanup_error, "disk cleanup failed after enumeration failure");
             }
@@ -1236,52 +1486,156 @@ impl RemoteReceiverSession {
         }
         shutdown_result?;
 
-        if transport_closed {
-            return Err(AppError::CopyError(
-                "Transport closed during file list/data phase".into(),
-            ));
+        // 目录属性属于本轮发布，任一失败都禁止清理。先处理子目录，避免父级权限影响后代。
+        state
+            .finalize_directories(transport, dest_storage, self.operation_timeout)
+            .await?;
+        if session_config.delete_target {
+            let ready = state.ledger.successful() && state.active_transfer == ActiveTransfer::Idle;
+            let cleanup = state
+                .mirror
+                .execute(
+                    transport,
+                    dest_storage,
+                    ready,
+                    self.exclusive_target,
+                    &disk_cancel,
+                    self.operation_timeout,
+                )
+                .await;
+            // 已删除子项可能改变父目录时间，后续候选失败也必须尝试恢复。
+            if !state.mirror.changed_parents.is_empty() {
+                state.created_dirs.retain(|ndx| {
+                    state
+                        .ndx_table
+                        .get(*ndx)
+                        .is_some_and(|dir| state.mirror.changed_parents.contains(dir.entry.get_relative_path()))
+                });
+                let restored = state
+                    .finalize_directories(transport, dest_storage, self.operation_timeout)
+                    .await;
+                return combine_copy_results([cleanup, restored]);
+            }
+            cleanup?;
         }
-
         Ok(())
     }
 
     /// 落盘收束成功后发送最终快照和会话终态。
-    async fn finish(&self, transport: &(dyn ReceiverTransport + 'static), start_time: Instant) {
-        let _ = transport
+    async fn finish(&self, transport: &dyn ReceiverTransport, start_time: Instant) -> Result<()> {
+        transport
             .send(ReceiverMsg::Progress(self.progress.snapshot(start_time)))
-            .await;
-        let _ = transport.send(ReceiverMsg::AllDone).await;
+            .await?;
+        transport.send(ReceiverMsg::AllDone).await?;
+        Ok(())
     }
-}
 
-/// 目标端枚举失败时，不能据此判定文件缺失或需要删除。
-async fn read_destination_index(storage: &StorageContext, directory: &str) -> Result<DestIndex> {
-    let mut index = DestIndex::new();
-    let iterator = match storage
-        .read_directory(Path::new(directory), copied_tags_required(storage)?)
-        .await
-    {
-        Ok(iterator) => iterator,
-        Err(error) if error.is_not_found() => return Ok(index),
-        Err(error) => return Err(error.into()),
-    };
-    let mut observed = false;
-    while let Some(message) = iterator.next().await {
-        if let StorageEntryMessage::Scanned(entry) = message {
+    /// 迭代器归会话持有，嵌套路由提前返回时仍能关闭并等待生产任务。
+    async fn receive_listing(
+        &self, transport: &dyn ReceiverTransport, state: &mut RemoteSessionState, dc_tx: &Sender<DiskCommitMsg>,
+        iterator: &WalkDirAsyncIterator, mut visit: impl FnMut(&mut MirrorPlan, Arc<ObservedEntry>) -> bool,
+    ) -> Result<()> {
+        // 枚举时帧路由也要借用会话状态。候选只由枚举更新，出错时同样归还。
+        let mut plan = std::mem::take(&mut state.mirror);
+        let mut listing = std::mem::take(&mut state.listing);
+        listing
+            .next
+            .get_or_insert_with(|| Deadline::now() + (self.operation_timeout / 3).min(Duration::from_millis(250)));
+        let enumerate = async {
+            while let Some(message) = listing
+                .wait_for(transport, self.operation_timeout, iterator.next())
+                .await?
+            {
+                if let StorageEntryMessage::Scanned(entry) = message {
+                    if !visit(&mut plan, entry) {
+                        iterator.close();
+                        break;
+                    }
+                    listing.advance(transport, self.operation_timeout).await?;
+                }
+            }
+            listing
+                .wait_for(transport, self.operation_timeout, iterator.wait_for_producer())
+                .await?;
+            listing.advance(transport, self.operation_timeout).await
+        };
+        let read = async {
+            tokio::select! {
+                biased;
+                () = transport.closed() => Err(TransportError::ChannelClosed.into()),
+                result = enumerate => result,
+            }
+        };
+        let result = self.read_with_payload(transport, state, dc_tx, read).await;
+        state.mirror = plan;
+        state.listing = listing;
+        if result.is_err() {
+            iterator.close();
+            iterator.wait_for_producer().await;
+            if let Some(error) = iterator.take_error().filter(|error| !error.is_cancelled()) {
+                return combine_copy_results([result, Err(error.into())]);
+            }
+        }
+        result
+    }
+
+    /// 目标端枚举失败时，不能据此判定文件缺失或需要删除。
+    async fn read_destination_index(
+        &self, transport: &dyn ReceiverTransport, state: &mut RemoteSessionState, dc_tx: &Sender<DiskCommitMsg>,
+        page: &DirPageResult,
+    ) -> Result<DestIndex> {
+        let directory = page.dir_path.as_str();
+        let storage = &self.dest_storage;
+        let mut index = DestIndex::new();
+        let reading = storage.read_directory(
+            Path::new(directory),
+            copied_tags_required(storage)?,
+            self.session_config.enable_acl,
+            self.operation_timeout,
+        );
+        let iterator = match tokio::select! {
+            biased;
+            () = transport.closed() => return Err(TransportError::ChannelClosed.into()),
+            result = reading => result,
+        } {
+            Ok(iterator) => iterator,
+            Err(error) if error.is_not_found() => return Ok(index),
+            Err(error) => return Err(error.into()),
+        };
+        // 目标目录可能远大于源页。只缓存比较需要的路径及对应的独立目录标记，
+        // 其余观察直接计入整轮清理预算。超限后继续比较，避免漏掉后面的匹配项。
+        let needs_comparison = DestIndex::page_filter(page, storage.storage().holds_directory_objects());
+        let mut observed = false;
+        let mut stopped_for_limit = false;
+        self.receive_listing(transport, state, dc_tx, &iterator, |plan, entry| {
             observed = true;
-            index.insert(entry);
+            if needs_comparison(&entry) {
+                index.insert(entry);
+            } else if self.session_config.delete_target {
+                plan.push(&entry);
+                if page.files.is_empty() && page.subdirs.is_empty() && plan.failed() {
+                    stopped_for_limit = true;
+                    return false;
+                }
+            }
+            true
+        })
+        .await?;
+        if let Some(error) = iterator.take_error() {
+            // 空源页超限时主动关闭生产者，保留原始超限原因及逐项通知。
+            if stopped_for_limit && error.is_cancelled() {
+                return Ok(index);
+            }
+            let missing_root = matches!(&error,
+                StorageError::TraversalEntry { path, source, .. }
+                    if path.as_str() == directory && source.class() == FailureClass::NotFound);
+            if !observed && (missing_root || error.is_not_found()) {
+                return Ok(index);
+            }
+            return Err(error.into());
         }
+        Ok(index)
     }
-    if let Some(error) = iterator.take_error() {
-        let missing_root = matches!(&error,
-            StorageError::TraversalEntry { path, source, .. }
-                if path.as_str() == directory && source.class() == FailureClass::NotFound);
-        if !observed && (missing_root || error.is_not_found()) {
-            return Ok(index);
-        }
-        return Err(error.into());
-    }
-    Ok(index)
 }
 
 #[cfg(test)]

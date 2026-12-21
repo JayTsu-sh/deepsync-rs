@@ -1,8 +1,11 @@
 use super::record::ClusterNativeScanRecord;
 use super::*;
+use crate::scan::ObservationTarget;
 use crate::scan::candidate_cache::CandidateMetadataCache;
 use crate::scan::compare::NativeScanAccess;
-use crate::scan::rows::{NativeScanKey, OBSERVED_COLUMNS, event_records, native_request, native_views};
+use crate::scan::rows::{
+    NativeScanKey, OBSERVED_COLUMNS, RequestLimits, event_records, native_request_with_limits, native_views,
+};
 use crate::scan::rows::{final_event_records, incremental_record};
 use crate::scan::{ScanFinalEvent, ScanFinalEvents};
 use crate::schema::records::IncrementalStorageEntryRecord;
@@ -19,6 +22,16 @@ struct ClusterNativeScanKey<'a> {
     relative_path: Cow<'a, str>,
     version_id: &'a str,
     file_handle: Option<String>,
+}
+
+// 扩大请求只用于无检查点的集群全量。增量即使没有候选事件也沿用原边界。
+fn cluster_request_limits(target: ObservationTarget<'_>) -> RequestLimits {
+    match target {
+        ObservationTarget::Full => RequestLimits::CLUSTER_FULL,
+        ObservationTarget::Checkpointed | ObservationTarget::Temporary | ObservationTarget::Incremental(_) => {
+            RequestLimits::STANDARD
+        }
+    }
 }
 
 impl ClusterScanStore {
@@ -57,7 +70,7 @@ impl ClusterScanStore {
             return Ok(());
         }
         let _guard = self.write_guard(&self.writes.temporary, "keys", entries.len()).await;
-        let client = idempotent_insert_client(&self.client).with_validation(false);
+        let client = idempotent_insert_client(&self.write_client().await?).with_validation(false);
         retry_quorum(RequestSafety::IdempotentWrite, || async {
             let started = Instant::now();
             let mut insert = client.insert::<ClusterNativeScanKey>("scan_resume_batch").await?;
@@ -95,32 +108,43 @@ impl ClusterScanStore {
             typed_handles: true,
         })
     }
-    pub(crate) async fn write_native(&self, entries: &[Arc<ObservedEntry>], temporary: bool) -> Result<()> {
-        self.write_native_candidates(entries, temporary, &[]).await
-    }
-
-    pub(crate) async fn write_native_candidates(
-        &self, entries: &[Arc<ObservedEntry>], temporary: bool, candidates: &[ObservedScanEvent],
+    pub(crate) async fn write_native(
+        &self, entries: &[Arc<ObservedEntry>], target: ObservationTarget<'_>,
     ) -> Result<()> {
-        let cache = CandidateMetadataCache::new(candidates).await?;
+        let temporary = matches!(target, ObservationTarget::Temporary);
+        let limits = cluster_request_limits(target);
+        let cache = CandidateMetadataCache::new(target.candidates()).await?;
         let gate = if temporary {
             &self.writes.temporary
         } else {
             &self.writes.base
         };
         let table = if temporary { "scan_resume_batch" } else { "base" };
-        let _guard = self.write_guard(gate, table, entries.len()).await;
+        let endpoint = match (target, self.shards.as_ref(), entries.first()) {
+            (ObservationTarget::Full, Some(shards), Some(entry)) => Some(shards.endpoint(entry)),
+            _ => None,
+        };
+        // 普通全量按路径固定到串行 worker。其余写入仍共用顺序 quorum 门闩。
+        let _guard = if endpoint.is_some() {
+            None
+        } else {
+            Some(self.write_guard(gate, table, entries.len()).await)
+        };
         let epoch = self.epoch.load(Ordering::Relaxed);
         let generation = self.generation.load(Ordering::Relaxed);
         let mut views = native_views(entries).peekable();
         while views.peek().is_some() {
             check_scan_cancellation()?;
-            let client = idempotent_insert_client(&self.client).with_validation(false);
+            let writer = match endpoint {
+                Some(client) => client.clone(),
+                None => self.write_client().await?,
+            };
+            let client = idempotent_insert_client(&writer).with_validation(false);
             views = retry_quorum(RequestSafety::IdempotentWrite, || async {
                 let started = Instant::now();
                 let mut attempt = views.clone();
                 let mut insert = client.insert::<ClusterNativeScanRecord>(table).await?;
-                for row in native_request(&mut attempt, generation) {
+                for row in native_request_with_limits(&mut attempt, generation, limits) {
                     let mut row = row?;
                     cache.apply(&mut row);
                     insert
@@ -152,7 +176,14 @@ impl ClusterScanStore {
         Ok(compared.events)
     }
     pub(crate) async fn resolve_final_events_native(&self, time: i64) -> Result<ScanFinalEvents> {
-        self.native_access()?.final_events(time).await
+        let mut access = self.native_access()?;
+        // 同一身份的别名、旧路径与新路径可能分居不同分片。
+        let global;
+        if self.shards.is_some() {
+            global = self.client.clone().with_option("distributed_product_mode", "global");
+            access.client = &global;
+        }
+        access.final_events(time).await
     }
     pub(crate) async fn cleanup_candidates(&self, time: i64) -> Result<()> {
         let database = identifier(&self.database)?;
@@ -162,9 +193,10 @@ impl ClusterScanStore {
     }
     pub(crate) async fn merge_native(&self) -> Result<()> {
         let _guard = self.writes.base.lock().await;
+        let client = self.write_client().await?;
         retry_quorum(RequestSafety::UnconfirmedWrite, ||async {
             let database=identifier(&self.database)?;
-            self.client.query(&format!("INSERT INTO {database}.base (job_id,epoch,ver,{OBSERVED_COLUMNS}) SELECT job_id,epoch,ver,{OBSERVED_COLUMNS} FROM {database}.scan_resume_batch WHERE job_id=? AND batch_id=?")).bind(&self.job_id).bind(self.batch_id).execute_scan().await?;
+            client.query(&format!("INSERT INTO {database}.base (job_id,epoch,ver,{OBSERVED_COLUMNS}) SELECT job_id,epoch,ver,{OBSERVED_COLUMNS} FROM {database}.scan_resume_batch WHERE job_id=? AND batch_id=?")).bind(&self.job_id).bind(self.batch_id).execute_scan().await?;
             Ok(())
         }).await
     }
@@ -184,7 +216,7 @@ impl ClusterScanStore {
             return Ok(());
         }
         let _guard = self.write_guard(&self.writes.events, "events", records.len()).await;
-        let client = idempotent_insert_client(&self.client);
+        let client = idempotent_insert_client(&self.write_client().await?);
         retry_quorum(RequestSafety::IdempotentWrite, || async {
             let started = Instant::now();
             let mut insert = client
@@ -204,5 +236,25 @@ impl ClusterScanStore {
             self.finish_write("events", started, insert.end()).await
         })
         .await
+    }
+}
+
+#[cfg(test)]
+mod request_tests {
+    use super::*;
+
+    #[test]
+    fn only_plain_full_scans_expand_the_cluster_request() {
+        assert_eq!(
+            cluster_request_limits(ObservationTarget::Full),
+            RequestLimits::CLUSTER_FULL
+        );
+        for target in [
+            ObservationTarget::Checkpointed,
+            ObservationTarget::Temporary,
+            ObservationTarget::Incremental(&[]),
+        ] {
+            assert_eq!(cluster_request_limits(target), RequestLimits::STANDARD);
+        }
     }
 }

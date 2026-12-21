@@ -132,6 +132,7 @@ mod tests {
     #[test]
     fn columns_and_children_use_the_same_job_scope() -> Result<(), UtilsError> {
         let mut config = ClickHouseConfig {
+            path_shard_dsns: None,
             mode: ClickHouseMode::Single,
             cluster: None,
             dial_timeout: 10,

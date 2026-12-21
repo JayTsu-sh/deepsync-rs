@@ -294,12 +294,14 @@ async fn real_versioned_copy_catalogues_follow_destination_history() -> Result<(
     AppConfig::init(
         Some(include_str!("../../../../cli/src/resources/default_config.toml")),
         None,
+        Default::default(),
     )?;
     let dsn = std::env::var("LAB_COPY_GENERATION_DSN")
         .map_err(|_| AppError::ConfigError("owned ClickHouse required".into()))?;
     let admin = Client::default().with_url(&dsn).with_user("default");
     for cluster in [false, true] {
         let config = ClickHouseConfig {
+            path_shard_dsns: None,
             mode: if cluster {
                 ClickHouseMode::Cluster
             } else {

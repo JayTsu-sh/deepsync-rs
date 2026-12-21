@@ -102,6 +102,7 @@ mod tests {
     fn fixture_database(mock: &Mock) -> ClickHouseDatabase {
         ClickHouseDatabase::new(
             &ClickHouseConfig {
+                path_shard_dsns: None,
                 mode: Default::default(),
                 cluster: None,
                 dsn: mock.url().into(),
@@ -184,6 +185,7 @@ mod tests {
     async fn failed_catalogue_batch_stays_typed_emits_no_events_and_drains_phase_tasks() {
         let mock = Mock::new();
         let config = ClickHouseConfig {
+            path_shard_dsns: None,
             mode: Default::default(),
             cluster: None,
             dsn: mock.url().into(),

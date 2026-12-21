@@ -5,7 +5,7 @@ use std::sync::Arc;
 use data_mover::model::ObservedEntry;
 use serde_json::Value;
 use task_model::observation::ObservedItem;
-use task_model::{CopyCompletion, CopyReadiness, StorageEntryMessage};
+use task_model::{CopyCompletion, CopyReadiness, SourcePresence, StorageEntryMessage};
 use tracing::trace;
 use tracing::{debug, info};
 
@@ -29,10 +29,19 @@ impl ClickHouseDatabase {
     /// 注意：由于ClickHouse execute API的限制，当前无法获取受影响的行数
     pub(crate) async fn execute(&self, sql: &str, params: &[Value]) -> Result<()> {
         check_scan_cancellation()?;
-        let _write = self.catalogue_write_guard().await;
-        debug!("Executing ClickHouse statement: {}", sql);
+        let _guard = self.catalogue_write_guard().await;
+        Self::execute_on(&self.sync_client, sql, params).await
+    }
 
-        let client = self.catalogue_write_client(&self.sync_client);
+    pub(super) async fn execute_insert(&self, table: &str, sql: &str, params: &[Value]) -> Result<()> {
+        check_scan_cancellation()?;
+        let mut write = self.catalogue_write_guard().await;
+        let client = write.client(&self.sync_client, table).await?;
+        Self::execute_on(&client, sql, params).await
+    }
+
+    async fn execute_on(client: &clickhouse::Client, sql: &str, params: &[Value]) -> Result<()> {
+        debug!("Executing ClickHouse statement: {}", sql);
         let mut query = client.query(sql);
 
         // 绑定参数
@@ -110,7 +119,7 @@ impl ClickHouseDatabase {
                     .map_or(0, |generation| generation.sequence),
             )
         };
-        let _write = self.catalogue_write_guard().await;
+        let mut write = self.catalogue_write_guard().await;
         debug!(
             "During batch inserting to table {}, current_state: {:?}",
             table_name, current_state
@@ -121,7 +130,12 @@ impl ClickHouseDatabase {
         } else {
             &self.sync_client
         };
-        let client = self.catalogue_write_client(client).with_validation(false);
+        let client = if self.scan_temp_table_name.as_deref() == Some(table_name) {
+            write.quorum_client(client).await?
+        } else {
+            write.client(client, table_name).await?
+        }
+        .with_validation(false);
         // 同一逻辑批次共用去重身份；有恢复作用域时用同步批次提交，避免异步缓冲确认不明。
         let client = if execution_active() {
             idempotent_insert_client(&client).with_option("async_insert", "0")
@@ -159,12 +173,46 @@ impl ClickHouseDatabase {
         Ok(())
     }
 
+    // 源缺失未证实时保留原确认；仅源已缺失且目标未确认消失时撤销内容证明。
+    // 先撤销再归档，失败时至多重复复制。代次范围避免延迟的批次撤销后续发布。
+    async fn invalidate_retained_data(&self, messages: &[StorageEntryMessage]) -> Result<()> {
+        let paths: Vec<_> = messages
+            .iter()
+            .filter_map(|message| match message {
+                StorageEntryMessage::TargetDeletion {
+                    entry,
+                    source: SourcePresence::Absent,
+                    outcome,
+                    ..
+                } if !outcome.confirms_absence() => Some(entry.path().as_str()),
+                _ => None,
+            })
+            .collect();
+        if paths.is_empty() {
+            return Ok(());
+        }
+        let _base = self.base_write_guard().await?;
+        let facts = self
+            .copy_fact_range()
+            .await?
+            .ok_or(DatabaseError::CopyExecutionUnavailable)?
+            .predicate();
+        let table = self.catalogue_storage_table(&get_scan_base_table_name(&self.job_id))?;
+        for group in bounded_keys(&paths, |path| path.len()) {
+            let placeholders = vec!["?"; group.len()].join(",");
+            let values = group.iter().copied().map(Value::from).collect::<Vec<_>>();
+            self.execute(&format!("ALTER TABLE {table} UPDATE copy_data_confirmed=false WHERE copy_data_confirmed AND relative_path IN ({placeholders}) AND {facts} SETTINGS mutations_sync=2"), &values).await?;
+        }
+        Ok(())
+    }
+
     /// 批量插入增量扫描记录（StorageEntryMessage → `IncrementalStorageEntryRecord`）
     pub async fn batch_insert_incremental_record(&self, messages: &[StorageEntryMessage]) -> Result<()> {
         if messages.is_empty() {
             return Ok(());
         }
-        let _write = self.catalogue_write_guard().await;
+        self.invalidate_retained_data(messages).await?;
+        let mut write = self.catalogue_write_guard().await;
 
         let table_name = get_incremental_scan_base_table_name(&self.job_id);
 
@@ -184,7 +232,7 @@ impl ClickHouseDatabase {
         }
         let record_count = records.len();
 
-        let client = self.catalogue_write_client(&self.async_client);
+        let client = write.client(&self.async_client, &table_name).await?;
         let mut insert = client
             .insert::<IncrementalStorageEntryRecord>(&table_name)
             .await
@@ -253,11 +301,11 @@ impl ClickHouseDatabase {
         if entries.is_empty() {
             return Ok(());
         }
-        let _write = self.catalogue_write_guard().await;
+        let mut write = self.catalogue_write_guard().await;
 
         let table_name = get_tar_manifest_table_name(&self.job_id);
 
-        let client = self.catalogue_write_client(&self.async_client);
+        let client = write.client(&self.async_client, &table_name).await?;
         let mut insert = client
             .insert::<TarManifestRecord>(&table_name)
             .await

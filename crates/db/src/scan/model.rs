@@ -1,4 +1,5 @@
 //! 扫描持久化与恢复契约，独立于单机和集群布局。
+use super::ExtensionSummary;
 use crate::{DatabaseError, Result};
 use serde::{Deserialize, Serialize};
 
@@ -49,6 +50,8 @@ pub struct ScanResumeState {
     pub phase: u8,
     /// 本轮幂等事件日志的时间戳下界，不包含边界。
     pub event_time: i64,
+    /// 新轮次读取的 Unix 秒。事件时刻可能被历史事件抬高，不能用于计算文件年龄。
+    pub filter_time_anchor: i64,
     pub observed_entries: u64,
     pub checkpoint: Vec<u8>,
     pub statistics: String,
@@ -59,10 +62,18 @@ pub struct ScanResumeState {
 }
 
 impl ScanResumeState {
+    pub const SCHEMA_VERSION: u8 = 2;
+
     pub(crate) fn validate_envelope(&self) -> Result<()> {
-        if self.schema_version != 1 || self.id != 1 || self.generation > 1 || self.phase > RECOVERING {
+        if self.schema_version != Self::SCHEMA_VERSION || self.id != 1 || self.generation > 1 || self.phase > RECOVERING
+        {
             return Err(DatabaseError::ConversionError(
                 "Unsupported or invalid scan resume state".into(),
+            ));
+        }
+        if self.event_time < 0 || !(0..=self.event_time / 1_000_000_000).contains(&self.filter_time_anchor) {
+            return Err(DatabaseError::ConversionError(
+                "Invalid scan filter time anchor or event time".into(),
             ));
         }
         Ok(())
@@ -150,7 +161,7 @@ pub type ScanEventStatistics = Vec<ScanEventSummary>;
 
 pub struct ScanResumeStatistics {
     pub summary: ScanResumeSummary,
-    pub extensions: Vec<(String, i64, u64)>,
+    pub extensions: ExtensionSummary,
     pub ages: Vec<(u8, i64, u64)>,
     pub sizes: Vec<(u8, i64, u64)>,
     pub events: ScanEventStatistics,

@@ -53,6 +53,7 @@ impl Fixture {
             DatabaseError::ConfigError("LAB_COPY_GENERATION_CONTROL must select the owned proxy".into())
         })?;
         let mut config = ClickHouseConfig {
+            path_shard_dsns: None,
             mode: if cluster {
                 ClickHouseMode::Cluster
             } else {

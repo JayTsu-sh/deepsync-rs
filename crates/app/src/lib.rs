@@ -21,6 +21,7 @@ mod copy_bytes;
 mod dir_walker;
 pub mod error;
 mod job_execution;
+pub use job_execution::{TaskCleanup, clear_task};
 pub mod storage_factory;
 mod tar_pack;
 mod task_stream;

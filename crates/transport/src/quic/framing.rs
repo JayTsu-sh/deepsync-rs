@@ -4,15 +4,40 @@
 //! - flags bit 0: zstd 压缩（1=compressed, 0=raw）
 //! - `total_length` = 1 (flags) + `payload.len()`
 
-use bincode::config;
+use bincode::{config, serde::encode_into_std_write};
 use quinn::{RecvStream, SendStream};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
+use std::io::{self, Write};
+use zstd::stream::copy_decode;
 
 use super::error::{QuicTransportError, Result};
 
 /// 最大消息大小（256 MiB）
 const MAX_MESSAGE_SIZE: u32 = 256 * 1024 * 1024;
+
+// 原始帧也要给 flags 留出一个字节，编码和解压均在追加前检查。
+const MAX_PAYLOAD: usize = MAX_MESSAGE_SIZE as usize - 1;
+
+#[derive(Default)]
+struct RawPayload(Vec<u8>);
+
+impl Write for RawPayload {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        if buf.len() > MAX_PAYLOAD - self.0.len() {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "raw message too large"));
+        }
+        // 避免 Vec 最后一次扩容翻倍超过帧上限。
+        if self.0.capacity() > MAX_PAYLOAD / 2 && buf.len() > self.0.capacity() - self.0.len() {
+            self.0.reserve_exact(MAX_PAYLOAD - self.0.len());
+        }
+        self.0.write(buf)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
 
 /// 压缩阈值：payload 超过此大小才压缩（避免小消息压缩开销）
 const COMPRESSION_THRESHOLD: usize = 1024;
@@ -29,9 +54,10 @@ fn bincode_config() -> impl config::Config {
 
 /// 将消息序列化 + 可选压缩后写入 QUIC stream
 pub async fn write_msg<T: Serialize>(stream: &mut SendStream, msg: &T) -> Result<()> {
-    let raw = bincode::serde::encode_to_vec(msg, bincode_config())
+    let mut raw = RawPayload::default();
+    encode_into_std_write(msg, &mut raw, bincode_config())
         .map_err(|e| QuicTransportError::SerializationError(format!("encode: {e}")))?;
-
+    let raw = raw.0;
     let (payload, flags) = if raw.len() >= COMPRESSION_THRESHOLD {
         // zstd 压缩
         let compressed = zstd::encode_all(raw.as_slice(), ZSTD_LEVEL)
@@ -103,17 +129,10 @@ pub async fn read_msg<T: DeserializeOwned>(stream: &mut RecvStream) -> Result<Op
 
     // 解压（如果压缩了）
     let raw = if flags & FLAG_ZSTD != 0 {
-        let decompressed = zstd::decode_all(payload.as_slice())
+        let mut decompressed = RawPayload::default();
+        copy_decode(payload.as_slice(), &mut decompressed)
             .map_err(|e| QuicTransportError::SerializationError(format!("zstd decompress: {e}")))?;
-        // 防止解压炸弹：解压后大小不得超过最大消息限制
-        if decompressed.len() > MAX_MESSAGE_SIZE as usize {
-            return Err(QuicTransportError::SerializationError(format!(
-                "decompressed size {} exceeds limit {} bytes",
-                decompressed.len(),
-                MAX_MESSAGE_SIZE
-            )));
-        }
-        decompressed
+        decompressed.0
     } else {
         payload
     };

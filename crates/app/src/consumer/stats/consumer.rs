@@ -28,8 +28,10 @@ use tracing::{error, info, trace, warn};
 use super::accumulator::StatsKind;
 use super::callback_state::{CallbackState, errors};
 use super::delivery::{self, DeliveryError, PreparedCallback};
+use super::extensions::ExtensionStats;
 use super::journal;
 use super::progress_bar::ProgressBar;
+use super::terminal::ExtensionTable;
 use crate::callback::CallbackEndpoint;
 use crate::config::JobType;
 use crate::error::{AppError, Result};
@@ -58,6 +60,13 @@ pub struct StatisticConsumer {
 }
 
 impl StatisticConsumer {
+    pub(super) fn remote_callback(&self) -> Option<&CallbackEndpoint> {
+        let journal = &self.callback.journal;
+        self.callback_url
+            .as_ref()
+            .filter(|_| journal.remote_direct && journal.database.is_none())
+    }
+
     pub(crate) async fn record_message(consumer: &Arc<Mutex<Self>>, message: &StorageEntryMessage) -> Result<()> {
         match journal::record(consumer, message).await {
             Ok(()) => Ok(()),
@@ -101,6 +110,13 @@ impl StatisticConsumer {
         println!("\n");
         if let Some(scan) = &self.scan_snapshot {
             println!("{scan}\nErrors: {}", errors(&self.stats).total());
+            if scan.has_distributions() {
+                let full = match &self.stats {
+                    StatsKind::Full(full) => full,
+                    StatsKind::Incremental(delta) => &delta.scanned,
+                };
+                print!("{}", ExtensionTable(full));
+            }
         } else {
             println!("{}", self.stats);
         }
@@ -116,10 +132,7 @@ impl StatisticConsumer {
     pub fn update_observed_entry(&mut self, entry: &ObservedEntry) {
         if let Some(scan) = &self.scan_snapshot {
             if scan.distributions_complete && entry.history().is_none() {
-                let statistics = match &mut self.stats {
-                    StatsKind::Full(value) => value,
-                    StatsKind::Incremental(value) => &mut value.scanned,
-                };
+                let statistics = self.stats.scanned_mut();
                 for view in ObservedView::all(entry) {
                     statistics.update_distributions(&view, entry.kind() == EntryKind::File);
                 }
@@ -137,36 +150,34 @@ impl StatisticConsumer {
         }
     }
     pub(crate) fn clear_scan_distributions(&mut self) {
-        let value = match &mut self.stats {
-            StatsKind::Full(value) => value,
-            StatsKind::Incremental(value) => &mut value.scanned,
-        };
+        let value = self.stats.scanned_mut();
         value.dir_size = 0;
         value.symlink_size = 0;
         value.total_dir_depth = 0;
         value.max_dir_depth = 0;
         value.total_name_length = 0;
         value.max_name_length = 0;
-        value.extension_stats.clear();
+        value.extension_stats = ExtensionStats::default();
         value.time_range_stats.clear();
         value.file_size_range_stats.clear();
     }
     pub(crate) fn sync_scan_progress(&mut self) {
-        if let Some(scan) = &self.scan_snapshot {
-            let statistics = match &mut self.stats {
-                StatsKind::Full(value) => value,
-                StatsKind::Incremental(value) => &mut value.scanned,
-            };
+        if let Some(scan) = &mut self.scan_snapshot {
+            let statistics = self.stats.scanned_mut();
             statistics.set_scan_counts(&scan.counts);
+            if statistics.defer_distributions && !scan.distributions_reconciled {
+                scan.distributions_complete = false;
+            }
             if !scan.distributions_complete && !scan.distributions_reconciled {
-                statistics.extension_stats.clear();
+                statistics.extension_stats = ExtensionStats::default();
                 statistics.time_range_stats.clear();
                 statistics.file_size_range_stats.clear();
             }
         }
     }
     pub(crate) fn finish_incomplete_scan(&mut self, entry_failures: u64) {
-        self.stats.set_scan_entry_errors(entry_failures);
+        // 预读已发现错误，但取消可能打断诊断入队。
+        self.callback.diagnostics_incomplete |= self.stats.set_scan_entry_errors(entry_failures);
         self.callback.runtime.state = ScanRuntimePhase::Failed;
         self.callback.runtime.current_error = Some(AppError::ObservationScanIncomplete { entry_failures }.to_string());
     }
@@ -303,6 +314,10 @@ impl StatisticConsumer {
         Some(prepared.batch_id.is_some())
     }
 
+    pub(crate) fn mark_diagnostics_incomplete(&mut self) {
+        self.callback.diagnostics_incomplete = true;
+    }
+
     pub(crate) async fn diagnostic_failure(consumer: &Arc<Mutex<Self>>, error: AppError) {
         warn!(error = %safe_diagnostic_text(&error.to_string()), "Diagnostic persistence is incomplete");
         let mut state = consumer.lock().await;
@@ -313,7 +328,7 @@ impl StatisticConsumer {
                 .outbox
                 .enqueue("diagnostics", "journal_unavailable", &error.to_string(), None);
         }
-        state.callback.diagnostics_incomplete = true;
+        state.mark_diagnostics_incomplete();
         state.callback.journal.failed = true;
         state.callback.journal.terminal.get_or_insert_with(|| Arc::new(error));
     }
@@ -399,6 +414,9 @@ impl StatisticConsumer {
             archive_budget,
         )
         .await;
+        if database.is_none() && url.is_some() {
+            journal::retain_direct_tail(consumer).await;
+        }
     }
 
     // ─── 生命周期拆分 ───
@@ -429,13 +447,8 @@ impl StatisticConsumer {
                         let mut delivered = false;
                         if !remaining.is_zero()
                             && let Some(url) = url
-                            && let Ok(client) = Self::build_callback_client(&url)
                         {
-                            delivered = timeout(remaining, Self::post_callback(&consumer, &client, &url, false))
-                                .await
-                                .ok()
-                                .flatten()
-                                .is_some();
+                            delivered = journal::try_direct(&consumer, &url, remaining).await;
                         }
                         if !delivered {
                             journal::log_unrouted(&consumer).await;

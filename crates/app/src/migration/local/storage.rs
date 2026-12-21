@@ -3,9 +3,10 @@ use super::receiver::LocalCopyExecutor;
 use crate::error::{AppError, Result, StorageError};
 #[cfg(windows)]
 use crate::storage_factory::backend_kind_from_location;
-use crate::storage_factory::{StorageContext, StorageRole, create_storage_for_role};
+use crate::storage_factory::{StorageContext, StorageRole, create_storage_for_role, open_existing};
 #[cfg(windows)]
 use data_mover::model::BackendKind;
+use data_mover::model::Transience;
 use data_mover::traversal::ScanFailureSignal;
 use std::sync::Arc;
 use std::{
@@ -31,16 +32,33 @@ pub(super) struct StoragePair {
     dest_storage: Arc<StorageContext>,
 }
 
+#[derive(Clone, Copy)]
+pub(super) struct MountOptions {
+    pub block_size: Option<usize>,
+    pub source_timeout: Duration,
+}
+
 impl StoragePair {
-    async fn new(src_path: &str, dest_path: &str, block_size: Option<usize>) -> Result<Self> {
-        let block_size_u64 = block_size.map(|s| s as u64);
+    async fn new(src_path: &str, dest_path: &str, options: MountOptions, cancel: &CancellationToken) -> Result<Self> {
+        let block_size_u64 = options.block_size.map(|s| s as u64);
         // 根据传入的src_path创建storage pool
-        let src_storage =
-            Arc::new(create_storage_for_role(src_path, block_size_u64, false, StorageRole::Source).await?);
+        let src_storage = Arc::new(
+            open_existing(
+                src_path,
+                block_size_u64,
+                StorageRole::Source,
+                options.source_timeout,
+                cancel,
+            )
+            .await?,
+        );
         // 根据传入的dest_path创建storage pool，如果目标目录不存在则自动创建
         let dest_storage =
             Arc::new(create_storage_for_role(dest_path, block_size_u64, true, StorageRole::Destination).await?);
-        info!("Created source and destination storage, block_size: {:?}", block_size);
+        info!(
+            "Created source and destination storage, block_size: {:?}",
+            options.block_size
+        );
 
         Ok(Self {
             src_storage,
@@ -160,10 +178,10 @@ pub(super) struct MountAttempt(Arc<MountProgress>);
 
 impl MountAttempt {
     pub(super) async fn initialize(
-        self, semaphore: &Semaphore, src: &str, dest: &str, block_size: Option<usize>, label: &str,
+        self, semaphore: &Semaphore, src: &str, dest: &str, options: MountOptions, label: &str,
         cancel: Option<&CancellationToken>,
     ) -> Result<StoragePair> {
-        let pair = create_storage_pair_with_retry(semaphore, src, dest, block_size, label, cancel)
+        let pair = create_storage_pair_with_retry(semaphore, src, dest, options, label, cancel)
             .await
             .inspect_err(|error| tracing::error!("{label}: Failed to create StoragePair: {error}"))?;
         self.0.started.fetch_add(1, Ordering::Relaxed);
@@ -208,9 +226,10 @@ pub(super) async fn wait_for_mount_init(pools: &[(&MountProgress, &str)], expect
 /// 通过 semaphore 限制同时进行 NFS mount 的并发数，
 /// 失败时指数退避重试，避免 portmapper 被突发请求打满。
 pub(super) async fn create_storage_pair_with_retry(
-    semaphore: &Semaphore, src_path: &str, dest_path: &str, block_size: Option<usize>, worker_label: &str,
+    semaphore: &Semaphore, src_path: &str, dest_path: &str, options: MountOptions, worker_label: &str,
     cancel: Option<&CancellationToken>,
 ) -> Result<StoragePair> {
+    let cancel = cancel.cloned().unwrap_or_default();
     let initialize = async {
         let mut last_error = None;
 
@@ -220,7 +239,7 @@ pub(super) async fn create_storage_pair_with_retry(
                 .await
                 .map_err(|_| AppError::ConfigError("Mount semaphore closed".to_string()))?;
 
-            match StoragePair::new(src_path, dest_path, block_size).await {
+            match StoragePair::new(src_path, dest_path, options, &cancel).await {
                 Ok(pair) => {
                     if attempt > 0 {
                         info!(
@@ -229,6 +248,20 @@ pub(super) async fn create_storage_pair_with_retry(
                         );
                     }
                     return Ok(pair);
+                }
+                // 静默挂载已耗尽检测时限，不能再叠加多轮完整超时和退避。
+                Err(
+                    error @ AppError::StorageError(
+                        StorageError::StorageOpenTimeout { .. } | StorageError::ConfigError(_),
+                    ),
+                ) => return Err(error),
+                Err(AppError::StorageError(StorageError::BackendConnect(error)))
+                    if error.is_not_compiled()
+                        || error
+                            .session_failure()
+                            .is_some_and(|failure| failure.transience() == Transience::Permanent) =>
+                {
+                    return Err(StorageError::BackendConnect(error).into());
                 }
                 Err(e) => {
                     warn!(
@@ -257,13 +290,10 @@ pub(super) async fn create_storage_pair_with_retry(
             AppError::ConfigError(format!("{worker_label}: StoragePair creation exhausted all retries"))
         }))
     };
-    match cancel {
-        Some(cancel) => tokio::select! {
-            biased;
-            () = cancel.cancelled() => Err(StorageError::Cancelled.into()),
-            result = initialize => result,
-        },
-        None => initialize.await,
+    tokio::select! {
+        biased;
+        () = cancel.cancelled() => Err(StorageError::Cancelled.into()),
+        result = initialize => result,
     }
 }
 
@@ -278,17 +308,21 @@ mod mount_concurrency_tests {
         let dir = tempfile::tempdir()?;
         let path = dir.path().to_string_lossy();
         let sem = Semaphore::new(1);
+        let options = super::MountOptions {
+            block_size: None,
+            source_timeout: std::time::Duration::from_secs(1),
+        };
         drop(pool.attempt());
         let cancelled = CancellationToken::new();
         cancelled.cancel();
         assert!(
             pool.attempt()
-                .initialize(&sem, &path, &path, None, "cancelled", Some(&cancelled))
+                .initialize(&sem, &path, &path, options, "cancelled", Some(&cancelled))
                 .await
                 .is_err()
         );
         pool.attempt()
-            .initialize(&sem, &path, &path, None, "ready", None)
+            .initialize(&sem, &path, &path, options, "ready", None)
             .await?;
         assert_eq!(pool.done.load(Ordering::Acquire), 3);
         assert_eq!(pool.started.load(Ordering::Acquire), 1);

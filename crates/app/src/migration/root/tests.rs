@@ -6,6 +6,7 @@ use std::{
 };
 
 use super::*;
+use crate::{broadcast::BroadcastForwarder, migration::target_absence::SourceAbsenceCheck, scan::observe_path};
 use crate::{
     migration::plan::MigrationPlan,
     storage_factory::{StorageRole, create_storage_for_role},
@@ -16,6 +17,7 @@ use data_mover::{
     storage::{Metadata, MetadataMutation, StorageBuilder, StorageRoleFailure},
 };
 use db::DatabaseError;
+use task_model::{SourcePresence, StorageEntryMessage};
 
 async fn roots(source: &Path, target: &Path, cancel: CancellationToken) -> Result<CopyRootMetadata> {
     let source = Arc::new(create_storage_for_role(&source.to_string_lossy(), None, false, StorageRole::Source).await?);
@@ -364,5 +366,66 @@ async fn weak_source_identity_is_allowed_with_stable_target_in_retain_source_mod
     assert!(root.captured.set(Arc::new(entry)).is_ok());
     // 保留源任务只要求目标可识别替换；不把HDFS等源的路径身份误当删源许可。
     assert!(root.directory_bindings().is_some());
+    Ok(())
+}
+
+#[tokio::test]
+async fn replacement_source_root_cannot_confirm_absence_for_incremental_cleanup() -> Result<()> {
+    let parent = tempfile::tempdir()?;
+    let target = tempfile::tempdir()?;
+    let source = parent.path().join("source");
+    std::fs::create_dir(&source)?;
+    let root = roots(&source, target.path(), CancellationToken::new()).await?;
+    root.capture().await?;
+    std::fs::write(source.join("restored"), b"keep")?;
+    std::fs::rename(&source, parent.path().join("original"))?;
+    std::fs::create_dir(&source)?;
+    let reopened = create_storage_for_role(&source.to_string_lossy(), None, false, StorageRole::Source).await?;
+    assert!(matches!(
+        root.verify_source_binding(&reopened, &source.to_string_lossy()).await,
+        Err(AppError::StorageError(StorageError::MirrorRootUnconfirmed { .. }))
+    ));
+    Ok(())
+}
+
+#[tokio::test]
+async fn source_replaced_between_cleanup_items_invalidates_absence() -> Result<()> {
+    let parent = tempfile::tempdir()?;
+    let target = tempfile::tempdir()?;
+    let source = parent.path().join("source");
+    std::fs::create_dir(&source)?;
+    let root = roots(&source, target.path(), CancellationToken::new()).await?;
+    root.capture().await?;
+    let opened = create_storage_for_role(&source.to_string_lossy(), None, false, StorageRole::Source).await?;
+    let configured = source.to_string_lossy();
+    let binding = root.verify_source_binding(&opened, &configured).await?;
+    assert!(binding.is_some());
+    let check = SourceAbsenceCheck::for_execution(root.policy, root.cancel.clone(), &configured, binding);
+    let mut events = BroadcastForwarder::new(4);
+    let mut received = events.subscribe();
+    for name in ["first", "second"] {
+        std::fs::write(source.join(name), b"data")?;
+        let entry = observe_path(opened.storage(), Path::new(name)).await?;
+        if name == "first" {
+            std::fs::remove_file(source.join(name))?;
+            assert_eq!(
+                check.confirm(&opened, &entry, entry.path(), None, &events).await?,
+                SourcePresence::Absent
+            );
+            continue;
+        }
+        std::fs::remove_file(source.join(name))?;
+        std::fs::rename(&source, parent.path().join("original"))?;
+        std::fs::create_dir(&source)?;
+        std::fs::write(source.join(name), b"restored")?;
+        assert!(matches!(
+            check.confirm(&opened, &entry, entry.path(), None, &events).await,
+            Err(AppError::StorageError(StorageError::MirrorRootUnconfirmed { .. }))
+        ));
+        assert!(
+            matches!(received.try_recv(), Ok(StorageEntryMessage::TargetPreserved { retention, .. })
+            if retention.source_presence == SourcePresence::Unknown)
+        );
+    }
     Ok(())
 }

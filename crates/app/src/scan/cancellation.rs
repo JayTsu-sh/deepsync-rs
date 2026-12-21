@@ -64,6 +64,16 @@ impl ScanCancellation {
     pub(crate) async fn operation<T, E: Into<AppError>>(
         &self, work: impl Future<Output = OperationResult<T, E>>,
     ) -> Result<T> {
+        let value = self.await_completion(work).await?;
+        // 中间步骤成功后仍须阻止已取消的扫描继续推进。
+        self.check()?;
+        Ok(value)
+    }
+
+    /// 等待已发出的请求结束。仅最后一步可直接返回成功回执，晚到的取消不能覆盖成功。
+    pub(super) async fn await_completion<T, E: Into<AppError>>(
+        &self, work: impl Future<Output = OperationResult<T, E>>,
+    ) -> Result<T> {
         self.check()?;
         let result = with_scan_cancellation(self.requested.clone(), self.database.get().cloned(), work)
             .await
@@ -75,12 +85,10 @@ impl ScanCancellation {
             },
             result => result,
         };
-        if matches!(&result, Err(AppError::DatabaseError(error)) if !error.is_confirmed_scan_cancellation()) {
-            return result;
-        }
-        // 已发出的请求先确认结束，再报告取消，禁止把 KILL 的副作用冒充原始存储故障。
-        self.check()?;
         match result {
+            Err(error) if self.requested.is_cancelled() && error.is_confirmed_cancellation() => {
+                Err(AppError::ObservationScanCancelled)
+            }
             Err(AppError::DatabaseError(DatabaseError::ScanCancelled)) => Err(AppError::ObservationScanCancelled),
             result => result,
         }
@@ -266,6 +274,7 @@ mod tests {
             }
         });
         let config = ClickHouseConfig {
+            path_shard_dsns: None,
             mode: Default::default(),
             cluster: None,
             dsn: url.clone(),
@@ -323,6 +332,7 @@ mod tests {
             std::future::pending::<()>().await;
         });
         let config = ClickHouseConfig {
+            path_shard_dsns: None,
             mode: Default::default(),
             cluster: None,
             dsn: url,
@@ -383,6 +393,29 @@ mod tests {
         let result = timeout(Duration::from_millis(200), operation).await.unwrap();
         assert!(matches!(result, Err(AppError::ObservationScanCancelled)));
         assert!(dropped.load(Ordering::SeqCst));
+    }
+
+    #[tokio::test]
+    async fn cancellation_preserves_both_failures_of_an_inflight_operation() {
+        use crate::error::StorageError;
+
+        let cancel = ScanCancellation::new(CancellationToken::new());
+        let result = cancel
+            .operation(async {
+                cancel.cancel();
+                Err::<(), _>(AppError::ScanStorageAndDatabaseFailure {
+                    source: Box::new(StorageError::FileNotFound("entry".into())),
+                    database: Box::new(DatabaseError::RequestOutcomeUnconfirmed {
+                        source: ClickHouseError::TimedOut,
+                    }),
+                })
+            })
+            .await;
+        assert!(
+            matches!(result, Err(AppError::ScanStorageAndDatabaseFailure { source, database })
+            if matches!(*source, StorageError::FileNotFound(_))
+            && matches!(*database, DatabaseError::RequestOutcomeUnconfirmed { .. }))
+        );
     }
 
     #[tokio::test]

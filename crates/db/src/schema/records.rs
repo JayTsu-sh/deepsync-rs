@@ -384,6 +384,7 @@ impl IncrementalStorageEntryRecord {
                             TargetDeletionOutcome::AlreadyAbsent => "already_absent",
                             TargetDeletionOutcome::Preserved => "preserved",
                             TargetDeletionOutcome::Failed => "failed",
+                            TargetDeletionOutcome::Unknown => "unknown",
                         }
                         .into(),
                     );

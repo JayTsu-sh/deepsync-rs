@@ -1,11 +1,14 @@
 //! Real CLI termination and restart against ClickHouse.
 #![cfg(feature = "lab-fault-injection")]
+#![recursion_limit = "256"]
 
 use app::{
     callback::CallbackEndpoint,
+    error::AppError,
     scan::{ScanRequest, scan},
 };
-use clickhouse::{Client, query::Query};
+use clickhouse::{Client, query::Query, sql::Identifier};
+use db::DatabaseError;
 use std::{
     collections::BTreeSet,
     fs,
@@ -39,6 +42,31 @@ fn client(database: &str) -> TestDatabase {
 
 struct TestDatabase(Client);
 impl TestDatabase {
+    async fn sealed_base_rows(&self, database: &str, token: &str) -> Result<u64> {
+        let cluster = std::env::var("LAB_CLICKHOUSE_CLUSTER").ok();
+        let suffix = if cluster.is_some() { "base_local" } else { "base" };
+        let names = self
+            .0
+            .query("SELECT name FROM system.tables WHERE database=? AND endsWith(name,?)")
+            .bind(database)
+            .bind(format!("_{token}_{suffix}"))
+            .fetch_all::<String>()
+            .await?;
+        assert_eq!(names.len(), 1, "expected a single physical snapshot table");
+        let table = &names[0];
+        // 集群快照只有物理表。每个分片读取一个副本，避免漏算其他分片或重复计入副本。
+        let query = match cluster {
+            Some(name) => self
+                .0
+                .query("SELECT count() FROM cluster(?,?,?) FINAL")
+                .bind(name)
+                .bind(database)
+                .bind(table),
+            None => self.0.query("SELECT count() FROM ? FINAL").bind(Identifier(table)),
+        };
+        Ok(query.fetch_one().await?)
+    }
+
     fn query(&self, sql: &str) -> Query {
         let Ok(cluster) = std::env::var("LAB_CLICKHOUSE_CLUSTER") else {
             return self.0.query(sql);
@@ -718,23 +746,7 @@ async fn observations_after_an_acknowledged_checkpoint_require_a_new_metadata_cu
         .await?;
     assert_eq!((phase, observed), (1, total));
     assert_ne!(token, previous_cut, "later observations require a new metadata cut");
-    let names = database
-        .query("SELECT name FROM system.tables WHERE database=? AND endsWith(name,?)")
-        .bind(&name)
-        .bind(format!("_{token}_base"))
-        .fetch_all::<String>()
-        .await?;
-    assert_eq!(names.len(), 1);
-    let table = &names[0];
-    assert!(table.bytes().all(|byte| byte.is_ascii_alphanumeric() || byte == b'_'));
-    assert_eq!(
-        database
-            .0
-            .query(&format!("SELECT count() FROM {table} FINAL"))
-            .fetch_one::<u64>()
-            .await?,
-        observed
-    );
+    assert_eq!(database.sealed_base_rows(&name, &token).await?, observed);
     discard_pod_local_state(work.path(), "all-directory-checkpoints")?;
     complete(command(
         work.path(),
@@ -972,6 +984,124 @@ async fn killed_scan_resumes_full_and_incremental_without_skips_or_duplicate_eve
     Ok(())
 }
 
+#[test]
+#[ignore = "requires DEEPSYNC_TEST_BINARY built with lab-fault-injection"]
+fn streaming_relative_time_applies_to_match_and_exclude_at_the_boundary() -> Result {
+    let work = tempfile::tempdir()?;
+    let root = work.path();
+    let config = root.join("config.toml");
+    fs::write(&config, "[database]\nenabled=false\n")?;
+    let source = root.join("source");
+    fs::create_dir(&source)?;
+    fs::File::create(source.join("file"))?.set_modified(UNIX_EPOCH + Duration::from_secs(1_700_000_000))?;
+    for (flag, second, retained) in [
+        ("--match", 1_700_086_399, 1),
+        ("--match", 1_700_086_400, 0),
+        ("--exclude", 1_700_086_399, 0),
+        ("--exclude", 1_700_086_400, 1),
+    ] {
+        let mut scan = command_for_mode(root, &config, &source, "stream-clock", false)?;
+        let status = scan
+            .command
+            .args([flag, "modified < 1d"])
+            .env("DEEPSYNC_LAB_SCAN_CLOCK_SECS", second.to_string())
+            .status()?;
+        let report = fs::read_to_string(scan.log)?;
+        assert!(status.success(), "{report}");
+        let expected = format!("Retained Entries: {retained}");
+        assert!(
+            report.lines().any(|line| line.trim() == expected),
+            "{flag} {second}: {report}"
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires isolated ClickHouse and DEEPSYNC_TEST_BINARY built with lab-fault-injection"]
+async fn relative_time_keeps_the_original_second_until_the_next_round() -> Result {
+    const MODIFIED: u64 = 1_700_000_000;
+    const BOUNDARY: u64 = MODIFIED + 86_400;
+    let name = format!(
+        "ts_scan_clock_{}",
+        SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos()
+    );
+    client("default")
+        .query(&format!("CREATE DATABASE {name}"))
+        .execute()
+        .await?;
+    let _guard = DatabaseGuard(name.clone());
+    let database = client(&name);
+    let work = tempfile::tempdir()?;
+    let root = work.path();
+    let source = root.join("source");
+    fs::create_dir(&source)?;
+    for index in 0..30 {
+        let dir = source.join(format!("dir{index:03}"));
+        fs::create_dir(&dir)?;
+        for file in 0..13 {
+            fs::File::create(dir.join(format!("file{file}")))?
+                .set_modified(UNIX_EPOCH + Duration::from_secs(MODIFIED))?;
+        }
+    }
+    let config = root.join("config.toml");
+    write_scan_config(&config, &name, 64)?;
+    let at = |second: u64, label: &str| -> Result<ScanCommand> {
+        let mut scan = command(root, &config, &source, label)?;
+        scan.command
+            .args(["--match", "modified < 1d"])
+            .env("DEEPSYNC_LAB_SCAN_CLOCK_SECS", second.to_string());
+        Ok(scan)
+    };
+    // 同一秒内全部命中。跨过临界秒并丢弃本地文件后，未枚举的后缀仍应命中。
+    interrupt_after_checkpoint(at(BOUNDARY - 1, "before-boundary")?, &database, false).await?;
+    let prefix = count(&database, "SELECT observed_entries FROM scan_resume_resume_case FINAL").await?;
+    assert!((1..420).contains(&prefix), "expected a partial scan, observed {prefix}");
+    discard_pod_local_state(root, "clock")?;
+    let mut changed = at(BOUNDARY, "changed-selection")?;
+    assert!(!changed.command.args(["--exclude", "name == file0"]).status()?.success());
+    assert!(fs::read_to_string(changed.log)?.contains("source/options differ"));
+
+    complete(at(BOUNDARY, "resume-at-boundary")?).await?;
+    assert_eq!(
+        count(
+            &database,
+            "SELECT count() FROM base_resume_case FINAL WHERE is_regular_file=1"
+        )
+        .await?,
+        390
+    );
+    assert_paths(&database, &source).await?;
+
+    // 新增量轮次重新取时，恰满一天的文件全部退出范围。
+    complete(at(BOUNDARY, "new-round")?).await?;
+    assert_eq!(
+        count(
+            &database,
+            "SELECT count() FROM base_resume_case FINAL WHERE is_regular_file=1"
+        )
+        .await?,
+        0
+    );
+    let last = database
+        .query("SELECT event_time FROM scan_resume_resume_case FINAL")
+        .fetch_one::<i64>()
+        .await?;
+
+    // 回拨后的新一轮事件时间仍前进，过滤时间可以后退。增量续扫也复用回拨后的值。
+    interrupt_after_checkpoint(at(BOUNDARY - 1, "rolled-back")?, &database, true).await?;
+    discard_pod_local_state(root, "rollback")?;
+    complete(at(BOUNDARY + 1, "resume-incremental")?).await?;
+    let (epoch, anchor, incremental) = database
+        .query("SELECT event_time,filter_time_anchor,incremental FROM scan_resume_resume_case FINAL")
+        .fetch_one::<(i64, i64, bool)>()
+        .await?;
+    assert!(incremental && epoch > last);
+    assert_eq!(anchor, i64::try_from(BOUNDARY - 1)?);
+    assert_paths(&database, &source).await?;
+    Ok(())
+}
+
 #[tokio::test]
 #[ignore = "run via the isolated scan generation callback lab"]
 async fn scan_generation_callback_entrypoint() -> Result {
@@ -982,9 +1112,11 @@ async fn scan_generation_callback_entrypoint() -> Result {
     AppConfig::init(
         Some(include_str!("../../cli/src/resources/default_config.toml")),
         Some(Path::new(&config)),
+        Default::default(),
     )?;
     let result = scan(
         ScanRequest {
+            startup: None,
             resume: std::env::var_os("LAB_SCAN_CALLBACK_RESUME").is_some(),
             job_id: "scan_result",
             job_dir: &job_dir,
@@ -1001,4 +1133,81 @@ async fn scan_generation_callback_entrypoint() -> Result {
     )
     .await;
     result.map_err(Into::into)
+}
+
+#[tokio::test]
+#[ignore = "requires ClickHouse and DEEPSYNC_LAB_SCAN_FAIL_AFTER_EVENTS=1"]
+async fn incremental_scan_preserves_the_database_fault_after_durable_events() -> Result {
+    assert_eq!(std::env::var("DEEPSYNC_LAB_SCAN_FAIL_AFTER_EVENTS")?, "1");
+    let name = format!(
+        "ts_scan_fault_{}",
+        SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos()
+    );
+    client("default")
+        .query(&format!("CREATE DATABASE {name}"))
+        .execute()
+        .await?;
+    let _guard = DatabaseGuard(name.clone());
+    let work = tempfile::tempdir()?;
+    let source = work.path().join("source");
+    fs::create_dir(&source)?;
+    fs::write(source.join("victim"), b"original")?;
+    let config = work.path().join("config.toml");
+    write_scan_config(&config, &name, 16)?;
+    let app = AppConfig::load(
+        Some(include_str!("../../cli/src/resources/default_config.toml")),
+        Some(&config),
+    )?;
+    let path = source.to_string_lossy();
+    let jobs = work.path().join("jobs");
+    let job_dir = jobs.to_string_lossy();
+    let run = || {
+        scan(
+            ScanRequest {
+                startup: None,
+                resume: false,
+                job_id: "resume_case",
+                job_dir: &job_dir,
+                path: &path,
+                depth: 0,
+                include: &None,
+                exclude: &None,
+                command: "scan".into(),
+                cancel: CancellationToken::new(),
+                callback_url: None,
+                concurrency: None,
+            },
+            app.clone(),
+        )
+    };
+    run().await?;
+    fs::remove_file(source.join("victim"))?;
+    fs::write(source.join("added"), b"new")?;
+    let result = run().await;
+    assert!(
+        matches!(result, Err(AppError::DatabaseError(DatabaseError::LabScanAfterEvents))),
+        "{result:?}"
+    );
+    let database = client(&name);
+    assert_eq!(
+        count(
+            &database,
+            "SELECT count() FROM incremental_resume_case FINAL WHERE operation_type='deleted'"
+        )
+        .await?,
+        0
+    );
+    assert_eq!(
+        count(&database, "SELECT toUInt64(scan_state) FROM state_resume_case FINAL").await?,
+        1
+    );
+    assert_eq!(
+        count(
+            &database,
+            "SELECT count() FROM incremental_resume_case FINAL WHERE operation_type='new' AND relative_path='added'"
+        )
+        .await?,
+        1
+    );
+    Ok(())
 }

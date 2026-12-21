@@ -112,7 +112,7 @@ async fn successful_noop_cannot_confirm_mode_repair() -> Result<()> {
     named(&mut ctx.dest_storage, "alice", "staff", true);
     let (outcome, reason) = ctx.process_entry(&entry, path, "file").await?;
     assert_eq!(outcome, IntegrityOutcome::Mismatch(FixStatus::FixFailed));
-    assert!(reason.is_some_and(|reason| reason.contains("Mode")));
+    assert!(reason.is_some_and(|reason| reason.to_string().contains("Mode")));
     Ok(())
 }
 

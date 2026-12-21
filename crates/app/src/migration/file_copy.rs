@@ -3,7 +3,7 @@ use crate::copy_bytes::CopyBytes;
 use data_mover::model::{BackendKind, EntryKind, ObservedEntry};
 use data_mover::qos::QosManager;
 #[cfg(any(feature = "remote", test))]
-use data_mover::storage::CopiedValueTarget;
+use data_mover::storage::{CopiedValueTarget, InlineOwnership};
 use data_mover::transfer::TransferPolicy;
 use std::sync::Arc;
 use task_model::{ObservedEntryExt, TransferMode};
@@ -12,9 +12,9 @@ use tokio_util::sync::CancellationToken;
 use crate::byte_resume::CommitCallback;
 use crate::storage_factory::StorageContext;
 
-#[cfg(any(feature = "remote", test))]
-use crate::error::storage;
 use crate::error::{AppError, Result};
+#[cfg(any(feature = "remote", test))]
+use crate::error::{StorageError, storage};
 
 pub(super) mod local;
 pub(crate) mod metadata;
@@ -44,6 +44,45 @@ pub struct CopyOptions {
     pub enable_integrity_check: bool,
     pub bytes_counter: Option<Arc<CopyBytes>>,
     pub cancel: Option<CancellationToken>,
+}
+
+/// 接收端只能复用目录页里见过的链接。属性写入继续绑定该身份，跳过只做只读核验。
+#[cfg(any(feature = "remote", test))]
+pub(super) async fn reuse_link(
+    dest: &StorageContext, source: &ObservedEntry, observed: Option<&ObservedEntry>, update: bool,
+    cancel: &CancellationToken,
+) -> storage::Result<()> {
+    let changed = || StorageError::TargetPublicationChanged {
+        path: source.path().clone(),
+        source: None,
+    };
+    let expected = observed.ok_or_else(changed)?;
+    let namespace = dest.storage().namespace()?;
+    if !update {
+        let raw = namespace::read_only(Some(cancel), namespace.read_link(source.path())).await?;
+        if Some(&raw) != source.symlink_target() {
+            return Err(changed());
+        }
+    }
+    let current = namespace::stat_fresh(namespace.as_ref(), source.path(), Some(cancel)).await?;
+    if current.kind != EntryKind::Symlink
+        || expected.source_identity().stable_bytes().is_none()
+        || current.source_identity.identity_key() != expected.identity_key()
+    {
+        return Err(changed());
+    }
+    if update {
+        metadata::update_link(dest.storage(), source, &current, cancel).await?;
+    } else {
+        let modified = current.inline_timestamps().and_then(|time| time.modified);
+        let owner = expected.get_uid().zip(expected.get_gid());
+        if expected.modified() != modified || owner.is_some_and(|pair| {
+            !matches!(current.inline_ownership, Some(InlineOwnership::Known(value)) if pair == (value.uid, value.gid))
+        }) {
+            return Err(changed());
+        }
+    }
+    Ok(())
 }
 
 pub(crate) const fn transfer_policy(mode: TransferMode) -> TransferPolicy {
@@ -100,14 +139,16 @@ pub(crate) fn copied_tags_required(to: &StorageContext) -> storage::Result<bool>
 }
 
 /// 真实目录由 namespace 创建；虚拟目录无需落地，目录标记交给普通文件传输。
-pub(crate) async fn prepare_directory(entry: &ObservedEntry, to: &StorageContext) -> Result<bool> {
+pub(crate) async fn prepare_directory(
+    entry: &ObservedEntry, to: &StorageContext, cancel: Option<&CancellationToken>,
+) -> Result<bool> {
     if entry.kind() != EntryKind::Directory {
         return Ok(false);
     }
     if to.storage().holds_directory_objects() {
         return Ok(entry.directory_marker_object().is_none());
     }
-    namespace::create_dir_all(to.storage(), entry).await?;
+    namespace::create_dir_all(to.storage(), entry.path(), cancel).await?;
     Ok(true)
 }
 

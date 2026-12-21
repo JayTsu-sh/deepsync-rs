@@ -16,9 +16,12 @@ import time
 import urllib.parse
 import uuid
 
+from rust_cases import binary_case
 from copy_takeover import generations, request_body, rows, sql
 
-CANCEL_FAULTS = ("cancel-before", "cancel-commit", "cancel-cleanup", "cancel-stage")
+LIMIT_CODES = {"extension-limit": "158", "extension-memory": "241", "extension-disk": "396"}
+
+CANCEL_FAULTS = ("cancel-extension", "cancel-before", "cancel-commit", "cancel-cleanup", "cancel-stage")
 
 
 class Fault:
@@ -33,6 +36,15 @@ class Fault:
         self.snapshot_creates = 0
         self.candidate_cleanups = 0
         self.event_summaries = 0
+        self.quorums = set()
+        self.topology_queries = 0
+        self.registration_queries = 0
+        self.early_insert = False
+        self.quorum_probe = None
+        self.restore_refused = False
+        self.extension_queries = 0
+        self.extension_started = None
+        self.extension_error = None
         self.old_metadata_reads = 0
         self.stage_drops = []
         self.disconnected_at = None
@@ -67,6 +79,76 @@ class Relay(http.server.BaseHTTPRequestHandler):
             return
         query = urllib.parse.unquote_plus(self.path).upper() + body[:512].decode(errors="ignore").upper()
         fault = self.server.fault
+        topology = "FROM SYSTEM.CLUSTERS" in query and "GROUP BY SHARD_NUM" in query
+        registration = "SYSTEM.REPLICAS" in query and "TOTAL_REPLICAS != 1" in query
+        if "INSERT INTO" in query:
+            options = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
+            if fault.quorum_probe:
+                fault.quorum_probe.record_insert(options)
+            fault.quorums.add(options.get("insert_quorum", [None])[0])
+            if fault.mode == "registration-flash" and fault.registration_queries < 2:
+                fault.early_insert = True
+        if topology:
+            fault.topology_queries += 1
+            if fault.mode == "topology-flash" and fault.topology_queries == 1:
+                self.disconnect()
+                return
+        if registration:
+            fault.registration_queries += 1
+            if fault.mode == "registration-flash" and fault.registration_queries == 1:
+                self.disconnect()
+                return
+        probe = fault.quorum_probe
+        if probe and (registration if probe.registration else topology):
+            owner = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)["log_comment"][0]
+            if probe.block(owner):
+                self.disconnect()
+                return
+        else:
+            probe = None
+        extension_query = "GROUPARRAYSORTEDIF(" in query and "TOP_EXTENSIONS" in query
+        if extension_query:
+            fault.extension_queries += 1
+            if fault.extension_started is None:
+                fault.extension_started = time.time()
+            if fault.mode == "extension-limit":
+                # 让真实服务端执行超限查询，不伪造错误响应。
+                self.path += ("&" if "?" in self.path else "?") + "max_rows_to_group_by=2"
+            if fault.mode in ("extension-memory", "extension-disk"):
+                # 仅覆盖这次请求的内联上限，保留真实数据、聚合和服务端响应。
+                prefix, separator, settings = body.rpartition(b"SETTINGS ")
+                assert separator and b"max_memory_usage=" in settings, self.path
+                limits = {"max_untracked_memory": 1, "max_threads": 2}
+                if fault.mode == "extension-memory":
+                    limits.update(max_memory_usage=1, memory_overcommit_ratio_denominator=0)
+                else:
+                    limits.update(max_bytes_before_external_group_by=1, group_by_two_level_threshold=1,
+                                  max_temporary_data_on_disk_size_for_query=1, max_block_size=4)
+                for key, value in limits.items():
+                    option = f"{key}={value}".encode()
+                    settings, count = re.subn(rb"\b" + key.encode() + rb"=\d+", option, settings)
+                    if not count:
+                        settings += b", " + option
+                body = prefix + separator + settings
+            if fault.mode == "extension-flash" and fault.extension_queries == 1:
+                self.disconnect()
+                return
+            if fault.mode == "extension-offline":
+                if fault.disconnected_at is None:
+                    fault.disconnected_at = time.monotonic()
+                self.disconnect()
+                return
+            if fault.mode == "extension-timeout":
+                time.sleep(self.server.extension_timeout + 0.5)
+                self.disconnect()
+                return
+            if fault.mode == "cancel-extension":
+                self.hold_until_cancel(fault)
+                return
+        if (fault.mode == "extension-committed" and fault.published
+                and "INSERT INTO" in query and "SCAN_RESUME" in query):
+            self.send_error(403, "owned fixture refuses completed manifest")
+            return
         write = "INSERT INTO STATE (JOB_ID,GENERATION,EPOCH,VER)" in query or (
             "INSERT INTO STATE_SCAN_RESULT " in query and "SCAN_EPOCH" in query
         )
@@ -78,6 +160,10 @@ class Relay(http.server.BaseHTTPRequestHandler):
                    if key.lower() not in ("host", "content-length", "connection", "transfer-encoding")}
         headers["Content-Length"] = str(len(body))
         rollback = " DROP PARTITION " in query and any(table in query for table in ("BASE_LOCAL", "BASE_SCAN_RESULT"))
+        if fault.mode == "extension-restore-refused" and rollback:
+            fault.restore_refused = True
+            self.send_error(403, "owned fixture rejects restore after non-commit")
+            return
         if fault.held and not fault.replayed and (
             fault.mode == "rollback" and rollback or fault.mode == "resume-commit" and write
         ):
@@ -127,6 +213,12 @@ class Relay(http.server.BaseHTTPRequestHandler):
             if fault.mode == "summary-refused":
                 self.send_error(403, "owned fixture rejects the event summary")
                 return
+        if fault.published and fault.mode == "batch-cleanup" and "SCAN_RESUME_BATCH" in query and (
+            "DROP TABLE IF EXISTS " in query or "SELECT DISTINCT TOUINT8(0) AS STAGE" in query
+        ):
+            fault.cleanups += 1
+            self.send_error(403, "owned fixture denies post-commit batch cleanup")
+            return
         if fault.published and "DROP TABLE IF EXISTS " in query and "SCAN_CUT_" in query:
             if fault.mode == "cleanup":
                 fault.cleanups += 1
@@ -141,6 +233,10 @@ class Relay(http.server.BaseHTTPRequestHandler):
             upstream.request("POST", self.path, body=body, headers=headers)
             response = upstream.getresponse()
             payload = response.read()
+            if probe and response.status == 200:
+                probe.resolved = owner
+            if extension_query and response.status != 200:
+                fault.extension_error = response.getheader("X-ClickHouse-Exception-Code")
             if (fault.mode == "slow-archive" and not fault.archive_delayed and response.status == 200
                     and "CREATE TABLE IF NOT EXISTS" in query and "NOTIFICATIONS_SCAN_RESULT" in query):
                 # 无 callback 时归档可使用完整的 1 秒预算。延迟首次建表响应，覆盖集群两步建表之间的超时。
@@ -231,11 +327,15 @@ def check_startup_log(log, mode, rejected):
             assert all(p[3] == p[6] == "0" for p in polls)
 
 
+def log_time(line):
+    return datetime.fromisoformat(line.split()[0].replace("Z", "+00:00"))
+
+
 def exhausted_window(log_lines):
     # 先前的副本滞后可能已经恢复。全部请求恢复后才会重置窗口，取唯一耗尽记录前的最后一次开始。
     end, = [i for i, line in enumerate(log_lines) if "ClickHouse connection recovery window exhausted" in line]
     start = next(line for line in reversed(log_lines[:end]) if "ClickHouse connection recovery started" in line)
-    return (datetime.fromisoformat(log_lines[end].split()[0]) - datetime.fromisoformat(start.split()[0])).total_seconds()
+    return (log_time(log_lines[end]) - log_time(start)).total_seconds()
 
 
 def run_scan(binary, work, config, source, database, name, relay, *, resume=False,
@@ -297,7 +397,7 @@ def run_scan(binary, work, config, source, database, name, relay, *, resume=Fals
         assert "Generation commit result:" not in output, name
     else:
         assert f"Generation commit result: {outcome}" in output, name
-    if fault in CANCEL_FAULTS:
+    if fault in CANCEL_FAULTS and fault != "cancel-extension":
         assert "ClickHouse request termination could not be confirmed" in output, (name, log.name)
     if callback_driver:
         received = [report for report in relay.callbacks if report["is_final"]]
@@ -317,10 +417,18 @@ def run_scan(binary, work, config, source, database, name, relay, *, resume=Fals
     recovery_window = None
     if fault in ("pending", "pending-timeout", "missing"):
         assert 2.6 <= lower <= upper < 5.5, (name, lower, upper)
-    if not callback_driver and fault in ("pending", "pending-timeout", "missing", "stage-timeout"):
+    if not callback_driver and fault in ("pending", "pending-timeout", "missing", "stage-timeout",
+                                         "extension-offline", "extension-timeout"):
         log_lines = scanner_log.read_text().splitlines()
         recovery_window = exhausted_window(log_lines)
         assert 2.9 <= recovery_window <= 3.25, (name, recovery_window)
+        if fault in ("extension-offline", "extension-timeout"):
+            detected = next(log_time(line).timestamp()
+                            for line in reversed(log_lines) if "ClickHouse connection recovery started" in line)
+            detection = detected - result.extension_started
+            print(f"{name} detection_seconds={detection:.3f}", flush=True)
+            if fault == "extension-timeout":
+                assert relay.extension_timeout - 0.2 <= detection <= relay.extension_timeout + 0.5, detection
     print(f"{work.parent.name}/{work.name} {name} {outcome} failed={failed} writes={result.writes} "
           f"readbacks={result.probes} recovery_seconds=({lower},{upper}) internal_window={recovery_window} "
           f"cancel_seconds={result.stopped_at}", flush=True)
@@ -489,8 +597,125 @@ def check_deletion_boundary(scan, source, database, mode, relay):
         os.close(fd)
 
 
-def run_mode(binary, work, mode, database, relay, callback_driver, *, group):
+def check_limit_cleanup(database):
+    # 隔离环境覆盖所有节点，等待远端执行器完成异步清理。
+    deadline = time.monotonic() + 5
+    while True:
+        busy = sql(f"""SELECT count() FROM clusterAllReplicas('notification_cluster',system.processes)
+            WHERE query_kind='Select' AND position(query,'system.processes')=0
+            AND (current_database='{database}' OR position(query,'{database}')>0)""")
+        files = sql("""SELECT sum(value) FROM clusterAllReplicas('notification_cluster',system.metrics)
+            WHERE metric='TemporaryFilesForAggregation'""")
+        if int(busy) == int(files) == 0:
+            return
+        assert time.monotonic() < deadline, (busy, files)
+        time.sleep(0.1)
+
+
+def check_extensions(scan, source, relay, work, callback_driver):
+    # file 为无后缀的 8 字节文件；24 个同大小的后缀中只有前 17 个进入排名。
+    for i in range(24):
+        (source / f"a.x{i:02}").write_bytes(b"a")
+    (source / "a.JPG").write_bytes(b"a" * 10)
+    (source / "b.jpg").write_bytes(b"b" * 11)
+    (source / "literal.(others)").write_bytes(b"c" * 9)
+    (source / "zero.bin").touch()
+
+    def check(report, jpg):
+        final = report["final_stats"]
+        assert (final["regular_files"], final["regular_file_size"]) == (29, 41 + jpg), final
+        entries = final["extension_stats"]
+        expected = [("jpg", jpg, 2), ("(others)", 9, 1), ("", 8, 1)]
+        expected += [(f"x{i:02}", 1, 1) for i in range(17)]
+        assert [(e["extension"], e["total_size"], e["count"]) for e in entries[:-1]] == expected, entries
+        assert all(not e["is_other"] for e in entries[:-1])
+        assert not any(e["approximate"] for e in entries)
+        assert entries[-1]["is_other"] and (entries[-1]["total_size"], entries[-1]["count"]) == (7, 8)
+        assert report["scan"]["distributions_reconciled"]
+
+    check(scan("extension-full", kind="Full"), 21)
+    if relay.mode == "cluster":
+        assert relay.fault.quorums == {relay.expected_quorum}, relay.fault.quorums
+        if not callback_driver:
+            check(scan("topology-retry", fault="topology-flash"), 21)
+            assert relay.fault.topology_queries >= 2
+            assert relay.fault.quorums == {relay.expected_quorum}, relay.fault.quorums
+            if relay.expected_quorum == "1":
+                check(scan("registration-retry", fault="registration-flash"), 21)
+                assert relay.fault.registration_queries >= 2 and not relay.fault.early_insert
+                assert relay.fault.quorums == {"1"}, relay.fault.quorums
+    (source / "b.jpg").write_bytes(b"d" * 21)
+    check(scan("extension-incremental", fault="extension-flash"), 31)
+    assert relay.fault.extension_queries >= 2
+
+    # 已对账的 FINALIZING 未发布。续扫先确认未提交，再让聚合失败，不能沿用旧排名。
+    pending = scan("extension-unpublished", resume=True, fault="missing",
+                   outcome="pending_confirmation", failed=True)
+    check(pending, 31)
+    assert relay.fault.writes and not relay.fault.published
+    active, baseline, phase = evidence(relay.fault.database, relay.mode)
+    assert active > baseline and phase == 1
+
+    def check_unpublished(failure, report):
+        assert not relay.fault.writes and not relay.fault.published
+        assert report["scan"]["complete"] and not report["scan"]["distributions_reconciled"]
+        assert not report["scan"]["distributions_complete"]
+        assert not {"extension_stats", "time_range_stats", "file_size_range_stats"} & report["final_stats"].keys()
+        assert "TOP 5 FILE EXTENSIONS" not in (work / f"{failure}.log").read_text()
+
+    # 先让恢复自身失败，覆盖确认未提交与再次对账之间的错误出口。
+    refused = scan("extension-restore-refused", resume=True, fault="extension-restore-refused",
+                   outcome="not_committed", failed=True)
+    assert relay.fault.restore_refused and not relay.fault.extension_queries
+    assert refused["callback_identity"]["round_id"] == pending["callback_identity"]["round_id"]
+    assert evidence(relay.fault.database, relay.mode) == (active, baseline, 4)
+    check_unpublished("extension-restore-refused", refused)
+
+    failures = list(LIMIT_CODES)
+    if not callback_driver:
+        failures.extend(["extension-offline", "extension-timeout", "cancel-extension"])
+    for failure in failures:
+        report = scan(failure, resume=True, fault=failure, outcome="not_committed",
+                      failed=None if failure == "cancel-extension" else True)
+        assert relay.fault.extension_queries
+        if failure == failures[0]:
+            assert report["callback_identity"]["round_id"] == pending["callback_identity"]["round_id"]
+            assert evidence(relay.fault.database, relay.mode) == (active, baseline, 4)
+        if failure in LIMIT_CODES:
+            code = LIMIT_CODES[failure]
+            assert relay.fault.extension_error == code, (failure, relay.fault.extension_error)
+            runtime = report["scan_runtime"]
+            assert runtime["state"] == "failed" and f"Code: {code}." in runtime["current_error"], runtime
+            assert runtime["network_faults"] == runtime["recovery_attempts"] == 0, runtime
+            assert relay.fault.extension_queries == 1 and report["task_error_count"] == 1
+            check_limit_cleanup(relay.fault.database)
+        check_unpublished(failure, report)
+        check(scan(f"{failure}-retry", resume=True), 31)
+
+    failed = scan("extension-committed", resume=True, fault="extension-committed", failed=True)
+    assert relay.fault.published == 1
+    check(failed, 31)
+    recovered = scan("extension-recovered", resume=True)
+    assert recovered["callback_identity"]["round_id"] == failed["callback_identity"]["round_id"]
+    assert not relay.fault.writes and not relay.fault.extension_queries
+    check(recovered, 31)
+    assert "TOP 5 FILE EXTENSIONS:" in (work / "extension-recovered.log").read_text()
+
+    # 只删除当前临时目录中由本用例生成的普通文件，成功对账后空数组有实际意义。
+    for path in source.iterdir():
+        path.unlink()
+    empty = scan("extension-empty")
+    assert empty["scan"]["distributions_reconciled"]
+    assert empty["final_stats"]["regular_files"] == empty["final_stats"]["regular_file_size"] == 0
+    assert empty["final_stats"]["extension_stats"] == []
+    assert "TOP 5 FILE EXTENSIONS" not in (work / "extension-empty.log").read_text()
+
+
+def run_mode(binary, work, mode, database, relay, callback_driver, *, group, cluster_name="notification_cluster"):
     relay.mode = mode
+    relay.expected_quorum = "1" if cluster_name == "solo" else "auto"
+    # 两分片各两副本的同步变更可能超过一秒。单独区分请求超时与识别后的三秒恢复窗口。
+    relay.extension_timeout = 3 if mode == "cluster" and group == "extensions" else 1
     source = work / "source"
     source.mkdir(parents=True)
     (source / "file").write_bytes(b"baseline")
@@ -505,17 +730,20 @@ enabled = true
 batch_size = {10000 if group == "deletions" else 10}
 [database.clickhouse]
 mode = "{mode}"
-{('cluster = "notification_cluster"' if mode == "cluster" else '')}
+{('cluster = "' + cluster_name + '"' if mode == "cluster" else '')}
 dsn = "http://127.0.0.1:{relay.server_port}"
 database = "{database}"
 username = "default"
 dial_timeout = 1
-read_timeout = 1
+read_timeout = {relay.extension_timeout}
 """)
 
     def scan(name, **kwargs):
         return run_scan(binary, work, config, source, database, name, relay, callback_driver=callback_driver, **kwargs)
 
+    if group == "extensions":
+        check_extensions(scan, source, relay, work, callback_driver)
+        return
     if group == "deletions":
         check_deletion_boundary(scan, source, database, mode, relay)
         return
@@ -533,7 +761,8 @@ read_timeout = 1
     assert not snapshot_tables(database, mode)
     if not callback_driver and not full_only:
         assert relay.fault.snapshot_collections == [0, 1], relay.fault.snapshot_collections
-    scan("preflight", fault="preflight", outcome="not_committed", failed=True, kind="Full")
+    startup = scan("preflight", fault="preflight", outcome="not_committed", failed=True, kind="Full")
+    assert "extension_stats" not in startup["final_stats"]
     assert relay.fault.writes == 0 and evidence(database, mode) == (full, full, 2)
     if full_only:
         return
@@ -555,6 +784,12 @@ read_timeout = 1
     scan("cleanup", fault="cleanup", failed=True)
     committed, baseline, phase = evidence(database, mode)
     assert committed == baseline and phase == 2 and committed > active
+    assert relay.fault.writes == relay.fault.published == 1 and relay.fault.cleanups > 0
+
+    scan("batch-cleanup", fault="batch-cleanup", failed=True)
+    previous = committed
+    committed, baseline, phase = evidence(database, mode)
+    assert committed == baseline and phase == 2 and committed > previous
     assert relay.fault.writes == relay.fault.published == 1 and relay.fault.cleanups > 0
 
     scan("verified", fault="verified")
@@ -689,9 +924,88 @@ def check_stream(binary, callback_driver, logs, relay):
     print("streaming CLI and HTTP report omit generation result", flush=True)
 
 
-def run():
-    binary = Path(os.environ["LAB_DEEPSYNC_BIN"]).resolve(strict=True)
+class QuorumProbe:
+    """仅阻断第一次执行，重试必须在新执行中取得真实的探测响应。"""
+
+    def __init__(self, registration, fault):
+        self.registration = registration
+        self.fault = fault
+        self.blocked = None
+        self.resolved = None
+        self.started = threading.Event()
+        self.inserts = []
+        self.attempts = 0
+
+    def block(self, owner):
+        if self.blocked is None:
+            self.blocked = owner
+        if self.blocked != owner:
+            return False
+        self.attempts += 1
+        self.started.set()
+        if self.fault != "offline":
+            time.sleep(5 if self.fault == "cancel" else 1.5)
+        return True
+
+    def record_insert(self, options):
+        self.inserts.append((options.get("log_comment", [None])[0], self.resolved))
+
+
+def quorum_env(cluster):
+    env = {k: v for k, v in os.environ.items() if not k.startswith("LAB_CLICKHOUSE_")}
+    env["LAB_CLICKHOUSE_CLUSTER"] = cluster
+    return env
+
+
+def check_quorum_waiters(driver, relay):
+    relay.mode = "cluster"
+    case = binary_case(driver, "stalled_quorum_probe_releases_all_writers_before_retry")
+    for cluster, expected in (("solo", "1"), ("notification_cluster", "auto")):
+        for fault in ("offline", "timeout", "cancel"):
+            relay.fault = Fault()
+            probe = relay.fault.quorum_probe = QuorumProbe(cluster == "solo", fault)
+            env = quorum_env(cluster)
+            env.update(LAB_QUORUM_FAULT=fault,
+                       LAB_QUORUM_PROXY=f"http://127.0.0.1:{relay.server_port}")
+            with subprocess.Popen([driver, "--ignored", "--exact", case, "--nocapture"], env=env) as process:
+                try:
+                    if not probe.started.wait(30):
+                        raise TimeoutError((cluster, fault))
+                    if fault == "cancel":
+                        process.send_signal(signal.SIGINT)
+                    status = process.wait(timeout=30)
+                    assert status == 0, (cluster, fault, status)
+                finally:
+                    if process.poll() is None:
+                        process.kill()
+                        process.wait()
+            assert (probe.attempts == 1 if fault == "cancel" else probe.attempts >= 2), (cluster, fault)
+            assert probe.resolved and probe.resolved != probe.blocked
+            assert probe.inserts == [(probe.resolved, probe.resolved)], probe.inserts
+            assert relay.fault.quorums == {expected}, relay.fault.quorums
+            print(f"quorum {cluster} {fault} attempts={probe.attempts} retry={expected}", flush=True)
+
+
+def run_quorum_cases():
+    driver = Path(os.environ["LAB_SCAN_DB_DRIVER"]).resolve(strict=True)
+    cases = [
+        ("solo", "single_replica_manifest_is_visible_after_acknowledgement"),
+        ("notification_cluster", "aggregate_statistics_keep_unique_rows_histograms_and_job_scope"),
+        ("notification_cluster", "extension_ranking_uses_global_bytes_with_stable_ties_and_exact_totals"),
+    ]
+    for cluster, case in cases:
+        subprocess.run([driver, "--ignored", "--exact", binary_case(driver, case)],
+                       env=quorum_env(cluster), check=True, timeout=180)
+
+
+def run(*, extensions_only=False):
     callback_driver = Path(os.environ["LAB_SCAN_CALLBACK_DRIVER"]).resolve(strict=True)
+    groups = [("extensions", None), ("extensions", callback_driver)]
+    if extensions_only:
+        run_quorum_cases()
+    else:
+        groups = [("cli", None), ("cli-resume", None), ("callback", callback_driver), ("deletions", None)] + groups
+    binary = Path(os.environ["LAB_DEEPSYNC_BIN"]).resolve(strict=True)
     logs = Path(os.environ["LAB_SCAN_RESULT_LOG_DIR"]).resolve()
     logs.mkdir(parents=True, exist_ok=False)
     for path in (binary, callback_driver):
@@ -702,16 +1016,27 @@ def run():
         relay.callbacks = []
         threading.Thread(target=relay.serve_forever, daemon=True).start()
         try:
+            if extensions_only:
+                check_quorum_waiters(Path(os.environ["LAB_SCAN_DB_DRIVER"]).resolve(strict=True), relay)
             for mode in ("single", "cluster"):
                 cluster = " ON CLUSTER notification_cluster" if mode == "cluster" else ""
-                for group, driver in (("cli", None), ("cli-resume", None), ("callback", callback_driver),
-                                      ("deletions", None)):
+                for group, driver in groups:
                     database = f"ts_scan_result_{uuid.uuid4().hex}"
                     sql(f"CREATE DATABASE {database}{cluster}")
                     try:
-                        run_mode(binary, logs / group / mode, mode, database, relay, driver, group=group)
+                        directory = "extension-callback" if group == "extensions" and driver else group
+                        run_mode(binary, logs / directory / mode, mode, database, relay, driver, group=group)
                     finally:
                         sql(f"DROP DATABASE {database}{cluster} SYNC")
-            check_stream(binary, callback_driver, logs, relay)
+            # 独立库只在第一台服务器建表，确保 Keeper 实际只注册一个副本。
+            database = f"ts_scan_solo_{uuid.uuid4().hex}"
+            sql(f"CREATE DATABASE {database} ON CLUSTER solo")
+            try:
+                run_mode(binary, logs / "extensions" / "solo", "cluster", database, relay, None,
+                         group="extensions", cluster_name="solo")
+            finally:
+                sql(f"DROP DATABASE {database} ON CLUSTER solo SYNC")
+            if not extensions_only:
+                check_stream(binary, callback_driver, logs, relay)
         finally:
             relay.shutdown()

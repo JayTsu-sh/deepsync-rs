@@ -65,7 +65,7 @@ impl S3Protocol {
 }
 
 /// 端点配置（值对象）
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum EndpointConfig {
     Local {

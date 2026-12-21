@@ -14,7 +14,7 @@ use tokio::{
 use tokio_util::sync::CancellationToken;
 use tracing::warn;
 
-use super::{consumer::StatisticConsumer, journal};
+use super::{consumer::StatisticConsumer, diagnostics::DiagnosticOutbox, journal};
 use crate::callback::CallbackEndpoint;
 use crate::error::Result;
 
@@ -77,6 +77,8 @@ impl PreparedCallback {
         let complete = is_final
             && batch.is_none()
             && !consumer.callback.diagnostics_incomplete
+            && !consumer.callback.journal.direct_record_pending
+            && !consumer.callback.outbox.has_spooled()
             && !consumer.callback.outbox.has_omissions()
             && consumer.callback.pending_acknowledgements.is_empty();
         report.diagnostics = batch;
@@ -93,6 +95,14 @@ impl PreparedCallback {
     }
 
     pub(crate) async fn prepare(consumer: &Arc<Mutex<StatisticConsumer>>, is_final: bool) -> Result<Self> {
+        if consumer.lock().await.remote_callback().is_some() {
+            let batch = DiagnosticOutbox::prepare_direct(consumer)
+                .await
+                .map_err(|error| warn!(%error, "Cannot read pending diagnostics"))
+                .ok()
+                .flatten();
+            return Self::with_batch(&mut *consumer.lock().await, is_final, batch, None);
+        }
         let failed = consumer.lock().await.callback.journal.failed;
         if !failed || is_final {
             journal::confirm_pending(consumer, is_final).await?;
@@ -306,6 +316,8 @@ pub(crate) async fn send_final(
             failure => {
                 if let Ok(Err(error)) = failure {
                     StatisticConsumer::diagnostic_failure(consumer, error).await;
+                } else if consumer.lock().await.remote_callback().is_some() {
+                    warn!("Diagnostic spool read deadline elapsed");
                 } else if let Err(source) = failure {
                     StatisticConsumer::diagnostic_failure(
                         consumer,

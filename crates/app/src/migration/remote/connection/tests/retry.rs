@@ -1,4 +1,22 @@
 use super::*;
+#[cfg(target_os = "linux")]
+use crate::migration::file_copy::metadata::apply_link_metadata;
+#[cfg(target_os = "linux")]
+use crate::migration::remote::test_file_acl;
+#[cfg(target_os = "linux")]
+use crate::scan::observe_path;
+#[cfg(target_os = "linux")]
+use crate::scan::observe_path_with_plan;
+#[cfg(target_os = "linux")]
+use data_mover::model::{AclMetadata, ObservationMode, ObservationPlan, StoragePath};
+#[cfg(target_os = "linux")]
+use data_mover::model::{StorageTimestamp, TimePrecision};
+#[cfg(target_os = "linux")]
+use data_mover::storage::MetadataMutation;
+use data_mover::storage::NamespaceReadPolicy;
+#[cfg(target_os = "linux")]
+use std::{fs::Permissions, os::unix::fs::symlink, path::Path};
+use tokio::time::timeout;
 
 // ============================================================
 // ndx 级 redo/ack 状态机集成测试（spec 测试计划 b–f）
@@ -16,6 +34,7 @@ use super::*;
 struct HashMismatchInjector {
     inner: InProcessSenderTransport,
     corrupt_remaining: Mutex<HashMap<i32, u32>>,
+    remove_before_redo: Option<PathBuf>,
 }
 
 impl HashMismatchInjector {
@@ -23,12 +42,17 @@ impl HashMismatchInjector {
         Self {
             inner,
             corrupt_remaining: Mutex::new(corrupt_remaining),
+            remove_before_redo: None,
         }
     }
 }
 
 #[async_trait]
 impl SenderTransport for HashMismatchInjector {
+    async fn closed(&self) -> TransportError {
+        self.inner.closed().await
+    }
+
     async fn send(&self, msg: SenderMsg) -> TransportResult<()> {
         let msg = match msg {
             SenderMsg::EndOfFile { ndx, source_hash } => {
@@ -48,7 +72,13 @@ impl SenderTransport for HashMismatchInjector {
     }
 
     async fn recv(&self) -> Option<ReceiverMsg> {
-        self.inner.recv().await
+        let msg = self.inner.recv().await;
+        if matches!(msg, Some(ReceiverMsg::Redo { .. }))
+            && let Some(path) = &self.remove_before_redo
+        {
+            fs::remove_file(path).unwrap();
+        }
+        msg
     }
 
     async fn close(&self) -> TransportResult<()> {
@@ -65,6 +95,10 @@ struct DisruptOnFirstRequest<'a> {
 
 #[async_trait]
 impl SenderTransport for DisruptOnFirstRequest<'_> {
+    async fn closed(&self) -> TransportError {
+        self.inner.closed().await
+    }
+
     async fn send(&self, msg: SenderMsg) -> TransportResult<()> {
         self.inner.send(msg).await
     }
@@ -94,6 +128,21 @@ async fn run_pipeline(
     sender_transport: &(dyn SenderTransport + 'static), receiver_transport: InProcessReceiverTransport,
     src_dir: &std::path::Path, dest_storage: Arc<StorageContext>, enable_integrity_check: bool,
 ) -> (u64, u64) {
+    run_transfer(
+        sender_transport,
+        receiver_transport,
+        src_dir,
+        dest_storage,
+        enable_integrity_check,
+        false,
+    )
+    .await
+}
+
+async fn run_transfer(
+    sender_transport: &(dyn SenderTransport + 'static), receiver_transport: InProcessReceiverTransport,
+    src_dir: &std::path::Path, dest_storage: Arc<StorageContext>, enable_integrity_check: bool, enable_acl: bool,
+) -> (u64, u64) {
     let src_storage = Arc::new(create_storage(src_dir.to_str().unwrap(), None, false).await.unwrap());
     let walkdir_iter = directory_pages(
         &src_storage,
@@ -101,25 +150,33 @@ async fn run_pipeline(
             concurrency: 4,
             ..Default::default()
         },
+        enable_acl,
     )
     .unwrap();
 
-    let receiver_handle = tokio::spawn(async move { receive(&receiver_transport, dest_storage, None).await });
+    let receiver_handle =
+        tokio::spawn(
+            async move { receive(&receiver_transport, dest_storage, None, Duration::from_secs(3), true).await },
+        );
 
     negotiate_handshake(sender_transport).await.unwrap();
     send_and_check_auth(sender_transport, None).await.unwrap();
     sender_transport
         .send(SenderMsg::SessionConfig(SessionConfig {
-            transfer_mode: TransferMode::Direct,
+            transfer_mode: if enable_acl {
+                TransferMode::Checkpoint
+            } else {
+                TransferMode::Direct
+            },
             src_path: src_dir.to_string_lossy().to_string(),
             qos: None,
             peak_qos_rate: 1.0,
             iops: None,
             enable_integrity_check,
-            enable_acl: false,
+            enable_acl,
             is_source_reserved: true,
             block_size: None,
-            delete_target: false,
+            delete_target: true,
             delta_size_threshold: None,
         }))
         .await
@@ -128,15 +185,23 @@ async fn run_pipeline(
     let checkpoint_path = src_dir.join("unused_checkpoint.json");
     let stats_consumer = test_stats_consumer();
     let summary = RemoteSenderSession::new(RemoteSenderSessionDeps {
+        idle_timeout: Duration::from_secs(30),
         transport: sender_transport,
         src_storage: &src_storage,
         walkdir_iter: &walkdir_iter,
+        mirror: Some((
+            src_dir.to_str().unwrap(),
+            NamespaceReadPolicy {
+                operation_timeout: Duration::from_secs(2),
+                recovery_window: Duration::from_secs(3),
+                retry_interval: Duration::from_millis(100),
+            },
+        )),
         qos: None,
-        enable_acl: false,
         checkpoint_path: &checkpoint_path,
         stats_consumer: &stats_consumer,
     })
-    .run()
+    .run(&CancellationToken::new())
     .await
     .unwrap();
 
@@ -165,10 +230,14 @@ async fn run_pipeline_with_disruption<'a>(
             concurrency: 4,
             ..Default::default()
         },
+        false,
     )
     .unwrap();
 
-    let receiver_handle = tokio::spawn(async move { receive(&receiver_transport, dest_storage, None).await });
+    let receiver_handle =
+        tokio::spawn(
+            async move { receive(&receiver_transport, dest_storage, None, Duration::from_secs(3), true).await },
+        );
 
     negotiate_handshake(sender_transport).await.unwrap();
     send_and_check_auth(sender_transport, None).await.unwrap();
@@ -196,15 +265,16 @@ async fn run_pipeline_with_disruption<'a>(
         disrupt: Mutex::new(Some(Box::new(disrupt))),
     };
     let summary = RemoteSenderSession::new(RemoteSenderSessionDeps {
+        idle_timeout: Duration::from_secs(30),
         transport: &disrupting_transport,
         src_storage: &src_storage,
         walkdir_iter: &walkdir_iter,
+        mirror: None,
         qos: None,
-        enable_acl: false,
         checkpoint_path: &checkpoint_path,
         stats_consumer: &stats_consumer,
     })
-    .run()
+    .run(&CancellationToken::new())
     .await
     .unwrap();
 
@@ -218,6 +288,8 @@ async fn run_pipeline_with_disruption<'a>(
 async fn full_transfer_redo_recovers_on_first_hash_mismatch() {
     let src_dir = tempdir().unwrap();
     let dest_dir = tempdir().unwrap();
+    let old = dest_dir.path().join("old");
+    fs::write(&old, b"prior").unwrap();
     fs::write(src_dir.path().join("a.txt"), b"full transfer redo content").unwrap();
 
     let dest_storage = Arc::new(
@@ -232,6 +304,7 @@ async fn full_transfer_redo_recovers_on_first_hash_mismatch() {
     let (success_count, error_count) =
         run_pipeline(&injector, receiver_transport, src_dir.path(), dest_storage, true).await;
 
+    assert!(!old.exists());
     assert_eq!(error_count, 0, "首次 mismatch 应通过 redo 恢复，不应计入 error");
     assert_eq!(success_count, 1, "唯一文件应最终收到 Success{{ndx}}");
     assert!(finalize_run_result(error_count).is_ok());
@@ -247,6 +320,8 @@ async fn full_transfer_redo_recovers_on_first_hash_mismatch() {
 async fn full_transfer_redo_second_mismatch_errors() {
     let src_dir = tempdir().unwrap();
     let dest_dir = tempdir().unwrap();
+    let old = dest_dir.path().join("old");
+    fs::write(&old, b"prior").unwrap();
     fs::write(src_dir.path().join("a.txt"), b"always corrupted content").unwrap();
 
     let dest_storage = Arc::new(
@@ -261,6 +336,7 @@ async fn full_transfer_redo_second_mismatch_errors() {
     let (success_count, error_count) =
         run_pipeline(&injector, receiver_transport, src_dir.path(), dest_storage, true).await;
 
+    assert_eq!(fs::read(old).unwrap(), b"prior");
     assert_eq!(success_count, 0);
     assert_eq!(error_count, 1, "连续两次 mismatch 应进入 Error 终态");
     assert!(
@@ -338,6 +414,10 @@ impl SizeTruncationInjector {
 
 #[async_trait]
 impl SenderTransport for SizeTruncationInjector {
+    async fn closed(&self) -> TransportError {
+        self.inner.closed().await
+    }
+
     async fn send(&self, msg: SenderMsg) -> TransportResult<()> {
         match msg {
             SenderMsg::FilePage(page) => {
@@ -556,6 +636,10 @@ impl DeltaTruncationInjector {
 
 #[async_trait]
 impl SenderTransport for DeltaTruncationInjector {
+    async fn closed(&self) -> TransportError {
+        self.inner.closed().await
+    }
+
     async fn send(&self, msg: SenderMsg) -> TransportResult<()> {
         match &msg {
             SenderMsg::DeltaMatch { ndx, .. } | SenderMsg::DeltaData { ndx, .. } if *ndx == self.target_ndx => {
@@ -708,6 +792,10 @@ struct SourceAdmissionTrace {
 }
 #[async_trait]
 impl SenderTransport for SourceAdmissionTrace {
+    async fn closed(&self) -> TransportError {
+        self.inner.closed().await
+    }
+
     async fn send(&self, mut message: SenderMsg) -> TransportResult<()> {
         match &mut message {
             SenderMsg::Handshake(handshake) => handshake.features.delta = false,
@@ -957,4 +1045,204 @@ async fn delta_hash_mismatch_ignored_when_integrity_check_disabled() {
     assert_eq!(error_count, 0, "关闭完整性校验时不应因篡改的 hash 而失败");
     assert_eq!(success_count, 1, "应直接按原样写入成功，不触发 redo");
     assert_eq!(fs::read(dest_dir.path().join("a.txt")).unwrap(), content);
+}
+
+#[tokio::test]
+async fn redo_source_failure_is_reported_exactly_once() {
+    let source = tempdir().unwrap();
+    let target = tempdir().unwrap();
+    let path = source.path().join("retry");
+    fs::write(&path, b"redo fail").unwrap();
+    let dest = Arc::new(
+        create_storage(target.path().to_str().unwrap(), None, true)
+            .await
+            .unwrap(),
+    );
+    let (sender, receiver) = create_in_process_pair();
+    let mut injector = HashMismatchInjector::new(sender, HashMap::from([(0, 1)]));
+    injector.remove_before_redo = Some(path);
+    let (stats, successes, errors) = timeout(
+        Duration::from_secs(10),
+        run_pipeline_with_disruption(&injector, receiver, source.path(), dest, || {}),
+    )
+    .await
+    .unwrap();
+    assert_eq!((successes, errors), (0, 1));
+    assert!(matches!(&stats.lock().await.stats, StatsKind::Incremental(value) if value.error_stats.copy == 1));
+}
+
+#[tokio::test]
+async fn symlink_replacement_after_listing_preserves_existing_target() {
+    for matching_link in [true, false] {
+        let src_dir = tempdir().unwrap();
+        let dest_dir = tempdir().unwrap();
+        let link_path = src_dir.path().join("link");
+        std::os::unix::fs::symlink("a", &link_path).unwrap();
+
+        let destination = dest_dir.path().join("link");
+        if matching_link {
+            std::os::unix::fs::symlink("a", &destination).unwrap();
+        } else {
+            fs::write(&destination, b"existing").unwrap();
+        }
+        let before = fs::symlink_metadata(&destination).unwrap().modified().unwrap();
+
+        let dest_storage = Arc::new(
+            create_storage(dest_dir.path().to_str().unwrap(), None, true)
+                .await
+                .unwrap(),
+        );
+        let (sender_transport, receiver_transport) = create_in_process_pair();
+
+        let (_stats_consumer, success_count, error_count) = timeout(
+            Duration::from_secs(10),
+            run_pipeline_with_disruption(
+                &sender_transport,
+                receiver_transport,
+                src_dir.path(),
+                dest_storage,
+                || {
+                    fs::remove_file(&link_path).unwrap();
+                    std::os::unix::fs::symlink("./a", &link_path).unwrap();
+                },
+            ),
+        )
+        .await
+        .expect("替换链接后仍应完成该 ndx");
+
+        assert_eq!(success_count, 0);
+        assert_eq!(error_count, 1);
+        assert_eq!(fs::symlink_metadata(&destination).unwrap().modified().unwrap(), before);
+        if matching_link {
+            assert_eq!(fs::read_link(destination).unwrap(), PathBuf::from("a"));
+        } else {
+            assert_eq!(fs::read(destination).unwrap(), b"existing");
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn matched_links_complete_once_alongside_data_and_a_source_failure() {
+    let src = tempdir().unwrap();
+    let dst = tempdir().unwrap();
+    let target = Arc::new(create_storage(dst.path().to_str().unwrap(), None, true).await.unwrap());
+    let source = create_storage(src.path().to_str().unwrap(), None, false).await.unwrap();
+    for name in ["skip", "metadata", "failed"] {
+        for (root, storage) in [(&src, &source), (&dst, target.as_ref())] {
+            symlink("a", root.path().join(name)).unwrap();
+            let observed = observe_path(storage.storage(), Path::new(name)).await.unwrap();
+            let seconds = if name == "metadata" && root.path() == dst.path() {
+                200
+            } else {
+                100
+            };
+            apply_link_metadata(
+                storage.storage(),
+                observed.path(),
+                observed.identity_key(),
+                None,
+                Some(StorageTimestamp::new(seconds * 1_000_000_000, TimePrecision::Seconds).unwrap()),
+                &CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        }
+    }
+    fs::write(src.path().join("payload"), b"copied").unwrap();
+    let (sender, receiver) = create_in_process_pair();
+    let (stats, successes, errors) = timeout(
+        Duration::from_secs(5),
+        run_pipeline_with_disruption(&sender, receiver, src.path(), target, || {
+            fs::remove_file(src.path().join("failed")).unwrap()
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!((successes, errors), (1, 1));
+    assert_eq!(fs::read(dst.path().join("payload")).unwrap(), b"copied");
+    for name in ["skip", "metadata", "failed"] {
+        let path = dst.path().join(name);
+        assert_eq!(fs::read_link(&path).unwrap(), PathBuf::from("a"));
+        assert_eq!(
+            fs::symlink_metadata(path).unwrap().modified().unwrap(),
+            SystemTime::UNIX_EPOCH + Duration::from_secs(100)
+        );
+    }
+    assert!(
+        matches!(&stats.lock().await.stats, StatsKind::Incremental(value) if value.changed.symlink_count == 1 && value.new.symlink_count == 0 && value.error_stats.copy == 1)
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn staged_acl_survives_mirror_redo_without_touching_old_inode() -> Result<()> {
+    let src = tempdir()?;
+    let dst = tempdir()?;
+    let held = tempdir()?;
+    fs::write(src.path().join("file"), b"replacement contents")?;
+    fs::write(dst.path().join("file"), b"prior")?;
+    fs::hard_link(dst.path().join("file"), held.path().join("file"))?;
+    let source = create_storage(src.path().to_str().unwrap(), None, false).await?;
+    let target = Arc::new(create_storage(dst.path().to_str().unwrap(), None, true).await?);
+    let prior = create_storage(held.path().to_str().unwrap(), None, false).await?;
+    let acl = test_file_acl();
+    source
+        .storage()
+        .metadata()?
+        .apply(
+            &StoragePath::new("file").unwrap(),
+            MetadataMutation::Acl(acl.clone()),
+            CancellationToken::new(),
+        )
+        .await
+        .map_err(StorageError::from)?;
+    let plan = ObservationPlan::default().with_acl(ObservationMode::BestEffort);
+    let path = Path::new("file");
+    let before = observe_path_with_plan(prior.storage(), path, plan).await?;
+    let (sender, receiver) = create_in_process_pair();
+    let injector = HashMismatchInjector::new(sender, HashMap::from([(0, 1)]));
+    let counts = run_transfer(&injector, receiver, src.path(), target.clone(), true, true).await;
+    assert_eq!(
+        observe_path_with_plan(prior.storage(), path, plan)
+            .await?
+            .metadata()
+            .acl(),
+        before.metadata().acl()
+    );
+    assert_eq!(
+        observe_path_with_plan(target.storage(), path, plan)
+            .await?
+            .metadata()
+            .acl()
+            .value(),
+        Some(&acl)
+    );
+    assert_eq!(fs::read(dst.path().join(path))?, b"replacement contents");
+    assert_eq!(counts, (1, 0));
+    assert_eq!(injector.corrupt_remaining.lock().unwrap().get(&0), Some(&0));
+    // 只改变 ACL，保持数据、mtime 和 mode 不变，第二轮也必须恢复源属性。
+    fs::set_permissions(dst.path().join(path), Permissions::from_mode(0o640))?;
+    let empty = AclMetadata::new_posix(None, None).unwrap();
+    target
+        .storage()
+        .metadata()?
+        .apply(
+            &StoragePath::new("file").unwrap(),
+            MetadataMutation::Acl(empty),
+            CancellationToken::new(),
+        )
+        .await
+        .map_err(StorageError::from)?;
+    let (sender, receiver) = create_in_process_pair();
+    run_transfer(&sender, receiver, src.path(), target.clone(), true, true).await;
+    assert_eq!(
+        observe_path_with_plan(target.storage(), path, plan)
+            .await?
+            .metadata()
+            .acl()
+            .value(),
+        Some(&acl)
+    );
+    Ok(())
 }

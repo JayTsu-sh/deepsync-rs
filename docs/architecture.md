@@ -2,13 +2,15 @@
 
 一个任务可以执行多次。一次执行可能读写持久化代次，也可能只做流式扫描。双进程迁移还要管理两端的协议会话。定位代码时，先区分要改变的是哪一项状态。
 
+[六场景设计与验收方案](specs/2026-12-15-task-safety-and-recovery.md) 汇总扫描、迁移、校验和删除的行为约定与验收条件。
+
 | 状态 | 谁负责 | 关键约束 |
 | --- | --- | --- |
 | Web 任务定义 | [MigrationTask](../crates/web/src/domain/task.rs) | `apply_edit` 根据端点、路径和扫描配置判断下次启动是否要重置扫描。修改名称时保留原有的重置请求。 |
 | 一次执行 | [TaskExecution](../crates/web/src/domain/execution.rs)、[TaskRunner](../crates/web/src/application/task_runner.rs) 和 [app 执行租约](../crates/app/src/job_execution.rs) | Web 按执行身份关联回调和历史，工作线程退出后释放运行槽。app 负责作业执行期间的租约与取消。 |
 | 扫描恢复点 | [持久化扫描](../crates/app/src/scan/persisted.rs) 和 [扫描快照](../crates/task-model/src/report/scan.rs) | 恢复位置、已确认事实和累计统计必须对应。恢复时沿用已确认前缀，重放同一段数据时只计一次。 |
 | 复制代次 | [代次策略](../crates/task-model/src/migration.rs) 和 [代次持久化](../crates/db/src/catalogue/copy_generation.rs) | db 开启代次时调用 `CopyGenerationPlan::decide`。上一代选择删源时，本轮重新全量。判断需覆盖已开始后失败或取消的代次。 |
-| 远端会话 | [Sender](../crates/app/src/migration/remote/connection/sender.rs) 和 [Receiver](../crates/app/src/migration/remote/receiver.rs) | Receiver 的 [TransferLedger](../crates/app/src/migration/remote/receiver/ledger.rs) 记录请求和终态。收到 `TransferDone` 后仍需等请求完成，带编号的重复终态只计一次。 |
+| 远端会话 | [Sender](../crates/app/src/migration/remote/connection/sender.rs) 和 [Receiver](../crates/app/src/migration/remote/receiver.rs) | Receiver 的 [TransferLedger](../crates/app/src/migration/remote/receiver/ledger.rs) 记录请求和终态。收到 `TransferDone` 后仍需等请求完成，带编号的重复终态只计一次。[镜像清理](../crates/app/src/migration/remote/receiver/cleanup.rs) 还要求完整范围、成功终态和逐项复核。 |
 
 代次提交结果描述 ClickHouse 中的事实，任务终态还包括必要的收尾。即使代次已经提交，收尾失败仍可能导致任务失败。持久化扫描与复制按提交回执或数据库回查证据报告 `generation_commit_result`，取值为 `committed`、`not_committed` 或 `pending_confirmation`。流式扫描和未确认续扫身份的尝试省略该字段。[任务统计](../crates/app/src/consumer/stats/task.rs) 管理检查点、恢复与对账。回调确认只覆盖对应的交付批次。相关术语见[领域词汇表](../GLOSSARY.md)。
 
@@ -24,9 +26,9 @@
 
 - **扫描**从 [app::scan::scan](../crates/app/src/scan.rs) 进入。[统计适配](../crates/app/src/scan/statistics.rs) 把存储遍历结果转换成任务模型，[消费者](../crates/app/src/consumer/stats/) 汇总事件。[报告模型](../crates/task-model/src/report.rs) 统一进度和执行历史的计数。全量文件数已包含软链接，增量分别保存两类数量，展示时使用 `ProgressDetail::totals`。
 - **单进程迁移**从 [app::migration::sync](../crates/app/src/migration.rs) 进入。[LocalMigration](../crates/app/src/migration/local.rs) 管理通知和执行生命周期，[代次编排](../crates/app/src/migration/local/lifecycle.rs) 持有作业租约，选择全量或增量并收尾。
-- **双进程迁移**从 [app::migration::remote](../crates/app/src/migration/remote.rs) 的 `send` 和 `serve` 进入。会话决定清单、请求、写入确认和收尾。[transport](../crates/transport/src/) 负责协议协商、消息、编解码与 QUIC 流控。[file_diff](../crates/app/src/migration/remote/file_diff.rs) 在会话内部计算文件块签名、匹配和重建步骤，直接复用传输消息的块签名。
+- **双进程迁移**从 [app::migration::remote](../crates/app/src/migration/remote.rs) 的 `send` 和 `serve` 进入。两端均忽略数据库配置，使用本地文件互斥和检查点，发送端直接投递 HTTP 回调。会话决定清单、请求、写入确认和收尾。[transport](../crates/transport/src/) 负责协议协商、消息、编解码与 QUIC 流控。[file_diff](../crates/app/src/migration/remote/file_diff.rs) 在会话内部计算文件块签名、匹配和重建步骤，直接复用传输消息的块签名。
 - **校验**由 [integrity_check](../crates/app/src/integrity_check.rs) 独立比较源和目标。迁移期间的发布后校验直接决定该项能否完成，保留在 [file_copy](../crates/app/src/migration/file_copy.rs)。
-- **删除**由 [delete_tree](../crates/app/src/deletion.rs) 执行用户明确指定的路径删除，CLI 沿用 `rm`。迁移完成后的删源、孤儿目标清理分别由迁移策略判断，底层可以共用递归删除。
+- **删除**由 [delete_tree](../crates/app/src/deletion.rs) 执行用户明确指定的路径删除，CLI 沿用 `rm`。迁移后删源和旧目标清理由各自策略授权。双进程镜像逐项复核后使用受保护的单项删除，不能借用主动删除的递归授权。
 - **Web 任务执行**由 [TaskRunner](../crates/web/src/application/task_runner.rs) 管理并发准入、取消和终态写回。[TaskRun](../crates/web/src/infrastructure/task_adapter.rs) 把任务和端点转换为 CLI 共用的 `ScanRequest` 或 `SyncJobConfig`。一次执行固定一份数据库配置。同步历史在收到本轮代次计划后记录全量或增量，计划尚未确定时留空。启动和终态写回分别在同一 SQLite 事务中更新任务和执行记录。
 - **Web 目录分析**由 [Web 仓储](../crates/web/src/infrastructure/analysis_repo.rs) 发起请求并解析结果。[db::scan::analysis](../crates/db/src/scan/analysis.rs) 根据部署方式选择表和任务范围，生成列探测与聚合查询。目录前缀使用绑定参数。
 

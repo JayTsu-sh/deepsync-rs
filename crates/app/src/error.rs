@@ -4,11 +4,13 @@ use std::fmt::{Display, Formatter};
 use std::fs::TryLockError;
 use std::num::TryFromIntError;
 use std::path::{Path, PathBuf};
+use std::str::Utf8Error;
 use std::time::SystemTimeError;
 
 // 外部crate
 use data_mover::error::StorageError as DataMoverStorageError;
-use data_mover::model::{BackendKind, SnapshotDecodeError};
+use data_mover::model::{BackendKind, ModelValueError, SnapshotDecodeError, StoragePath};
+use data_mover::storage::endpoint::EndpointError;
 use data_mover::transfer::{TransferFailure, TransferValueError};
 use data_mover::traversal::TraversalTerminalFailure;
 use db::error::DatabaseError;
@@ -48,6 +50,20 @@ impl Display for CopyStep {
             Self::SourceCleanup => "clean up source entry",
         })
     }
+}
+
+#[derive(Debug, Clone, Error)]
+pub enum MirrorPlanFailure {
+    #[error("镜像候选条数超出上限 {limit}，整轮保留旧目标")]
+    CountLimit { limit: usize, path: StoragePath },
+    #[error("镜像候选快照总字节数超出上限 {limit}，整轮保留旧目标")]
+    ByteLimit { limit: usize, path: StoragePath },
+    #[error("镜像候选 {path} 快照编码失败，整轮保留旧目标：{source}")]
+    Encode {
+        path: StoragePath,
+        #[source]
+        source: ModelValueError,
+    },
 }
 
 /// 应用程序的专用错误枚举
@@ -206,9 +222,13 @@ pub enum AppError {
         source: Box<StorageError>,
         database: Box<DatabaseError>,
     },
-    #[error("同一数据库作业 {job_id} 已有执行")]
+    #[error("扫描启动回执通道已关闭")]
+    ScanStartupClosed,
+    #[error("扫描启动记录写回失败: {0}")]
+    ScanStartupWrite(#[source] Box<dyn std::error::Error + Send + Sync>),
+    #[error("同一作业 {job_id} 已有执行")]
     JobExecutionBusy { job_id: String },
-    #[error("无法获取数据库作业 {job_id} 的执行锁: {source}")]
+    #[error("无法获取作业 {job_id} 的执行锁: {source}")]
     JobExecutionLock { job_id: String, source: TryLockError },
     /// 中立 traversal 的 session/runtime 终态失败。
     #[error("Traversal terminal failure: {0}")]
@@ -287,6 +307,12 @@ pub enum AppError {
         reported_failures: u64,
     },
 
+    #[error(transparent)]
+    MirrorPlanUnavailable(#[from] MirrorPlanFailure),
+
+    #[error("镜像源端复核超时，停止清理。路径 {path:?}")]
+    MirrorCheckTimeout { path: PathBuf },
+
     /// remote advertisement wire 违反分页、NDX、snapshot 或 terminal 合同。
     #[error("Remote advertisement protocol error: {reason}")]
     RemoteAdvertisementProtocol { reason: String },
@@ -359,6 +385,9 @@ pub enum AppError {
     #[error("{0}")]
     IoError(#[from] std::io::Error),
 
+    #[error("Checkpoint reader stopped: {0}")]
+    CheckpointReaderClosed(#[source] tokio::sync::AcquireError),
+
     /// 扫描错误
     #[error("Scan error: {0}")]
     ScanError(String),
@@ -375,7 +404,12 @@ pub enum AppError {
         source: Box<AppError>,
     },
 
+    #[error("Remote session idle while waiting for {phase}")]
+    RemoteSessionIdle { phase: &'static str },
+
     /// Remote Sender negotiated session 的阶段化失败，保留原始 typed error chain。
+    #[error("Remote sender interrupted by caller. Receiver outcome unconfirmed")]
+    RemoteSenderInterrupted,
     #[error("Remote Sender session {stage}: {source}")]
     SenderSessionStage {
         stage: &'static str,
@@ -383,6 +417,26 @@ pub enum AppError {
         source: Box<AppError>,
     },
 
+    #[error("文件清单第 {line} 行无效，需要 UTF-8 编码，{source}")]
+    FileListEncoding {
+        line: usize,
+        #[source]
+        source: Utf8Error,
+    },
+    #[error("文件清单端点配置无效，{0}")]
+    FileListEndpoint(#[source] EndpointError),
+    #[error("文件清单第 {line} 行无效，{source}")]
+    FileListComponent {
+        line: usize,
+        #[source]
+        source: EndpointError,
+    },
+    #[error("文件清单第 {line} 行无效，{source}")]
+    FileListPath {
+        line: usize,
+        #[source]
+        source: ModelValueError,
+    },
     /// 配置错误
     #[error("Configuration error: {0}")]
     ConfigError(String),
@@ -446,14 +500,21 @@ impl AppError {
             _ => false,
         }
     }
-    /// 仅识别执行层确认的取消。调用方还需核实取消来自用户请求。
-    pub fn is_confirmed_cancellation(&self) -> bool {
+
+    /// 任务终态同时要求用户请求和执行层确认。内部停止信号不代表用户取消。
+    pub fn is_user_cancellation(&self, requested: bool) -> bool {
+        requested && self.is_confirmed_cancellation()
+    }
+
+    pub(crate) fn is_confirmed_cancellation(&self) -> bool {
         match self {
             Self::ObservationScanCancelled => true,
             Self::StorageError(error) => error.is_cancelled(),
             Self::DatabaseError(error) => error.is_confirmed_scan_cancellation(),
             Self::CopyExecutionStopped { source, .. } => source.is_confirmed_cancellation(),
-            Self::CopyPhaseFailure { source, .. } => source.is_confirmed_cancellation(),
+            Self::CopyPhaseFailure { source, .. }
+            | Self::ReportedCopyFailure { source, .. }
+            | Self::CopyEntryFailed { source, .. } => source.is_confirmed_cancellation(),
             // 只有所有阶段都明确取消时，才允许用户请求将整次执行标成取消。
             Self::CopyPhaseFailures { source, additional } => {
                 source.is_confirmed_cancellation() && additional.iter().all(Self::is_confirmed_cancellation)

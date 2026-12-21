@@ -35,7 +35,7 @@ afterEach(() => {
 
 describe('useAnalysisPage', () => {
   it('defaults to a completed scan and excludes migration tasks', async () => {
-    vi.mocked(listTasks).mockResolvedValue([running, { ...completed, id: 'sync', task_type: 'sync' }, completed])
+    vi.mocked(listTasks).mockResolvedValue([running, { ...completed, id: 'deleting', status: 'deleting' }, { ...completed, id: 'sync', task_type: 'sync' }, completed])
     const page = setup()
     await page.fetchTasks()
     expect(listTasks).toHaveBeenCalledWith({ task_type: 'scan' })

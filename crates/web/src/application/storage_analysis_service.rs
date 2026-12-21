@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use task_model::report::ProgressReport;
+use super::stored_report::StoredReport;
 
 use crate::domain::analysis::{AnalysisRepository, AnalysisTreeQuery, StorageAnalysis};
 use crate::domain::endpoint::EndpointConfig;
@@ -42,7 +42,10 @@ impl StorageAnalysisService {
             .find_by_id(task_id)
             .await?
             .ok_or_else(|| WebError::TaskNotFound(task_id.to_string()))?;
-        if task.task_type != TaskType::Scan || task.status == TaskStatus::Pending || task.config.reset_scan_on_start {
+        if task.task_type != TaskType::Scan
+            || matches!(task.status, TaskStatus::Pending | TaskStatus::Deleting)
+            || task.config.reset_scan_on_start
+        {
             return Err(WebError::AnalysisUnavailable(
                 "请先执行扫描任务，再查看目录数据分析".to_string(),
             ));
@@ -52,19 +55,6 @@ impl StorageAnalysisService {
             .find_by_id(&task.source_endpoint_id)
             .await?
             .ok_or_else(|| WebError::EndpointNotFound(task.source_endpoint_id.clone()))?;
-        let executions = self.execution_repo.find_by_task_id(task_id).await?;
-        // 失败重启会推进 task.started_at；必须以真实成功执行绑定旧基线的源配置。
-        // 首次未完成扫描则保守绑定最早一次执行，避免重试替旧的部分数据改名。
-        let source_execution = executions
-            .iter()
-            .filter(|execution| execution.status == TaskStatus::Completed)
-            .max_by_key(|execution| execution.started_at)
-            .or_else(|| executions.iter().min_by_key(|execution| execution.started_at));
-        if source_execution.is_none_or(|execution| endpoint.updated_at > execution.started_at) {
-            return Err(WebError::AnalysisUnavailable(
-                "扫描源配置已变更或无法确认，请重新完成扫描后查看目录数据分析".to_string(),
-            ));
-        }
         // 展示扫描范围，不返回含密码的 storage URL。
         let base = match &endpoint.config {
             EndpointConfig::Local { path } => path.clone(),
@@ -80,7 +70,7 @@ impl StorageAnalysisService {
                 .find_by_id(path_id)
                 .await?
                 .ok_or_else(|| WebError::PathNotFound(path_id.clone()))?;
-            if selected.endpoint_id != endpoint.id {
+            if !selected.belongs_to(&endpoint) {
                 return Err(WebError::AnalysisUnavailable(
                     "扫描子路径不属于当前源端点，请检查任务配置".to_string(),
                 ));
@@ -89,6 +79,11 @@ impl StorageAnalysisService {
         } else {
             None
         };
+        if !self.execution_repo.matches_scan_source(&task, &endpoint).await? {
+            return Err(WebError::AnalysisUnavailable(
+                "扫描源配置已变更或无法确认，请重新完成扫描后查看目录数据分析".to_string(),
+            ));
+        }
         let source_path = join_path(&base, sub_path.as_deref());
         let children = self.analysis_repo.children(task_id, &path, query.metric, limit).await?;
         let current = self
@@ -115,10 +110,10 @@ impl StorageAnalysisService {
         let total_bytes = children.iter().map(|child| child.bytes).sum();
         let file_count = children.iter().map(|child| child.file_count).sum();
         let directory_count = children.iter().map(|child| child.directory_count).sum();
-        let progress = self.progress_repo.find_by_task_id(task_id).await?;
-        let report = progress
-            .as_ref()
-            .and_then(|p| serde_json::from_str::<ProgressReport>(&p.report_json).ok());
+        let report = match StoredReport::load(self.progress_repo.find_by_task_id(task_id)).await? {
+            Some(progress) => progress.parse().await?.ok(),
+            None => None,
+        };
         let final_stats = report
             .as_ref()
             .filter(|r| r.is_final)
@@ -151,6 +146,7 @@ fn join_path(base: &str, suffix: Option<&str>) -> String {
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
+    use crate::domain::repository::DatabaseLocation;
     use std::sync::Arc;
 
     use async_trait::async_trait;
@@ -159,7 +155,8 @@ mod tests {
     use super::StorageAnalysisService;
     use crate::api::state::AppState;
     use crate::domain::analysis::{AnalysisNode, AnalysisRepository, AnalysisTreeQuery};
-    use crate::domain::task::TaskEdit;
+    use crate::domain::repository::ExecutionRepository;
+    use crate::domain::task::{TaskEdit, TaskStatus};
     use crate::error::{Result, WebError};
     use crate::infrastructure::endpoint_repo::SqliteEndpointRepo;
     use crate::infrastructure::execution_repo::SqliteExecutionRepo;
@@ -207,6 +204,8 @@ mod tests {
         sqlx::query("INSERT INTO migration_tasks (id,name,task_type,source_endpoint_id,config_json,status,created_at) VALUES ('task','scan',?,'endpoint','{}',?,'2026-10-31T00:00:00Z')")
             .bind(task_type).bind(status).execute(&pool).await.unwrap();
         if status != "pending" {
+            sqlx::query("INSERT INTO task_scan_sources(task_id,endpoint_id,source_version) VALUES ('task','endpoint','2026-10-31T00:00:00Z')")
+                .execute(&pool).await.unwrap();
             sqlx::query("INSERT INTO task_executions (id,task_id,execution_type,status,started_at) VALUES ('original','task','full',?,'2026-10-31T01:00:00Z')")
                 .bind(status).execute(&pool).await.unwrap();
         }
@@ -231,6 +230,21 @@ mod tests {
             Arc::new(SqliteExecutionRepo::new(pool.clone())),
         );
         (service, pool)
+    }
+
+    #[tokio::test]
+    async fn missing_or_changed_source_version_cannot_use_start_time_as_proof() {
+        let (service, pool) = fixture_with_pool("completed", "scan", 2).await;
+        for query in [
+            "UPDATE task_scan_sources SET source_version='2026-10-30T23:59:59Z'",
+            "DELETE FROM task_scan_sources",
+        ] {
+            sqlx::query(query).execute(&pool).await.unwrap();
+            assert!(matches!(
+                service.get_tree("task", &AnalysisTreeQuery::default()).await,
+                Err(WebError::AnalysisUnavailable(_))
+            ));
+        }
     }
 
     #[tokio::test]
@@ -275,12 +289,51 @@ mod tests {
             Err(WebError::AnalysisUnavailable(_))
         ));
         // 真正完成新一轮后，原有执行历史无需迁移即可证明新配置已被扫描。
-        sqlx::query("UPDATE task_executions SET status='completed' WHERE id='retry'")
-            .execute(&pool)
+        sqlx::raw_sql(
+            "UPDATE task_executions SET status='running' WHERE id='retry';
+                       UPDATE migration_tasks SET status='running' WHERE id='task'",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        SqliteExecutionRepo::new(pool)
+            .finish("task", "retry", TaskStatus::Completed, None, None)
             .await
             .unwrap();
         let result = service.get_tree("task", &AnalysisTreeQuery::default()).await.unwrap();
         assert_eq!(result.source_path, "different-bucket/team");
+    }
+
+    #[tokio::test]
+    async fn deleting_success_does_not_transfer_baseline_to_failed_retry() {
+        use crate::domain::execution::TaskExecution;
+        let (service, pool) = fixture_with_pool("completed", "scan", 2).await;
+        sqlx::raw_sql(
+            "UPDATE endpoints SET config_json=replace(config_json,'archive','new-bucket'),updated_at='2026-10-31T02:00:00+00:00';
+             UPDATE migration_tasks SET started_at='2026-10-31T01:00:00Z';
+             INSERT INTO task_databases(task_id,location) VALUES ('task','fixture');",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        let executions = SqliteExecutionRepo::new(pool.clone());
+        let app = AppState::new(pool);
+        let task = app.task_service.get_task("task").await.unwrap();
+        let endpoint = app.endpoint_service.get_endpoint("endpoint").await.unwrap();
+        let retry = TaskExecution::start(&task, None);
+        executions
+            .start(&retry, &DatabaseLocation("fixture".into()), endpoint.updated_at, None)
+            .await
+            .unwrap();
+        executions
+            .finish("task", &retry.id, TaskStatus::Failed, None, None)
+            .await
+            .unwrap();
+        app.task_service.delete_execution("original").await.unwrap();
+        assert!(matches!(
+            service.get_tree("task", &AnalysisTreeQuery::default()).await,
+            Err(WebError::AnalysisUnavailable(_))
+        ));
     }
 
     #[tokio::test]

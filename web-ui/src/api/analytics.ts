@@ -3,6 +3,8 @@ import { throwIfError } from './fetch-utils'
 const BASE = '/api/v1'
 
 export interface FileTypeEntry {
+  is_other?: boolean
+  approximate?: boolean
   ext: string
   count: number
   total_size: number

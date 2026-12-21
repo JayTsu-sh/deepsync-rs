@@ -1,6 +1,12 @@
 //! 扫描统一入口：落库使用持久化检查点，不落库使用轻量流式统计。
-use std::{num::NonZeroUsize, time::Duration};
+#[cfg(feature = "lab-fault-injection")]
+use std::env;
+use std::{
+    num::NonZeroUsize,
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
 
+use crate::storage_factory::read_policy;
 use data_mover::filter::parse_filter_expression;
 #[cfg(feature = "license")]
 use licensing::{get_global_license, verify::quick_verify};
@@ -15,17 +21,20 @@ mod observation;
 pub use observation::observe_path;
 #[cfg(test)]
 pub(crate) use observation::observe_path_with_plan;
-pub(crate) use observation::observe_path_with_read_policy;
+pub(crate) use observation::{observation_plan, observe_path_with_read_policy};
 mod packaging;
 mod persisted;
-pub use persisted::{clear_scan, scan_execution_is_incremental};
 mod recovery;
+#[cfg(all(test, feature = "remote"))]
+pub(crate) use recovery::tests::storage as stalled_storage;
 pub mod source;
 
 pub(crate) mod cancellation;
 pub(crate) mod progress;
+mod startup;
 pub(crate) mod statistics;
 mod stream;
+pub use startup::{ScanStartup, ScanStep, ScanUpdate};
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum ScanType {
@@ -44,6 +53,7 @@ impl std::fmt::Display for ScanType {
 
 /// CLI 与 GUI 共用的扫描请求；持久化及全量／增量选择由扫描模块负责。
 pub struct ScanRequest<'a> {
+    pub startup: Option<ScanStartup>,
     pub resume: bool,
     pub job_id: &'a str,
     pub job_dir: &'a str,
@@ -62,6 +72,9 @@ pub async fn scan(request: ScanRequest<'_>, mut config: AppConfig) -> Result<()>
     if let Ok(license) = get_global_license() {
         quick_verify(license)?;
     }
+    if !config.database.enabled && request.startup.as_ref().is_some_and(|s| s.reset) {
+        return Err(AppError::ConfigError("扫描重置需要启用 ClickHouse".into()));
+    }
     if request.resume && !config.database.enabled {
         return Err(AppError::ConfigError("扫描 --resume 需要启用 ClickHouse".into()));
     }
@@ -78,15 +91,29 @@ pub async fn scan(request: ScanRequest<'_>, mut config: AppConfig) -> Result<()>
     }
 }
 
+/// 仅在新轮次取一次墙钟。续扫使用已验证的轮次记录，不重新取时。
+fn scan_time() -> Result<Duration> {
+    #[cfg(feature = "lab-fault-injection")]
+    if let Some(seconds) = env::var_os("DEEPSYNC_LAB_SCAN_CLOCK_SECS") {
+        return seconds
+            .to_str()
+            .and_then(|s| s.parse().ok())
+            .map(Duration::from_secs)
+            .ok_or_else(|| AppError::ConfigError("Invalid DEEPSYNC_LAB_SCAN_CLOCK_SECS".into()));
+    }
+    Ok(SystemTime::now().duration_since(UNIX_EPOCH)?)
+}
+
 fn walk_options(depth: u32, include: Option<&str>, exclude: Option<&str>, config: &ScanConfig) -> Result<WalkOptions> {
+    let policy = read_policy(config);
     Ok(WalkOptions {
         depth: NonZeroUsize::new(depth as usize).map(NonZeroUsize::get),
         match_expressions: include.map(parse_filter_expression).transpose()?,
         exclude_expressions: exclude.map(parse_filter_expression).transpose()?,
         concurrency: config.concurrency,
         include_tags: config.include_tags,
-        operation_timeout: Some(Duration::from_secs(config.operation_timeout_secs)),
-        recovery_window: Some(Duration::from_secs(config.recovery_window_secs)),
+        operation_timeout: Some(policy.operation_timeout),
+        recovery_window: Some(policy.recovery_window),
         ..WalkOptions::default()
     })
 }
@@ -105,7 +132,11 @@ mod tests {
 
     fn initialize_config() -> utils::error::Result<()> {
         if AppConfig::fetch().is_err() {
-            AppConfig::init(Some(include_str!("../../cli/src/resources/default_config.toml")), None)?;
+            AppConfig::init(
+                Some(include_str!("../../cli/src/resources/default_config.toml")),
+                None,
+                Default::default(),
+            )?;
         }
         Ok(())
     }
@@ -128,6 +159,7 @@ mod tests {
         let callback = server(vec![Reply::NoContent; 3]).await;
         let result = scan(
             ScanRequest {
+                startup: None,
                 resume: false,
                 job_id: "unnamedchildren",
                 job_dir: &job.path().to_string_lossy(),
@@ -206,6 +238,7 @@ mod tests {
         for _ in 0..2 {
             scan(
                 ScanRequest {
+                    startup: None,
                     resume: false,
                     job_id: "gateway",
                     job_dir: &job,
@@ -233,6 +266,7 @@ mod tests {
             Duration::from_secs(5),
             scan(
                 ScanRequest {
+                    startup: None,
                     resume: false,
                     job_id: "gateway",
                     job_dir: &job,
@@ -254,3 +288,6 @@ mod tests {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod startup_tests;

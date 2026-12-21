@@ -23,9 +23,11 @@ def binary_case(binary, case):
     return resolve_cases(listing, (case,))[0]
 
 
-def run_cases(*cases, cwd, env, package="app", timeout=None, offline=True):
+def run_cases(*cases, cwd, env, package="app", features=(), timeout=None, offline=True):
     """Use the same Cargo target and flags for discovery and execution."""
     command = ["cargo", "test", "--locked", "-p", package, "--lib"]
+    if features:
+        command.extend(["--features", ",".join(features)])
     if offline:
         command.append("--offline")
     command.extend(["--", "--ignored"])

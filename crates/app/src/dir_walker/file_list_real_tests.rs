@@ -10,7 +10,7 @@ use tokio::{
 };
 use tokio_util::sync::CancellationToken;
 
-use super::walkdir_from_file_list;
+use super::{FileList, walkdir_from_file_list};
 use crate::{
     error::{AppError, Result, StorageError},
     storage_factory::{CreateStorageOptions, create_storage},
@@ -56,7 +56,7 @@ async fn case(mode: &str) -> Result<()> {
     let work = async {
         let iterator = walkdir_from_file_list(
             source,
-            &paths.to_string_lossy(),
+            FileList::load(&paths.to_string_lossy(), &cancel).await?,
             None,
             NamespaceReadPolicy {
                 operation_timeout: Duration::from_secs(1),
@@ -64,7 +64,7 @@ async fn case(mode: &str) -> Result<()> {
                 retry_interval: Duration::from_millis(100),
             },
             cancel,
-        )?;
+        );
         let mut scanned = 0;
         while let Some(message) = iterator.next().await {
             if matches!(message, StorageEntryMessage::Scanned(_)) {

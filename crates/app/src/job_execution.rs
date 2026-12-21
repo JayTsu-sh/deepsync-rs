@@ -11,14 +11,23 @@ use std::os::linux::net::SocketAddrExt;
 use std::os::unix::net::{SocketAddr, UnixListener};
 use std::{
     fs::{File, OpenOptions, TryLockError, create_dir_all},
-    path::Path,
+    path::{Path, PathBuf},
 };
 use utils::{app_config::ClickhouseConfig, sanitize_job_id};
 
+use crate::scan::cancellation::{self, ScanCancellation};
+use db::cleanup::{Cleanup, TaskData};
+use tokio::fs;
+use tokio_util::sync::CancellationToken;
+use utils::app_config::DatabaseConfig;
+
 mod copy_database;
 pub(crate) use copy_database::CopyDatabaseExecution;
+const JOB_LOCK: &str = "job.lock";
+
 /// 数据库作业锁与工作目录无关；目录锁另保护同一目录中的本地恢复文件。
 pub(crate) struct JobLease {
+    directory: PathBuf,
     _file: File,
     _identity: Option<IdentityLock>,
 }
@@ -51,12 +60,32 @@ impl JobLease {
             .create(true)
             .truncate(false)
             .write(true)
-            .open(Path::new(job_dir).join("job.lock"))?;
+            .open(Path::new(job_dir).join(JOB_LOCK))?;
         file.try_lock().map_err(lock_error)?;
         Ok(Self {
+            directory: PathBuf::from(job_dir),
             _file: file,
             _identity: identity,
         })
+    }
+    /// 保留目录锁的原始 inode，避免等待者随后锁住已经移除的文件。
+    pub(crate) async fn clear_local_files(&self) -> Result<()> {
+        let dir = &self.directory;
+        if !fs::symlink_metadata(dir).await?.is_dir() {
+            return Err(AppError::ConfigError("任务目录必须是实际目录".into()));
+        }
+        let mut entries = fs::read_dir(dir).await?;
+        while let Some(entry) = entries.next_entry().await? {
+            if entry.file_name() == JOB_LOCK {
+                continue;
+            }
+            if entry.file_type().await?.is_dir() {
+                fs::remove_dir_all(entry.path()).await?;
+            } else {
+                fs::remove_file(entry.path()).await?;
+            }
+        }
+        Ok(())
     }
 }
 
@@ -95,4 +124,34 @@ fn lock_job_identity(key: &str) -> std::result::Result<IdentityLock, TryLockErro
         .map_err(TryLockError::Error)?;
     lock.try_lock()?;
     Ok(lock)
+}
+
+/// 清表后继续保护本地文件和任务记录，直到调用方结束删除流程。
+#[must_use = "清理完成前应持有作业租约"]
+pub struct TaskCleanup {
+    lease: JobLease,
+}
+
+impl TaskCleanup {
+    /// 只清理本次获得租约的作业目录，保留目录锁。
+    pub async fn clear_local_files(&self) -> Result<()> {
+        self.lease.clear_local_files().await
+    }
+}
+
+/// 独立清理与扫描、复制争用同一租约。扫描启动时的重置直接使用已持有的租约。
+pub async fn clear_task(job_id: &str, job_dir: &str, config: &DatabaseConfig, scope: Cleanup) -> Result<TaskCleanup> {
+    if !config.enabled {
+        return Err(AppError::ConfigError("ClickHouse is not enabled".into()));
+    }
+    let lease = JobLease::acquire(Some(&config.clickhouse), job_id, job_dir)?;
+    let store = TaskData::new(&config.clickhouse, job_id)?;
+    let cancel = ScanCancellation::new(CancellationToken::new());
+    cancellation::scope(
+        store.query_cancellation(),
+        cancel.clone(),
+        cancel.operation(store.clear(scope)),
+    )
+    .await?;
+    Ok(TaskCleanup { lease })
 }

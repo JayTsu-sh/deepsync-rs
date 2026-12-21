@@ -142,3 +142,39 @@ async fn cancellation_preserves_a_previously_reported_real_failure() -> TestResu
     assert_eq!(std::fs::read_dir(target.path())?.count(), 0);
     Ok(())
 }
+
+#[tokio::test]
+async fn cancellation_during_a_local_read_keeps_the_typed_transfer_cause() -> TestResult {
+    use data_mover::qos::QosManager;
+
+    let token = CancellationToken::new();
+    let (source, target, mut receiver, sender) = fixture(token.clone()).await?;
+    let mut events = receiver.executor.broadcaster.subscribe();
+    let path = source.path().join("file");
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(&path)?
+        .set_len(32 * 1024 * 1024)?;
+    receiver.executor.qos = Some(QosManager::try_new(Some("4MiB/s"), 1.0, None)?);
+    let entry = Arc::new(observe_path(receiver.executor.source.storage(), Path::new("file")).await?);
+    sender.send(CopyCommand::CopyEntry { entry }).await?;
+    let interrupt = async {
+        while !target.path().join("file").exists() {
+            yield_now().await;
+        }
+        token.cancel();
+    };
+    let (result, ()) = timeout(Duration::from_secs(5), async {
+        tokio::join!(receiver.run(), interrupt)
+    })
+    .await?;
+    let error = result.err().ok_or("copy unexpectedly completed")?;
+    assert!(
+        matches!(error.storage_error(), Some(StorageError::Transfer(_))),
+        "{error:?}"
+    );
+    assert!(error.is_confirmed_cancellation(), "{error:?}");
+    assert!(events.recv().await.is_none());
+    assert!(path.exists());
+    Ok(())
+}

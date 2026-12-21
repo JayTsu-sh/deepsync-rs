@@ -1,6 +1,7 @@
 //! 通用目录的部署差异：业务查询复用同一投影，集群 DDL 和物理表名只在这里出现。
 
 use clickhouse::Client;
+use std::collections::HashSet;
 use tokio::sync::MutexGuard;
 use uuid::Uuid;
 
@@ -8,6 +9,9 @@ use super::ClickHouseDatabase;
 use super::lifecycle::CopyFactRange;
 use crate::config::ClickHouseConfig;
 use crate::error::{DatabaseError, Result};
+use crate::execution::WriteQuorum;
+use crate::execution::queries::{ScanExecute, check_scan_cancellation};
+use crate::execution::read::QuorumRead;
 use crate::schema::identifier;
 use crate::schema::records::ExcludeRecord;
 
@@ -25,7 +29,7 @@ pub(super) struct ClusterCatalogue {
 pub(super) enum CatalogueEngine {
     Replacing,
     ReplacingVersion(&'static str),
-    MergeTree,
+    Temporary,
 }
 
 impl CatalogueEngine {
@@ -33,15 +37,15 @@ impl CatalogueEngine {
         match (self, replicated) {
             (Self::Replacing | Self::ReplacingVersion(_), false) => "ReplacingMergeTree",
             (Self::Replacing | Self::ReplacingVersion(_), true) => "ReplicatedReplacingMergeTree",
-            (Self::MergeTree, false) => "MergeTree",
-            (Self::MergeTree, true) => "ReplicatedMergeTree",
+            (Self::Temporary, false) => "MergeTree",
+            (Self::Temporary, true) => "ReplicatedMergeTree",
         }
     }
 
     fn version(self) -> Result<String> {
         match self {
             Self::ReplacingVersion(column) => identifier(column),
-            Self::Replacing | Self::MergeTree => Ok(String::new()),
+            Self::Replacing | Self::Temporary => Ok(String::new()),
         }
     }
 }
@@ -108,37 +112,87 @@ impl ClusterCatalogue {
         } else {
             format!(", {version}")
         };
+        // 临时表的名字和 Keeper 路径都是本批新生成的。拒绝同名表，避免复用未知布局。
+        let create = if matches!(engine, CatalogueEngine::Temporary) {
+            "CREATE TABLE"
+        } else {
+            "CREATE TABLE IF NOT EXISTS"
+        };
         let engine = engine.name(true);
         let local_sql = format!(
-            "CREATE TABLE IF NOT EXISTS {local} {on_cluster} ({columns}) ENGINE = {engine}('{path}', '{{replica}}'{version}) \
+            "{create} {local} {on_cluster} ({columns}) ENGINE = {engine}('{path}', '{{replica}}'{version}) \
              ORDER BY {order} SETTINGS allow_nullable_key = 1"
         );
         // 同一 job 的所有目录表落在同一 shard，跨表比较不会拆散相同路径或硬链接。
         let public_sql = format!(
-            "CREATE TABLE IF NOT EXISTS {public} {on_cluster} AS {local} \
+            "{create} {public} {on_cluster} AS {local} \
              ENGINE = Distributed(?, ?, ?, cityHash64(?))"
         );
         Ok([local_sql, public_sql])
     }
 }
 
-impl ClickHouseDatabase {
-    pub(super) fn catalogue_write_client(&self, client: &Client) -> Client {
-        if self.catalogue_cluster.is_some() {
-            // 0/1 代次会复用相同 payload，但新一轮确认不能被历史 block 去重吞掉。
-            client
-                .clone()
-                .with_option("insert_deduplication_token", Uuid::new_v4().to_string())
-        } else {
-            client.clone()
+#[derive(Default)]
+pub(super) struct CatalogueWrites {
+    quorum: WriteQuorum,
+    // 仅记录作业的固定目录表。每批新建的临时表不进入缓存。
+    verified: HashSet<String>,
+}
+
+// 写入策略与建表共享同一把锁，避免并发写入沿用建表前的副本信息。
+pub(super) struct CatalogueWrite<'a>(Option<(&'a ClusterCatalogue, MutexGuard<'a, CatalogueWrites>)>);
+
+impl CatalogueWrite<'_> {
+    pub(super) async fn client(&mut self, client: &Client, table: &str) -> Result<Client> {
+        let resolved = self.quorum_client(client).await?;
+        if let Some((cluster, writes)) = &mut self.0
+            && writes.quorum.is_single_replica()
+            && !writes.verified.contains(table)
+        {
+            // IF NOT EXISTS 可能接入其他 Keeper 路径，必须正向核实实际落表的每个分片。
+            let (expected, rows, nodes, paths, invalid) = client
+                .query(
+                    "SELECT ifNull((SELECT count() FROM system.clusters WHERE cluster=?),0), count(), \
+                 uniqExact(_shard_num), uniqExact(zookeeper_path), \
+                 countIf(total_replicas != 1 OR NOT startsWith(zookeeper_path, ?)) \
+                 FROM clusterAllReplicas(?, system.replicas) WHERE database=? AND table=?",
+                )
+                .bind(&cluster.cluster)
+                .bind(format!("/deepsync/catalogue/{}/", cluster.database))
+                .bind(&cluster.cluster)
+                .bind(&cluster.database)
+                .bind(format!("__catalogue_{table}"))
+                .fetch_quorum_one::<(u64, u64, u64, u64, u64)>()
+                .await?;
+            if expected == 0 || rows != expected || nodes != expected || paths != expected || invalid != 0 {
+                return Err(DatabaseError::ConfigError(format!(
+                    "ClickHouse catalogue {table} requires one registered replica per shard on distinct catalogue Keeper paths"
+                )));
+            }
+            writes.verified.insert(table.to_owned());
         }
+        Ok(resolved)
     }
-    pub(super) async fn catalogue_write_guard(&self) -> Option<MutexGuard<'_, ()>> {
-        if self.catalogue_cluster.is_some() {
-            Some(self.generation_lifecycle.writes.lock().await)
-        } else {
-            None
-        }
+
+    pub(super) async fn quorum_client(&self, client: &Client) -> Result<Client> {
+        let Some((cluster, writes)) = &self.0 else {
+            return Ok(client.clone());
+        };
+        // 0/1 代次会复用相同 payload，但新一轮确认不能被历史 block 去重吞掉。
+        Ok(writes
+            .quorum
+            .client(client, &cluster.cluster, &cluster.database)
+            .await?
+            .with_option("insert_deduplication_token", Uuid::new_v4().to_string()))
+    }
+}
+
+impl ClickHouseDatabase {
+    pub(super) async fn catalogue_write_guard(&self) -> CatalogueWrite<'_> {
+        CatalogueWrite(match &self.catalogue_cluster {
+            Some(cluster) => Some((cluster, self.generation_lifecycle.writes.lock().await)),
+            None => None,
+        })
     }
 
     pub(super) async fn create_catalogue_exclusions(&self, table: &str) -> Result<()> {
@@ -156,14 +210,14 @@ impl ClickHouseDatabase {
             table,
             "relative_path String, version_id String,data_unchanged Bool",
             "(relative_path, version_id)",
-            CatalogueEngine::MergeTree,
+            CatalogueEngine::Temporary,
         )
         .await
     }
 
     pub(super) async fn write_catalogue_exclusions(&self, table: &str, paths: &[(String, String, bool)]) -> Result<()> {
-        let _write = self.catalogue_write_guard().await;
-        let client = self.catalogue_write_client(&self.sync_client);
+        let write = self.catalogue_write_guard().await;
+        let client = write.quorum_client(&self.sync_client).await?;
         let mut insert = client.insert::<ExcludeRecord<'_>>(table).await?;
         for (path, version, data_unchanged) in paths {
             insert
@@ -196,19 +250,26 @@ impl ClickHouseDatabase {
             ), &[]).await?;
             return Ok(());
         };
-        self.validate_catalogue_frontend(table).await?;
+        let temporary = matches!(engine, CatalogueEngine::Temporary);
+        if !temporary {
+            self.validate_catalogue_frontend(table).await?;
+        }
         let [local, public] = cluster.create_statements(table, columns, order, engine, identity)?;
-        self.execute(&local, &[]).await?;
-        self.execute(
-            &public,
-            &[
-                cluster.cluster.clone().into(),
-                cluster.database.clone().into(),
-                format!("__catalogue_{table}").into(),
-                cluster.job_id.clone().into(),
-            ],
-        )
-        .await?;
+        check_scan_cancellation()?;
+        let mut writes = self.generation_lifecycle.writes.lock().await;
+        // CREATE 可能接入已有 Keeper 路径。即使 DDL 超时或取消，后续写入也必须重新核对注册副本。
+        if !temporary {
+            *writes = CatalogueWrites::default();
+        }
+        self.sync_client.query(&local).execute_scan().await?;
+        self.sync_client
+            .query(&public)
+            .bind(&cluster.cluster)
+            .bind(&cluster.database)
+            .bind(format!("__catalogue_{table}"))
+            .bind(&cluster.job_id)
+            .execute_scan()
+            .await?;
         Ok(())
     }
 
@@ -222,7 +283,7 @@ impl ClickHouseDatabase {
             .bind(&cluster.cluster)
             .bind(&cluster.database)
             .bind(table)
-            .fetch_all::<(String, String)>()
+            .fetch_quorum_all::<(String, String)>()
             .await?;
         let expected = format!(
             "Distributed('{}','{}','__catalogue_{table}',",
@@ -278,17 +339,18 @@ impl ClickHouseDatabase {
     pub(super) async fn drop_catalogue_table(&self, table: &str) -> Result<()> {
         let public = identifier(table)?;
         if let Some(cluster) = &self.catalogue_cluster {
-            self.execute(
-                &format!("DROP TABLE IF EXISTS {public} {} SYNC", cluster.on_cluster()?),
-                &[],
-            )
-            .await?;
             let local = ClusterCatalogue::local(table)?;
-            self.execute(
-                &format!("DROP TABLE IF EXISTS {local} {} SYNC", cluster.on_cluster()?),
-                &[],
-            )
-            .await?;
+            let on_cluster = cluster.on_cluster()?;
+            check_scan_cancellation()?;
+            let mut writes = self.generation_lifecycle.writes.lock().await;
+            // 删除可部分生效。只撤销目标表的证明，清理本身不依赖拓扑查询。
+            writes.verified.remove(table);
+            for name in [public, local] {
+                self.sync_client
+                    .query(&format!("DROP TABLE IF EXISTS {name} {on_cluster} SYNC"))
+                    .execute_scan()
+                    .await?;
+            }
         } else {
             self.execute(&format!("DROP TABLE IF EXISTS {public}"), &[]).await?;
         }

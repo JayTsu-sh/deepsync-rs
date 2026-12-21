@@ -1,3 +1,4 @@
+import { TASK_ACTIONS } from '../shared/task-rules'
 import { computed, ref, watch, type Ref } from 'vue'
 import { listTasks, type MigrationTask } from '../api/tasks'
 
@@ -20,7 +21,7 @@ export function useAnalysisPage(requestedId: Ref<string>) {
     try {
       const result = await listTasks({ task_type: 'scan' })
       tasks.value = result
-        .filter((task) => task.task_type === 'scan')
+        .filter((task) => task.task_type === 'scan' && TASK_ACTIONS.canAnalyze(task.status))
         .sort((a, b) => Date.parse(b.finished_at ?? b.created_at) - Date.parse(a.finished_at ?? a.created_at))
       chooseTask()
     } finally {

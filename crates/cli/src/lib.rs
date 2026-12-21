@@ -18,7 +18,7 @@ use app::config::redact_command_line;
 use chrono::Local;
 use clap::Parser;
 use tracing::info;
-use utils::app_config::AppConfig;
+use utils::app_config::{AppConfig, ConfigScope};
 use utils::sanitize_job_id;
 use utils::types::LogLevel;
 
@@ -206,7 +206,13 @@ pub async fn cli_match() -> error::Result<()> {
 
     // Initialize Configuration: default_config → -c config_file → build
     let config_contents = include_str!("resources/default_config.toml");
-    AppConfig::init(Some(config_contents), cli.config.as_deref())?;
+    let scope = ConfigScope::All;
+    #[cfg(feature = "remote")]
+    let scope = match &cli.command {
+        Commands::Sync { remote: Some(_), .. } | Commands::Serve { .. } => ConfigScope::WithoutDatabase,
+        _ => scope,
+    };
+    AppConfig::init(Some(config_contents), cli.config.as_deref(), scope)?;
 
     // CLI 参数覆盖（最高优先级）
     if let Some(log_level) = &cli.log_level {
@@ -290,7 +296,7 @@ pub async fn cli_match() -> error::Result<()> {
             #[cfg(feature = "remote")]
             token,
             resume,
-            #[cfg(feature = "remote")]
+            exclusive_target,
             delete_target,
             ..
         } => {
@@ -319,19 +325,20 @@ pub async fn cli_match() -> error::Result<()> {
                 token,
                 raw_command_line,
                 *resume,
-                #[cfg(feature = "remote")]
+                *exclusive_target,
                 *delete_target,
             )
             .await?;
         }
         #[cfg(feature = "remote")]
         Commands::Serve {
+            exclusive_target,
             listen,
             dest_path,
             tls_cert_out,
             token,
         } => {
-            commands::serve_cmd(listen, dest_path, tls_cert_out, token).await?;
+            commands::serve_cmd(listen, dest_path, tls_cert_out, token, *exclusive_target).await?;
         }
         Commands::CopyChanges {
             job_id,

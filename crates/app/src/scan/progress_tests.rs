@@ -23,6 +23,7 @@ async fn manager() -> Result<ConsumerManager> {
             enabled: false,
             batch_size: 256,
             clickhouse: ClickHouseConfig {
+                path_shard_dsns: None,
                 mode: Default::default(),
                 cluster: None,
                 dsn: "http://127.0.0.1:8123".into(),
@@ -58,7 +59,9 @@ async fn resumed_scan_with_an_unnamed_child_in_the_confirmed_prefix_remains_inco
     let mut directory = block("a", 1, 1, true);
     directory.scanned.unknown = 1;
     directory.failed.unknown = 1;
-    progress.push(directory, &statistics).await?;
+    progress
+        .push(directory, &statistics, &ScanCancellation::new(Default::default()))
+        .await?;
     let prefix = progress.checkpoint_counts()?.clone();
     let checkpoint = statistics.checkpoint_for_scan_prefix(&prefix).await?;
     let saved: serde_json::Value = serde_json::from_str(&checkpoint)?;
@@ -77,7 +80,13 @@ async fn resumed_scan_with_an_unnamed_child_in_the_confirmed_prefix_remains_inco
     let resumed: serde_json::Value = serde_json::from_str(&statistics.statistics_checkpoint().await?)?;
     assert_eq!(resumed["report"]["detail"]["error_count"], 1);
     assert_eq!(resumed["stats"]["Full"]["error_stats"]["scan"], 1);
-    progress.push(block("b", 2, 1, true), &statistics).await?;
+    progress
+        .push(
+            block("b", 2, 1, true),
+            &statistics,
+            &ScanCancellation::new(Default::default()),
+        )
+        .await?;
     let result = progress
         .finish_scan(
             TraversalOutcome::Completed(TraversalCompletion::new(ScanTotals::default())),
@@ -125,10 +134,22 @@ async fn live_300_checkpoint_200_and_resume_to_1000_preserve_new_errors_and_diag
     let manager = manager().await?;
     let statistics = manager.task_statistics();
     let mut progress = ScanProgress::new(TraversalOrder::Blocks, ScanCounts::default(), None);
-    progress.push(block("a", 200, 1, true), &statistics).await?;
+    progress
+        .push(
+            block("a", 200, 1, true),
+            &statistics,
+            &ScanCancellation::new(Default::default()),
+        )
+        .await?;
     let prefix = progress.checkpoint_counts()?.clone();
     progress.confirm(vec![1, 2, 3]);
-    progress.push(block("b", 100, 1, false), &statistics).await?;
+    progress
+        .push(
+            block("b", 100, 1, false),
+            &statistics,
+            &ScanCancellation::new(Default::default()),
+        )
+        .await?;
     assert!(progress.checkpoint_counts().is_err());
     assert_eq!(statistics.snapshot().await.unwrap().scanned_entries, 300);
     let checkpoint = statistics.checkpoint_for_scan_prefix(&prefix).await?;
@@ -160,9 +181,21 @@ async fn live_300_checkpoint_200_and_resume_to_1000_preserve_new_errors_and_diag
         after["stats"]["Full"]["error_stats"]
     );
     assert_eq!(statistics.snapshot().await.unwrap().scanned_entries, 200);
-    progress.push(block("b", 100, 1, false), &statistics).await?;
+    progress
+        .push(
+            block("b", 100, 1, false),
+            &statistics,
+            &ScanCancellation::new(Default::default()),
+        )
+        .await?;
     assert_eq!(statistics.snapshot().await.unwrap().scanned_entries, 300);
-    progress.push(block("b", 800, 2, true), &statistics).await?;
+    progress
+        .push(
+            block("b", 800, 2, true),
+            &statistics,
+            &ScanCancellation::new(Default::default()),
+        )
+        .await?;
     assert_eq!(statistics.snapshot().await.unwrap().scanned_entries, 1000);
     assert_eq!(progress.checkpoint_counts()?.scanned.total(), 1000);
     Ok(())
@@ -173,9 +206,27 @@ async fn unordered_root_restart_drops_attempt_counts_and_does_not_offer_a_checkp
     let manager = manager().await?;
     let statistics = manager.task_statistics();
     let mut progress = ScanProgress::new(TraversalOrder::Unordered, ScanCounts::default(), None);
-    progress.push(block("a", 100, 1, false), &statistics).await?;
-    progress.push(block("b", 200, 1, false), &statistics).await?;
-    progress.push(block("a", 150, 2, true), &statistics).await?;
+    progress
+        .push(
+            block("a", 100, 1, false),
+            &statistics,
+            &ScanCancellation::new(Default::default()),
+        )
+        .await?;
+    progress
+        .push(
+            block("b", 200, 1, false),
+            &statistics,
+            &ScanCancellation::new(Default::default()),
+        )
+        .await?;
+    progress
+        .push(
+            block("a", 150, 2, true),
+            &statistics,
+            &ScanCancellation::new(Default::default()),
+        )
+        .await?;
     assert_eq!(statistics.snapshot().await.unwrap().scanned_entries, 350);
     assert!(progress.checkpoint_counts().is_err());
     progress
@@ -188,7 +239,13 @@ async fn unordered_root_restart_drops_attempt_counts_and_does_not_offer_a_checkp
         )
         .await?;
     assert_eq!(statistics.snapshot().await.unwrap().scanned_entries, 0);
-    progress.push(block("a", 500, 1, true), &statistics).await?;
+    progress
+        .push(
+            block("a", 500, 1, true),
+            &statistics,
+            &ScanCancellation::new(Default::default()),
+        )
+        .await?;
     assert_eq!(statistics.snapshot().await.unwrap().scanned_entries, 500);
     assert_eq!(statistics.snapshot().await.unwrap().restarts, 1);
     Ok(())
@@ -218,8 +275,175 @@ async fn recovery_marker_must_match_the_confirmed_cursor_and_order() -> Result<(
     assert!(progress.resumed(&marker, &statistics).await.is_err());
     let mut unordered = ScanProgress::new(TraversalOrder::Unordered, ScanCounts::default(), None);
     assert!(unordered.resumed(&marker, &statistics).await.is_err());
-    progress.push(block("a", 10, 1, false), &statistics).await?;
+    progress
+        .push(
+            block("a", 10, 1, false),
+            &statistics,
+            &ScanCancellation::new(Default::default()),
+        )
+        .await?;
     assert!(progress.finish().is_err());
-    progress.push(block("a", 20, 2, true), &statistics).await?;
+    progress
+        .push(
+            block("a", 20, 2, true),
+            &statistics,
+            &ScanCancellation::new(Default::default()),
+        )
+        .await?;
     progress.finish()
+}
+
+#[tokio::test]
+async fn cancellation_includes_current_unnamed_failures_but_recovery_discards_them() -> Result<()> {
+    let manager = manager().await?;
+    let statistics = manager.task_statistics();
+    for prior in [0, 1] {
+        let mut counts = ScanCounts::default();
+        counts.failed.unknown = prior;
+        let mut progress = ScanProgress::new(TraversalOrder::Blocks, counts, None);
+        progress.observe_unnamed_failure();
+        assert_eq!(progress.checkpoint_counts()?.failed.total(), prior);
+        assert!(matches!(
+            progress.finish_scan(TraversalOutcome::Cancelled, &statistics).await,
+            Err(AppError::ObservationScanIncomplete {entry_failures}) if entry_failures == prior + 1
+        ));
+        let mut directory = block("a", 1, 1, true);
+        directory.failed.unknown = 1;
+        progress
+            .push(directory, &statistics, &ScanCancellation::new(Default::default()))
+            .await?;
+        assert_eq!(progress.observed_failures(), prior + 1);
+        progress
+            .resumed(
+                &TraversalResume {
+                    checkpoint: None,
+                    attempt: 2,
+                },
+                &statistics,
+            )
+            .await?;
+        assert_eq!(progress.observed_failures(), prior);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn unread_prefetch_errors_survive_stop_without_claiming_delivery() -> Result<()> {
+    let manager = manager().await?;
+    let statistics = manager.task_statistics();
+    let mut failures = ReadFailures::new(2);
+    let mut directory = block("pending", 1, 1, false);
+    directory.failed.unknown = 1;
+    failures.observe(&ResumableScanItem::Statistics(Box::new(directory)));
+    let error = failures
+        .settle(Err(AppError::ObservationScanIncomplete { entry_failures: 1 }))
+        .unwrap_err();
+    assert!(matches!(
+        error,
+        AppError::ObservationScanIncomplete { entry_failures: 3 }
+    ));
+    statistics.finish_incomplete_scan(3).await;
+    let saved: serde_json::Value = serde_json::from_str(&statistics.statistics_checkpoint().await?)?;
+    assert_eq!(saved["callback"]["diagnostics_incomplete"], true);
+    Ok(())
+}
+
+#[tokio::test]
+async fn cancellation_before_statistics_lock_preserves_failed_revision() -> Result<()> {
+    let manager = manager().await?;
+    let statistics = manager.task_statistics();
+    let mut progress = ScanProgress::new(TraversalOrder::Blocks, ScanCounts::default(), None);
+    let cancel = ScanCancellation::new(Default::default());
+    let mut directory = block("a", 1, 1, false);
+    directory.failed.unknown = 1;
+    cancel.cancel();
+    assert!(
+        progress
+            .push(directory, &statistics, &cancel)
+            .await
+            .unwrap_err()
+            .is_confirmed_cancellation()
+    );
+    assert_eq!(progress.observed_failures(), 1);
+    assert!(progress.checkpoint_counts().is_err());
+    Ok(())
+}
+
+#[tokio::test]
+async fn incomplete_directory_updates_live_statistics_without_becoming_a_checkpoint() -> Result<()> {
+    for outcome in [ListingOutcome::Interrupted, ListingOutcome::Unreadable] {
+        let manager = manager().await?;
+        let statistics = manager.task_statistics();
+        let mut progress = ScanProgress::new(TraversalOrder::Blocks, ScanCounts::default(), None);
+        let mut directory = block("a", 1, 1, true);
+        directory.outcome = Some(outcome);
+        let expected = directory_counts(&directory);
+        assert!(
+            progress
+                .push(directory, &statistics, &ScanCancellation::new(Default::default()))
+                .await
+                .is_err()
+        );
+        assert_eq!(statistics.snapshot().await.unwrap().counts, expected);
+        assert!(progress.checkpoint_counts().is_err());
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn replay_of_mixed_entries_matches_uninterrupted_scan_in_every_counter()
+-> std::result::Result<(), Box<dyn std::error::Error>> {
+    async fn scan(restart: bool) -> Result<ScanCounts> {
+        let manager = manager().await?;
+        let statistics = manager.task_statistics();
+        let mut progress = ScanProgress::new(TraversalOrder::Blocks, ScanCounts::default(), None);
+        let mut first = block("a", 190, 1, true);
+        first.scanned.symlinks = 9;
+        first.retained.symlinks = 7;
+        first.filtered.symlinks = 2;
+        first.scanned.unknown = 1;
+        first.failed.unknown = 1;
+        progress
+            .push(first, &statistics, &ScanCancellation::new(Default::default()))
+            .await?;
+        let prefix = progress.checkpoint_counts()?.clone();
+        progress.confirm(vec![1]);
+        if restart {
+            let mut partial = block("b", 90, 1, false);
+            partial.scanned.symlinks = 10;
+            partial.filtered.symlinks = 10;
+            progress
+                .push(partial, &statistics, &ScanCancellation::new(Default::default()))
+                .await?;
+            assert_eq!(statistics.scanned_entries().await, 300);
+            assert!(progress.checkpoint_counts().is_err());
+            progress
+                .resumed(
+                    &TraversalResume {
+                        attempt: 2,
+                        checkpoint: Some(Checkpoint::from_bytes(vec![1].into())),
+                    },
+                    &statistics,
+                )
+                .await?;
+            assert_eq!(statistics.snapshot().await.unwrap().counts, prefix);
+        }
+        let mut last = block("b", 780, 1, true);
+        last.scanned.symlinks = 20;
+        last.filtered.symlinks = 12;
+        last.retained.symlinks = 8;
+        progress
+            .push(last, &statistics, &ScanCancellation::new(Default::default()))
+            .await?;
+        let counts = statistics.snapshot().await.unwrap().counts;
+        assert_eq!(&counts, progress.checkpoint_counts()?);
+        Ok(counts)
+    }
+    let resumed = scan(true).await?;
+    assert_eq!(resumed, scan(false).await?);
+    assert_eq!(resumed.scanned.total(), 1000);
+    assert_eq!(resumed.filtered.symlinks, 14);
+    assert_eq!(resumed.retained.symlinks, 15);
+    assert_eq!(resumed.failed.unknown, 1);
+    Ok(())
 }

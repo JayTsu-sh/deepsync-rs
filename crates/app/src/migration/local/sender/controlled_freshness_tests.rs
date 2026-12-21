@@ -229,15 +229,15 @@ impl Metadata for OpaqueMetadata {
     ) -> Result<(), StorageRoleFailure> {
         self.inner.apply(path, value, cancel).await
     }
-    fn supports_bound_directory_metadata(&self) -> bool {
-        self.inner.supports_bound_directory_metadata()
+    fn supports_bound_metadata(&self, kind: EntryKind) -> bool {
+        self.inner.supports_bound_metadata(kind)
     }
-    async fn apply_bound_directory(
-        &self, path: &StoragePath, expected: EntryIdentityKey, mutations: Vec<MetadataMutation>,
+    async fn apply_bound_entry(
+        &self, kind: EntryKind, path: &StoragePath, expected: EntryIdentityKey, mutations: Vec<MetadataMutation>,
         cancel: CancellationToken,
     ) -> Result<(), MetadataBatchFailure> {
         self.inner
-            .apply_bound_directory(path, expected, mutations, cancel)
+            .apply_bound_entry(kind, path, expected, mutations, cancel)
             .await
     }
 }
@@ -443,17 +443,17 @@ impl Metadata for ReplaceBeforeMetadata {
         self.inner.apply(path, mutation, cancel).await
     }
 
-    fn supports_bound_directory_metadata(&self) -> bool {
-        self.inner.supports_bound_directory_metadata()
+    fn supports_bound_metadata(&self, kind: EntryKind) -> bool {
+        self.inner.supports_bound_metadata(kind)
     }
 
-    async fn apply_bound_directory(
-        &self, path: &StoragePath, identity: EntryIdentityKey, mutations: Vec<MetadataMutation>,
+    async fn apply_bound_entry(
+        &self, kind: EntryKind, path: &StoragePath, identity: EntryIdentityKey, mutations: Vec<MetadataMutation>,
         cancel: CancellationToken,
     ) -> Result<(), MetadataBatchFailure> {
         self.replace_once();
         self.inner
-            .apply_bound_directory(path, identity, mutations, cancel)
+            .apply_bound_entry(kind, path, identity, mutations, cancel)
             .await
     }
 }

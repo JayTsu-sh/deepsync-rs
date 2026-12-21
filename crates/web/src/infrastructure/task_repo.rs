@@ -14,6 +14,23 @@ impl SqliteTaskRepo {
     pub fn new(pool: SqlitePool) -> Self {
         Self { pool }
     }
+
+    async fn check_change(&self, id: &str, operation: &str, changed: u64) -> Result<()> {
+        if changed != 0 {
+            return Ok(());
+        }
+        let current: Option<String> = sqlx::query_scalar("SELECT status FROM migration_tasks WHERE id=?")
+            .bind(id)
+            .fetch_optional(&self.pool)
+            .await?;
+        match current {
+            Some(status) => Err(WebError::InvalidTaskState {
+                status,
+                operation: operation.into(),
+            }),
+            None => Err(WebError::TaskNotFound(id.into())),
+        }
+    }
 }
 
 #[async_trait]
@@ -110,33 +127,32 @@ impl TaskRepository for SqliteTaskRepo {
     async fn update(&self, task: &MigrationTask) -> Result<()> {
         let config_json = serde_json::to_string(&task.config)?;
 
+        // 端点变更可能在读取任务后提交。只有重置回执可以清除此标志。
         let result = sqlx::query(
-            "UPDATE migration_tasks SET name = ?, source_endpoint_id = ?, source_path_id = ?, config_json = ? WHERE id = ?",
+            "UPDATE migration_tasks SET name = ?, source_endpoint_id = ?, source_path_id = ?, config_json = ?
+             WHERE id = ? AND status NOT IN ('running','deleting')
+             AND (task_type!='scan' OR ? OR NOT coalesce(json_extract(config_json,'$.reset_scan_on_start'),0))",
         )
         .bind(&task.name)
         .bind(&task.source_endpoint_id)
         .bind(&task.source_path_id)
         .bind(&config_json)
         .bind(&task.id)
+        .bind(task.needs_scan_reset())
         .execute(&self.pool)
         .await?;
 
-        if result.rows_affected() == 0 {
-            return Err(WebError::TaskNotFound(task.id.clone()));
-        }
-        Ok(())
+        self.check_change(&task.id, "update", result.rows_affected()).await
     }
 
     async fn delete(&self, id: &str) -> Result<()> {
-        let result = sqlx::query("DELETE FROM migration_tasks WHERE id = ?")
-            .bind(id)
-            .execute(&self.pool)
-            .await?;
+        let result =
+            sqlx::query("DELETE FROM migration_tasks WHERE id = ? AND (started_at IS NULL OR status='deleting')")
+                .bind(id)
+                .execute(&self.pool)
+                .await?;
 
-        if result.rows_affected() == 0 {
-            return Err(WebError::TaskNotFound(id.to_string()));
-        }
-        Ok(())
+        self.check_change(id, "delete", result.rows_affected()).await
     }
 }
 

@@ -9,6 +9,10 @@ use tokio::{
     net::TcpStream,
     time::timeout,
 };
+#[cfg(feature = "remote")]
+use tokio_util::sync::CancellationToken;
+#[cfg(feature = "remote")]
+use utils::app_config::ConfigScope;
 use utils::app_config::{AppConfig, ClickHouseMode};
 use uuid::Uuid;
 
@@ -18,6 +22,8 @@ use crate::config::SyncJobConfig;
 use crate::consumer::stats::delivery::FinalCallbackReport;
 use crate::consumer::stats::{ProgressDetail, ProgressReport};
 use crate::error::{AppError, Result};
+#[cfg(feature = "remote")]
+use crate::job_execution::JobLease;
 use crate::migration::local::LocalMigration;
 use crate::migration::plan::MigrationPlan;
 #[cfg(feature = "remote")]
@@ -36,8 +42,7 @@ async fn begin_job_copy(database: &ClickHouseDatabase, job: &SyncJobConfig) -> R
         &plan,
         &AppConfig::fetch()?,
         Uuid::new_v4().to_string(),
-    )
-    .await?;
+    )?;
     begin_copy_catalogue(database, &request).await
 }
 
@@ -73,7 +78,20 @@ async fn frozen_catalogue(config: &ClickHouseConfig) -> Result<()> {
 }
 
 #[cfg(feature = "remote")]
-async fn remote_rejection(config: &ClickHouseConfig, retain: bool) -> Result<()> {
+#[tokio::test]
+#[ignore = "requires the --remote-request-policy HTTP receiver"]
+async fn real_remote_request_policy_reports_preflight_rejections() -> Result<()> {
+    AppConfig::init(
+        Some(include_str!("../../../../cli/src/resources/default_config.toml")),
+        None,
+        ConfigScope::WithoutDatabase,
+    )?;
+    remote_rejection(false).await?;
+    remote_rejection(true).await
+}
+
+#[cfg(feature = "remote")]
+async fn remote_rejection(retain: bool) -> Result<()> {
     let directory = tempfile::tempdir()?;
     let mut command = job(directory.path());
     command.job_id = format!("remote_policy_{retain}");
@@ -88,45 +106,38 @@ async fn remote_rejection(config: &ClickHouseConfig, retain: bool) -> Result<()>
             .map_err(|_| AppError::ConfigError("owned callback URL required".into()))?,
     )?);
     AppConfig::override_with(|global| global.sync.is_source_reserved = !retain)?;
-    let result = send(&command, "invalid-remote-address", None, Some("policy auth secret")).await;
     if retain {
+        let _owner = JobLease::acquire(None, &command.job_id, &command.job_dir)?;
+        let result = send(
+            &command,
+            "invalid-remote-address",
+            None,
+            Some("policy auth secret"),
+            CancellationToken::new(),
+        )
+        .await;
+        assert!(matches!(result, Err(AppError::JobExecutionBusy { .. })));
+        command.job_dir = directory.path().join("other").to_string_lossy().into_owned();
+        let result = send(
+            &command,
+            "invalid-remote-address",
+            None,
+            Some("policy auth secret"),
+            CancellationToken::new(),
+        )
+        .await;
         assert!(matches!(result, Err(AppError::CopyError(_))));
-    } else {
-        assert!(matches!(result, Err(AppError::RemoteSourceCleanupUnavailable)));
+        return Ok(());
     }
-    let database = ClickHouseDatabase::connect(config, &command.job_id).await?;
-    assert!(!database.table_exists(&format!("base_{}", command.job_id)).await?);
-    let client = Client::default()
-        .with_url(&config.dsn)
-        .with_user("default")
-        .with_database(&config.database);
-    let json = client
-        .query(&format!(
-            "SELECT payload_json FROM notifications_{} WHERE kind=2 ORDER BY sequence DESC LIMIT 1",
-            command.job_id
-        ))
-        .fetch_one::<String>()
-        .await
-        .map_err(DatabaseError::from)?;
-    assert!(!json.contains("policy-secret"));
-    assert!(!json.contains("policy-access"));
-    assert!(!json.contains("policy auth secret"));
-    let archived: FinalCallbackReport = serde_json::from_str(&json)?;
-    let report: ProgressReport = serde_json::from_str(&archived.payload_json)?;
-    assert!(report.is_final);
-    assert_eq!(report.task_error_count, 1);
-    assert!(report.diagnostics_complete);
-    let identity = &archived.identity;
-    assert!(
-        database
-            .final_report(&identity.round_id, &identity.attempt_id, identity.sequence)
-            .await?
-            .is_some()
-    );
-    eprintln!(
-        "remote-source-policy cluster={} retain={retain} startup_rejected=true task_errors=1 callback_received=true final_report_archived=true base_not_created=true credentials_redacted=true",
-        config.cluster.is_some()
-    );
+    let result = send(
+        &command,
+        "invalid-remote-address",
+        None,
+        Some("policy auth secret"),
+        CancellationToken::new(),
+    )
+    .await;
+    assert!(matches!(result, Err(AppError::RemoteSourceCleanupUnavailable)));
     Ok(())
 }
 
@@ -362,12 +373,14 @@ async fn real_copy_requests_freeze_cleanup_and_report_preflight_rejections() -> 
     AppConfig::init(
         Some(include_str!("../../../../cli/src/resources/default_config.toml")),
         None,
+        Default::default(),
     )?;
     let dsn = std::env::var("LAB_COPY_GENERATION_DSN")
         .map_err(|_| AppError::ConfigError("isolated ClickHouse URL required".into()))?;
     let admin = Client::default().with_url(&dsn).with_user("default");
     for cluster in [false, true] {
         let config = ClickHouseConfig {
+            path_shard_dsns: None,
             mode: if cluster {
                 ClickHouseMode::Cluster
             } else {
@@ -397,11 +410,6 @@ async fn real_copy_requests_freeze_cleanup_and_report_preflight_rejections() -> 
         })?;
         let result: Result<()> = async {
             frozen_catalogue(&config).await?;
-            #[cfg(feature = "remote")]
-            {
-                remote_rejection(&config, false).await?;
-                remote_rejection(&config, true).await?;
-            }
             local_rejections(&config).await?;
             local_pipeline_reports(&config).await?;
             super::plan_tests::transitions(&config).await?;

@@ -278,21 +278,22 @@ impl ConsumerManager {
 
     /// 在 consumer 任务已经退出后，把任务级失败写入同一份最终统计。
     pub async fn record_task_failures(&self, failures: &[String]) {
+        for reason in failures {
+            self.record_task_diagnostic(ErrorEvent::Scan, PathBuf::new(), reason.clone())
+                .await;
+        }
+    }
+
+    pub(crate) async fn record_task_diagnostic(&self, event: ErrorEvent, path: PathBuf, reason: String) {
         let Some(stats_consumer) = &self.stats_consumer else {
             return;
         };
-        for reason in failures {
-            let mut state = stats_consumer.lock().await;
-            state.callback.task_error_count = state.callback.task_error_count.saturating_add(1);
-            drop(state);
-            let message = StorageEntryMessage::Diagnostic {
-                event: ErrorEvent::Scan,
-                path: PathBuf::new(),
-                reason: reason.clone(),
-            };
-            if let Err(error) = journal::record(stats_consumer, &message).await {
-                StatisticConsumer::diagnostic_failure(stats_consumer, error).await;
-            }
+        let mut state = stats_consumer.lock().await;
+        state.callback.task_error_count = state.callback.task_error_count.saturating_add(1);
+        drop(state);
+        let message = StorageEntryMessage::Diagnostic { event, path, reason };
+        if let Err(error) = journal::record(stats_consumer, &message).await {
+            StatisticConsumer::diagnostic_failure(stats_consumer, error).await;
         }
     }
 
@@ -686,7 +687,7 @@ mod resume_tests {
                 total_name_length: 0,
                 max_name_length: 0,
             },
-            extensions: vec![],
+            extensions: Default::default(),
             ages: vec![],
             sizes: vec![],
             events: [
@@ -706,9 +707,12 @@ mod resume_tests {
             })
             .collect(),
         };
-        manager.task_statistics().reconcile_scan_statistics(values).await;
-        let checkpoint = manager.task_statistics().statistics_checkpoint().await?;
-        manager.task_statistics().restore_statistics(&checkpoint).await?;
+        manager.task_statistics().reconcile_scan_statistics(values).await?;
+        let mut checkpoint = manager.task_statistics().statistics_checkpoint().await?;
+        manager
+            .task_statistics()
+            .restore_statistics(&mut checkpoint, &Default::default())
+            .await?;
         let stats = manager
             .stats_consumer
             .as_ref()
@@ -758,12 +762,15 @@ mod resume_tests {
             copy_pipeline_prepared: false,
             copy_database_execution: None,
         };
-        let json = manager.task_statistics().statistics_checkpoint().await?;
+        let mut json = manager.task_statistics().statistics_checkpoint().await?;
         assert!(
             !json.contains("redacted"),
             "runtime command must not enter durable statistics"
         );
-        manager.task_statistics().restore_statistics(&json).await?;
+        manager
+            .task_statistics()
+            .restore_statistics(&mut json, &Default::default())
+            .await?;
         let restored = manager
             .stats_consumer
             .as_ref()

@@ -9,7 +9,7 @@ use data_mover::{
     },
 };
 
-use crate::error::storage::Result;
+use crate::error::storage::{Result, StorageError};
 use crate::scan::source::WalkOptions;
 use crate::storage_factory::StorageContext;
 
@@ -20,16 +20,20 @@ pub(crate) struct TraversalExecution {
 }
 
 impl StorageContext {
-    pub(crate) fn start_traversal(
-        &self, request: TraversalRequest, options: &WalkOptions,
+    pub(super) fn start_traversal(
+        &self, request: TraversalRequest, options: &WalkOptions, resume: Option<TraversalRecoveryResume>,
     ) -> Result<TraversalExecution> {
-        self.start_traversal_with_resume(request, options, TraversalRecoveryResume::Checkpoint)
-    }
-
-    pub(crate) fn start_traversal_with_resume(
-        &self, request: TraversalRequest, options: &WalkOptions, resume: TraversalRecoveryResume,
-    ) -> Result<TraversalExecution> {
-        let Some((config, recovery_window)) = self.reconnect_config.clone().zip(options.recovery_window) else {
+        // 只有能处理 Resumed 的扫描消费者才可以选择重放。
+        let recovery = match (options.recovery_window, resume) {
+            (Some(_), None) => {
+                return Err(StorageError::ConfigError(
+                    "Traversal recovery requires a scan resume consumer".into(),
+                ));
+            }
+            (Some(window), Some(mode)) => Some((window, mode)),
+            (None, _) => None,
+        };
+        let Some(((recovery_window, resume), config)) = recovery.zip(self.reconnect_config.as_ref()) else {
             let (source, failure) = ScanFailureSignal::source(&self.roles, options.operation_timeout)?;
             return Ok(TraversalExecution {
                 session: source.traverse(request),
@@ -37,6 +41,7 @@ impl StorageContext {
                 recovery: None,
             });
         };
+        let config = Arc::clone(config);
         let reconnect: TraversalReconnect = Arc::new(move || {
             let config = (*config).clone();
             Box::pin(storage::connect_backend(config))
@@ -77,4 +82,4 @@ fn log_recovery(status: TraversalRecoveryStatus) {
 
 #[cfg(test)]
 #[path = "recovery_tests.rs"]
-mod tests;
+pub(super) mod tests;

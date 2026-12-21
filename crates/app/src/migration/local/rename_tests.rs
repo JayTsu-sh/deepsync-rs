@@ -1,7 +1,10 @@
 //! 真实目录查询与 Local 命名空间：无过滤保留源迁移确认缺失后执行 rename。
 use crate::migration::target_absence::SourceAbsenceCheck;
 use crate::migration_fixtures::request;
-use std::time::Duration;
+#[cfg(unix)]
+use std::os::unix::fs::symlink;
+use std::path::Path;
+use std::time::{Duration, UNIX_EPOCH};
 use std::{fs, iter, sync::Arc};
 use task_model::migration::CopyGenerationPhase;
 
@@ -17,7 +20,7 @@ use tokio_util::sync::CancellationToken;
 use utils::app_config::ClickHouseMode;
 use uuid::Uuid;
 
-use super::target_reconciliation::apply_deletions_and_renames;
+use super::target_reconciliation::{TargetAccess, apply_deletions_and_renames};
 use crate::broadcast::BroadcastForwarder;
 use crate::error::{AppError, Result, StorageError};
 use crate::migration::entry::EntryCopy;
@@ -26,9 +29,14 @@ use crate::migration::file_copy::metadata::set_entry_metadata;
 use crate::observed_fixtures::observation;
 use crate::storage_factory::{CreateStorageOptions, create_storage};
 
+#[cfg(unix)]
+#[path = "root_replacement_tests.rs"]
+mod root_replacement_tests;
+
 async fn apply_case(config: &ClickHouseConfig, case: &str) -> Result<()> {
     let reserved = true;
     let directory = case == "directory";
+    let link = case == "symlink";
     let changed_failure = case == "change_failed";
     let rename_failure = case == "rename_failed";
     let cancelled = case == "cancelled";
@@ -38,7 +46,13 @@ async fn apply_case(config: &ClickHouseConfig, case: &str) -> Result<()> {
     database.begin_copy_generation(&request("same-plan", true)).await?;
     let source_root = tempdir()?;
     let target_root = tempdir()?;
-    if directory {
+    if link {
+        #[cfg(unix)]
+        {
+            symlink("target", source_root.path().join("new"))?;
+            symlink("target", target_root.path().join("old"))?;
+        }
+    } else if directory {
         std::fs::create_dir(source_root.path().join("new"))?;
         std::fs::create_dir(target_root.path().join("old"))?;
         std::fs::write(source_root.path().join("new/child"), b"payload")?;
@@ -51,7 +65,9 @@ async fn apply_case(config: &ClickHouseConfig, case: &str) -> Result<()> {
         std::fs::create_dir(target_root.path().join("new"))?;
         std::fs::write(target_root.path().join("new/keep"), b"unowned target")?;
     }
-    let kind = if directory {
+    let kind = if link {
+        EntryKind::Symlink
+    } else if directory {
         EntryKind::Directory
     } else {
         EntryKind::File
@@ -62,7 +78,7 @@ async fn apply_case(config: &ClickHouseConfig, case: &str) -> Result<()> {
             path.into(),
             kind,
             if changed_failure && path == "new" { 8 } else { 7 },
-            [0; 3],
+            [0, if link && path == "new" { 2_000_000_000 } else { 0 }, 0],
             None,
             Some(b"stable-source".to_vec()),
             None,
@@ -74,6 +90,9 @@ async fn apply_case(config: &ClickHouseConfig, case: &str) -> Result<()> {
     let target =
         Arc::new(create_storage(&target_root.path().to_string_lossy(), CreateStorageOptions::default()).await?);
     set_entry_metadata(target.storage(), &entry("old"), None).await?;
+    if link {
+        set_entry_metadata(source.storage(), &entry("new"), None).await?;
+    }
     database.batch_insert_base_record(&[entry("old").into()]).await?;
     database.commit_scan_generation().await?;
     database
@@ -98,7 +117,7 @@ async fn apply_case(config: &ClickHouseConfig, case: &str) -> Result<()> {
         &database,
         &source,
         &target,
-        reserved,
+        TargetAccess::Exclusive,
         EntryCopy {
             job_id: &job,
             job_dir: "",
@@ -114,7 +133,7 @@ async fn apply_case(config: &ClickHouseConfig, case: &str) -> Result<()> {
     )
     .await;
     assert!(
-        source_root.path().join("new").exists(),
+        source_root.path().join("new").symlink_metadata().is_ok(),
         "source purge belongs to target-ready cleanup"
     );
     assert_eq!(
@@ -131,7 +150,10 @@ async fn apply_case(config: &ClickHouseConfig, case: &str) -> Result<()> {
         assert!(received.try_recv().is_err());
         return Ok(());
     }
-    assert_eq!(target_root.path().join("old").exists(), rename_failure);
+    assert_eq!(
+        target_root.path().join("old").symlink_metadata().is_ok(),
+        rename_failure
+    );
     let path = if directory { "new/child" } else { "new" };
     if changed_failure || rename_failure {
         assert!(result.is_err());
@@ -181,7 +203,23 @@ async fn apply_case(config: &ClickHouseConfig, case: &str) -> Result<()> {
         }
     } else {
         result?;
-        assert_eq!(std::fs::read(target_root.path().join(path))?, b"payload");
+        if link {
+            let moved = target_root.path().join(path);
+            assert_eq!(fs::read_link(&moved)?, Path::new("target"));
+            assert_eq!(
+                moved.symlink_metadata()?.modified()?,
+                UNIX_EPOCH + Duration::from_secs(2)
+            );
+            assert!(matches!(
+                received.try_recv(),
+                Ok(StorageEntryMessage::Changed {
+                    kind: ChangeKind::MetadataOnly,
+                    ..
+                })
+            ));
+        } else {
+            assert_eq!(std::fs::read(target_root.path().join(path))?, b"payload");
+        }
         assert!(
             matches!(received.try_recv(), Ok(StorageEntryMessage::Renamed((from, to)))
             if from.path().as_str()=="old" && to.path().as_str()=="new")
@@ -297,7 +335,7 @@ async fn directory_deletions(config: &ClickHouseConfig, case: DirectoryCase) -> 
         &database,
         &source,
         &target,
-        true,
+        TargetAccess::Exclusive,
         EntryCopy {
             job_id: &job,
             job_dir: "",
@@ -412,6 +450,7 @@ async fn directory_deletions(config: &ClickHouseConfig, case: DirectoryCase) -> 
         [
             ("old/gone", Some("absent"), Some("deleted")),
             ("old/sub/recreated", Some("present"), Some("preserved")),
+            ("old/sub/removed", Some("absent"), Some("deleted")),
             ("old/sub/removed/gone", Some("absent"), Some("deleted")),
         ]
     );
@@ -426,6 +465,7 @@ async fn real_retained_incremental_applies_confirmed_rename() -> Result<()> {
     let admin = Client::default().with_url(&dsn).with_user("default");
     for cluster in [false, true] {
         let config = ClickHouseConfig {
+            path_shard_dsns: None,
             mode: if cluster {
                 ClickHouseMode::Cluster
             } else {
@@ -450,6 +490,10 @@ async fn real_retained_incremental_applies_confirmed_rename() -> Result<()> {
             .await
             .map_err(DatabaseError::from)?;
         let result: Result<()> = async {
+            #[cfg(unix)]
+            root_replacement_tests::after_first_deletion(&config).await?;
+            #[cfg(unix)]
+            apply_case(&config, "symlink").await?;
             for case in [
                 DirectoryCase::ChildOut,
                 DirectoryCase::ReplayedParent,

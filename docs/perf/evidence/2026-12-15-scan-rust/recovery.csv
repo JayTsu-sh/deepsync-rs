@@ -1,0 +1,17 @@
+v,mode,shards,phase,committed,queries,exceptions,checkpoint_acks,changed_count,deleted_count
+B,single,0,full_stop,0,44,0,1,,
+B,single,0,full_resume,1,101,0,5,,
+B,single,0,incremental_stop,0,41,0,1,0,0
+B,single,0,incremental_resume,1,160,0,7,2,4097
+B,cluster,1,full_stop,0,49,0,1,,
+B,cluster,1,full_resume,1,116,0,5,,
+B,cluster,1,incremental_stop,0,39,0,1,0,0
+B,cluster,1,incremental_resume,1,172,0,5,2,4097
+E,single,0,full_stop,0,44,0,1,,
+E,single,0,full_resume,1,101,0,5,,
+E,single,0,incremental_stop,0,41,0,1,0,0
+E,single,0,incremental_resume,1,151,0,7,2,4097
+E,cluster,3,full_stop,0,50,0,1,,
+E,cluster,3,full_resume,1,116,0,5,,
+E,cluster,3,incremental_stop,0,39,0,1,0,0
+E,cluster,3,incremental_resume,1,155,0,5,2,4097

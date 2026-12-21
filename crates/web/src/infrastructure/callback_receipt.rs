@@ -14,23 +14,25 @@ pub async fn receive(
     transaction: &mut Transaction<'_, Sqlite>, submission: ProgressSubmission<'_>,
 ) -> Result<ProgressReceipt> {
     let task_id = &submission.progress.task_id;
-    let status: Option<String> = sqlx::query_scalar("SELECT status FROM migration_tasks WHERE id=?")
-        .bind(task_id)
-        .fetch_optional(&mut **transaction)
-        .await?;
-    let status = status.ok_or_else(|| WebError::TaskNotFound(task_id.clone()))?;
+    let (running, started): (bool, Option<String>) =
+        sqlx::query_as("SELECT status='running',started_at FROM migration_tasks WHERE id=?")
+            .bind(task_id)
+            .fetch_optional(&mut **transaction)
+            .await?
+            .ok_or_else(|| WebError::TaskNotFound(task_id.clone()))?;
     validate_submission(&submission)?;
-    // 结束的本任务执行仍可补投明细；未知或其他任务的执行不得向本任务写入。
-    let execution_running = if let Some(execution_id) = submission.execution_id {
-        let execution_status: Option<String> =
-            sqlx::query_scalar("SELECT status FROM task_executions WHERE id=? AND task_id=?")
+    // 历史执行仍可补投明细。启动后只有对应当前执行的回调才能重建进度和统计。
+    let current_execution = if let Some(execution_id) = submission.execution_id {
+        let (active, version): (bool, String) =
+            sqlx::query_as("SELECT status='running',started_at FROM task_executions WHERE id=? AND task_id=?")
                 .bind(execution_id)
                 .bind(task_id)
                 .fetch_optional(&mut **transaction)
-                .await?;
-        Some(execution_status.ok_or_else(invalid_callback)? == "running")
+                .await?
+                .ok_or_else(invalid_callback)?;
+        active && started.as_ref().is_none_or(|start| *start == version)
     } else {
-        None
+        started.is_none()
     };
     if let Some(batch) = submission.diagnostics {
         store_batch(transaction, task_id, batch).await?;
@@ -49,12 +51,7 @@ pub async fn receive(
         (Some(_), None) | (None, None) => true,
         (None, Some(_)) => false,
     };
-    if let Some(running) = execution_running {
-        accepted &= running;
-    }
-    if submission.progress.is_final && status != "running" {
-        accepted = false;
-    }
+    accepted &= running && current_execution;
     if accepted {
         store_progress(transaction, &submission).await?;
     }

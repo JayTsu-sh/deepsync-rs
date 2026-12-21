@@ -1,19 +1,26 @@
 //! 扫描持久化接口：单机按作业分表；集群使用按 job_id 隔离的共享表。
 use crate::execution::queries::check_scan_cancellation;
+use crate::execution::read::QuorumRead;
 use crate::scan::cluster::ClusterScanStore;
 use crate::schema::entry::EntrySummary as StorageEntryRecord;
 use crate::{
     ClickHouseConfig, ClickHouseDatabase, DatabaseError, INCREMENTAL_SCAN_TABLE_BASE_NAME, Result,
     get_scan_base_table_name,
 };
+use clickhouse::Client;
 use data_mover::model::ObservedEntry;
 use std::{future::Future, sync::Arc, time::Instant};
 use task_model::observation::ObservedScanEvent;
+use tokio_util::sync::CancellationToken;
 
 pub mod analysis;
 mod checkpoint;
 mod commit;
+mod extensions;
+pub use extensions::ExtensionSummary;
+pub(crate) use extensions::extension_summary;
 pub(crate) mod model;
+pub use cluster::layout::FullScanPlan;
 pub use model::*;
 pub(crate) mod candidate_cache;
 pub(crate) mod cluster;
@@ -91,6 +98,25 @@ pub struct ScanStore {
     cuts: ScanCuts,
 }
 
+/// 区分全量、检查点、临时表和增量写入，空候选集也保留增量语义。
+#[derive(Clone, Copy)]
+pub enum ObservationTarget<'a> {
+    Full,
+    Checkpointed,
+    Temporary,
+    /// 候选事件已持久化，随当前基线保存这些候选的可校验摘要。
+    Incremental(&'a [ObservedScanEvent]),
+}
+
+impl<'a> ObservationTarget<'a> {
+    pub(crate) fn candidates(self) -> &'a [ObservedScanEvent] {
+        match self {
+            Self::Incremental(events) => events,
+            _ => &[],
+        }
+    }
+}
+
 macro_rules! delegate {
     ($($name:ident($($param:ident:$ty:ty),*) -> $ret:ty;)*) => {$ (
         pub async fn $name(&self,$($param:$ty),*) -> $ret {
@@ -103,6 +129,15 @@ impl ScanStore {
     pub(crate) async fn ensure_metadata_available(config: &ClickHouseConfig, job: &str) -> Result<()> {
         ScanCuts::ensure_metadata_available(config, job).await
     }
+    /// 仅在普通全量使用分片入口期间探测它们，守卫随流水线收尾释放。
+    pub fn begin_full_scan(&self) -> Option<(FullScanPlan, impl Drop + use<>)> {
+        let Store::Cluster(store) = &self.inner else {
+            return None;
+        };
+        let plan = store.full_scan_plan()?;
+        Some((plan, self.queries.execution().monitor_path_shards()))
+    }
+
     /// 集群批次独享临时分区，连接池与扫描轮次共享；单机串行写入。
     pub fn batch_writer(&self) -> Option<Self> {
         match &self.inner {
@@ -117,6 +152,10 @@ impl ScanStore {
     }
 
     pub fn new(config: &ClickHouseConfig, job_id: &str) -> Result<Self> {
+        Self::build(config, job_id).map(|(store, _)| store)
+    }
+
+    fn build(config: &ClickHouseConfig, job_id: &str) -> Result<(Self, Client)> {
         let cluster = config.cluster_name()?;
         let queries = ScanQueryCancellation::new(config, cluster, job_id)?;
         let client = queries.data_client(config)?;
@@ -124,13 +163,54 @@ impl ScanStore {
             Some(cluster) => Store::Cluster(ClusterScanStore::with_client(config, cluster, job_id, client.clone())?),
             None => Store::Single(ClickHouseDatabase::with_client(config, job_id, client.clone())?),
         };
-        Ok(Self {
-            cuts: ScanCuts::with_client(config, job_id, queries.comment(), client)?,
+        let store = Self {
+            cuts: ScanCuts::with_client(config, job_id, queries.comment(), client.clone())?,
             inner,
             job_id: job_id.into(),
             queries,
+        };
+        Ok((store, client))
+    }
+
+    /// 绑定前先构造清理所需的存储，再只读验证数据库、集群和可选的扫描布局。
+    pub fn preflight_binding(
+        config: &ClickHouseConfig, job_id: &str, check_scan_layout: bool,
+    ) -> Result<impl Future<Output = Result<()>>> {
+        let (store, client) = Self::build(config, job_id)?;
+        let database = client
+            .query("SELECT count() FROM system.databases WHERE name=currentDatabase() AND name=?")
+            .bind(&config.database);
+        let execution = check_scan_layout.then(|| store.queries.execution());
+        let check = with_scan_cancellation(CancellationToken::new(), execution.clone(), async move {
+            if database.fetch_quorum_one::<u64>().await? != 1 {
+                return Err(DatabaseError::ConfigError(
+                    "Configured ClickHouse database does not exist".into(),
+                ));
+            }
+            if let Store::Cluster(cluster) = &store.inner {
+                cluster.ping().await?;
+                if check_scan_layout {
+                    cluster.validate_layout().await?;
+                }
+            }
+            Ok(())
+        });
+        Ok(async move {
+            let Some(execution) = execution else {
+                return check.await;
+            };
+            // 首次绑定只读，不启动周期探测。重试静默时从首次失败起执行同一恢复截止时间。
+            tokio::select! {
+                biased;
+                () = execution.wait_for_end() => match execution.failure() {
+                    Some(source) => Err(DatabaseError::ScanRequestFailed { source }),
+                    None => Err(DatabaseError::ScanCancelled),
+                },
+                result = check => result,
+            }
         })
     }
+
     pub fn query_cancellation(&self) -> ScanQueryCancellation {
         self.queries.clone()
     }
@@ -210,11 +290,15 @@ impl ScanStore {
         }
     }
     /// 表布局及清理 SQL 由具体数据库实现负责，上层只指定作业。
-    pub async fn clear_job(&self) -> Result<()> {
-        self.cuts.await_prior_operations().await?;
+    pub(crate) async fn await_prior_operations(&self) -> Result<()> {
+        self.cuts.await_prior_operations().await
+    }
+
+    pub async fn reset_scan(&self) -> Result<()> {
+        self.await_prior_operations().await?;
         match &self.inner {
             Store::Cluster(store) => store.clear_job().await,
-            Store::Single(store) => {
+            Store::Single(_) => {
                 let job = utils::sanitize_job_id(&self.job_id);
                 for prefix in [
                     "base",
@@ -226,7 +310,7 @@ impl ScanStore {
                     "scan_resume_event_keys",
                     "scan_resume_delete_keys",
                 ] {
-                    store.drop_table_by_name(&format!("{prefix}_{job}")).await?;
+                    self.cuts.drop_single_scan_table(&format!("{prefix}_{job}")).await?;
                 }
                 Ok(())
             }
@@ -269,19 +353,12 @@ impl ScanStore {
             Store::Cluster(store) => store.compare_native(entries).await,
         }
     }
-    pub async fn write_observations(&self, entries: &[Arc<ObservedEntry>], temporary: bool) -> Result<()> {
-        match &self.inner {
-            Store::Single(store) => store.write_native(entries, temporary).await,
-            Store::Cluster(store) => store.write_native(entries, temporary).await,
-        }
-    }
-    /// 候选事件已持久化后，随当前基线保存这些候选的可校验摘要。
-    pub async fn write_candidate_observations(
-        &self, entries: &[Arc<ObservedEntry>], candidates: &[ObservedScanEvent],
+    pub async fn write_observations(
+        &self, entries: &[Arc<ObservedEntry>], target: ObservationTarget<'_>,
     ) -> Result<()> {
         match &self.inner {
-            Store::Single(store) => store.write_native_candidates(entries, false, candidates).await,
-            Store::Cluster(store) => store.write_native_candidates(entries, false, candidates).await,
+            Store::Single(store) => store.write_native(entries, target).await,
+            Store::Cluster(store) => store.write_native(entries, target).await,
         }
     }
     pub async fn write_resume_events(&self, events: &[ObservedScanEvent], time: i64) -> Result<()> {
@@ -321,7 +398,6 @@ impl ScanStore {
         }
     }
     delegate! {
-        resume_execution_is_incremental()->Result<bool>;
         save_resume_state(state:&ScanResumeState)->Result<()>;
         cleanup_resume_batch()->Result<()>;
 

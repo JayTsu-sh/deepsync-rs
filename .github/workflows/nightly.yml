@@ -69,8 +69,8 @@ jobs:
         run: |
           python3 -m unittest tests/test_single_process_matrix.py
           cargo test --locked -p app --example single_process_matrix
-      - name: Remote process E2E (serial)
-        run: flock --wait 10800 /tmp/terrasync-lab-tests.lock cargo test --locked --test remote_process_e2e -- --test-threads=1
+      - name: Extension CLI and remote process E2E (serial)
+        run: flock --wait 10800 /tmp/terrasync-lab-tests.lock cargo test --locked --test extension_cli --test remote_process_e2e -- --test-threads=1
       - run: cargo clippy --workspace --all-targets --locked
       - name: Build lab CLI
         id: build
@@ -203,3 +203,7 @@ jobs:
           name: copy-takeover-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/deepsync-copy-takeover
           if-no-files-found: warn
+  scan-extensions:
+    uses: ./.github/workflows/scan-extensions.yml
+    with:
+      ref: ${{ github.sha }}

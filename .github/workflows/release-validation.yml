@@ -15,9 +15,15 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  scan-extensions:
+    if: github.ref == 'refs/heads/main'
+    uses: ./.github/workflows/scan-extensions.yml
+    with:
+      ref: ${{ inputs.ref || github.sha }}
   release:
+    needs: scan-extensions
     # Runner access must also enforce the trusted workflow ref.
-    if: ${{ always() && github.ref == 'refs/heads/main' }}
+    if: ${{ always() && needs.scan-extensions.result == 'success' && github.ref == 'refs/heads/main' }}
     runs-on: [self-hosted, linux, x64, terrasync-lab, terrasync-rs]
     environment: release
     timeout-minutes: 360
@@ -26,7 +32,7 @@ jobs:
     steps:
       - uses: actions/checkout@v5
         with:
-          ref: ${{ inputs.ref || github.sha }}
+          ref: ${{ needs.scan-extensions.outputs.sha }}
           fetch-depth: 0
       - name: Verify release ref belongs to main
         shell: bash
@@ -66,7 +72,7 @@ jobs:
       - run: flock --wait 10800 /tmp/terrasync-lab-tests.lock cargo test --workspace --all-features --exclude deepsync-rs --locked --no-fail-fast
       - name: TS-SINGLE matrix contract
         run: python3 -m unittest tests/test_single_process_matrix.py
-      - run: flock --wait 10800 /tmp/terrasync-lab-tests.lock cargo test --locked --test remote_process_e2e --no-fail-fast
+      - run: flock --wait 10800 /tmp/terrasync-lab-tests.lock cargo test --locked --test extension_cli --test remote_process_e2e --no-fail-fast -- --test-threads=1
       - name: Build all features for compatibility
         run: cargo build --release --all-features --locked
       - name: Build the default release CLI for runtime validation

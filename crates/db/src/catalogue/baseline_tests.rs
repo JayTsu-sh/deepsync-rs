@@ -12,6 +12,7 @@ use tokio::sync::mpsc;
 fn mocked_database(mock: &Mock, job: &str) -> ClickHouseDatabase {
     let mut database = ClickHouseDatabase::new(
         &ClickHouseConfig {
+            path_shard_dsns: None,
             mode: Default::default(),
             cluster: None,
             dsn: mock.url().into(),
@@ -130,6 +131,7 @@ async fn isolated_database() -> Result<(ClickHouseConfig, IsolatedDatabase)> {
         .map_err(|error| DatabaseError::ConfigError(error.to_string()))?
         .as_nanos();
     let mut config = ClickHouseConfig {
+        path_shard_dsns: None,
         mode: Default::default(),
         cluster: None,
         dsn,
@@ -160,14 +162,12 @@ async fn real_reopen_before_first_resume_state_remains_full_until_commit() -> Re
     let reopened = ClickHouseDatabase::new(&config, "first_full").unwrap();
     assert!(!reopened.table_exists("scan_resume_first_full").await?);
     assert!(!reopened.has_committed_baseline().await?);
-    assert!(!reopened.resume_execution_is_incremental().await?);
     assert_eq!(reopened.begin_scan_generation().await?, 1);
     assert!(!reopened.has_committed_baseline().await?);
     reopened.commit_scan_generation().await?;
     drop(reopened);
     let committed = ClickHouseDatabase::new(&config, "first_full").unwrap();
     assert!(committed.has_committed_baseline().await?);
-    assert!(committed.resume_execution_is_incremental().await?);
     committed.initialize().await?;
     assert!(committed.has_committed_baseline().await?);
     Ok(())

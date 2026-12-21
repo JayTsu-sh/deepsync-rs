@@ -70,11 +70,38 @@ fn long_paths_count_both_row_columns_and_the_snapshot_in_request_bytes() -> Resu
     let mut views = native_views(&input);
     let mut bytes = 0;
     for row in native_request(&mut views, 1) {
-        assert!(bytes < MAX_NATIVE_REQUEST_BYTES, "超过预算后不可继续加入下一条路径");
+        assert!(
+            bytes < RequestLimits::STANDARD.bytes,
+            "超过预算后不可继续加入下一条路径"
+        );
         let row = row?;
         assert_eq!(row.relative_path, path);
         bytes += row.relative_path.len() + row.name.len() + row.entry_snapshot.as_bytes().len();
     }
     assert!(views.next().is_some());
+    Ok(())
+}
+
+#[test]
+fn cluster_full_batch_fits_one_request_but_large_snapshots_still_split() -> Result<()> {
+    let limits = RequestLimits::CLUSTER_FULL;
+    for (facts, count, split) in [
+        (128, 100_000, false),
+        (0, limits.rows + 1, true),
+        (64 * 1024, 1100, true),
+    ] {
+        let input = vec![entry(facts)?; count];
+        let mut views = native_views(&input);
+        let mut attempt = views.clone();
+        let rows = native_request_with_limits(&mut attempt, 1, limits).try_fold(0, |n, row| row.map(|_| n + 1))?;
+        assert_eq!(rows < count, split);
+        if facts == 0 {
+            assert_eq!(rows, limits.rows);
+        }
+        // 模拟确认丢失。重放不消耗下一请求的首行。
+        let replayed = native_request_with_limits(&mut views, 1, limits).try_fold(0, |n, row| row.map(|_| n + 1))?;
+        assert_eq!(rows, replayed);
+        assert_eq!(rows + views.count(), count);
+    }
     Ok(())
 }

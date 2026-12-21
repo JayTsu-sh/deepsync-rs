@@ -5,8 +5,12 @@ use thiserror::Error;
 #[derive(Error, Debug)]
 pub enum QuicTransportError {
     /// QUIC 连接错误
-    #[error("QUIC connection error: {0}")]
-    ConnectionError(#[from] quinn::ConnectionError),
+    #[error("QUIC {stage} failed: {source}")]
+    ConnectionError {
+        stage: &'static str,
+        #[source]
+        source: quinn::ConnectionError,
+    },
 
     /// QUIC 连接建立错误
     #[error("QUIC connect error: {0}")]
@@ -29,18 +33,12 @@ pub enum QuicTransportError {
     TlsError(String),
 
     /// IO 错误
-    #[error("IO error: {0}")]
-    IoError(#[from] std::io::Error),
-
-    /// Transport 层错误
-    #[error("Transport error: {0}")]
-    TransportError(#[from] crate::error::TransportError),
+    #[error("QUIC {stage} failed: {source}")]
+    IoError {
+        stage: &'static str,
+        #[source]
+        source: std::io::Error,
+    },
 }
 
 pub type Result<T> = std::result::Result<T, QuicTransportError>;
-
-impl From<QuicTransportError> for crate::error::TransportError {
-    fn from(e: QuicTransportError) -> Self {
-        crate::error::TransportError::SendFailed(format!("{e}"))
-    }
-}

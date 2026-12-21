@@ -29,6 +29,8 @@ use crate::{
 
 // 全局关联探测与实际回读必须使用同一组候选条件。
 pub(super) const MISSING_TARGET: &str = "current_state = ? AND copy_path_confirmed";
+// 共享目标保留的旧路径仍须独立复核，已失效的内容不能参与改名。
+pub(super) const RENAME_SOURCE: &str = "current_state = ? AND copy_path_confirmed AND copy_data_confirmed";
 pub(super) const RENAME_OBSERVATION: &str = "current_state = ? AND (? OR NOT copy_path_confirmed)";
 
 #[cfg(test)]
@@ -178,11 +180,7 @@ fn bind_input_order(
     let mut consumed = vec![usize::MAX; differences.len()];
     let mut changes: Vec<CatalogueChange> = Vec::with_capacity(differences.len());
     for entry in entries {
-        let view = ObservedView {
-            entry,
-            version_index: entry.history().map(|_| 0),
-        };
-        let path = view.path_key();
+        let path = ObservedView::entry_path_key(entry);
         for view in ObservedView::all(entry).filter(|view| versions.includes(*view)) {
             let version = versions.key(view);
             if let Ok(index) = differences.binary_search_by(|row| {
@@ -476,7 +474,7 @@ impl JoinStrategy {
         let columns = &*FILE_SCAN_COLUMNS_LIST;
         let placeholders = vec!["?"; batch_size].join(",");
         format!(
-            "SELECT {columns} FROM {base} FINAL WHERE {MISSING_TARGET}{facts} AND file_handle IN ({placeholders})
+            "SELECT {columns} FROM {base} FINAL WHERE {RENAME_SOURCE}{facts} AND file_handle IN ({placeholders})
              ORDER BY length(splitByChar('/',relative_path)),relative_path,file_handle"
         )
     }
@@ -505,7 +503,8 @@ impl ClickHouseDatabase {
             .ok_or_else(|| DatabaseError::TableNotFound("No temporary table available".to_string()))?;
 
         let temp_table_name = self.catalogue_query_table(temp_table_name)?;
-        let base_table_name = self.catalogue_query_table(&get_scan_base_table_name(&self.job_id))?;
+        let target = get_scan_base_table_name(&self.job_id);
+        let base_table_name = self.catalogue_query_table(&target)?;
         let copy_identity = self
             .generation_lifecycle
             .lock()
@@ -550,7 +549,7 @@ impl ClickHouseDatabase {
         if excluded_paths.is_empty() {
             // 增量扫描：全量插入（无额外开销）
             let insert_sql = format!("INSERT INTO {base_table_name} ({columns}) SELECT {projection} FROM {from}");
-            self.execute(&insert_sql, &[]).await?;
+            self.execute_insert(&target, &insert_sql, &[]).await?;
         } else {
             // 增量拷贝：Memory 排除表 + NOT IN 过滤
             let exclude_table = format!("exclude_{}", uuid::Uuid::new_v4().simple());
@@ -594,7 +593,7 @@ impl ClickHouseDatabase {
                 let parameters = copy_identity
                     .as_ref()
                     .map_or_else(Vec::new, |(execution, _)| vec![Value::from(execution.clone())]);
-                self.execute(&insert_sql, &parameters).await
+                self.execute_insert(&target, &insert_sql, &parameters).await
             }
             .await;
             let cleanup = self

@@ -8,7 +8,7 @@ edition = "2024"
 [features]
 remote = ["transport/quic", "dep:rustls"]
 license = ["dep:licensing"]
-lab-fault-injection = []
+lab-fault-injection = ["db/lab-fault-injection"]
 
 [dependencies]
 soft-canonicalize = "0.5"
@@ -43,8 +43,12 @@ tempfile      = "3"
 workspace = true
 
 [dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }
 clickhouse = { version = "0.14.2", features = ["test-util"] }
 serial_test = "3.4.0"
+
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1", features = ["fs"] }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61.2", features = [

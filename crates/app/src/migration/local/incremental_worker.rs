@@ -1,5 +1,5 @@
 //! 增量复制 worker 的任务执行与存储连接；编排入口负责扫描、阶段屏障和最终收尾。
-use super::storage::{MountProgress, mount_concurrency_for_pair, wait_for_mount_init};
+use super::storage::{MountOptions, MountProgress, mount_concurrency_for_pair, wait_for_mount_init};
 use crate::{
     broadcast::BroadcastForwarder,
     config::SyncJobConfig,
@@ -12,11 +12,13 @@ use crate::{
     tar_pack,
     task_stream::{AsyncReceiver, combine_copy_results},
 };
+use data_mover::storage::NamespaceReadPolicy;
 use std::sync::Arc;
 use task_model::{
     ChangeKind, EntryChange, ErrorEvent, ObservedEntryExt, StorageEntryMessage, TargetRetention, TargetRetentionReason,
 };
 use tokio::{sync::Semaphore, task::JoinHandle};
+use tokio_util::sync::CancellationToken;
 use tracing::{Instrument, error, info, info_span};
 
 #[cfg(test)]
@@ -25,7 +27,8 @@ mod cancellation_tests;
 pub(super) async fn spawn_handlers(
     c: &SyncJobConfig, handler_inputs: Vec<AsyncReceiver<StorageEntryMessage>>,
     broadcaster: BroadcastForwarder<StorageEntryMessage>, options: CopyOptions, block_size: Option<usize>,
-    history_policy: HistoryCopyPolicy, cleanup_connections: Option<CleanupConnections>,
+    read_policy: NamespaceReadPolicy, history_policy: HistoryCopyPolicy,
+    cleanup_connections: Option<CleanupConnections>,
 ) -> Vec<JoinHandle<Result<()>>> {
     let copy_concurrency = handler_inputs.len();
     let is_source_reserved = c.source_cleanup.retains_source();
@@ -60,7 +63,7 @@ pub(super) async fn spawn_handlers(
                         &mount_sem,
                         &src_path_c,
                         &dest_path_c,
-                        block_size,
+                        MountOptions { block_size, source_timeout: read_policy.operation_timeout },
                         &format!("Handler {handler_id}"),
                         transfer_options.cancel.as_ref(),
                     )
@@ -69,7 +72,7 @@ pub(super) async fn spawn_handlers(
                 let dest = storage_pair.get_dest_storage().clone();
 
                 if let Some(connections)=cleanup_connections {let _=connections.set((src.clone(),dest.clone()));}
-let mut failure: Option<AppError> = None;
+                let mut failure: Option<AppError> = None;
                 let mut skipped = SkipTracker::default();
                 let mut history = HistoryCopyWorker::new(
                     HistoryCopyContext {
@@ -124,8 +127,8 @@ let mut failure: Option<AppError> = None;
                                 &dest,
                                 entry,
                                 is_source_reserved,
-                                copy.options.qos.clone(),
-                                copy.options.bytes_counter.clone(),
+                                &copy.options,
+                                read_policy,
                             )
                             .await
                             {
@@ -182,6 +185,14 @@ let mut failure: Option<AppError> = None;
                     };
                     match copy.apply(&entry.entry, &src, &dest, scope).await {
                         Ok(()) => bc.broadcast(message).await?,
+                        // 消费者可能已因同一请求退出，已确认取消不再发送条目失败。
+                        Err(error) if error.is_confirmed_cancellation()
+                            && copy.options.cancel.as_ref().is_some_and(CancellationToken::is_cancelled) =>
+                        {
+                            rx.close();
+                            failure.get_or_insert(error);
+                            break;
+                        }
                         Err(e) => {
                             if let EntryChange::Changed(kind) = change {
                                 error!(
@@ -199,8 +210,12 @@ let mut failure: Option<AppError> = None;
                                     e
                                 );
                             }
-                            bc.broadcast(StorageEntryMessage::CopyChangeFailed { entry:entry.clone(),change,reason:format!("{e}") }).await?;
-failure.get_or_insert_with(|| e.with_reported_copy_failure(change == EntryChange::Changed(ChangeKind::MetadataOnly)));
+                            bc.broadcast(StorageEntryMessage::CopyChangeFailed {
+                                entry: entry.clone(), change, reason: e.to_string(),
+                            }).await?;
+                            failure.get_or_insert_with(|| {
+                                e.with_reported_copy_failure(change == EntryChange::Changed(ChangeKind::MetadataOnly))
+                            });
                         }
                     }
                 }

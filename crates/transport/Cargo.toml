@@ -5,7 +5,7 @@ edition = "2024"
 
 [features]
 default = []
-quic = ["dep:quinn", "dep:rcgen", "dep:rustls", "dep:bincode", "dep:tracing", "dep:zstd", "tokio/rt"]
+quic = ["dep:quinn", "dep:rcgen", "dep:rustls", "dep:bincode", "dep:tracing", "dep:zstd", "tokio/rt", "tokio/macros"]
 
 [dependencies]
 task-model = { workspace = true }
@@ -13,7 +13,6 @@ async-channel = { workspace = true }
 async-trait   = { workspace = true }
 bytes         = { workspace = true, features = ["serde"] }
 serde         = { workspace = true, features = ["rc"] }
-serde_json    = { workspace = true }
 data-mover-model = { workspace = true }
 thiserror     = { workspace = true }
 tokio         = { version = "1.51.1", features = ["sync"] }

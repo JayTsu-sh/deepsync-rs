@@ -39,6 +39,11 @@ pub struct InProcessSenderTransport {
 
 #[async_trait]
 impl SenderTransport for InProcessSenderTransport {
+    async fn closed(&self) -> TransportError {
+        self.s2r_tx.closed().await;
+        TransportError::ChannelClosed
+    }
+
     async fn send(&self, msg: SenderMsg) -> Result<()> {
         self.s2r_tx.send(msg).await.map_err(|_| TransportError::ChannelClosed)
     }
@@ -69,6 +74,10 @@ pub struct InProcessReceiverTransport {
 
 #[async_trait]
 impl ReceiverTransport for InProcessReceiverTransport {
+    async fn closed(&self) {
+        self.r2s_tx.closed().await;
+    }
+
     async fn recv(&self) -> Option<SenderMsg> {
         self.s2r_rx.recv().await.ok()
     }
@@ -88,6 +97,14 @@ impl ReceiverTransport for InProcessReceiverTransport {
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+    use tokio::time::{Duration, timeout};
+
+    #[tokio::test]
+    async fn receiver_detects_peer_close_without_consuming_messages() {
+        let (sender, receiver) = create_in_process_pair();
+        sender.close().await.unwrap();
+        timeout(Duration::from_secs(1), receiver.closed()).await.unwrap();
+    }
 
     /// In-process backpressure comes from its bounded data channel, but wire-level
     /// grants remain transport-internal just as they are for QUIC.

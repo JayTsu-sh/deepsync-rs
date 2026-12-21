@@ -1,0 +1,7 @@
+host,port,InsertQuery,InsertQueryTimeMicroseconds,InsertedRows,InsertedBytes,QuorumWaitMicroseconds,NetworkSendElapsedMicroseconds,NetworkReceiveElapsedMicroseconds,ZooKeeperWaitMicroseconds,DiskWriteElapsedMicroseconds,DelayedInserts,DelayedInsertsMilliseconds,ReplicatedPartFetches,ReplicatedPartFetchesOfMerged,MergeTreeDataWriterSortingBlocksMicroseconds
+lisa-1,9000,364,128156740,11537813,9307594497,0,10678750,830037711,480915,152,0,0,0,0,0
+lisa-1,9001,0,0,0,0,0,62782,457103586,2141626,2648437,0,0,364,0,0
+lisa-2,9000,0,0,0,0,0,2293,457087927,452616,129,0,0,0,0,0
+lisa-2,9001,0,0,0,0,0,2713,457040193,475805,126,0,0,0,0,0
+lisa-3,9000,364,88031808,11537813,9630653093,30373768,15855742,695081694,1435262,2635945,0,0,0,0,125869
+lisa-3,9001,0,0,0,0,0,5558,607122290,218042,148,0,0,0,0,0

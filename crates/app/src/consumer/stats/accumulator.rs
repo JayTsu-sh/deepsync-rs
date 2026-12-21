@@ -9,10 +9,11 @@ use serde::{Deserialize, Serialize};
 use task_model::integrity::IntegrityOutcome;
 use task_model::integrity::IntegritySummary;
 use task_model::observation::{EntryProgress, EntryStatistics, ObservedView};
-use task_model::{EntryChange, StorageEntryMessage};
+use task_model::{EntryChange, StorageEntryMessage, TargetDeletionOutcome};
 use tracing::trace;
 
 // 内部模块
+use super::extensions::ExtensionStats;
 use crate::config::JobType;
 use task_model::report::{DeltaCounts, ErrorStats, ScanCounts};
 
@@ -156,7 +157,9 @@ pub struct FullStats {
     pub max_name_length: usize,
 
     // 分布统计（仅对 regular_files）
-    pub extension_stats: HashMap<String, (i64, usize)>, // (total_size, count)
+    pub extension_stats: ExtensionStats,
+    #[serde(skip)]
+    pub(super) defer_distributions: bool,
     pub time_range_stats: HashMap<TimeRange, (i64, usize)>,
     pub file_size_range_stats: HashMap<FileSizeRange, (i64, usize)>,
 
@@ -214,7 +217,8 @@ impl FullStats {
             max_dir_depth: 0,
             total_name_length: 0,
             max_name_length: 0,
-            extension_stats: HashMap::new(),
+            extension_stats: ExtensionStats::default(),
+            defer_distributions: false,
             time_range_stats: HashMap::new(),
             file_size_range_stats: HashMap::new(),
             error_stats: ErrorStats::default(),
@@ -282,11 +286,8 @@ impl FullStats {
         let size = entry.get_size() as i64;
         let count = entry.entry_count();
         if regular {
-            if let Some(ext) = entry.get_extension() {
-                let value = self.extension_stats.entry(ext.to_lowercase()).or_insert((0, 0));
-                value.0 += size;
-                value.1 += count;
-            }
+            self.extension_stats
+                .record(entry.get_extension().unwrap_or(""), size, count);
             let range = calculate_file_size_range(entry.distribution_size());
             let value = self.file_size_range_stats.entry(range).or_insert((0, 0));
             value.0 += size;
@@ -335,9 +336,7 @@ impl FullStats {
     }
 
     pub fn get_top_extensions(&self) -> Vec<(&String, &(i64, usize))> {
-        let mut v: Vec<_> = self.extension_stats.iter().collect();
-        v.sort_by(|a, b| b.1.0.cmp(&a.1.0));
-        v.into_iter().take(5).collect()
+        self.extension_stats.top(5)
     }
 }
 
@@ -418,7 +417,11 @@ impl IncrementalStats {
                     EntryChange::Changed(_) => self.changed.add(&progress),
                 }
             }
-            StorageEntryMessage::TargetDeletion { entry, outcome, .. } if outcome.confirms_absence() => {
+            StorageEntryMessage::TargetDeletion {
+                entry,
+                outcome: TargetDeletionOutcome::Deleted,
+                ..
+            } => {
                 self.deleted.add(entry.as_ref());
             }
             StorageEntryMessage::Deleted(entry) => {
@@ -448,6 +451,13 @@ pub enum StatsKind {
 }
 
 impl StatsKind {
+    pub(super) fn scanned_mut(&mut self) -> &mut FullStats {
+        match self {
+            Self::Full(value) => value,
+            Self::Incremental(value) => &mut value.scanned,
+        }
+    }
+
     pub(crate) fn new(job_type: JobType, job_id: String, command: String, log_path: String) -> Self {
         match job_type {
             JobType::Scan | JobType::Copy | JobType::IntegrityCheck => {
@@ -486,8 +496,11 @@ impl StatsKind {
         prefix.set_scan_entry_errors(counts.failed.total());
         prefix
     }
-    pub(crate) fn set_scan_entry_errors(&mut self, failed: u64) {
-        self.scan_error_stats().scan = usize::try_from(failed).unwrap_or(usize::MAX);
+    pub(crate) fn set_scan_entry_errors(&mut self, failed: u64) -> bool {
+        let errors = self.scan_error_stats();
+        let missing = (errors.scan as u64) < failed;
+        errors.scan = usize::try_from(failed).unwrap_or(usize::MAX);
+        missing
     }
     pub(crate) fn count_scan_entry_error(&mut self) {
         let errors = self.scan_error_stats();
@@ -533,6 +546,56 @@ mod tests {
     type TestResult = Result<(), Box<dyn std::error::Error>>;
 
     #[test]
+    fn extension_checkpoint_stays_bounded_and_tracks_late_heavy_files() -> TestResult {
+        let backend = BackendIdentity::new(BackendKind::Nfs, "extensions")?;
+        let mut full = FullStats::new(JobType::Scan, "types".into(), String::new(), String::new());
+        let path = "no-extension".to_owned();
+        let identity = SourceIdentity::new(backend.clone(), IdentityStrength::StableWithinBackend, path.as_bytes())?;
+        let entry = ObservedEntry::new(StoragePath::new(path)?, EntryKind::File, Some(1000), None, identity)?;
+        full.update(&ObservedView {
+            entry: &entry,
+            version_index: None,
+        });
+        let path = "zero-byte.bin";
+        let identity = SourceIdentity::new(backend.clone(), IdentityStrength::StableWithinBackend, path.as_bytes())?;
+        let entry = ObservedEntry::new(StoragePath::new(path)?, EntryKind::File, Some(0), None, identity)?;
+        full.update(&ObservedView {
+            entry: &entry,
+            version_index: None,
+        });
+        for index in 0..4096 {
+            let path = if index < 4095 {
+                format!("file.bmp{index}")
+            } else {
+                "late.JPG".into()
+            };
+            let identity =
+                SourceIdentity::new(backend.clone(), IdentityStrength::StableWithinBackend, path.as_bytes())?;
+            let entry = ObservedEntry::new(
+                StoragePath::new(path)?,
+                EntryKind::File,
+                Some(if index < 4095 { 1 } else { 10000 }),
+                None,
+                identity,
+            )?;
+            full.update(&ObservedView {
+                entry: &entry,
+                version_index: None,
+            });
+        }
+        let distribution = full.extension_stats.report();
+        assert!(distribution.iter().any(|entry| entry.extension.is_empty()));
+        assert_eq!(distribution.iter().map(|entry| entry.count).sum::<usize>(), 4098);
+        assert_eq!(distribution.iter().map(|entry| entry.total_size).sum::<i64>(), 15095);
+
+        let checkpoint = serde_json::to_string(&full)?;
+        assert!(checkpoint.len() < 32768, "checkpoint size {}", checkpoint.len());
+        let restored: FullStats = serde_json::from_str(&checkpoint)?;
+        assert_eq!(restored.get_top_extensions()[0].0, "jpg");
+        Ok(())
+    }
+
+    #[test]
     fn special_changes_keep_their_totals_without_becoming_regular_files() -> TestResult {
         let backend = BackendIdentity::new(BackendKind::Nfs, "typed-deltas")?;
         let mut full = FullStats::new(JobType::Scan, "types".into(), String::new(), String::new());
@@ -565,7 +628,7 @@ mod tests {
             (3, 1, 1)
         );
         assert_eq!((delta.total_size(), delta.other_entry_size), (51, 17));
-        assert_eq!(full.extension_stats.get("dat"), Some(&(17, 1)));
+        assert_eq!(full.get_top_extensions(), vec![(&"dat".to_string(), &(17, 1))]);
         let mut counts = ScanCounts::default();
         counts.retained.fifos = 1;
         counts.retained.regular_files = 1;

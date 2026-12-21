@@ -46,7 +46,8 @@ async fn real_deletion_pages_keep_unprocessed_candidates() -> Result<()> {
             delete_while_reading(&fixture).await?;
             late_rename(&fixture, false).await?;
             late_rename(&fixture, true).await?;
-            multiple_rename_pages(&fixture).await?;
+            multiple_rename_pages(&fixture, "move_pages", EntryKind::File).await?;
+            multiple_rename_pages(&fixture, "directory_pages", EntryKind::Directory).await?;
             second_page_faults(&fixture).await
         }
         .await;
@@ -107,14 +108,14 @@ async fn late_rename(fixture: &Fixture, ambiguous: bool) -> Result<()> {
     Ok(())
 }
 
-async fn multiple_rename_pages(fixture: &Fixture) -> Result<()> {
+async fn multiple_rename_pages(fixture: &Fixture, job: &str, kind: EntryKind) -> Result<()> {
     let entries = |prefix: &str| {
         (0..257)
             .map(|index| {
                 Arc::new(observation(
                     BackendKind::Nfs,
                     format!("{prefix}/{index:03}").into(),
-                    EntryKind::File,
+                    kind,
                     7,
                     [0, 11, 0],
                     None,
@@ -127,7 +128,7 @@ async fn multiple_rename_pages(fixture: &Fixture) -> Result<()> {
     };
     let old = entries("old");
     let new = entries("new");
-    let mut database = incremental(fixture, "move_pages", &old).await?;
+    let mut database = incremental(fixture, job, &old).await?;
     for batch in new.chunks(128) {
         assert!(
             database
@@ -138,12 +139,23 @@ async fn multiple_rename_pages(fixture: &Fixture) -> Result<()> {
     }
     database.sync_client = database.sync_client.with_option("max_result_rows", "256");
     let mut candidates = database.detect_deleted_items().await?;
+    // 处理文件前已能查询末页目录。翻页和排除已计划目录不能消耗这份映射。
+    let plan = candidates.directory_moves();
+    if kind == EntryKind::Directory {
+        assert_eq!(plan.len(), 257);
+        assert_eq!(plan.get("old/256"), Some(new[256].path()));
+    } else {
+        assert!(plan.is_empty());
+    }
     for (old, new) in old.iter().zip(new.iter()) {
         assert!(
             matches!(candidates.next().await?,Some(DeletionStatus::Renamed(from,to)) if *from==**old && *to==**new)
         );
     }
     assert!(candidates.next().await?.is_none());
+    if kind == EntryKind::Directory {
+        assert_eq!(plan.get("old/000"), Some(new[0].path()));
+    }
     Ok(())
 }
 

@@ -174,9 +174,13 @@ impl<T> AsyncReceiver<T> {
     }
 }
 
-/// 完整等待后台任务；校验等非迁移入口仍返回首个错误。
+/// 等待所有任务退出，优先保留首个独立故障。
 pub(crate) async fn finish_phase(tasks: Vec<JoinHandle<Result<()>>>) -> Result<()> {
-    drain_phase(tasks).await.into_iter().next().map_or(Ok(()), Err)
+    primary_failure(drain_phase(tasks).await).map_or(Ok(()), Err)
+}
+
+pub(crate) fn primary_failure(errors: impl IntoIterator<Item = AppError>) -> Option<AppError> {
+    errors.into_iter().min_by_key(AppError::is_confirmed_cancellation)
 }
 
 /// 迁移仅在所有阶段任务成功退出后推进，并保留每个任务的终态。
@@ -184,7 +188,7 @@ pub(crate) async fn finish_copy_phase(tasks: Vec<JoinHandle<Result<()>>>) -> Res
     combine_copy_results(drain_phase(tasks).await.into_iter().map(Err))
 }
 
-async fn drain_phase(tasks: Vec<JoinHandle<Result<()>>>) -> Vec<AppError> {
+pub(crate) async fn drain_phase(tasks: Vec<JoinHandle<Result<()>>>) -> Vec<AppError> {
     let mut failures = Vec::new();
     for task in tasks {
         let result = match task.await {
@@ -205,14 +209,19 @@ pub(crate) fn combine_copy_results(results: impl IntoIterator<Item = Result<()>>
     let Some(source) = failures.next() else {
         return Ok(());
     };
-    let additional: Vec<_> = failures.collect();
+    Err(combine_copy_failures(source, failures))
+}
+
+/// 保留首个错误及所有独立的收尾错误，单一失败仍按原类型传播。
+pub(crate) fn combine_copy_failures(source: AppError, failures: impl IntoIterator<Item = AppError>) -> AppError {
+    let additional: Vec<_> = failures.into_iter().collect();
     if additional.is_empty() {
-        return Err(source);
+        return source;
     }
-    Err(AppError::CopyPhaseFailures {
+    AppError::CopyPhaseFailures {
         source: Box::new(source),
         additional,
-    })
+    }
 }
 
 #[cfg(test)]

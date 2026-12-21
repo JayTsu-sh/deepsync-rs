@@ -3,7 +3,12 @@ name = "db"
 version = "0.2.0"
 edition = "2024"
 
+[features]
+lab-fault-injection = []
+
 [dependencies]
+tempfile = "3"
+siphasher = "1.0.3"
 task-model = { workspace = true }
 blake3      = { workspace = true }
 bytes       = { workspace = true }
@@ -34,4 +39,4 @@ workspace = true
 bytes      = { workspace = true }
 # 测试启用 clickhouse test-util（mock server / fixtures）
 clickhouse = { version = "0.14.3", features = ["uuid", "time", "test-util"] }
-tokio      = { version = "1.51", features = ["rt-multi-thread", "macros", "test-util"] }
+tokio      = { version = "1.51", features = ["rt-multi-thread", "macros", "signal", "test-util"] }

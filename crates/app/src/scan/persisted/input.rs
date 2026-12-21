@@ -2,6 +2,7 @@
 use crate::consumer::batch::MAX_PATH_BYTES;
 use crate::error::StorageError;
 use crate::error::{AppError, Result};
+use crate::scan::progress::{ReadFailures, ScanProgress};
 use crate::scan::source::{ResumableScan, ResumableScanItem};
 use data_mover::traversal::{ScanFailureSignal, TraversalOutcome};
 use std::{
@@ -53,7 +54,7 @@ pub(super) enum ScanInput {
 }
 
 impl ScanInput {
-    async fn prefetch_chunk(&mut self, limit: usize) -> Option<ScanBatch> {
+    async fn prefetch_chunk(&mut self, limit: usize, failures: &mut ReadFailures) -> Option<ScanBatch> {
         let limit = limit.clamp(1, PREFETCH_CHUNK);
         let mut batch = ScanBatch {
             items: Vec::with_capacity(limit),
@@ -70,6 +71,9 @@ impl ScanInput {
             let Some(mut part) = part else {
                 return (!batch.items.is_empty()).then_some(batch);
             };
+            for item in &part.items {
+                failures.observe(item);
+            }
             let checkpoint = part
                 .items
                 .iter()
@@ -140,7 +144,7 @@ impl ScanInput {
             _ => None,
         }
     }
-    pub(super) fn new(source: ResumableScan, capacity: Option<usize>) -> Self {
+    pub(super) fn new(source: ResumableScan, capacity: Option<usize>, initial_failures: u64) -> Self {
         let Some(capacity) = capacity else {
             return Self::Direct(Some(source));
         };
@@ -152,57 +156,60 @@ impl ScanInput {
         let stop = discard.clone();
         let failure = source.failure_signal();
         let reader = AbortOnDropHandle::new(tokio::spawn(async move {
-            let mut source = Self::Direct(Some(source));
-            loop {
-                let items = select! {
-                    biased;
-                    ()=stop.cancelled()=>{
-                        source.stop().await;
-                        return Err(AppError::ObservationScanCancelled);
-                    }
-                    items=source.prefetch_chunk(PREFETCH_CHUNK.min(capacity))=>items,
-                };
-                let Some(ScanBatch { items: batch, failure }) = items else {
-                    break;
-                };
-                let sent = if batch.is_empty() {
-                    Ok(())
-                } else {
-                    let path_bytes = batch.iter().fold(0usize, |bytes, item| match item {
-                        ResumableScanItem::Entry(entry) => bytes.saturating_add(entry.path().as_str().len()),
-                        _ => bytes,
-                    });
-                    let permits = prefetch_permits(batch.len(), path_bytes, capacity);
-                    let permit = select! {
+            let mut failures = ReadFailures::new(initial_failures);
+            let result = async {
+                let mut source = Self::Direct(Some(source));
+                loop {
+                    let items = select! {
                         biased;
-                        ()=stop.cancelled()=>None,
-                        permit=Arc::clone(&room).acquire_many_owned(permits)=>permit.ok(),
+                        ()=stop.cancelled()=>{
+                            return Err(source.stop(AppError::ObservationScanCancelled, 0).await);
+                        }
+                        items=source.prefetch_chunk(PREFETCH_CHUNK.min(capacity),&mut failures)=>items,
                     };
-                    let Some(permit) = permit else {
-                        source.stop().await;
-                        return Err(failure.unwrap_or(AppError::ObservationScanCancelled));
+                    let Some(ScanBatch { items: batch, failure }) = items else {
+                        break;
                     };
-                    let batch = PrefetchedBatch { items: batch, permit };
-                    match sender.try_send(batch) {
-                        Ok(()) => Ok(()),
-                        Err(TrySendError::Full(batch)) => select! {
+                    let sent = if batch.is_empty() {
+                        Ok(())
+                    } else {
+                        let path_bytes = batch.iter().fold(0usize, |bytes, item| match item {
+                            ResumableScanItem::Entry(entry) => bytes.saturating_add(entry.path().as_str().len()),
+                            _ => bytes,
+                        });
+                        let permits = prefetch_permits(batch.len(), path_bytes, capacity);
+                        let permit = select! {
                             biased;
-                            ()=stop.cancelled()=>Err(AppError::ObservationScanCancelled),
-                            result=sender.send(batch)=>result.map_err(|_| consumer_stopped()),
-                        },
-                        Err(TrySendError::Closed(_)) => Err(consumer_stopped()),
+                            ()=stop.cancelled()=>None,
+                            permit=Arc::clone(&room).acquire_many_owned(permits)=>permit.ok(),
+                        };
+                        let Some(permit) = permit else {
+                            return Err(source
+                                .stop(failure.unwrap_or(AppError::ObservationScanCancelled), 0)
+                                .await);
+                        };
+                        let batch = PrefetchedBatch { items: batch, permit };
+                        match sender.try_send(batch) {
+                            Ok(()) => Ok(()),
+                            Err(TrySendError::Full(batch)) => select! {
+                                biased;
+                                ()=stop.cancelled()=>Err(AppError::ObservationScanCancelled),
+                                result=sender.send(batch)=>result.map_err(|_| consumer_stopped()),
+                            },
+                            Err(TrySendError::Closed(_)) => Err(consumer_stopped()),
+                        }
+                    };
+                    if let Some(error) = failure {
+                        return Err(source.stop(error, 0).await);
                     }
-                };
-                if let Some(error) = failure {
-                    source.stop().await;
-                    return Err(error);
+                    if let Err(error) = sent {
+                        return Err(source.stop(error, 0).await);
+                    }
                 }
-                if let Err(error) = sent {
-                    source.stop().await;
-                    return Err(error);
-                }
+                source.finish().await
             }
-            source.finish().await
+            .await;
+            failures.settle(result)
         }));
         Self::Prefetched {
             receiver,
@@ -262,31 +269,26 @@ impl ScanInput {
         }
     }
 
-    pub(super) async fn stop(&mut self) {
-        match self {
-            Self::Direct(source) => {
-                if let Some(source) = source.take() {
-                    let _ = source.stop().await;
+    /// 取消只停止后续预读。已经观察到的独立故障仍决定任务终态。
+    pub(super) async fn stop(&mut self, cause: AppError, observed: u64) -> AppError {
+        let result = match self {
+            Self::Direct(source) => match source.take() {
+                Some(source) => source.stop().await.map_err(AppError::from),
+                None => Ok(TraversalOutcome::Cancelled),
+            },
+            Self::Finishing(reader) | Self::Prefetched { reader, .. } => {
+                let reader = reader.take();
+                // 保留接收端直到预读退出，避免主动关闭制造额外错误。
+                if let Self::Prefetched { discard, .. } = self {
+                    discard.cancel();
+                }
+                match reader {
+                    Some(reader) => reader.await.map_err(AppError::from).and_then(|result| result),
+                    None => Ok(TraversalOutcome::Cancelled),
                 }
             }
-            Self::Finishing(reader) => {
-                if let Some(reader) = reader.take() {
-                    let _ = reader.await;
-                }
-            }
-            Self::Prefetched {
-                reader,
-                receiver,
-                discard,
-                ..
-            } => {
-                discard.cancel();
-                receiver.close();
-                if let Some(reader) = reader.take() {
-                    let _ = reader.await;
-                }
-            }
-        }
+        };
+        ScanProgress::stop_cause(cause, observed, result)
     }
 }
 
@@ -316,7 +318,7 @@ mod tests {
     use data_mover::model::{
         BackendIdentity, BackendKind, EntryKind, IdentityStrength, ObservedEntry, SourceIdentity, StoragePath,
     };
-    use data_mover::traversal::TraversalOrder;
+    use data_mover::traversal::{ScanTotals, TraversalCompletion, TraversalOrder};
     use std::sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -352,7 +354,7 @@ mod tests {
                 parent.clone(),
             )
             .unwrap();
-        let mut input = ScanInput::new(source, Some(1));
+        let mut input = ScanInput::new(source, Some(1), 0);
         timeout(Duration::from_secs(2), async {
             loop {
                 if matches!(&input, ScanInput::Prefetched { receiver, .. } if receiver.len() == 1) {
@@ -363,7 +365,12 @@ mod tests {
         })
         .await
         .unwrap();
-        timeout(Duration::from_millis(500), input.stop()).await.unwrap();
+        timeout(
+            Duration::from_millis(500),
+            input.stop(AppError::ObservationScanCancelled, 0),
+        )
+        .await
+        .unwrap();
         assert!(matches!(input, ScanInput::Prefetched { reader: None, .. }));
         assert!(!parent.is_cancelled());
     }
@@ -400,7 +407,8 @@ mod tests {
             .await
             .unwrap();
         {
-            let chunk = input.prefetch_chunk(PREFETCH_CHUNK);
+            let mut failures = ReadFailures::default();
+            let chunk = input.prefetch_chunk(PREFETCH_CHUNK, &mut failures);
             tokio::pin!(chunk);
             assert!(
                 timeout(Duration::from_millis(20), &mut chunk).await.is_err(),
@@ -417,10 +425,13 @@ mod tests {
             .send(buffered(vec![ResumableScanItem::Checkpoint(vec![9])]))
             .await
             .unwrap();
-        let batch = timeout(Duration::from_millis(20), input.prefetch_chunk(PREFETCH_CHUNK))
-            .await
-            .unwrap()
-            .unwrap();
+        let batch = timeout(
+            Duration::from_millis(20),
+            input.prefetch_chunk(PREFETCH_CHUNK, &mut ReadFailures::default()),
+        )
+        .await
+        .unwrap()
+        .unwrap();
         assert!(matches!(&batch.items[0], ResumableScanItem::Checkpoint(bytes) if bytes == &[9]));
     }
 
@@ -514,6 +525,45 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn cancellation_keeps_reader_completion_failures() {
+        for (children, listings, prefix) in [(1, 0, 0), (0, 1, 0), (0, 0, 1)] {
+            let mut totals = ScanTotals::default();
+            totals.failed_children = children;
+            totals.listing_failures = listings;
+            let reader = AbortOnDropHandle::new(tokio::spawn(async move {
+                Ok(TraversalOutcome::Completed(TraversalCompletion::new(totals)))
+            }));
+            let mut input = ScanInput::Finishing(Some(reader));
+            let cause = input.stop(AppError::ObservationScanCancelled, prefix).await;
+            if children + prefix > 0 {
+                assert!(matches!(
+                    cause,
+                    AppError::ObservationScanIncomplete { entry_failures: 1 }
+                ));
+            } else {
+                assert!(matches!(cause, AppError::ScanError(_)));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn stopping_preserves_independent_reader_failure() {
+        let (_sender, receiver) = mpsc::channel(1);
+        let reader = AbortOnDropHandle::new(tokio::spawn(async { Err(AppError::ScanError("source denied".into())) }));
+        let mut input = ScanInput::Prefetched {
+            failure: failure_signal().await,
+            receiver,
+            current: Vec::new().into_iter(),
+            permit: None,
+            reader: Some(reader),
+            discard: CancellationToken::new(),
+        };
+        assert!(
+            matches!(input.stop(AppError::ObservationScanCancelled, 0).await, AppError::ScanError(reason) if reason == "source denied")
+        );
+    }
+
+    #[tokio::test]
     async fn interrupted_finish_retains_the_reader_until_stop_has_joined_it() {
         let release = Arc::new(Notify::new());
         let allow = release.clone();
@@ -535,12 +585,12 @@ mod tests {
             discard: CancellationToken::new(),
         };
         assert!(timeout(Duration::from_millis(10), input.finish()).await.is_err());
-        let stopping = input.stop();
+        let stopping = input.stop(AppError::ObservationScanCancelled, 0);
         tokio::pin!(stopping);
         assert!(timeout(Duration::from_millis(10), &mut stopping).await.is_err());
         assert!(!dropped.load(Ordering::SeqCst));
         release.notify_one();
-        stopping.await;
+        assert!(stopping.await.is_confirmed_cancellation());
         assert!(dropped.load(Ordering::SeqCst));
     }
 
@@ -606,7 +656,7 @@ mod tests {
             discard,
         };
         ready.await.unwrap();
-        input.stop().await;
+        input.stop(AppError::ObservationScanCancelled, 0).await;
         assert!(dropped.load(Ordering::SeqCst));
     }
 }

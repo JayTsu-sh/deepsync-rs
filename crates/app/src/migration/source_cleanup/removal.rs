@@ -2,7 +2,10 @@
 use super::{SourceCleanupCheck, can_stream_files, content, ready_files, verification::verify_source_metadata};
 use crate::error::{Result, StorageError};
 use crate::migration::file_copy::{
-    CopiedPublication, metadata::captured_metadata_plan, selection::unrepresentable_object,
+    CopiedPublication,
+    metadata::{MetadataUse, copied_metadata_plan},
+    namespace::read_only,
+    selection::unrepresentable_object,
 };
 use crate::storage_factory::StorageContext;
 use data_mover::model::{EntryKind, ObservedEntry, SourceVersion, VersionRecord};
@@ -22,7 +25,11 @@ pub(super) async fn remove_entry(
             if entry.kind() == EntryKind::File
                 && history.records().len() == 1
                 && history.current().is_some_and(VersionRecord::is_latest)
-                && !destination.storage().staged_destination()?.keeps_history().await? =>
+                && !read_only(
+                    Some(&check.cancel),
+                    destination.storage().staged_destination()?.keeps_history(),
+                )
+                .await? =>
         {
             Some(0)
         }
@@ -47,6 +54,8 @@ pub(super) async fn remove_entry(
     }
     // 只核验目标与复制时捕获的原始事实；删源改变的目录 mtime 和已经消失的源项不回写目标。
     let view = ObservedView { entry, version_index };
+    // 旧代次确认和相同属性无法识别等长替换。没有本轮数据发布凭据时，删源前必须核对两端内容。
+    let verify_content = check.verify_content || published.is_none();
     let target = confirm_destination(source, destination, view, check, published).await?;
     // 历史容器的属性不代表最新版本；按扫描时捕获的该版本原值复核当前源。
     let expected = version_index.map(|_| entry.clone().with_metadata(view.metadata().clone()));
@@ -60,9 +69,11 @@ pub(super) async fn remove_entry(
         }
         return Ok(());
     }
-    // 增量跳过／仅修改属性的条目没有本轮数据传输回读，也必须执行用户选择的全量校验。
-    if check.verify_content && entry.kind() == EntryKind::File {
+    if verify_content && entry.kind() == EntryKind::File {
         content::verify(source, destination, entry, &target, check, false).await?;
+    }
+    if check.cancel.is_cancelled() {
+        return Err(StorageError::Cancelled.into());
     }
     // 仅删除文件、链接本身或空目录；过滤掉或并发新增的子项会阻止目录删除。
     source
@@ -94,7 +105,7 @@ async fn confirm_destination(
             }
             published.into_target(entry)?
         }
-        None => captured_metadata_plan(destination.storage(), view)?
+        None => copied_metadata_plan(destination.storage(), view, MetadataUse::SourceCleanup)?
             .verify_published(
                 destination.storage(),
                 entry.path(),
@@ -115,12 +126,11 @@ async fn confirm_destination(
     }
     if entry.kind() == EntryKind::Symlink
         && Some(
-            &destination
-                .storage()
-                .namespace()?
-                .read_link(entry.path())
-                .await
-                .map_err(StorageError::from)?,
+            &read_only(
+                Some(&check.cancel),
+                destination.storage().namespace()?.read_link(entry.path()),
+            )
+            .await?,
         ) != entry.symlink_target()
     {
         return Err(StorageError::TargetPublicationChanged {

@@ -4,6 +4,7 @@ use data_mover::model::{
     BackendIdentity, BackendKind, EntryKind, IdentityStrength, ObservedEntry, SourceIdentity, SpecialFileKind,
     StoragePath, SymlinkTarget, SymlinkTargetEncoding,
 };
+use db::scan::ObservationTarget;
 use db::{
     ClickHouseConfig, ClickHouseDatabase, Result,
     scan::ScanStore,
@@ -30,6 +31,7 @@ impl Fixture {
     async fn new() -> Result<Self> {
         let cluster = std::env::var("LAB_CLICKHOUSE_CLUSTER").ok();
         let config = ClickHouseConfig {
+            path_shard_dsns: None,
             mode: if cluster.is_some() {
                 ClickHouseMode::Cluster
             } else {
@@ -201,13 +203,14 @@ async fn exercise(fixture: &Fixture) -> Result<()> {
     let baseline = store.capture_scan_baseline().await?;
     let mut state = ScanResumeState {
         id: 1,
-        schema_version: 1,
+        schema_version: ScanResumeState::SCHEMA_VERSION,
         version: 1,
         request_key: "cut-test".into(),
         generation: 1,
         incremental: false,
         phase: RUNNING,
         event_time: 1,
+        filter_time_anchor: 0,
         observed_entries: 0,
         checkpoint: vec![],
         statistics: String::new(),
@@ -364,13 +367,14 @@ async fn exercise_special_statistics(fixture: &Fixture) -> Result<()> {
     let epoch = i64::try_from(SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos())?;
     let state = ScanResumeState {
         id: 1,
-        schema_version: 1,
+        schema_version: ScanResumeState::SCHEMA_VERSION,
         version: 1,
         request_key: "typed-statistics".into(),
         generation: 1,
         incremental: true,
         phase: RUNNING,
         event_time: epoch,
+        filter_time_anchor: 0,
         observed_entries: 0,
         checkpoint: vec![],
         statistics: String::new(),
@@ -409,7 +413,9 @@ async fn exercise_special_statistics(fixture: &Fixture) -> Result<()> {
         };
         entries.push(Arc::new(entry));
     }
-    store.write_observations(&entries, false).await?;
+    store
+        .write_observations(&entries, ObservationTarget::Checkpointed)
+        .await?;
     let events = entries
         .into_iter()
         .map(|entry| {
@@ -477,13 +483,14 @@ async fn exercise_final_pages(fixture: &Fixture) -> Result<()> {
     assert_eq!(first.event_time, epoch);
     let mut state = ScanResumeState {
         id: 1,
-        schema_version: 1,
+        schema_version: ScanResumeState::SCHEMA_VERSION,
         version: 1,
         request_key: "pages".into(),
         generation: first.generation,
         incremental: false,
         phase: RUNNING,
         event_time: epoch,
+        filter_time_anchor: 0,
         observed_entries: 0,
         checkpoint: vec![],
         statistics: String::new(),
@@ -502,7 +509,7 @@ async fn exercise_final_pages(fixture: &Fixture) -> Result<()> {
     for index in 0..4097 {
         old.push(file(&format!("old/{index:04}"), "many-old")?);
     }
-    store.write_observations(&old, false).await?;
+    store.write_observations(&old, ObservationTarget::Checkpointed).await?;
     state.phase = FINALIZING;
     state.advance()?;
     store.save_resume_state(&state).await?;
@@ -535,7 +542,9 @@ async fn exercise_final_pages(fixture: &Fixture) -> Result<()> {
     store.begin_resume_batch(&current).await?;
     let candidates = store.detect_resume_batch_events(&current).await?;
     store.write_resume_events(&candidates, time).await?;
-    store.write_candidate_observations(&current, &candidates).await?;
+    store
+        .write_observations(&current, ObservationTarget::Incremental(&candidates))
+        .await?;
 
     // 只确认一个旧别名的删除和一次改名，模拟其余候选尚未发布就中断。
     let mut pages = store.resolve_final_events(time).await?;

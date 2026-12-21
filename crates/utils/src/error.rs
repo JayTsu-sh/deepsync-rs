@@ -11,6 +11,7 @@
 
 // 外部crate
 use thiserror::Error;
+use url::ParseError;
 
 // 内部模块
 // 无
@@ -55,6 +56,13 @@ pub enum UtilsError {
     /// 当提供的日志级别字符串无效时触发。
     #[error("Invalid log level: {0}")]
     InvalidLogLevel(String),
+
+    #[error("path_shard_dsns 中第 {index} 个入口地址无效，{source}")]
+    ShardAddress {
+        index: usize,
+        #[source]
+        source: ParseError,
+    },
 
     /// 配置转换错误
     ///

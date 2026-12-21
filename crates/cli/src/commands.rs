@@ -9,6 +9,7 @@
 //! 6. 参数校验函数
 
 // 标准库
+use app::error::Result as AppResult;
 use app::scan::ScanRequest;
 use std::fs;
 #[cfg(feature = "remote")]
@@ -36,6 +37,30 @@ use {
 
 // 内部模块
 use crate::error::{CliError, Result};
+
+/// Ctrl+C 只请求停止调度，已发出的操作和终态归档仍由任务收尾。
+async fn run_interruptible<T, F: Future<Output = AppResult<T>>>(
+    signal: impl Future<Output = std::io::Result<()>>, start: impl FnOnce(CancellationToken) -> F,
+) -> Result<()> {
+    let requested = CancellationToken::new();
+    let mut work = Box::pin(start(requested.child_token()));
+    let result = tokio::select! {
+        biased;
+        signal = signal => {
+            match signal {
+                Ok(()) => requested.cancel(),
+                Err(error) => tracing::warn!(%error, "Unable to listen for Ctrl+C"),
+            }
+            work.await
+        }
+        result = &mut work => result,
+    };
+    match result {
+        Ok(_) => Ok(()),
+        Err(error) if error.is_user_cancellation(requested.is_cancelled()) => Err(CliError::Cancelled(error)),
+        Err(error) => Err(error.into()),
+    }
+}
 
 pub async fn copy_changes_cmd(job_id: &str, execution_id: &str, offset: u64, limit: u32) -> Result<()> {
     let page = incremental_copy_changes(job_id, execution_id, offset, limit)
@@ -181,32 +206,26 @@ pub async fn scan_cmd(
         return Err(CliError::InvalidParameter("扫描 --resume 需要启用 ClickHouse".into()));
     }
     let job_dir = prepare_job("scan", job_id)?;
-    let cancel = CancellationToken::new();
-    let signal_cancel = cancel.clone();
-    let signal = tokio::spawn(async move {
-        if ctrl_c().await.is_ok() {
-            signal_cancel.cancel();
-        }
-    });
-    let result = scan(
-        ScanRequest {
-            resume,
-            job_id,
-            job_dir: &job_dir,
-            path,
-            depth: effective_depth,
-            include: &effective_match,
-            exclude: &effective_exclude,
-            command: raw_command_line,
-            cancel,
-            callback_url: None,
-            concurrency: None,
-        },
-        config,
-    )
-    .await;
-    signal.abort();
-    result.map_err(Into::into)
+    run_interruptible(ctrl_c(), |cancel| {
+        scan(
+            ScanRequest {
+                startup: None,
+                resume,
+                job_id,
+                job_dir: &job_dir,
+                path,
+                depth: effective_depth,
+                include: &effective_match,
+                exclude: &effective_exclude,
+                command: raw_command_line,
+                cancel,
+                callback_url: None,
+                concurrency: None,
+            },
+            config,
+        )
+    })
+    .await
 }
 
 /// 处理复制命令
@@ -217,8 +236,8 @@ pub async fn sync_cmd(
     iops: Option<u32>, block_size: &Option<String>, #[cfg(feature = "remote")] delta_size_threshold: &Option<String>,
     file_list: &Option<String>, packaged: bool, package_depth: Option<usize>,
     #[cfg(feature = "remote")] remote: &Option<String>, #[cfg(feature = "remote")] tls_server_cert: &Option<String>,
-    #[cfg(feature = "remote")] token: &Option<String>, raw_command_line: String, resume: bool,
-    #[cfg(feature = "remote")] delete_target: bool,
+    #[cfg(feature = "remote")] token: &Option<String>, raw_command_line: String, resume: bool, exclusive_target: bool,
+    delete_target: bool,
 ) -> Result<()> {
     let config = AppConfig::fetch()?;
 
@@ -242,6 +261,16 @@ pub async fn sync_cmd(
         config.sync.peak_qos_rate.unwrap_or(2.0)
     };
     let effective_block_size = block_size.as_ref().or(config.sync.block_size.as_ref()).cloned();
+
+    #[cfg(feature = "remote")]
+    let local = remote.is_none();
+    #[cfg(not(feature = "remote"))]
+    let local = true;
+    if local && delete_target && (!exclusive_target || !config.database.enabled || file_list.is_some() || packaged) {
+        return Err(CliError::InvalidParameter(
+            "单进程 --delete-target 仅用于有库、非清单、非打包的增量任务，须同时声明 --exclusive-target".into(),
+        ));
+    }
 
     // 双进程模式提示
     #[cfg(feature = "remote")]
@@ -284,10 +313,7 @@ pub async fn sync_cmd(
         raw_command_line,
         progress_callback_url: None,
         transfer_mode: TransferMode::from_resume(resume),
-        #[cfg(feature = "remote")]
         delete_target,
-        #[cfg(not(feature = "remote"))]
-        delete_target: false,
         concurrency: None,
     };
 
@@ -310,14 +336,13 @@ pub async fn sync_cmd(
             None => None,
         };
 
-        return send(&job, remote_addr, tls_cert_bytes.as_deref(), token.as_deref())
-            .await
-            .map_err(CliError::AppError);
+        return run_interruptible(ctrl_c(), |cancel| {
+            send(&job, remote_addr, tls_cert_bytes.as_deref(), token.as_deref(), cancel)
+        })
+        .await;
     }
 
-    sync(job, CancellationToken::new(), &config, None).await?;
-
-    Ok(())
+    run_interruptible(ctrl_c(), |cancel| sync(job, cancel, &config, None)).await
 }
 
 /// Show the configuration file
@@ -376,7 +401,26 @@ pub async fn ace_copy_cmd(
 pub async fn rm_cmd(path: &str) -> Result<()> {
     info!("执行删除命令，路径: {}", redact_storage_url(path));
 
-    delete_tree(path).await?;
+    let cancel = CancellationToken::new();
+    let deletion = delete_tree(path, &cancel);
+    tokio::pin!(deletion);
+    tokio::select! {
+        biased;
+        signal = ctrl_c() => {
+            // 原生会话停止调度后仍需等待已发出的删除收尾。
+            cancel.cancel();
+            let outcome = deletion.await;
+            match (signal, outcome) {
+                (Err(source), Err(deletion)) => return Err(CliError::DeleteSignalFailure {
+                    source,
+                    deletion: Box::new(deletion),
+                }),
+                (Err(source), Ok(_)) => return Err(source.into()),
+                (Ok(()), result) => { result?; }
+            }
+        }
+        result = &mut deletion => { result?; }
+    }
 
     Ok(())
 }
@@ -395,22 +439,23 @@ pub async fn integrity_check_cmd(
         auto_fix
     );
 
-    integrity_check(
-        job_id.to_string(),
-        job_dir,
-        src_path,
-        dest_path,
-        quick,
-        auto_fix,
-        raw_command_line,
-        None,
-        None,
-        CancellationToken::new(),
-        AppConfig::fetch()?,
-    )
-    .await?;
-
-    Ok(())
+    let config = AppConfig::fetch()?;
+    run_interruptible(ctrl_c(), |cancel| {
+        integrity_check(
+            job_id.to_string(),
+            job_dir,
+            src_path,
+            dest_path,
+            quick,
+            auto_fix,
+            raw_command_line,
+            None,
+            None,
+            cancel,
+            config,
+        )
+    })
+    .await
 }
 
 /// 启动 Web GUI 管理界面
@@ -426,7 +471,9 @@ pub async fn gui_cmd(host: &str, port: u16) -> Result<()> {
 /// 监听 QUIC 连接，接收 Sender 的分页文件列表，比较后请求传输。
 /// 生成的 TLS 证书写入 `tls_cert_out`，Sender 侧通过 `--tls-server-cert` 加载以防 MITM。
 #[cfg(feature = "remote")]
-pub async fn serve_cmd(listen: &str, dest_path: &str, tls_cert_out: &str, token: &Option<String>) -> Result<()> {
+pub async fn serve_cmd(
+    listen: &str, dest_path: &str, tls_cert_out: &str, token: &Option<String>, exclusive_target: bool,
+) -> Result<()> {
     info!(
         "Starting Receiver daemon on {}, dest: {}",
         listen,
@@ -438,6 +485,57 @@ pub async fn serve_cmd(listen: &str, dest_path: &str, tls_cert_out: &str, token:
         .parse()
         .map_err(|e| CliError::InvalidParameter(format!("Invalid listen address: {e}")))?;
 
-    serve(listen_addr, dest_path, Path::new(tls_cert_out), token.as_deref()).await?;
+    serve(
+        listen_addr,
+        dest_path,
+        Path::new(tls_cert_out),
+        token.as_deref(),
+        exclusive_target,
+    )
+    .await?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use app::error::AppError;
+    use tokio::task::yield_now;
+
+    #[tokio::test]
+    async fn interrupt_waits_for_the_actual_task_outcome() {
+        for outcome in [
+            Ok(()),
+            Err(AppError::ObservationScanCancelled),
+            Err(AppError::ConfigError("original".into())),
+        ] {
+            let success = outcome.is_ok();
+            let confirmed = matches!(outcome, Err(AppError::ObservationScanCancelled));
+            let result = run_interruptible(async { Ok(()) }, |cancel| async move {
+                cancel.cancelled().await;
+                yield_now().await;
+                outcome
+            })
+            .await;
+            match result {
+                Ok(()) => assert!(success),
+                Err(CliError::Cancelled(AppError::ObservationScanCancelled)) => assert!(confirmed),
+                Err(CliError::AppError(AppError::ConfigError(reason))) => assert_eq!(reason, "original"),
+                other => panic!("unexpected result {other:?}"),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn internal_stop_is_not_a_user_interrupt() {
+        let result = run_interruptible(std::future::pending(), |cancel| async move {
+            cancel.cancel();
+            Err::<(), _>(AppError::ObservationScanCancelled)
+        })
+        .await;
+        assert!(matches!(
+            result,
+            Err(CliError::AppError(AppError::ObservationScanCancelled))
+        ));
+    }
 }

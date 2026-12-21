@@ -1,25 +1,34 @@
 // 外部 crate
-use data_mover_model::ModelValueError;
+#[cfg(feature = "quic")]
+use crate::quic::error::QuicTransportError;
 use thiserror::Error;
 
 /// Transport 层错误类型
 #[derive(Error, Debug)]
 pub enum TransportError {
     #[error(transparent)]
-    AclSerialization(#[from] serde_json::Error),
-    #[error(transparent)]
-    AclModel(#[from] ModelValueError),
-    #[error("unknown ACL encoding: {encoding}")]
-    InvalidAclEncoding { encoding: u8 },
-    #[error(transparent)]
     Io(#[from] std::io::Error),
     /// 通道已关闭（发送端或接收端已 drop）
     #[error("Channel closed")]
     ChannelClosed,
 
+    #[cfg(feature = "quic")]
+    #[error("QUIC connection closed: {0}")]
+    QuicClosed(#[source] quinn::ConnectionError),
+
+    #[cfg(feature = "quic")]
+    #[error("QUIC transport failed: {0}")]
+    Quic(#[from] QuicTransportError),
+
     /// 发送消息失败
     #[error("Send failed: {0}")]
     SendFailed(String),
+
+    #[error("Send timed out after {0:?}")]
+    SendTimeout(std::time::Duration),
+
+    #[error("QUIC setup timed out after {0:?}")]
+    SetupTimeout(std::time::Duration),
 
     /// 接收消息失败
     #[error("Recv failed: {0}")]

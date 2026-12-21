@@ -17,7 +17,7 @@ include_tags = false     # Include tags of S3 object in scan results (default: f
 
 [sync]
 # Synchronization related configuration
-is_source_reserved = true  # Reserve the source files when syncing (default: false)
+is_source_reserved = true  # 默认保留源。false 请求核验后删源，仅支持启用 ClickHouse 的单进程非打包迁移
 concurrency = 8            # Concurrency level for migration operations (default: 8)
 
 # 无库、保留源的受控目录复制。均须大于零，超限将结束任务并报告错误。
@@ -52,6 +52,9 @@ batch_size = 100000       # Batch size for file entries
 [database.clickhouse]
 mode = "single"          # single | cluster
 # cluster = "clickhouse"  # Required for cluster mode; omit for single mode
+# Optional, separate new database only. Three equal-weight shards, two replicas each.
+# One HTTP endpoint per shard in order. Ordinary full scans use two writers per shard, up to 32768 entries each.
+# path_shard_dsns = ["http://shard1:8123", "http://shard2:8123", "http://shard3:8123"]
 # ClickHouse specific configuration
 dsn = "http://localhost:8123"  # DSN format: http://host:port
 dial_timeout = 5          # Connection timeout (seconds)

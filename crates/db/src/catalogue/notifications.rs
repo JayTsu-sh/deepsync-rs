@@ -243,7 +243,7 @@ impl ClickHouseDatabase {
         Ok(records.pop())
     }
 
-    fn notification_table(&self) -> String {
+    pub(super) fn notification_table(&self) -> String {
         format!("notifications_{}", sanitize_job_id(&self.job_id))
     }
 
@@ -281,7 +281,7 @@ impl ClickHouseDatabase {
             return Ok(());
         }
         self.ensure_notification_archive().await?;
-        let _write = self.catalogue_write_guard().await;
+        let mut write = self.catalogue_write_guard().await;
         let table = self.notification_table();
         let mut hash = blake3::Hasher::new();
         hash.update(b"deepsync/notification-batch/v1\0");
@@ -289,9 +289,9 @@ impl ClickHouseDatabase {
         for record in records {
             hash.update(record.record_id.as_bytes());
         }
-        let client = self
-            .sync_client
-            .clone()
+        let client = write
+            .client(&self.sync_client, &table)
+            .await?
             .with_validation(false)
             .with_option("async_insert", "0")
             .with_option("deduplicate_insert", "enable")

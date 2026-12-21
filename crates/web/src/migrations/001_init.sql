@@ -28,12 +28,26 @@ CREATE TABLE IF NOT EXISTS migration_tasks (
     dest_endpoint_id   TEXT REFERENCES endpoints(id),
     dest_path_id       TEXT REFERENCES migration_paths(id),
     config_json        TEXT NOT NULL,
-    status             TEXT NOT NULL DEFAULT 'pending' CHECK(status IN ('pending', 'running', 'completed', 'failed', 'cancelled')),
+    status             TEXT NOT NULL DEFAULT 'pending' CHECK(status IN ('pending', 'deleting', 'running', 'completed', 'failed', 'cancelled')),
     created_at         TEXT NOT NULL DEFAULT (datetime('now')),
     started_at         TEXT,
     finished_at        TEXT,
     error_message      TEXT,
     storage_error_json TEXT
+);
+
+-- 首次执行绑定已校验的数据库地址与部署信息，不保存凭据。
+CREATE TABLE IF NOT EXISTS task_databases (
+    task_id TEXT PRIMARY KEY REFERENCES migration_tasks(id) ON DELETE CASCADE,
+    location TEXT NOT NULL
+);
+
+-- 扫描范围随任务保留，单次执行记录的删除不能改变分析数据归属。
+CREATE TABLE IF NOT EXISTS task_scan_sources (
+    task_id TEXT PRIMARY KEY REFERENCES migration_tasks(id) ON DELETE CASCADE,
+    endpoint_id TEXT NOT NULL,
+    path_id TEXT,
+    source_version TEXT NOT NULL
 );
 
 -- 任务实时进度（ProgressReport 整体存入 report_json）

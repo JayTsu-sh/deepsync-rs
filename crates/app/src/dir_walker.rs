@@ -1,10 +1,8 @@
 use crate::scan::observe_path_with_read_policy;
 use data_mover::model::ObservationPlan;
+use data_mover::redact_storage_url;
 use data_mover::storage::NamespaceReadPolicy;
 // 标准库
-use std::fs::File;
-use std::io::{BufRead, BufReader};
-use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -17,17 +15,15 @@ use tokio_util::sync::CancellationToken;
 use tracing::{Instrument, error, info, info_span};
 
 // 内部模块
-use crate::config::ScanConfig;
-use crate::error::{AppError, Result};
-use crate::storage_factory::{StorageRole, create_storage_for_role};
+use crate::config::{FileList, ScanConfig};
+use crate::error::Result;
+use crate::storage_factory::{StorageRole, open_existing};
 
 /// 目录遍历器 - 提供通用的目录遍历功能
 pub struct DirectoryWalker {
     config: ScanConfig,
-    operation_timeout: Option<std::time::Duration>,
-    recovery_window: Option<std::time::Duration>,
-    cancel: Option<CancellationToken>,
-    file_list_read_policy: NamespaceReadPolicy,
+    cancel: CancellationToken,
+    read_policy: NamespaceReadPolicy,
 }
 
 impl DirectoryWalker {
@@ -35,11 +31,9 @@ impl DirectoryWalker {
     pub fn new(config: ScanConfig) -> Self {
         Self {
             config,
-            operation_timeout: None,
-            recovery_window: None,
-            cancel: None,
+            cancel: CancellationToken::new(),
             // 独立调用默认不重试；复制任务显式传入配置中的检测与恢复预算。
-            file_list_read_policy: NamespaceReadPolicy {
+            read_policy: NamespaceReadPolicy {
                 operation_timeout: Duration::from_secs(30),
                 recovery_window: Duration::ZERO,
                 retry_interval: Duration::from_millis(100),
@@ -49,45 +43,43 @@ impl DirectoryWalker {
 
     /// 取消本次枚举，不反向取消调用方持有的任务信号。
     pub(crate) fn with_cancellation(mut self, cancel: Option<CancellationToken>) -> Self {
-        self.cancel = cancel;
+        self.cancel = cancel.unwrap_or_default();
         self
     }
 
-    pub(crate) fn with_file_list_read_policy(mut self, policy: NamespaceReadPolicy) -> Self {
-        self.file_list_read_policy = policy;
+    pub(crate) fn with_read_policy(mut self, policy: NamespaceReadPolicy) -> Self {
+        self.read_policy = policy;
         self
     }
 
     async fn source_storage(&self) -> Result<StorageContext> {
-        create_storage_for_role(&self.config.path, None, false, StorageRole::Source).await
+        open_existing(
+            &self.config.path,
+            None,
+            StorageRole::Source,
+            self.read_policy.operation_timeout,
+            &self.cancel,
+        )
+        .await
     }
 
     /// 开始遍历目录
     pub async fn walk(&self) -> Result<WalkDirAsyncIterator> {
         // 检查是否有file_list参数
-        if let Some(file_list_path) = &self.config.file_list {
-            if self.operation_timeout.is_some() || self.recovery_window.is_some() {
-                return Err(AppError::ConfigError(
-                    "file_list metadata enumeration does not support directory traversal timeout/recovery options"
-                        .into(),
-                ));
-            }
-            info!("Using file list from: {}", file_list_path);
+        if let Some(list) = &self.config.file_list {
+            info!("Using file list from: {}", list.selection().path);
 
             // 创建存储实例
             let storage = self.source_storage().await?;
 
             // 从文件列表创建迭代器
-            walkdir_from_file_list(
+            Ok(walkdir_from_file_list(
                 storage,
-                file_list_path,
+                list.clone(),
                 self.config.observation_plan,
-                self.file_list_read_policy,
-                self.cancel
-                    .as_ref()
-                    .map(CancellationToken::child_token)
-                    .unwrap_or_default(),
-            )
+                self.read_policy,
+                self.cancel.child_token(),
+            ))
         } else {
             // 使用现有的walkdir扫描方式
             let depth = if self.config.depth > 0 {
@@ -99,22 +91,21 @@ impl DirectoryWalker {
             // 先实例化存储，再调用实例方法遍历目录
             info!(
                 "Attempting to create storage for directory walk with concurrency: {}, path: {}",
-                self.config.concurrency, self.config.path
+                self.config.concurrency,
+                redact_storage_url(&self.config.path)
             );
-            let storage = self
-                .source_storage()
-                .await
-                .map_err(|e| AppError::ScanError(format!("Failed to create storage: {e}")))?;
+            let storage = self.source_storage().await?;
             let walkdir_iter = storage
                 .walkdir(
                     None,
                     WalkOptions {
-                        cancel: self.cancel.clone(),
+                        cancel: Some(self.cancel.clone()),
                         filter_time_anchor: self.config.filter_time_anchor,
                         observation_plan: self.config.observation_plan,
                         metadata_scope: self.config.metadata_scope,
-                        operation_timeout: self.operation_timeout,
-                        recovery_window: self.recovery_window,
+                        // 目录项可能已触发写入。只有清单点查可以使用同一策略的恢复窗口。
+                        operation_timeout: Some(self.read_policy.operation_timeout),
+                        recovery_window: None,
                         depth,
                         match_expressions: self.config.match_expressions.clone(),
                         exclude_expressions: self.config.exclude_expressions.clone(),
@@ -131,51 +122,11 @@ impl DirectoryWalker {
     }
 }
 
-/// 从文件列表创建 `WalkDirAsyncIterator`
-///
-/// 该函数从文件列表中读取文件路径，然后为每个文件创建 `ObservedEntry`，
-/// 并通过 `WalkDirAsyncIterator` 返回。
-///
-/// # 参数
-/// - `storage`: `data_mover` 存储实例
-/// - `file_list_path`: 文件列表路径
-///
-/// # 返回值
-/// - 成功时返回 `WalkDirAsyncIterator`
-/// - 失败时返回包含错误信息的 `Err`
+/// 只消费准入阶段固定的路径，执行期间不再打开清单。
 fn walkdir_from_file_list(
-    storage: StorageContext, file_list_path: &str, plan: Option<ObservationPlan>, policy: NamespaceReadPolicy,
+    storage: StorageContext, list: FileList, plan: Option<ObservationPlan>, policy: NamespaceReadPolicy,
     cancel: CancellationToken,
-) -> Result<WalkDirAsyncIterator> {
-    // 从文件中读取文件路径
-    let file = File::open(file_list_path).map_err(|e| AppError::ScanError(format!("Failed to open file list: {e}")))?;
-    let reader = BufReader::new(file);
-
-    // 创建一个迭代器，逐行读取文件并转换为PathBuf
-    let file_paths_iter = reader.lines().filter_map(|line_result| {
-        match line_result {
-            Ok(line) => {
-                let line = line.trim();
-                if line.is_empty() || line.starts_with('#') {
-                    None // 跳过空行和注释行
-                } else {
-                    let path = PathBuf::from(line);
-                    // 安全校验：拒绝绝对路径和包含 ".." 的路径，防止路径穿越攻击
-                    if path.is_absolute() {
-                        error!("file_list 中包含绝对路径，已跳过: {:?}", path);
-                        return None;
-                    }
-                    if path.components().any(|c| c == std::path::Component::ParentDir) {
-                        error!("file_list 中包含 '..' 路径组件，已跳过: {:?}", path);
-                        return None;
-                    }
-                    Some(Ok(path))
-                }
-            }
-            Err(e) => Some(Err(e)),
-        }
-    });
-
+) -> WalkDirAsyncIterator {
     let (tx, rx) = async_channel::bounded(1000);
     let terminal_error = Arc::new(Mutex::new(None));
     let stored_error = terminal_error.clone();
@@ -186,7 +137,7 @@ fn walkdir_from_file_list(
     let task = tokio::spawn(
         async move {
             let cancel_on_drop = producer_cancel.clone().drop_guard();
-            for relative_path in file_paths_iter {
+            for file_path in list.paths() {
                 if producer_cancel.is_cancelled() {
                     stored_error
                         .lock()
@@ -194,59 +145,32 @@ fn walkdir_from_file_list(
                         .get_or_insert(StorageError::Cancelled);
                     break;
                 }
-                match relative_path {
-                    Ok(file_path) => {
-                        // 尝试获取文件的ObservedEntry
-                        let observation = observe_path_with_read_policy(
-                            storage.storage(),
-                            &file_path,
-                            plan,
-                            policy,
-                            &producer_cancel,
-                        )
-                        .await;
-                        match observation {
-                            Ok(metadata) => {
-                                // 发送Scanned消息到通道
-                                let msg = StorageEntryMessage::Scanned(std::sync::Arc::new(metadata));
-                                if !deliver(&tx, &producer_cancel, msg).await {
-                                    stored_error
-                                        .lock()
-                                        .unwrap_or_else(std::sync::PoisonError::into_inner)
-                                        .get_or_insert(StorageError::Cancelled);
-                                    break;
-                                }
-                            }
-                            Err(e) => {
-                                error!("Failed to get metadata for file {:?}: {}", file_path, e);
-                                let reason = e.to_string();
-                                stored_error
-                                    .lock()
-                                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                                    .get_or_insert(e);
-                                // 发送错误消息到通道
-                                let msg = StorageEntryMessage::Error {
-                                    event: ErrorEvent::Scan,
-                                    path: file_path,
-                                    entry: None,
-                                    reason,
-                                };
-                                deliver(&tx, &producer_cancel, msg).await;
-                                break;
-                            }
+                // 尝试获取文件的ObservedEntry
+                let observation =
+                    observe_path_with_read_policy(storage.storage(), file_path, plan, policy, &producer_cancel).await;
+                match observation {
+                    Ok(metadata) => {
+                        // 发送Scanned消息到通道
+                        let msg = StorageEntryMessage::Scanned(std::sync::Arc::new(metadata));
+                        if !deliver(&tx, &producer_cancel, msg).await {
+                            stored_error
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                .get_or_insert(StorageError::Cancelled);
+                            break;
                         }
                     }
                     Err(e) => {
-                        error!("Failed to read file path: {}", e);
+                        error!("Failed to get metadata for file {:?}: {}", file_path, e);
                         let reason = e.to_string();
                         stored_error
                             .lock()
                             .unwrap_or_else(std::sync::PoisonError::into_inner)
-                            .get_or_insert(StorageError::from(e));
+                            .get_or_insert(e);
                         // 发送错误消息到通道
                         let msg = StorageEntryMessage::Error {
                             event: ErrorEvent::Scan,
-                            path: PathBuf::new(),
+                            path: file_path.clone(),
                             entry: None,
                             reason,
                         };
@@ -266,9 +190,9 @@ fn walkdir_from_file_list(
         .instrument(span),
     );
 
-    Ok(WalkDirAsyncIterator::new(rx)
+    WalkDirAsyncIterator::new(rx)
         .with_error(terminal_error)
-        .with_producer(task, cancel))
+        .with_producer(task, cancel)
 }
 
 #[cfg(windows)]
@@ -285,36 +209,78 @@ mod file_list_real_tests;
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+    use crate::error::AppError;
     use crate::{
         config::initialize_scan_config,
         scan::ScanType,
         storage_factory::{StorageRole, create_storage_for_role},
     };
+    use std::path::PathBuf;
     use std::time::Duration;
-    use std::{fs::FileTimes, time::UNIX_EPOCH};
+    use std::{
+        fs::{File, FileTimes},
+        time::UNIX_EPOCH,
+    };
     use task_model::ObservedEntryExt;
     use tokio::fs;
 
     #[tokio::test]
-    async fn file_list_cannot_silently_ignore_directory_recovery_options() -> Result<()> {
+    async fn ordinary_walk_uses_the_selected_read_deadline() -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let root = tempfile::tempdir()?;
         let config = initialize_scan_config(
-            "file-list-options",
-            "unused",
+            "deadline",
+            root.path().to_str().unwrap(),
             0,
             ScanType::Full,
             &None,
             &None,
             1,
             false,
-            &Some("unused-list".into()),
+            None,
             false,
             0,
         )?;
-        let mut walker = DirectoryWalker::new(config);
-        walker.operation_timeout = Some(Duration::from_secs(1));
-        walker.recovery_window = Some(Duration::from_secs(3));
-        assert!(matches!(walker.walk().await,
-            Err(AppError::ConfigError(reason)) if reason.contains("file_list")));
+        let walker = DirectoryWalker::new(config).with_read_policy(NamespaceReadPolicy {
+            operation_timeout: Duration::ZERO,
+            recovery_window: Duration::from_secs(3),
+            retry_interval: Duration::from_millis(100),
+        });
+        assert!(matches!(
+            walker.walk().await,
+            Err(AppError::StorageError(StorageError::ScanSetup(_)))
+        ));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn directory_open_preserves_backend_error_and_honours_precancellation()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let config = initialize_scan_config(
+            "open",
+            "nfs://",
+            0,
+            ScanType::Full,
+            &None,
+            &None,
+            1,
+            false,
+            None,
+            false,
+            0,
+        )?;
+        let walker = DirectoryWalker::new(config);
+        let error = walker.walk().await.err().unwrap();
+        assert!(
+            matches!(error, AppError::StorageError(StorageError::BackendConnect(_))),
+            "{error:?}"
+        );
+        let stop = CancellationToken::new();
+        stop.cancel();
+        let error = walker.with_cancellation(Some(stop)).walk().await.err().unwrap();
+        assert!(
+            matches!(error, AppError::StorageError(StorageError::Cancelled)),
+            "{error:?}"
+        );
         Ok(())
     }
 
@@ -326,7 +292,7 @@ mod tests {
         let storage = create_storage_for_role(root.path().to_str().unwrap(), None, false, StorageRole::Source).await?;
         let iterator = walkdir_from_file_list(
             storage,
-            paths.to_str().unwrap(),
+            FileList::load(paths.to_str().unwrap(), &CancellationToken::new()).await?,
             None,
             NamespaceReadPolicy {
                 operation_timeout: Duration::from_secs(1),
@@ -334,7 +300,7 @@ mod tests {
                 retry_interval: Duration::from_millis(100),
             },
             CancellationToken::new(),
-        )?;
+        );
         while iterator.next().await.is_some() {}
         assert!(iterator.take_error().is_some_and(|error| error.is_not_found()));
         Ok(())
@@ -361,7 +327,7 @@ mod tests {
                     &None,
                     2,
                     false,
-                    &None,
+                    None,
                     false,
                     0,
                 )?;

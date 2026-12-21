@@ -209,3 +209,123 @@ test.describe('SystemSettings 保存按钮状态', () => {
     await expect(page.getByRole('button', { name: '保存' })).toBeVisible()
   })
 })
+
+test('路径分片入口按顺序回显和保存，清空后使用按任务分片', async ({ page }) => {
+  await setupApiMocks(page)
+  const origins = ['http://one:8123', 'http://two:8123', 'http://three:8123']
+  const changes: unknown[] = []
+  await page.route('**/api/v1/config', async (route) => {
+    if (route.request().method() === 'PUT') {
+      const { updates } = route.request().postDataJSON()
+      changes.push(updates.find((item: { key: string }) => item.key === 'clickhouse_path_shard_dsns').value)
+      return route.fulfill({ status: 204 })
+    }
+    await route.fulfill({ json: { items: [
+      { key: 'clickhouse_mode', value: 'cluster' },
+      { key: 'clickhouse_cluster', value: 'measure' },
+      { key: 'clickhouse_path_shard_dsns', value: origins },
+    ] } })
+  })
+  await page.goto('/settings')
+  const endpoints = page.getByPlaceholder('每行一个 HTTP 入口，按分片 1、2、3 排列')
+  await expect(endpoints).toHaveValue(origins.join('\n'), { timeout: 3000 })
+  const save = page.getByRole('button', { name: '保存' })
+  await endpoints.fill([origins[0], origins[0], origins[2]].join('\n'))
+  await save.click()
+  await expect(page.getByText('请按分片顺序填写三个不同的入口，或全部留空')).toBeVisible()
+  expect(changes).toEqual([])
+  await endpoints.fill(origins.join('\n'))
+  await save.click()
+  await expect.poll(() => changes.length).toBe(1)
+  await endpoints.fill('')
+  await save.click()
+  await expect.poll(() => changes).toEqual([origins, ''])
+})
+
+test('清理中的任务保留报告并隐藏单条历史删除入口', async ({ page }) => {
+  const task = { ...mockTasksByStatus.completed[0]!, status: 'deleting' as const }
+  await setupApiMocks(page, { tasks: [task], executions: [{ ...mockExecutions[0]!, task_id: task.id }] })
+  await page.goto(`/tasks/${task.id}`)
+  await page.getByText('运行记录').click()
+  const row = page.getByRole('row').filter({ hasText: '查看报告' })
+  await expect(row).toBeVisible()
+  await expect(row.getByText('删除', { exact: true })).toHaveCount(0)
+})
+
+test('配置加载失败后禁止保存和探测默认连接，重试成功后恢复', async ({ page }) => {
+  await setupApiMocks(page)
+  const writes: string[] = []
+  let failed = false
+  await page.route('**/api/v1/config', async (route) => {
+    if (route.request().method() === 'PUT') writes.push('PUT')
+    if (failed) return route.fallback()
+    failed = true
+    await route.fulfill({ status: 503, json: { error: '配置暂不可用' } })
+  })
+  page.on('request', (request) => {
+    if (request.url().endsWith('/config/test-clickhouse')) writes.push('POST')
+  })
+  await page.goto('/settings')
+  await expect(page.getByText('配置暂不可用')).toBeVisible()
+  const save = page.getByRole('button', { name: '保存' })
+  await expect(save).toBeDisabled({ timeout: 2000 })
+  await expect(page.getByRole('button', { name: '测试连接' })).toBeDisabled()
+  await page.getByText('日志设置').click()
+  await expect(save).toBeDisabled()
+  expect(writes).toEqual([])
+  await page.getByRole('button', { name: '重新加载' }).click()
+  await expect(save).toBeEnabled()
+})
+
+test('日志页仅提交日志等级，数据库页不覆盖日志', async ({ page }) => {
+  await setupApiMocks(page)
+  await page.goto('/settings')
+  const save = page.getByRole('button', { name: '保存' })
+  await expect(save).toBeEnabled()
+  await page.getByText('日志设置').click()
+  await page.locator('.n-select').click()
+  await page.getByText('Debug', { exact: true }).click()
+  async function submit() {
+    const pending = page.waitForRequest(r => r.method() === 'PUT' && r.url().endsWith('/config'))
+    await save.click()
+    return (await pending).postDataJSON().updates
+  }
+  expect(await submit()).toEqual([{ key: 'log.level', value: 'debug' }])
+  await page.getByText('数据库设置').click()
+  const updates = await submit()
+  expect(updates).toContainEqual(expect.objectContaining({ key: 'clickhouse_host' }))
+  expect(updates.every(({ key }: { key: string }) => key.startsWith('clickhouse_'))).toBe(true)
+})
+
+for (const view of ['列表', '详情']) {
+  test(`${view}删除清理中断后更新状态并允许重试`, async ({ page }) => {
+    const task = { ...mockTasksByStatus.completed[0]! }
+    await setupApiMocks(page, { tasks: [task] })
+    let deleted = false
+    await page.route(/\/api\/v1\/tasks(\?|$)/, route => route.fulfill({ json: deleted ? [] : [task] }))
+    await page.route(`**/api/v1/tasks/${task.id}`, async route => {
+      if (route.request().method() === 'GET') return route.fulfill({ json: task })
+      if (route.request().method() !== 'DELETE') return route.fallback()
+      if (task.status !== 'deleting') {
+        task.status = 'deleting'
+        return route.fulfill({ status: 500, json: { error: '清理中断' } })
+      }
+      deleted = true
+      await route.fulfill({ status: 204 })
+    })
+    await page.goto(view === '列表' ? '/tasks' : `/tasks/${task.id}`)
+    async function confirmDelete() {
+      await page.getByText('删除', { exact: true }).first().click()
+      await page.locator('.n-dialog').getByText('删除', { exact: true }).click()
+    }
+    await confirmDelete()
+    await expect(page.getByText('清理中断')).toBeVisible()
+    await expect(page.getByText('删除中', { exact: true })).toBeVisible()
+    await expect(page.getByText('启动', { exact: true })).toHaveCount(0)
+    await expect(page.getByText('编辑', { exact: true })).toHaveCount(0)
+    await confirmDelete()
+    await expect(page.getByText('任务已删除')).toBeVisible()
+    await expect(page).toHaveURL(/\/tasks$/)
+    await expect(page.getByText(task.name, { exact: true })).toHaveCount(0)
+  })
+}

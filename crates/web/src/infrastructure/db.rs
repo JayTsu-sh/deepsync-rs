@@ -1,6 +1,6 @@
 use chrono::{DateTime, Utc};
 use sqlx::SqlitePool;
-use sqlx::sqlite::SqlitePoolOptions;
+use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
 use std::fs::{File, OpenOptions};
 use tracing::info;
 /// 重导出 `utils::sanitize_job_id`
@@ -42,18 +42,19 @@ pub async fn init_database() -> Result<SqlitePool> {
         std::fs::create_dir_all(parent)?;
     }
 
-    let database_url = format!("sqlite:{DEFAULT_DB_PATH}?mode=rwc");
+    // 外键检查按连接生效，端点删除和任务写入必须在整个池中遵守同一约束。
+    let options = SqliteConnectOptions::new()
+        .filename(DEFAULT_DB_PATH)
+        .create_if_missing(true)
+        .foreign_keys(true);
 
     let pool = SqlitePoolOptions::new()
         .max_connections(5)
-        .connect(&database_url)
+        .connect_with(options)
         .await?;
 
     // 启用 WAL 模式以支持并发读写
     sqlx::query("PRAGMA journal_mode=WAL").execute(&pool).await?;
-
-    // 启用外键约束
-    sqlx::query("PRAGMA foreign_keys=ON").execute(&pool).await?;
 
     // 执行初始化迁移（001_init.sql 使用 CREATE TABLE IF NOT EXISTS，幂等安全）
     let init_sql = include_str!("../migrations/001_init.sql");

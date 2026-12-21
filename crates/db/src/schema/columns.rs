@@ -1,6 +1,13 @@
 //! 扫描及目录共用的 ClickHouse 列定义与查询投影。
 use std::sync::LazyLock;
 
+/// 单机与集群共享轮次列，集群物理表额外以 `job_id` 区分作业。
+/// 查询使用 `?fields`，使返回顺序与 `ScanResumeState` 一致。
+pub(crate) const SCAN_RESUME_COLUMNS_DEFINITION: &str = "id UInt8, schema_version UInt8, version UInt64, \
+    request_key String, generation UInt8, incremental Bool, phase UInt8, event_time Int64, filter_time_anchor Int64, \
+    observed_entries UInt64, checkpoint Array(UInt8), statistics String DEFAULT '', \
+    baseline_snapshot String DEFAULT '', checkpoint_snapshot String DEFAULT ''";
+
 /// 生成文件扫描列定义的宏
 ///
 /// 支持无参调用（基础列）或带 `$prefix` / `$suffix` 的调用（在基础列前后拼接额外列）。

@@ -245,14 +245,18 @@ async fn namespace_symlinks_and_recursive_delete_use_storage_roles() -> TestResu
     );
     copy_namespace::create_symlink(storage.storage(), &link, Path::new("b/data"), None).await?;
     assert_eq!(
-        copy_namespace::read_symlink(storage.storage(), &link).await?,
+        copy_namespace::read_symlink(storage.storage(), &link, None).await?,
         Path::new("b/data")
     );
     let directory = observe_path(storage.storage(), Path::new("a")).await?;
     let mut latest = None;
-    let done = deletion::remove_tree(storage.storage(), Some(directory.get_relative_path()), 4, |counts| {
-        latest = Some(*counts)
-    })
+    let done = deletion::remove_tree(
+        storage.storage(),
+        Some(directory.get_relative_path()),
+        4,
+        &CancellationToken::new(),
+        |counts| latest = Some(*counts),
+    )
     .await?;
     assert_eq!(latest, Some(done));
     assert_eq!(

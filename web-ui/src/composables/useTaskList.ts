@@ -1,6 +1,8 @@
 import { ref, computed } from 'vue'
 import type { MigrationTask } from '../api/tasks'
-import { listTasks, deleteTask } from '../api/tasks'
+import { useTaskRefresh } from './taskRequests'
+import { listTasks } from '../api/tasks'
+import { deleteTaskWithRecovery } from './deleteTaskWithRecovery'
 
 export function useTaskList() {
   const tasks = ref<MigrationTask[]>([])
@@ -13,19 +15,23 @@ export function useTaskList() {
     return tasks.value.filter((t) => t.name.toLowerCase().includes(q))
   })
 
+  const { start, refreshFailed, reload } = useTaskRefresh(fetchTasks)
+  let lastLoad = 0
   async function fetchTasks() {
+    const load = ++lastLoad
     loading.value = true
     try {
-      tasks.value = await listTasks()
+      const current = await listTasks()
+      if (load === lastLoad) tasks.value = current
     } finally {
-      loading.value = false
+      if (load === lastLoad) loading.value = false
     }
   }
 
   async function removeTask(id: string) {
-    await deleteTask(id)
-    await fetchTasks()
+    await deleteTaskWithRecovery(id, reload)
+    await reload()
   }
 
-  return { tasks, loading, searchQuery, filteredTasks, fetchTasks, removeTask }
+  return { start, refreshFailed, reload, tasks, loading, searchQuery, filteredTasks, removeTask }
 }

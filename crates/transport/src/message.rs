@@ -2,7 +2,7 @@ use crate::chunk::DataChunk;
 // 标准库
 use std::path::PathBuf;
 use std::sync::Arc;
-use task_model::TransferMode;
+use task_model::{TargetRetention, TransferMode};
 
 // 外部 crate
 use bytes::Bytes;
@@ -216,8 +216,8 @@ pub enum SenderMsg {
     FilePage(DirPageResult),
     /// 目录遍历中的错误
     FileListError { path: String, reason: String },
-    /// 文件列表发送完毕
-    FileListDone,
+    /// 普通同步文件列表发送完毕，计数不含目录间隔编号。
+    FileListDone { pages: u64, entries: u64 },
 
     // ── 单进程模式：命令模式（Receiver 有 src+dest storage，自己执行 copy） ──
     /// 复制一个 entry（目录/符号链接/文件，Receiver 根据 entry 类型 dispatch）
@@ -234,11 +234,7 @@ pub enum SenderMsg {
         entry: Arc<ObservedEntry>,
     },
     /// 创建符号链接（Sender 已读取 target，Receiver 调用 `create_symlink`）
-    CreateSymlink {
-        #[serde(with = "crate::observation_wire::shared")]
-        entry: Arc<ObservedEntry>,
-        target: PathBuf,
-    },
+    CreateSymlink { ndx: i32, target: PathBuf },
     /// 文件传输开始（Receiver 用于准备写入上下文）
     FileBegin { ndx: i32 },
     /// 按已广告的原生版本事实创建删除标记，和文件数据共用有序 Data 流。
@@ -263,14 +259,6 @@ pub enum SenderMsg {
         manifest_entries: Arc<[Arc<ObservedEntry>]>,
     },
 
-    // ── ACL 跨进程传输 ──
-    /// 设置 ACL（Sender 读取后发送二进制数据，Receiver 设置）
-    SetAcl {
-        #[serde(with = "crate::observation_wire::shared")]
-        entry: Arc<ObservedEntry>,
-        acl_data: Bytes,
-    },
-
     // ── 控制消息 ──
     /// Walkdir 中的错误（非致命，继续处理）；`ndx`：双进程远端模式下 per-ndx 传输
     /// 失败（源读失败 / 符号链接读失败）时携带对应 ndx，供 Receiver 关联并完成该 ndx
@@ -289,6 +277,12 @@ pub enum SenderMsg {
 
     /// 新架构的跨进程 source offer、payload 与完成证据。
     RemoteSource(RemoteSourceEvent),
+    /// 无过滤镜像专用的清单成功终态，计数包含展开后的版本项。
+    MirrorInventoryDone { pages: u64, entries: u64 },
+    /// 镜像的发送结束消息与数据、属性在同一有序流上。
+    MirrorTransferDone,
+    /// 对应一次按路径发起的源端现状复核。
+    SourceStatus { path: String, absent: bool },
 }
 
 // ============================================================
@@ -383,6 +377,18 @@ pub enum ReceiverMsg {
 
     /// 新架构的跨进程 destination 恢复偏移与 chunk 协商。
     RemoteDestination(RemoteDestinationEvent),
+    /// 传输收束后逐项复核，同一时刻只有一个请求在途。
+    CheckSource { path: String },
+    /// 清理未获得授权时的逐项或范围保留事实。
+    TargetPreserved { retention: TargetRetention, reason: String },
+    /// 复用链接已按请求完成复核，与 `AllDone` 同流确认最终分类。
+    VerifiedLink { ndx: i32, decision: TransferDecision },
+    /// 目录属性回写成功的累计数，不产生文件成功或建目录事实。
+    DirectoriesFinalized { count: u64 },
+    /// 当前差分请求已计算签名的基准字节数，不计入目标写入或传输统计。
+    BasisProgress { ndx: i32, bytes: u64 },
+    /// 目标枚举已访问条目及已完成目录的累计和，独立于发布统计。
+    ListingProgress { steps: u64 },
 }
 
 // ============================================================
@@ -419,13 +425,20 @@ pub enum ReceiverMsg {
 /// 8：remote expert terminal 新增 staged metadata phase。新旧 wire 不兼容，不提供双协议解码。
 /// 13：新增不产生传输成功事实的 CopySkipped 分类，要求对端理解其统计与保留语义。
 /// 14：文件传输模式仅保留 Checkpoint／Direct，移除 Atomic 的线格式。
-pub const PROTOCOL_VERSION: u32 = 14;
+/// 15：镜像需要完整清单与源端缺失复核，软链接按会话编号确认。
+/// 16：普通清单终态携带页数和条目数，会话配置与清单同流。
+/// 索引错误跟随数据，复核后的链接分类由 `VerifiedLink` 在确认流上回报。
+/// 17：ACL 由清单快照承载，普通和镜像结束消息均跟随数据流。
+/// 18：确认流增加目录属性回写进度，避免长期收尾误判为空闲。
+/// 19：按编号确认新建链接，差分请求前通报基准读取进度。
+/// 20：控制流独立授信，清单流增加目标枚举进度。
+pub const PROTOCOL_VERSION: u32 = 20;
 
 /// 当前 binary 能接受的最低对端协议版本
 ///
 /// 对端版本低于此值时握手拒绝，避免 bincode schema 不兼容导致反序列化失败
 /// 或部分文件已写入、部分未写入的"半执行"不一致状态。
-pub const MIN_SUPPORTED_PROTOCOL_VERSION: u32 = 14;
+pub const MIN_SUPPORTED_PROTOCOL_VERSION: u32 = 20;
 
 /// 完整性校验使用的 hash 算法
 ///
@@ -782,6 +795,16 @@ mod tests {
             HandshakeResult::Accepted { .. } => {}
             other => panic!("相同版本应握手成功，got {other:?}"),
         }
+    }
+
+    #[test]
+    fn negotiate_rejects_a_peer_without_mirror_confirmation() {
+        let current = ProtocolHandshake::current();
+        let mut old = current.clone();
+        old.protocol_version = 14;
+        old.min_supported_version = 14;
+        assert!(matches!(current.negotiate(&old), HandshakeResult::Rejected { .. }));
+        assert!(matches!(old.negotiate(&current), HandshakeResult::Rejected { .. }));
     }
 
     #[test]

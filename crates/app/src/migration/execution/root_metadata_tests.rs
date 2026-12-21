@@ -17,6 +17,7 @@ async fn real_no_database_copy_preserves_source_root_metadata_for_empty_and_none
     AppConfig::init(
         Some(include_str!("../../../../cli/src/resources/default_config.toml")),
         None,
+        Default::default(),
     )?;
     AppConfig::override_with(|config| config.database.enabled = false)?;
     for empty in [true, false] {

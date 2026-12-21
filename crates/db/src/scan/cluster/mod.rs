@@ -1,4 +1,5 @@
 //! 共享表的集群扫描存储。所有读写在这里绑定 job_id，业务层不拼接集群 SQL。
+use crate::execution::WriteQuorum;
 use crate::execution::queries::{ScanExecute, check_scan_cancellation, scan_retry_delay};
 use crate::execution::read::QuorumRead;
 use crate::execution::{
@@ -7,6 +8,7 @@ use crate::execution::{
 };
 use crate::schema::identifier;
 use data_mover::model::ObservedEntry;
+use std::collections::BTreeSet;
 use std::future::Future;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
@@ -18,6 +20,7 @@ use clickhouse::{Client, query::Query};
 use serde::{Deserialize, Serialize};
 use utils::sanitize_job_id;
 
+use self::layout::PathShards;
 use self::record::{ClusterIncrementalStorageEntryRecord, ClusterScanResumeState};
 use crate::config::ClickHouseConfig;
 use crate::error::{DatabaseError, Result};
@@ -28,12 +31,42 @@ use crate::scan::FINALIZING;
 use crate::scan::ScanResumeStatistics;
 use crate::scan::{ScanGenerationStart, ScanResumeState, startup_stage};
 use crate::schema::columns::FILE_SCAN_COLUMNS_LIST;
-use crate::schema::columns::{FILE_INCREMENTAL_SCAN_COLUMNS_DEFINITION, FILE_SCAN_COLUMNS_DEFINITION};
+use crate::schema::columns::{
+    FILE_INCREMENTAL_SCAN_COLUMNS_DEFINITION, FILE_SCAN_COLUMNS_DEFINITION, SCAN_RESUME_COLUMNS_DEFINITION,
+};
 #[cfg(test)]
 use crate::schema::entry::EntrySummary as StorageEntryRecord;
 
+pub(crate) mod layout;
 mod record;
 mod statistics;
+
+const TABLES: [&str; 12] = [
+    "base",
+    "base_local",
+    "scan_resume_batch",
+    "scan_resume_batch_local",
+    "scan_resume_keys",
+    "scan_resume_keys_local",
+    "incremental",
+    "incremental_local",
+    "state",
+    "state_local",
+    "scan_resume",
+    "scan_resume_local",
+];
+const STATE_COLUMNS: &str = "job_id String,generation UInt8,epoch UInt64,ver DateTime64(9) DEFAULT now64(9)";
+const KEY_COLUMNS: &str = "job_id String,batch_id UInt64,relative_path String,version_id String";
+
+fn base_columns() -> String {
+    format!(
+        "job_id String, epoch UInt64, batch_id UInt64 DEFAULT 0, ver DateTime64(9) DEFAULT now64(9), is_deleted UInt8 DEFAULT 0, {FILE_SCAN_COLUMNS_DEFINITION}"
+    )
+}
+
+fn event_columns() -> String {
+    format!("job_id String,epoch UInt64,ver DateTime64(9) DEFAULT now64(9),{FILE_INCREMENTAL_SCAN_COLUMNS_DEFINITION}")
+}
 
 static NEXT_BATCH_ID: AtomicU64 = AtomicU64::new(0);
 
@@ -57,6 +90,8 @@ pub(crate) struct ClusterScanStore {
     batch_id: u64,
     writes: Arc<NativeWriteGates>,
     schema_ready: Arc<OnceCell<()>>,
+    shards: Option<Arc<PathShards>>,
+    quorum: WriteQuorum,
 }
 
 /// 同一作业内的顺序 quorum 写入按表协调，避免并行 worker 重传整批数据。
@@ -119,6 +154,8 @@ impl ClusterScanStore {
             batch_id: 0,
             writes: Arc::clone(&self.writes),
             schema_ready: Arc::clone(&self.schema_ready),
+            shards: self.shards.clone(),
+            quorum: self.quorum.clone(),
         }
     }
 
@@ -133,27 +170,46 @@ impl ClusterScanStore {
         let client = client
             .with_option("insert_distributed_sync", "1")
             .with_option("async_insert", "0")
-            .with_option("insert_quorum", "auto")
+            .with_option(
+                "insert_quorum",
+                if config.path_shard_dsns.is_some() { "2" } else { "auto" },
+            )
             .with_option("insert_quorum_parallel", "0")
             .with_option("select_sequential_consistency", "1")
             .with_option("load_balancing", "in_order")
             .with_option("prefer_localhost_replica", "0")
             .with_option("skip_unavailable_shards", "0")
             .with_option("optimize_skip_unused_shards", "1")
+            // 按路径比较和删除时，临时键与基线始终同片。跨片身份判定仅在收尾开启。
             .with_option("distributed_product_mode", "local")
             .with_option("distributed_ddl_output_mode", "throw")
             .with_option("distributed_ddl_task_timeout", "60");
+        let job_id = sanitize_job_id(job_id);
+        let shards = config
+            .path_shard_dsns
+            .as_ref()
+            .map(|dsns| Arc::new(PathShards::new(&client, &job_id, dsns)));
         Ok(Self {
+            shards,
             client,
             cluster: cluster.into(),
             database: config.database.clone(),
-            job_id: sanitize_job_id(job_id),
+            job_id,
             epoch: AtomicU64::new(0),
             generation: AtomicU8::new(0),
             batch_id: 0,
             writes: Arc::new(NativeWriteGates::default()),
             schema_ready: Arc::new(OnceCell::new()),
+            quorum: Default::default(),
         })
+    }
+
+    async fn write_client(&self) -> Result<Client> {
+        // 路径分片已在初始化时验证每片两个副本，保留显式双副本确认。
+        if self.shards.is_some() {
+            return Ok(self.client.clone());
+        }
+        self.quorum.client(&self.client, &self.cluster, &self.database).await
     }
 
     pub(crate) async fn ping(&self) -> Result<()> {
@@ -172,18 +228,18 @@ impl ClusterScanStore {
         Ok(())
     }
 
-    /// 一个 job 固定归属一个 shard，与 DeepSync 一致；不同 job 在 shard 间分布。
-    /// 对同一 job 的基线、事件和批次执行本地 JOIN，不跨任务构建全局集合。
+    /// 临时键与基线采用相同的分片规则，保证相同路径的版本共置。
     async fn create_table(&self, name: &str, columns: &str, engine: &str, partition: &str, order: &str) -> Result<()> {
         let cluster = identifier(&self.cluster)?;
         let database = identifier(&self.database)?;
+        let key = self.sharding_key(name);
         let local = format!("{name}_local");
-        let path = format!("/clickhouse/deepsync/{}/{local}/{{shard}}", self.database);
+        let path = self.keeper_path(name);
         let sql = format!(
             "CREATE TABLE IF NOT EXISTS {database}.{local} ON CLUSTER {cluster} ({columns}) ENGINE = {engine}('{path}', '{{replica}}') PARTITION BY {partition} ORDER BY {order} SETTINGS allow_nullable_key=1,replicated_deduplication_window=10000"
         );
         self.client.query(&sql).execute_idempotent_scan().await?;
-        self.client.query(&format!("CREATE TABLE IF NOT EXISTS {database}.{name} ON CLUSTER {cluster} AS {database}.{local} ENGINE = Distributed({cluster}, {database}, {local}, cityHash64(job_id))")).execute_idempotent_scan().await?;
+        self.client.query(&format!("CREATE TABLE IF NOT EXISTS {database}.{name} ON CLUSTER {cluster} AS {database}.{local} ENGINE = Distributed({cluster}, {database}, {local}, {key})")).execute_idempotent_scan().await?;
         Ok(())
     }
 
@@ -193,30 +249,17 @@ impl ClusterScanStore {
         Ok(())
     }
 
-    async fn initialize_schema(&self) -> Result<()> {
-        let columns = self
-            .client
-            .query("SELECT name FROM system.columns WHERE database=? AND table='base_local'")
-            .bind(&self.database)
-            .fetch_quorum_all::<String>()
-            .await?;
-        if !columns.is_empty()
-            && !["job_id", "epoch", "batch_id", "current_state", "is_deleted"]
-                .iter()
-                .all(|name| columns.iter().any(|column| column == name))
-        {
-            return Err(DatabaseError::ConfigError(
-                "ClickHouse base table belongs to an incompatible schema; use a dedicated DeepSync database".into(),
-            ));
-        }
+    pub(super) async fn validate_layout(&self) -> Result<BTreeSet<String>> {
+        self.check_endpoints().await?;
+        self.check_layout().await
+    }
 
-        if !columns.is_empty() && self.schema_present_on_all_replicas().await? {
+    async fn initialize_schema(&self) -> Result<()> {
+        self.validate_layout().await?;
+        if self.schema_present_on_all_replicas().await? {
             return Ok(());
         }
-
-        let columns = format!(
-            "job_id String, epoch UInt64, batch_id UInt64 DEFAULT 0, ver DateTime64(9) DEFAULT now64(9), is_deleted UInt8 DEFAULT 0, {FILE_SCAN_COLUMNS_DEFINITION}"
-        );
+        let columns = base_columns();
         self.create_versioned_table(
             "base",
             &format!("{columns}, INDEX file_handle_idx file_handle TYPE bloom_filter(0.01) GRANULARITY 1"),
@@ -235,15 +278,13 @@ impl ClusterScanStore {
         .await?;
         self.create_table(
             "scan_resume_keys",
-            "job_id String,batch_id UInt64,relative_path String,version_id String",
+            KEY_COLUMNS,
             "ReplicatedMergeTree",
             "(job_id,batch_id)",
             "(job_id,relative_path,version_id)",
         )
         .await?;
-        let events = format!(
-            "job_id String,epoch UInt64,ver DateTime64(9) DEFAULT now64(9),{FILE_INCREMENTAL_SCAN_COLUMNS_DEFINITION}"
-        );
+        let events = event_columns();
         self.create_versioned_table(
             "incremental",
             &events,
@@ -252,33 +293,14 @@ impl ClusterScanStore {
             false,
         )
         .await?;
-        self.create_versioned_table(
-            "state",
-            "job_id String,generation UInt8,epoch UInt64,ver DateTime64(9) DEFAULT now64(9)",
-            "job_id",
-            "job_id",
-            false,
-        )
-        .await?;
+        self.create_versioned_table("state", STATE_COLUMNS, "job_id", "job_id", false)
+            .await?;
         self.create_checkpoint_table().await?;
+        self.check_layout().await?;
         Ok(())
     }
 
     async fn schema_present_on_all_replicas(&self) -> Result<bool> {
-        let tables = [
-            "base",
-            "base_local",
-            "scan_resume_batch",
-            "scan_resume_batch_local",
-            "scan_resume_keys",
-            "scan_resume_keys_local",
-            "incremental",
-            "incremental_local",
-            "state",
-            "state_local",
-            "scan_resume",
-            "scan_resume_local",
-        ];
         // 每个副本的同一库内表名唯一。按配置的副本总数核对，避免只检查入口节点。
         let (present, replicas): (u64, u64) = self
             .client
@@ -289,10 +311,10 @@ impl ClusterScanStore {
             .bind(&self.cluster)
             .bind(&self.cluster)
             .bind(&self.database)
-            .bind(tables)
+            .bind(TABLES)
             .fetch_quorum_one()
             .await?;
-        Ok(replicas > 0 && present == replicas * tables.len() as u64)
+        Ok(replicas > 0 && present == replicas * TABLES.len() as u64)
     }
 
     async fn create_versioned_table(
@@ -300,38 +322,33 @@ impl ClusterScanStore {
     ) -> Result<()> {
         let cluster = identifier(&self.cluster)?;
         let database = identifier(&self.database)?;
+        let key = self.sharding_key(name);
         let local = format!("{name}_local");
         let deleted = if tombstones { ",is_deleted" } else { "" };
-        let path = format!("/clickhouse/deepsync/{}/{local}/{{shard}}", self.database);
+        let path = self.keeper_path(name);
         self.client.query(&format!("CREATE TABLE IF NOT EXISTS {database}.{local} ON CLUSTER {cluster} ({columns}) ENGINE = ReplicatedReplacingMergeTree('{path}','{{replica}}',ver{deleted}) PARTITION BY {partition} ORDER BY {order} SETTINGS allow_nullable_key=1")).execute_scan().await?;
-        self.client.query(&format!("CREATE TABLE IF NOT EXISTS {database}.{name} ON CLUSTER {cluster} AS {database}.{local} ENGINE = Distributed({cluster},{database},{local},cityHash64(job_id))")).execute_scan().await?;
+        self.client.query(&format!("CREATE TABLE IF NOT EXISTS {database}.{name} ON CLUSTER {cluster} AS {database}.{local} ENGINE = Distributed({cluster},{database},{local},{key})")).execute_scan().await?;
         Ok(())
     }
 
     async fn create_checkpoint_table(&self) -> Result<()> {
-        let columns = "job_id String,id UInt8,schema_version UInt8,version UInt64,request_key String,generation UInt8,incremental Bool,phase UInt8,event_time Int64,observed_entries UInt64,checkpoint Array(UInt8),statistics String DEFAULT '',baseline_snapshot String DEFAULT '',checkpoint_snapshot String DEFAULT ''";
         let cluster = identifier(&self.cluster)?;
         let database = identifier(&self.database)?;
-        let path = format!("/clickhouse/deepsync/{}/scan_resume_local/{{shard}}", self.database);
-        self.client.query(&format!("CREATE TABLE IF NOT EXISTS {database}.scan_resume_local ON CLUSTER {cluster} ({columns}) ENGINE = ReplicatedReplacingMergeTree('{path}','{{replica}}',version) PARTITION BY job_id ORDER BY job_id")).execute_scan().await?;
+        let path = self.keeper_path("scan_resume");
+        self.client.query(&format!("CREATE TABLE IF NOT EXISTS {database}.scan_resume_local ON CLUSTER {cluster} (job_id String,{SCAN_RESUME_COLUMNS_DEFINITION}) ENGINE = ReplicatedReplacingMergeTree('{path}','{{replica}}',version) PARTITION BY job_id ORDER BY job_id")).execute_scan().await?;
         self.client.query(&format!("CREATE TABLE IF NOT EXISTS {database}.scan_resume ON CLUSTER {cluster} AS {database}.scan_resume_local ENGINE = Distributed({cluster},{database},scan_resume_local,cityHash64(job_id))")).execute_scan().await?;
         Ok(())
     }
 
     pub(crate) async fn clear_job(&self) -> Result<()> {
+        let present = self.validate_layout().await?;
         let database = identifier(&self.database)?;
         let cluster = identifier(&self.cluster)?;
         for table in ["base_local", "incremental_local", "state_local", "scan_resume_local"] {
-            let exists: u64 = self
-                .client
-                .query("SELECT count() FROM clusterAllReplicas(?,system.tables) WHERE database=? AND name=?")
-                .bind(&self.cluster)
-                .bind(&self.database)
-                .bind(table)
-                .fetch_quorum_one()
-                .await?;
-            if exists > 0 {
+            if present.contains(table) {
                 self.client
+                    .clone()
+                    .with_option("max_partition_size_to_drop", "0")
                     .query(&format!(
                         "ALTER TABLE {database}.{table} ON CLUSTER {cluster} DROP PARTITION ?"
                     ))
@@ -340,35 +357,28 @@ impl ClusterScanStore {
                     .await?;
             }
         }
-        self.cleanup_abandoned_batches().await
+        self.cleanup_abandoned_batches(Some(&present)).await
     }
 
-    async fn cleanup_abandoned_batches(&self) -> Result<()> {
+    async fn cleanup_abandoned_batches(&self, present: Option<&BTreeSet<String>>) -> Result<()> {
         let database = identifier(&self.database)?;
         let tables = ["scan_resume_batch", "scan_resume_keys"];
-        // 正常扫描已核对两张暂存表。清除未初始化或只建了一部分表的作业时才探测表名。
-        let present = if self.schema_ready.get().is_some() {
-            None
-        } else {
-            Some(
-                self.client
-                    .query("SELECT name FROM system.tables WHERE database=? AND name IN ?")
-                    .bind(&self.database)
-                    .bind(tables)
-                    .fetch_quorum_all::<String>()
-                    .await?,
-            )
-        };
         let mut selects = Vec::new();
         for (index, table) in tables.iter().enumerate() {
-            if present
-                .as_ref()
-                .is_some_and(|names| !names.iter().any(|name| name == table))
-            {
-                continue;
-            }
+            // 清除任务时分布式表可能已经丢失。直接核对所有已校验的物理表，
+            // 任一副本不可读时由查询报错，避免暂存分区残留却删除任务历史。
+            let source = if let Some(present) = present {
+                let local = format!("{table}_local");
+                if !present.contains(&local) {
+                    continue;
+                }
+                let cluster = identifier(&self.cluster)?;
+                format!("clusterAllReplicas({cluster}, {database}.{local})")
+            } else {
+                format!("{database}.{table}")
+            };
             selects.push(format!(
-                "SELECT DISTINCT toUInt8({index}) AS stage, batch_id FROM {database}.{table} WHERE job_id=?"
+                "SELECT DISTINCT toUInt8({index}) AS stage, batch_id FROM {source} WHERE job_id=?"
             ));
         }
         if selects.is_empty() {
@@ -406,7 +416,7 @@ impl ClusterScanStore {
 
     pub(crate) async fn load_resume_state(&self) -> Result<Option<ScanResumeState>> {
         startup_stage("schema", self.initialize()).await?;
-        startup_stage("staging", self.cleanup_abandoned_batches()).await?;
+        startup_stage("staging", self.cleanup_resume_batch()).await?;
         startup_stage("manifest", self.read_resume_state()).await
     }
 
@@ -415,7 +425,7 @@ impl ClusterScanStore {
         let row = self
             .client
             .query(&format!(
-                "SELECT id,schema_version,version,request_key,generation,incremental,phase,event_time,\
+                "SELECT id,schema_version,version,request_key,generation,incremental,phase,event_time,filter_time_anchor,\
              observed_entries,checkpoint,statistics,baseline_snapshot,checkpoint_snapshot \
              FROM {database}.scan_resume FINAL WHERE job_id=?"
             ))
@@ -424,10 +434,7 @@ impl ClusterScanStore {
             .await;
         match row {
             Ok(state) => {
-                state.validate(&state.request_key)?;
-                if state.event_time < 0 {
-                    return Err(DatabaseError::ConversionError("Negative scan epoch".into()));
-                }
+                state.validate_envelope()?;
                 self.epoch.store(state.event_time as u64, Ordering::Relaxed);
                 Ok(Some(state))
             }
@@ -437,7 +444,8 @@ impl ClusterScanStore {
     }
 
     pub(crate) async fn save_resume_state(&self, state: &ScanResumeState) -> Result<()> {
-        let client = idempotent_insert_client(&self.client);
+        state.validate_envelope()?;
+        let client = idempotent_insert_client(&self.write_client().await?);
         retry_quorum(RequestSafety::IdempotentWrite, || async {
             self.epoch.store(state.event_time as u64, Ordering::Relaxed);
             self.generation.store(state.generation, Ordering::Relaxed);
@@ -466,32 +474,6 @@ impl ClusterScanStore {
             Err(DatabaseError::ClickHouseError(ClickHouseError::RowNotFound)) => Ok(None),
             Err(e) => Err(e),
         }
-    }
-    pub(crate) async fn resume_execution_is_incremental(&self) -> Result<bool> {
-        let database = identifier(&self.database)?;
-        let exists: u64 = self
-            .client
-            .query("SELECT count() FROM system.tables WHERE database=? AND name='scan_resume'")
-            .bind(&self.database)
-            .fetch_quorum_one()
-            .await?;
-        if exists == 0 {
-            return Ok(false);
-        }
-        match self
-            .client
-            .query(&format!(
-                "SELECT incremental,phase FROM {database}.scan_resume FINAL WHERE job_id=?"
-            ))
-            .bind(&self.job_id)
-            .fetch_quorum_one::<(bool, u8)>()
-            .await
-        {
-            Ok((incremental, phase)) if ScanResumeState::is_active_phase(phase) => return Ok(incremental),
-            Ok(_) | Err(DatabaseError::ClickHouseError(ClickHouseError::RowNotFound)) => {}
-            Err(error) => return Err(error),
-        }
-        self.has_baseline().await
     }
     pub(crate) async fn has_baseline(&self) -> Result<bool> {
         Ok(self.committed().await?.is_some())
@@ -534,9 +516,9 @@ impl ClusterScanStore {
         }
     }
 
-    pub(crate) fn persisted_scan_commit_query(&self, state: &ScanResumeState) -> Query {
-        let client = idempotent_insert_client(&self.client);
-        client
+    pub(crate) async fn persisted_scan_commit_query(&self, state: &ScanResumeState) -> Result<Query> {
+        let client = idempotent_insert_client(&self.write_client().await?);
+        Ok(client
             .query(
                 "INSERT INTO state (job_id,generation,epoch,ver) \
                  SELECT ?,?,?,fromUnixTimestamp64Nano(?) WHERE throwIf((SELECT argMax(tuple(event_time,generation,phase,version),version) \
@@ -550,7 +532,7 @@ impl ClusterScanStore {
             .bind(state.event_time)
             .bind(state.generation)
             .bind(state.phase)
-            .bind(state.version)
+            .bind(state.version))
     }
 
     pub(crate) async fn prepare_incremental(&self) -> Result<()> {
@@ -594,7 +576,12 @@ impl ClusterScanStore {
         Ok(())
     }
     pub(crate) async fn cleanup_resume_batch(&self) -> Result<()> {
-        self.cleanup_abandoned_batches().await
+        let present = if self.schema_ready.get().is_some() {
+            None
+        } else {
+            Some(self.validate_layout().await?)
+        };
+        self.cleanup_abandoned_batches(present.as_ref()).await
     }
 
     pub(crate) async fn delete_resume_entries(&self, entries: &[(String, String)]) -> Result<()> {
@@ -611,7 +598,8 @@ impl ClusterScanStore {
                 .as_nanos(),
         )
         ?;
-        let mut insert = self.client.insert::<EntryKey>("scan_resume_keys").await?;
+        let client = self.write_client().await?;
+        let mut insert = client.insert::<EntryKey>("scan_resume_keys").await?;
         for (path, version) in entries {
             insert
                 .write(&EntryKey {
@@ -624,7 +612,7 @@ impl ClusterScanStore {
         }
         insert.end().await?;
         let columns = FILE_SCAN_COLUMNS_LIST;
-        self.client.query(&format!("INSERT INTO {database}.base (job_id,epoch,ver,is_deleted,{columns}) SELECT job_id,?,fromUnixTimestamp64Nano(?),1,{columns} FROM {database}.base FINAL WHERE job_id=? AND is_deleted=0 AND epoch!=? AND (relative_path,version_id) IN (SELECT relative_path,version_id FROM {database}.scan_resume_keys WHERE job_id=? AND batch_id=?)")).bind(self.epoch.load(Ordering::Relaxed)).bind(self.epoch.load(Ordering::Relaxed) as i64).bind(&self.job_id).bind(self.epoch.load(Ordering::Relaxed)).bind(&self.job_id).bind(keys_id).execute_scan().await?;
+        client.query(&format!("INSERT INTO {database}.base (job_id,epoch,ver,is_deleted,{columns}) SELECT job_id,?,fromUnixTimestamp64Nano(?),1,{columns} FROM {database}.base FINAL WHERE job_id=? AND is_deleted=0 AND epoch!=? AND (relative_path,version_id) IN (SELECT relative_path,version_id FROM {database}.scan_resume_keys WHERE job_id=? AND batch_id=?)")).bind(self.epoch.load(Ordering::Relaxed)).bind(self.epoch.load(Ordering::Relaxed) as i64).bind(&self.job_id).bind(self.epoch.load(Ordering::Relaxed)).bind(&self.job_id).bind(keys_id).execute_scan().await?;
         self.client
             .query(&format!(
                 "ALTER TABLE {database}.scan_resume_keys_local ON CLUSTER {} DROP PARTITION (?,?)",

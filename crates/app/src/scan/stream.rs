@@ -2,32 +2,46 @@
 use super::statistics::scan_capabilities;
 use crate::error::StorageError;
 use crate::scan::source::{ResumableScan, ResumableScanItem, ScanSourceMode};
+use crate::storage_factory::read_policy;
 use crate::{
     config::{JobType, initialize_consumer_config},
     consumer::{ConsumerManager, TaskStatistics},
     error::{AppError, Result},
-    scan::{ScanRequest, cancellation::ScanCancellation, progress::ScanProgress, walk_options},
-    storage_factory::{StorageRole, create_storage_for_role},
+    scan::{
+        ScanRequest, ScanStep, ScanType, cancellation::ScanCancellation, progress::ScanProgress, scan_time,
+        walk_options,
+    },
+    storage_factory::{StorageRole, open_existing},
 };
 use data_mover::{
     model::ObservedEntry,
     traversal::{TraversalOrder, TraversalOutcome},
 };
-use std::{sync::Arc, time::Duration};
+use std::time::Duration;
 use tokio::time::{MissedTickBehavior, interval};
 use utils::app_config::AppConfig;
 
 pub(super) async fn run(request: ScanRequest<'_>, config: AppConfig) -> Result<()> {
     let cancel = ScanCancellation::new(request.cancel.clone());
     let storage = cancel
-        .interrupt(create_storage_for_role(request.path, None, false, StorageRole::Source))
+        .interrupt(open_existing(
+            request.path,
+            None,
+            StorageRole::Source,
+            read_policy(&config.scan).operation_timeout,
+            cancel.token(),
+        ))
         .await??;
-    let options = walk_options(
+    let mut options = walk_options(
         request.depth,
         request.include.as_deref(),
         request.exclude.as_deref(),
         &config.scan,
     )?;
+    options.filter_time_anchor = Some(i64::try_from(scan_time()?.as_secs())?);
+    if let Some(startup) = request.startup {
+        startup.publish(ScanStep::Plan(ScanType::Full), &cancel).await?;
+    }
     let order = streaming_order();
     let mut source = storage.scan_source(&options, ScanSourceMode::Streaming { order }, cancel.token().clone())?;
     let failure = source.failure_signal();
@@ -52,8 +66,8 @@ pub(super) async fn run(request: ScanRequest<'_>, config: AppConfig) -> Result<(
     let outcome = match consume_observed(&mut source, &statistics, &mut progress, &cancel).await {
         Ok(()) => source.finish().await.map_err(AppError::from),
         Err(error) => {
-            let _ = source.stop().await;
-            Err(error)
+            let stopped = source.stop().await.map_err(AppError::from);
+            Err(ScanProgress::stop_cause(error, progress.observed_failures(), stopped))
         }
     };
     if let Some(progress) = recovery_progress {
@@ -64,7 +78,9 @@ pub(super) async fn run(request: ScanRequest<'_>, config: AppConfig) -> Result<(
         Ok(outcome) => progress.finish_scan(outcome, &statistics).await,
         Err(error) => Err(error),
     };
-    let cancelled = requested && result.as_ref().is_err_and(AppError::is_confirmed_cancellation);
+    let cancelled = result
+        .as_ref()
+        .is_err_and(|error| error.is_user_cancellation(requested));
     match &result {
         Ok(()) => {}
         Err(AppError::ObservationScanIncomplete { entry_failures }) => {
@@ -88,7 +104,7 @@ fn scan_result(
         TraversalOutcome::Completed(value) if value.totals.listing_failures == 0 => {
             Ok(TraversalOutcome::Completed(value))
         }
-        TraversalOutcome::Cancelled if requested => Err(AppError::ObservationScanCancelled),
+        TraversalOutcome::Cancelled if requested => Ok(TraversalOutcome::Cancelled),
         _ => Err(AppError::ScanError("Scan did not complete".into())),
     }
 }
@@ -105,7 +121,7 @@ fn streaming_order() -> TraversalOrder {
 async fn consume_observed(
     source: &mut ResumableScan, statistics: &TaskStatistics, progress: &mut ScanProgress, cancel: &ScanCancellation,
 ) -> Result<()> {
-    let mut entries = Vec::<Arc<ObservedEntry>>::with_capacity(256);
+    let mut entries = Vec::<Box<ObservedEntry>>::with_capacity(256);
     let mut tick = interval(Duration::from_millis(100));
     tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
     loop {
@@ -123,17 +139,17 @@ async fn consume_observed(
                 progress.resumed(&event, statistics).await?;
             }
             Some(Ok(ResumableScanItem::Entry(entry))) => {
-                entries.push(Arc::from(entry));
+                entries.push(entry);
                 if entries.len() >= 256 {
                     statistics.record_observations(&entries).await;
                     entries.clear();
                 }
             }
             Some(Ok(ResumableScanItem::Statistics(value))) => {
-                cancel.interrupt(progress.push(*value, statistics)).await??;
+                progress.push(*value, statistics, cancel).await?;
             }
             Some(Ok(ResumableScanItem::UnnamedChildFailure(failure))) => {
-                cancel.interrupt(statistics.record_unnamed_child(&failure)).await?;
+                progress.record_unnamed(&failure, statistics, cancel).await?;
             }
             Some(Ok(ResumableScanItem::Checkpoint(_))) => {}
             Some(Err(error)) => return Err(error.into()),
@@ -186,7 +202,7 @@ mod tests {
     fn traversal_cancellation_requires_a_user_request() {
         assert!(matches!(
             scan_result(Ok(TraversalOutcome::Cancelled), None, true),
-            Err(AppError::ObservationScanCancelled)
+            Ok(TraversalOutcome::Cancelled)
         ));
         assert!(matches!(
             scan_result(Ok(TraversalOutcome::Cancelled), None, false),

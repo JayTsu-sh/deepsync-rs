@@ -91,6 +91,7 @@ async fn respond(mut socket: TcpStream, gates: Arc<Gates>) {
 
 fn single_config(address: SocketAddr) -> ClickHouseConfig {
     ClickHouseConfig {
+        path_shard_dsns: None,
         mode: ClickHouseMode::Single,
         cluster: None,
         dsn: format!("http://{address}"),
@@ -106,6 +107,68 @@ fn single_cuts(address: SocketAddr) -> ScanCuts {
     let mut cuts = ScanCuts::new(&single_config(address), "job", "owner").unwrap();
     cuts.client = cuts.client.with_validation(false).with_compression(Compression::None);
     cuts
+}
+
+#[test]
+fn cleanup_accepts_only_its_own_well_formed_snapshot_names() {
+    let mut cuts = single_cuts("127.0.0.1:8123".parse().unwrap());
+    let token = "a".repeat(32);
+    for suffix in ["_base", "_events"] {
+        assert!(cuts.owns_snapshot(&format!("{}{token}{suffix}", cuts.prefix)));
+    }
+    for name in [
+        format!("{}not_a_snapshot", cuts.prefix),
+        format!("{}{token}_base_backup", cuts.prefix),
+        format!("{}{}_base", cuts.prefix, "z".repeat(32)),
+        format!("{}{}_base", cuts.prefix, "a".repeat(31)),
+        format!("other_{token}_base"),
+    ] {
+        assert!(!cuts.owns_snapshot(&name), "unexpected snapshot: {name}");
+    }
+    cuts.cluster = Some("clickhouse".into());
+    assert!(!cuts.owns_snapshot(&format!("{}{token}_base", cuts.prefix)));
+    for suffix in ["_base_local", "_events_local"] {
+        assert!(cuts.owns_snapshot(&format!("{}{token}{suffix}", cuts.prefix)));
+    }
+}
+
+#[tokio::test]
+async fn cluster_cleanup_discovers_snapshots_on_every_replica() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut cuts = single_cuts(listener.local_addr().unwrap());
+    cuts.cluster = Some("clickhouse".into());
+    let server = tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let sql = request(&mut socket).await;
+        socket
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+            .await
+            .unwrap();
+        sql
+    });
+    cuts.cleanup(&[]).await.unwrap();
+    let sql = server.await.unwrap();
+    assert!(sql.contains("clusterAllReplicas"));
+    assert!(sql.contains("DISTINCT"));
+}
+
+#[tokio::test]
+async fn single_scan_table_drop_uses_request_scoped_size_limit() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let cuts = single_cuts(listener.local_addr().unwrap());
+    let server = tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let sql = request(&mut socket).await;
+        socket
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+            .await
+            .unwrap();
+        sql
+    });
+    cuts.drop_single_scan_table("base_job").await.unwrap();
+    let sql = server.await.unwrap();
+    assert!(sql.contains("max_table_size_to_drop=0"));
+    assert!(sql.contains("DROP TABLE IF EXISTS"));
 }
 
 async fn capture_case(fail_base: bool) {
@@ -222,13 +285,14 @@ async fn finalizing_seals_publish_each_cut_and_defer_collection_until_completion
     let store = ScanStore::new(&config, "job").unwrap();
     let mut state = ScanResumeState {
         id: 1,
-        schema_version: 1,
+        schema_version: ScanResumeState::SCHEMA_VERSION,
         version: 1,
         request_key: "checkpoint".into(),
         generation: 1,
         incremental: true,
         phase: RUNNING,
         event_time: 41,
+        filter_time_anchor: 0,
         observed_entries: 10,
         checkpoint: vec![1],
         statistics: String::new(),
@@ -429,6 +493,7 @@ async fn recovered_preflight_read_does_not_charge_healthy_capture_to_its_recover
         }
     }));
     let config = ClickHouseConfig {
+        path_shard_dsns: None,
         mode: ClickHouseMode::Single,
         cluster: None,
         dsn: format!("http://{address}"),
@@ -484,6 +549,7 @@ async fn cleanup_request(mut socket: TcpStream, gates: Arc<CleanupGates>) {
     let mut status = 200;
     let mut body = Vec::new();
     if sql.contains("SELECT") {
+        assert!(!sql.contains("max_table_size_to_drop"));
         for name in &gates.names {
             assert!(name.len() < 128);
             body.push(name.len() as u8);
@@ -491,6 +557,8 @@ async fn cleanup_request(mut socket: TcpStream, gates: Arc<CleanupGates>) {
         }
     } else {
         assert!(sql.contains("DROP TABLE"));
+        assert!(sql.contains("max_table_size_to_drop=0"));
+        assert!(!sql.contains("not_a_snapshot"));
         assert!(!sql.contains(&gates.keep));
         gates.drops.fetch_add(1, Ordering::SeqCst);
         gates.arrived.wait().await;
@@ -521,6 +589,7 @@ async fn cleanup_case(fail: bool) {
             names.push(format!("{}{}_{suffix}", cuts.prefix, token.to_string().repeat(32)));
         }
     }
+    names.push(format!("{}not_a_snapshot", cuts.prefix));
     let gates = Arc::new(CleanupGates {
         slow: format!("{}_events", "c".repeat(32)),
         failing: fail.then(|| format!("{}_base", "b".repeat(32))),

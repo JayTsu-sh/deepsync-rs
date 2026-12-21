@@ -28,3 +28,11 @@ class RustCaseTests(unittest.TestCase):
             self.assertEqual(command[:len(discovery) - 1], discovery[:-1])
             self.assertIn("--exact", command)
             self.assertEqual(command[-2:], ["a::one", "b::two"])
+
+    def test_requested_feature_is_enabled_for_discovery_and_execution(self):
+        with patch("rust_cases.subprocess") as process:
+            process.check_output.return_value = "migration::policy: test\n"
+            run_cases("policy", cwd=".", env={}, features=("remote",))
+            for command in (process.check_output.call_args.args[0], process.run.call_args.args[0]):
+                cargo = command[:command.index("--")]
+                self.assertEqual(cargo[cargo.index("--features") + 1], "remote")

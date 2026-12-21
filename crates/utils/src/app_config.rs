@@ -16,6 +16,7 @@ use std::sync::{OnceLock, RwLock};
 // 外部crate
 use config::{Config, File, FileFormat};
 use serde::{Deserialize, Serialize};
+use url::Url;
 
 // 内部模块
 use crate::crypto::CryptoUtil;
@@ -163,13 +164,16 @@ pub enum ClickHouseMode {
 
 pub const DEFAULT_DATABASE_BATCH_SIZE: u32 = 100_000;
 
-#[derive(Serialize, Deserialize, Clone)]
+#[derive(Default, Serialize, Deserialize, Clone)]
 pub struct ClickhouseConfig {
     #[serde(default)]
     pub mode: ClickHouseMode,
     /// 集群模式的名称；单机模式不使用此参数。
     #[serde(default)]
     pub cluster: Option<String>,
+    /// 指定独立路径分片库的三个 HTTP 入口，顺序与集群分片编号一致。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path_shard_dsns: Option<[String; 3]>,
     pub dsn: String,
     pub dial_timeout: u32,
     pub read_timeout: u32,
@@ -180,6 +184,32 @@ pub struct ClickhouseConfig {
 
 impl ClickhouseConfig {
     pub fn cluster_name(&self) -> Result<Option<&str>> {
+        if let Some(origins) = &self.path_shard_dsns {
+            let mut seen = Vec::new();
+            for (index, dsn) in origins.iter().enumerate() {
+                let invalid = || {
+                    UtilsError::ConfigConversionError(
+                        "path_shard_dsns 要求集群模式及三个不同的 HTTP 入口，不能带路径、凭据或参数".into(),
+                    )
+                };
+                let url = Url::parse(dsn).map_err(|source| UtilsError::ShardAddress {
+                    index: index + 1,
+                    source,
+                })?;
+                if self.mode != ClickHouseMode::Cluster
+                    || url.scheme() != "http"
+                    || !url.username().is_empty()
+                    || url.password().is_some()
+                    || url.path() != "/"
+                    || url.query().is_some()
+                    || url.fragment().is_some()
+                    || seen.contains(&url)
+                {
+                    return Err(invalid());
+                }
+                seen.push(url);
+            }
+        }
         let name = self.cluster.as_deref().map(str::trim).filter(|name| !name.is_empty());
         match (self.mode, name) {
             (ClickHouseMode::Single, None) => Ok(None),
@@ -213,7 +243,7 @@ impl fmt::Debug for ClickhouseConfig {
     }
 }
 
-#[derive(Debug, Serialize, Deserialize, Clone)]
+#[derive(Debug, Default, Serialize, Deserialize, Clone)]
 pub struct DatabaseConfig {
     pub enabled: bool,
     pub batch_size: u32,
@@ -344,13 +374,22 @@ fn default_license_config() -> LicenseConfig {
     }
 }
 
+/// 只读取当前命令实际使用的配置段。
+#[derive(Clone, Copy, Default)]
+pub enum ConfigScope {
+    #[default]
+    All,
+    WithoutDatabase,
+}
+
 impl AppConfig {
     /// 一步初始化配置：`default_config`(最低优先级) → `config_file`(中优先级) → build → 存入 `OnceLock`
     ///
     /// 调用后通过 `override_with()` 设置 CLI 参数覆盖（最高优先级），
     /// 最终通过 `fetch()` 获取配置快照。
-    pub fn init(default_config: Option<&str>, config_file: Option<&Path>) -> Result<()> {
-        let app_config = Self::load(default_config, config_file)?;
+    /// 无库命令忽略整个数据库段，包括字段类型、凭据解密和部署校验。
+    pub fn init(default_config: Option<&str>, config_file: Option<&Path>, scope: ConfigScope) -> Result<()> {
+        let app_config = Self::load_for(default_config, config_file, scope)?;
         CONFIG
             .set(RwLock::new(app_config))
             .map_err(|_| UtilsError::ConfigConversionError("Config already initialized".to_string()))?;
@@ -359,6 +398,10 @@ impl AppConfig {
 
     /// 只构建当前调用所需的配置，不修改进程默认值。
     pub fn load(default_config: Option<&str>, config_file: Option<&Path>) -> Result<Self> {
+        Self::load_for(default_config, config_file, ConfigScope::All)
+    }
+
+    fn load_for(default_config: Option<&str>, config_file: Option<&Path>, scope: ConfigScope) -> Result<Self> {
         let mut builder = Config::builder();
 
         // 1. 默认配置（最低优先级）
@@ -375,11 +418,12 @@ impl AppConfig {
         }
 
         let config = builder.build()?;
-        let app_config: AppConfig = config.try_into()?;
-
-        // 校验配置值合理性
-        app_config.validate()?;
-        Ok(app_config)
+        let settings = match scope {
+            ConfigScope::All => Self::try_from(config)?,
+            ConfigScope::WithoutDatabase => Self::from_sections(&config, DatabaseConfig::default())?,
+        };
+        settings.validate()?;
+        Ok(settings)
     }
 
     /// CLI 参数覆盖配置值（最高优先级）
@@ -493,12 +537,21 @@ impl TryFrom<Config> for AppConfig {
     type Error = UtilsError;
 
     fn try_from(config: Config) -> Result<Self> {
-        // 获取原始配置
-        let mut app_config = AppConfig {
+        let mut database = config.get::<DatabaseConfig>("database")?;
+        if let Some(password) = &mut database.clickhouse.password {
+            *password = CryptoUtil::decrypt_password(password)?;
+        }
+        Self::from_sections(&config, database)
+    }
+}
+
+impl AppConfig {
+    fn from_sections(config: &Config, database: DatabaseConfig) -> Result<Self> {
+        Ok(Self {
             log: config.get::<LogConfig>("log")?,
             scan: config.get::<ScanConfig>("scan")?,
             sync: config.get::<SyncConfig>("sync")?,
-            database: config.get::<DatabaseConfig>("database")?,
+            database,
             integrity_check: config
                 .get::<IntegrityCheckConfig>("integrity_check")
                 .unwrap_or_default(),
@@ -507,14 +560,7 @@ impl TryFrom<Config> for AppConfig {
                 .get::<LicenseConfig>("license")
                 .unwrap_or_else(|_| default_license_config()),
             storage: config.get::<StorageConfig>("storage").unwrap_or_default(),
-        };
-
-        // 解密ClickHouse密码
-        if let Some(password) = &mut app_config.database.clickhouse.password {
-            *password = CryptoUtil::decrypt_password(password)?;
-        }
-
-        Ok(app_config)
+        })
     }
 }
 
@@ -522,6 +568,8 @@ impl TryFrom<Config> for AppConfig {
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+    use std::error::Error;
+    use url::ParseError;
 
     const BASE_CONFIG: &str = r#"
 [log]
@@ -622,8 +670,42 @@ username = "default"
     }
 
     #[test]
+    fn path_shards_require_a_cluster_and_three_distinct_http_origins() {
+        let load = |mode: &str, third: &str| {
+            let source = format!(
+                r#"
+                {mode}
+                dsn="http://one:8123"
+                username="u"
+                database="new_layout"
+                dial_timeout=10
+                read_timeout=30
+                path_shard_dsns=["http://one:8123","http://two:8123","{third}"]
+            "#
+            );
+            Config::builder()
+                .add_source(File::from_str(&source, FileFormat::Toml))
+                .build()
+                .unwrap()
+                .try_deserialize::<ClickhouseConfig>()
+                .unwrap()
+        };
+        let cluster = "mode='cluster'\ncluster='measure'";
+        let error = load(cluster, "http://user:secret@[bad").cluster_name().unwrap_err();
+        assert!(error.source().is_some_and(|cause| cause.is::<ParseError>()));
+        assert!(!error.to_string().contains("secret"));
+        assert!(load(cluster, "http://two:8123").cluster_name().is_err());
+        assert!(load(cluster, "https://three:8123").cluster_name().is_err());
+        let cfg = load(cluster, "http://three:8123");
+        assert_eq!(cfg.cluster_name().unwrap(), Some("measure"));
+        assert!(!format!("{cfg:?}").contains("three"));
+        assert!(load("mode='single'", "http://three:8123").cluster_name().is_err());
+    }
+
+    #[test]
     fn clickhouse_debug_redacts_password() {
         let config = ClickhouseConfig {
+            path_shard_dsns: None,
             mode: Default::default(),
             cluster: None,
             dsn: "http://dsn-user:dsn-secret@clickhouse.internal".to_string(),
@@ -658,7 +740,7 @@ username = "default"
 
     #[test]
     fn connection_config_reads_updates_while_tasks_keep_their_snapshots() -> Result<()> {
-        AppConfig::init(Some(BASE_CONFIG), None)?;
+        AppConfig::init(Some(BASE_CONFIG), None, Default::default())?;
         let started_task = AppConfig::fetch()?;
         let current_batch_size = started_task.database.batch_size.saturating_add(1);
         let updated_hdfs = HdfsClientConfig {

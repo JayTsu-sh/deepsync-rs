@@ -53,7 +53,7 @@ impl Metadata for StalledNamespace {
     }
 }
 
-fn storage() -> StorageContext {
+pub(crate) fn storage() -> StorageContext {
     let unavailable = CapabilityAvailability::Unsupported(UnsupportedReason::new("unused in traversal test").unwrap());
     let roles = StorageBuilder::new(
         BackendIdentity::new(BackendKind::S3, "recovery-options").unwrap(),
@@ -93,7 +93,7 @@ async fn ordinary_traversal_deadline_applies_without_recovery_configuration() {
             ..WalkOptions::default()
         };
         let mut execution = storage
-            .start_traversal(TraversalRequest::new(StoragePath::root()), &options)
+            .start_traversal(TraversalRequest::new(StoragePath::root()), &options, None)
             .unwrap();
         assert!(
             execution.recovery.is_none(),
@@ -125,7 +125,11 @@ async fn a_caller_can_select_a_recovery_window_without_inheriting_the_scan_budge
         ..WalkOptions::default()
     };
     let mut execution = storage
-        .start_traversal(TraversalRequest::new(StoragePath::root()), &options)
+        .start_traversal(
+            TraversalRequest::new(StoragePath::root()),
+            &options,
+            Some(TraversalRecoveryResume::RestartRoot),
+        )
         .unwrap();
     assert!(execution.recovery.is_some());
     timeout(Duration::from_secs(1), async {
@@ -137,5 +141,33 @@ async fn a_caller_can_select_a_recovery_window_without_inheriting_the_scan_budge
     assert_eq!(
         execution.failure.failure().unwrap().kind,
         RemoteScanFailureKind::OperationTimedOut
+    );
+}
+
+#[tokio::test]
+async fn ordinary_walk_cannot_enable_replay_without_a_resume_consumer() {
+    let mut storage = storage();
+    storage.reconnect_config = Some(reconnect_config());
+    let options = WalkOptions {
+        operation_timeout: Some(Duration::from_millis(10)),
+        recovery_window: Some(Duration::from_millis(60)),
+        ..WalkOptions::default()
+    };
+    assert!(storage.walkdir(None, options).await.is_err());
+}
+
+#[tokio::test]
+async fn numbered_inventory_preserves_the_native_timeout() {
+    use crate::error::StorageError;
+    let options = WalkOptions {
+        operation_timeout: Some(Duration::from_millis(20)),
+        ..WalkOptions::default()
+    };
+    let mut pages = storage().directory_inventory(&options).unwrap();
+    let item = timeout(Duration::from_secs(1), pages.next()).await.unwrap();
+    assert!(
+        matches!(item, Some(Err(StorageError::RemoteScan(ref error)))
+        if error.kind == RemoteScanFailureKind::OperationTimedOut),
+        "{item:?}"
     );
 }

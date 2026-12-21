@@ -1,22 +1,25 @@
-//! 真实回调验收通过与 CLI 共用的单进程迁移入口。
+//! 真实回调验收通过与 CLI 共用的单进程和双进程迁移入口。
 use std::{env, path::Path};
 
 use app::{callback::CallbackEndpoint, config::SyncJobConfig, migration::sync};
+#[cfg(feature = "remote")]
+use rustls::crypto::ring::default_provider;
 use task_model::{SourceCleanupPolicy, TransferMode};
 use tokio_util::sync::CancellationToken;
-use utils::app_config::AppConfig;
+use utils::app_config::{AppConfig, ConfigScope};
 
-#[tokio::test]
-#[ignore = "requires the isolated copy generation lab"]
-async fn copy_generation_callback_entrypoint() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+type TestResult<T> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
+
+fn request(scope: ConfigScope) -> TestResult<SyncJobConfig> {
     let config = env::var("LAB_COPY_RESULT_CONFIG")?;
     AppConfig::init(
         Some(include_str!("../../cli/src/resources/default_config.toml")),
         Some(Path::new(&config)),
+        scope,
     )?;
     let job_dir = env::var("LAB_COPY_RESULT_JOB_DIR")?;
     let config = AppConfig::fetch()?;
-    let request = SyncJobConfig {
+    Ok(SyncJobConfig {
         job_id: "mig_result".into(),
         job_dir,
         src_path: env::var("LAB_COPY_RESULT_SOURCE")?,
@@ -39,7 +42,45 @@ async fn copy_generation_callback_entrypoint() -> Result<(), Box<dyn std::error:
         transfer_mode: TransferMode::Direct,
         delete_target: false,
         concurrency: None,
+    })
+}
+
+#[tokio::test]
+#[ignore = "requires the isolated copy generation lab"]
+async fn copy_generation_callback_entrypoint() -> TestResult<()> {
+    let job = request(ConfigScope::All)?;
+    sync(job, CancellationToken::new(), &AppConfig::fetch()?, None).await?;
+    Ok(())
+}
+
+#[cfg(feature = "remote")]
+#[tokio::test]
+#[ignore = "requires the isolated remote terminal lab"]
+async fn remote_interruption_callback_entrypoint() -> TestResult<()> {
+    use app::{error::AppError, migration::remote::send};
+    use tokio::signal::ctrl_c;
+
+    let _ = default_provider().install_default();
+    let mut job = request(ConfigScope::WithoutDatabase)?;
+    job.delete_target = true;
+    let addr = env::var("LAB_REMOTE_ADDR")?;
+    let cert = std::fs::read(env::var("LAB_REMOTE_CERT")?)?;
+    let cancel = CancellationToken::new();
+    let token = env::var("LAB_REMOTE_TOKEN")?;
+    let work = send(&job, &addr, Some(&cert), Some(&token), cancel.clone());
+    tokio::pin!(work);
+    tokio::select! {
+        result = &mut work => panic!("sender exited before signal {result:?}"),
+        signal = ctrl_c() => signal?,
+    }
+    cancel.cancel();
+    let Err(error) = work.await else {
+        panic!("interrupted mirror cannot succeed")
     };
-    sync(request, CancellationToken::new(), &config, None).await?;
+    assert!(
+        matches!(error, AppError::SenderSessionStage { ref source, .. }
+        if matches!(**source, AppError::RemoteSenderInterrupted)),
+        "{error:?}"
+    );
     Ok(())
 }

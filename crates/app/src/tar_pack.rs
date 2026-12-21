@@ -1,5 +1,5 @@
-use crate::copy_bytes::CopyBytes;
-use crate::scan::observe_path;
+use crate::migration::file_copy::CopyOptions;
+use crate::scan::observe_path_with_read_policy;
 // 标准库
 use crate::scan::source::WalkOptions;
 use data_mover::model::StoragePath;
@@ -14,7 +14,7 @@ use crate::error::StorageError;
 use crate::scan::source::WalkDirAsyncIterator;
 use crate::storage_factory::StorageContext;
 use data_mover::model::ObservedEntry;
-use data_mover::qos::QosManager;
+use data_mover::storage::NamespaceReadPolicy;
 use task_model::StorageEntryMessage;
 // 外部crate
 use tracing::{debug, info};
@@ -32,7 +32,7 @@ use crate::error::{AppError, Result};
 /// - `manifest_list`: tar 内所有条目的列表（供后续写入 manifest 表）
 pub async fn pack_directory(
     src_storage: &StorageContext, dest_storage: &StorageContext, dir_entry: &ObservedEntry, is_source_reserved: bool,
-    qos: Option<QosManager>, bytes_counter: Option<Arc<CopyBytes>>,
+    options: &CopyOptions, policy: NamespaceReadPolicy,
 ) -> Result<(ObservedEntry, Arc<[Arc<ObservedEntry>]>)> {
     if !is_source_reserved {
         return Err(AppError::ConfigError(
@@ -44,8 +44,19 @@ pub async fn pack_directory(
     info!("Pack directory: {:?}", dir_path);
 
     // ── 阶段 1：收集子条目 + 计算 tar 大小 ──
+    let cancel = options.cancel.clone().unwrap_or_default();
+    if cancel.is_cancelled() {
+        return Err(StorageError::Cancelled.into());
+    }
     let iterator = src_storage
-        .walkdir(Some(dir_entry.get_relative_path()), WalkOptions::default())
+        .walkdir(
+            Some(dir_entry.get_relative_path()),
+            WalkOptions {
+                operation_timeout: Some(policy.operation_timeout),
+                cancel: Some(cancel.clone()),
+                ..WalkOptions::default()
+            },
+        )
         .await?;
     let manifest_list: Arc<[Arc<ObservedEntry>]> = collect_entries(iterator).await?.into();
 
@@ -58,9 +69,10 @@ pub async fn pack_directory(
         destination: dest_storage.storage().clone(),
         entries: Arc::clone(&manifest_list),
         final_path: tar_relative_path.clone(),
-        cancel: Default::default(),
+        cancel: cancel.child_token(),
         transfer_policy: TransferPolicy::Direct,
-        source_qos: qos
+        source_qos: options
+            .qos
             .as_ref()
             .map(|qos| qos.source_group(src_storage.block_size()))
             .transpose()
@@ -68,7 +80,7 @@ pub async fn pack_directory(
     };
     let outcome = tar_pack::pack(request).await.map_err(StorageError::from)?;
     let tar_size = outcome.transferred_bytes;
-    if let Some(counter) = bytes_counter {
+    if let Some(counter) = &options.bytes_counter {
         counter.add_published(tar_size);
     }
 
@@ -81,7 +93,14 @@ pub async fn pack_directory(
     );
 
     // 归档是目标端已经发布的真实文件，读取其原生观察，不能借用源目录身份拼造条目。
-    let tar_entry = observe_path(dest_storage.storage(), Path::new(tar_relative_path.as_str())).await?;
+    let tar_entry = observe_path_with_read_policy(
+        dest_storage.storage(),
+        Path::new(tar_relative_path.as_str()),
+        None,
+        policy,
+        &cancel,
+    )
+    .await?;
 
     Ok((tar_entry, manifest_list))
 }
@@ -108,6 +127,7 @@ async fn collect_entries(iterator: WalkDirAsyncIterator) -> Result<Vec<Arc<Obser
             _ => {}
         }
     }
+    iterator.wait_for_producer().await;
     if let Some(error) = iterator.take_error() {
         return Err(error.into());
     }
@@ -118,12 +138,38 @@ async fn collect_entries(iterator: WalkDirAsyncIterator) -> Result<Vec<Arc<Obser
 }
 
 #[cfg(test)]
+pub(crate) fn test_policy() -> NamespaceReadPolicy {
+    use std::time::Duration;
+    NamespaceReadPolicy {
+        operation_timeout: Duration::from_secs(2),
+        recovery_window: Duration::from_secs(3),
+        retry_interval: Duration::from_millis(100),
+    }
+}
+
+#[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+    use crate::copy_bytes::CopyBytes;
+    use crate::scan::observe_path;
     use crate::storage_factory::{CreateStorageOptions, create_storage};
     use crate::task_stream::AsyncReceiver;
     use task_model::ErrorEvent;
+    use tokio::task::yield_now;
+    use tokio_util::sync::CancellationToken;
+
+    #[tokio::test]
+    async fn archive_manifest_requires_a_successful_producer_exit() {
+        let (sender, receiver) = async_channel::bounded(1);
+        let producer = tokio::spawn(async move {
+            drop(sender);
+            yield_now().await;
+            panic!("manifest worker stopped");
+        });
+        let iterator = AsyncReceiver::new(receiver).with_producer(producer, CancellationToken::new());
+        assert!(collect_entries(iterator).await.is_err());
+    }
 
     #[tokio::test]
     async fn an_enumeration_error_cannot_become_a_successful_tar_manifest() {
@@ -157,8 +203,19 @@ mod tests {
         let target = create_storage(target_root.path().to_str().unwrap(), CreateStorageOptions::default()).await?;
         let directory = observe_path(source.storage(), Path::new("tree")).await?;
         let counter = Arc::new(CopyBytes::default());
-        let (tar_entry, manifest) =
-            pack_directory(&source, &target, &directory, true, None, Some(Arc::clone(&counter))).await?;
+        let policy = test_policy();
+        let stop = CancellationToken::new();
+        stop.cancel();
+        let mut options = CopyOptions {
+            bytes_counter: Some(Arc::clone(&counter)),
+            cancel: Some(stop),
+            ..Default::default()
+        };
+        let stopped = pack_directory(&source, &target, &directory, true, &options, policy).await;
+        assert!(stopped.is_err_and(|error| error.is_confirmed_cancellation()));
+        assert!(!target_root.path().join("tree.tar").exists());
+        options.cancel = None;
+        let (tar_entry, manifest) = pack_directory(&source, &target, &directory, true, &options, policy).await?;
         let archive = std::fs::read(target_root.path().join("tree.tar"))?;
         assert_eq!(tar_entry.path().as_str(), "tree.tar");
         assert_eq!(tar_entry.get_size(), archive.len() as u64);

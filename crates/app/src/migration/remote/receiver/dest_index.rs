@@ -1,13 +1,14 @@
 //! 目标端目录页的匹配状态与传输分类。
 
 use std::borrow::{Borrow, Cow};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
-use data_mover::model::{EntryKind, ObservedEntry};
+use data_mover::model::{EntryKind, MetadataObservation, ObservedEntry};
 use task_model::ObservedEntryExt;
 use task_model::observation::ObservedView;
+use transport::directory::DirPageResult;
 use transport::message::TransferDecision;
 
 /// 索引键借用共享观察的路径，不复制路径或整段历史。
@@ -43,21 +44,57 @@ impl DestIndex {
     pub(crate) fn new() -> Self {
         Self::default()
     }
+    /// 与实际比较共用目录和文件分槽。只有源目录会查询独立的目录对象。
+    pub(super) fn page_filter(page: &DirPageResult, directory_objects: bool) -> impl Fn(&ObservedEntry) -> bool + '_ {
+        let mut paths = [HashSet::new(), HashSet::new()];
+        for item in page.files.iter().chain(&page.subdirs) {
+            let source = &item.entry.entry;
+            paths[index_slot(source)].insert(source.path().as_str());
+        }
+        move |entry| {
+            let slot = index_slot(entry);
+            let path = entry.path().as_str();
+            paths[slot].contains(path)
+                || (directory_objects
+                    && slot == 0
+                    && path.strip_suffix('/').is_some_and(|name| paths[1].contains(name)))
+        }
+    }
     pub(crate) fn insert(&mut self, entry: Arc<ObservedEntry>) {
         let entries = &mut self.entries[index_slot(&entry)];
         // HashMap 替换相等键时保留旧键；这里必须同时更新键所借用的观察事实。
         entries.remove(entry.path().as_str());
         entries.insert(ObservedPath(entry), false);
     }
+    pub(super) fn observed(&self, source: &ObservedEntry) -> Option<&Arc<ObservedEntry>> {
+        self.entries[index_slot(source)]
+            .get_key_value(source.path().as_str())
+            .map(|(key, _)| &key.0)
+    }
+
     pub(crate) fn check(&mut self, source: &ObservedEntry) -> TransferDecision {
         let entries = &mut self.entries[index_slot(source)];
         let Some((key, _)) = entries.get_key_value(source.path().as_str()) else {
             return TransferDecision::FullTransfer;
         };
-        let decision = match (data_check(source, &key.0), metadata_check(source, &key.0)) {
-            (true, true) => TransferDecision::Skip,
-            (true, false) => TransferDecision::MetadataOnly,
-            (false, _) => TransferDecision::DeltaTransfer,
+        let target = &key.0;
+        let decision = if source.kind() != target.kind() {
+            TransferDecision::FullTransfer
+        } else if source.kind() == EntryKind::Symlink {
+            // 链接无普通文件数据流，原值不同需要重新发布，只有属性变化时绑定原链接写入。
+            if source.symlink_target() != target.symlink_target() {
+                TransferDecision::FullTransfer
+            } else if source.modified() == target.modified() && metadata_check(source, target) {
+                TransferDecision::Skip
+            } else {
+                TransferDecision::MetadataOnly
+            }
+        } else {
+            match (data_check(source, target), metadata_check(source, target)) {
+                (true, true) => TransferDecision::Skip,
+                (true, false) => TransferDecision::MetadataOnly,
+                (false, _) => TransferDecision::DeltaTransfer,
+            }
         };
         if let Some(matched) = entries.get_mut(source.path().as_str()) {
             *matched = true;
@@ -80,8 +117,9 @@ impl DestIndex {
             TransferDecision::FullTransfer
         }
     }
-    pub(crate) fn has_directory_marker(&self, entry: &ObservedEntry) -> bool {
-        self.current_directory_marker(entry).is_some()
+    pub(super) fn marker(&self, entry: &ObservedEntry) -> Option<Arc<ObservedEntry>> {
+        self.current_directory_marker(entry)
+            .map(|view| Arc::new(view.entry.clone()))
     }
     fn current_directory_marker(&self, source: &ObservedEntry) -> Option<ObservedView<'_>> {
         if let Some((key, _)) = self.entries[1].get_key_value(source.path().as_str()) {
@@ -128,13 +166,12 @@ impl DestIndex {
             *matched = true;
         }
     }
-    pub(crate) fn orphaned_entries(&self) -> Vec<&Arc<ObservedEntry>> {
+    pub(crate) fn orphaned_entries(&self) -> impl Iterator<Item = &Arc<ObservedEntry>> {
         self.entries
             .iter()
             .flat_map(|entries| entries.iter())
             .filter(|(_, matched)| !**matched)
             .map(|(key, _)| &key.0)
-            .collect()
     }
 }
 fn current_zero_object(entry: &ObservedEntry) -> Option<ObservedView<'_>> {
@@ -161,15 +198,88 @@ fn data_check(src: &ObservedEntry, dest: &ObservedEntry) -> bool {
 fn metadata_check(src: &ObservedEntry, dest: &ObservedEntry) -> bool {
     src.backend_kind() == dest.backend_kind()
         && src.metadata().ownership_mode() == dest.metadata().ownership_mode()
+        && !matches!(src.metadata().acl(), MetadataObservation::Failed { .. })
+        && src
+            .metadata()
+            .acl()
+            .value()
+            .is_none_or(|acl| Some(acl) == dest.metadata().acl().value())
         && src.metadata().tags() == dest.metadata().tags()
 }
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
+    use super::super::tests::empty_page;
     use super::*;
     use crate::observed_fixtures::{directory_marker, observation};
-    use data_mover::model::BackendKind;
+    use data_mover::model::{BackendKind, SymlinkTarget, SymlinkTargetEncoding};
+    use transport::directory::NdxEntry;
+
+    #[test]
+    fn symlink_comparison_distinguishes_raw_text_from_its_metadata() {
+        let make = |kind, time| {
+            observation(
+                BackendKind::Local,
+                "link".into(),
+                kind,
+                0,
+                [time; 3],
+                None,
+                None,
+                None,
+                None,
+            )
+        };
+        let source = make(EntryKind::Symlink, 100);
+        let different = ObservedEntry::new_symlink(
+            source.path().clone(),
+            source.modified(),
+            source.source_identity().clone(),
+            SymlinkTarget::new(SymlinkTargetEncoding::UnixBytes, b"other!".to_vec()).unwrap(),
+        )
+        .unwrap();
+        for (target, expected) in [
+            (source.clone(), TransferDecision::Skip),
+            (different, TransferDecision::FullTransfer),
+            (make(EntryKind::File, 100), TransferDecision::FullTransfer),
+            (make(EntryKind::Symlink, 200), TransferDecision::MetadataOnly),
+        ] {
+            let mut index = DestIndex::new();
+            index.insert(Arc::new(target));
+            assert_eq!(index.check(&source), expected);
+            assert_eq!(index.orphaned_entries().count(), 0);
+        }
+    }
+
+    #[test]
+    fn only_directory_comparison_needs_the_separate_marker() {
+        let directory = directory_marker("folder", vec![]);
+        let marker = directory.directory_marker_object().unwrap();
+        let file = observation(
+            BackendKind::Local,
+            "folder".into(),
+            EntryKind::File,
+            0,
+            [0; 3],
+            None,
+            None,
+            None,
+            None,
+        );
+        let mut page = empty_page("");
+        page.files.push(NdxEntry {
+            ndx: 0,
+            entry: Arc::new(file).into(),
+        });
+        assert!(!DestIndex::page_filter(&page, true)(marker));
+        page.subdirs.push(NdxEntry {
+            ndx: 1,
+            entry: Arc::new(directory.clone()).into(),
+        });
+        assert!(DestIndex::page_filter(&page, true)(marker));
+        assert!(!DestIndex::page_filter(&page, false)(marker));
+    }
 
     #[test]
     fn marker_comparison_requires_the_actual_object_and_its_metadata() {
@@ -222,7 +332,7 @@ mod tests {
             TransferDecision::FullTransfer
         );
         index.insert(Arc::new(target));
-        assert!(index.has_directory_marker(&source));
+        assert!(index.marker(&source).is_some());
         assert_eq!(index.check_directory_marker(&source, true), TransferDecision::Skip);
     }
 
@@ -245,9 +355,9 @@ mod tests {
         index.insert(Arc::clone(&file));
         assert_eq!(index.check_directory_marker(&directory, true), TransferDecision::Skip);
         assert_eq!(index.check(&file), TransferDecision::Skip);
-        assert_eq!(index.orphaned_entries().len(), 1);
-        assert!(index.orphaned_entries()[0].get_is_dir());
+        assert_eq!(index.orphaned_entries().count(), 1);
+        assert!(index.orphaned_entries().next().is_some_and(|entry| entry.get_is_dir()));
         index.mark_matched(&directory);
-        assert!(index.orphaned_entries().is_empty());
+        assert!(index.orphaned_entries().next().is_none());
     }
 }

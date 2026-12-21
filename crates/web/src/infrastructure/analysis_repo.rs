@@ -2,26 +2,29 @@ use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Duration;
 
+use super::execution_repo::verify_location;
 use async_trait::async_trait;
 use chrono::DateTime;
 use reqwest::Client;
 use serde::Deserialize;
+use sqlx::SqlitePool;
 use tracing::warn;
 
 use crate::domain::analysis::{AnalysisNode, AnalysisRepository};
 use crate::domain::repository::ConfigRepository;
 use crate::error::{Result, WebError};
-use crate::infrastructure::clickhouse_config::{ChConfig, load_ch_config};
+use crate::infrastructure::clickhouse_config::{ChConfig, database_location, load_ch_config};
 use db::scan::analysis::{AnalysisQuery, ScanAnalysis};
 use task_model::report::AnalysisMetric;
 
 pub struct ClickHouseAnalysisRepo {
     config_repo: Arc<dyn ConfigRepository>,
+    pool: SqlitePool,
 }
 
 impl ClickHouseAnalysisRepo {
-    pub fn new(config_repo: Arc<dyn ConfigRepository>) -> Self {
-        Self { config_repo }
+    pub fn new(config_repo: Arc<dyn ConfigRepository>, pool: SqlitePool) -> Self {
+        Self { config_repo, pool }
     }
 }
 
@@ -33,6 +36,8 @@ impl AnalysisRepository for ClickHouseAnalysisRepo {
         let config = load_ch_config(self.config_repo.as_ref())
             .await?
             .ok_or_else(|| WebError::AnalysisUnavailable("请先配置 ClickHouse，再读取扫描明细".to_string()))?;
+        let location = database_location(&config.connection)?;
+        verify_location(&mut *self.pool.acquire().await?, task_id, &location, "analysis").await?;
         let client = Client::builder()
             .timeout(Duration::from_secs(30))
             .build()
@@ -143,6 +148,7 @@ mod tests {
     fn config() -> ChConfig {
         ChConfig {
             connection: ClickhouseConfig {
+                path_shard_dsns: None,
                 mode: Default::default(),
                 cluster: None,
                 dial_timeout: 10,

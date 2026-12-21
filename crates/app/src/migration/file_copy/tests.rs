@@ -1,5 +1,9 @@
+#[cfg(target_os = "linux")]
+use super::metadata::set_entry_metadata;
 use crate::scan::observe_path;
 use data_mover::model::BackendKind;
+#[cfg(target_os = "linux")]
+use std::os::unix::fs::MetadataExt;
 use tokio::fs;
 
 use std::{path::Path, sync::Arc};
@@ -98,4 +102,23 @@ async fn ordinary_copy_applies_metadata_inside_data_mover() {
             .unwrap_or_else(|error| panic!("read destination: {error}")),
         b"legacy route"
     );
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn matching_symlink_metadata_preserves_change_time() -> Result<(), Box<dyn std::error::Error>> {
+    let root = tempfile::tempdir()?;
+    let path = root.path().join("link");
+    std::os::unix::fs::symlink("../missing", &path)?;
+    let target = create_storage(&root.path().to_string_lossy(), CreateStorageOptions::default()).await?;
+    let entry = observe_path(target.storage(), Path::new("link")).await?;
+    let before = path.symlink_metadata()?;
+    set_entry_metadata(target.storage(), &entry, None).await?;
+    let after = path.symlink_metadata()?;
+    assert_eq!(after.ino(), before.ino());
+    assert_eq!(
+        (after.ctime(), after.ctime_nsec()),
+        (before.ctime(), before.ctime_nsec())
+    );
+    Ok(())
 }

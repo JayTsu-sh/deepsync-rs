@@ -15,7 +15,9 @@ use crate::observed_fixtures::observation;
 use crate::scan::observe_path;
 use crate::storage_factory::{CreateStorageOptions, create_storage};
 use data_mover::model::{BackendKind, EntryKind};
+use std::fs::{File, FileTimes};
 use std::path::Path;
+use std::time::UNIX_EPOCH;
 
 #[tokio::test]
 async fn skipped_slash_object_never_reaches_source_purge() -> Result<()> {
@@ -73,6 +75,16 @@ async fn confirmed_entry_cleanup_is_idempotent() -> Result<()> {
         None,
     )
     .await?;
+    // 即使内容相同，修改时间不符也不能删源。仅访问时间变化时允许重复确认。
+    let file = File::open(destination_root.path().join("file"))?;
+    let modified = file.metadata()?.modified()?;
+    file.set_times(FileTimes::new().set_modified(UNIX_EPOCH))?;
+    assert!(matches!(
+        remove_entry(&storage, &target, &entry).await,
+        Err(AppError::StorageError(StorageError::MetadataVerification(_)))
+    ));
+    assert!(root.path().join("file").try_exists()?);
+    file.set_times(FileTimes::new().set_modified(modified).set_accessed(UNIX_EPOCH))?;
     remove_entry(&storage, &target, &entry).await?;
     remove_entry(&storage, &target, &entry).await?;
     assert!(!root.path().join("file").exists());
@@ -169,7 +181,9 @@ async fn xattr_changes_after_copy_keep_both_original_target_and_changed_source()
         .with_timestamps(ObservationMode::InlineOnly)
         .with_ownership_mode(ObservationMode::InlineOnly);
     let entry = observe_path_with_plan(source.storage(), Path::new("file"), plan).await?;
-    assert_eq!(entry.metadata().xattrs().value(), Some(&attributes(b"before")));
+    // SELinux 等系统属性可能由文件系统自动附加，先核对本用例写入的属性。
+    let before = entry.metadata().xattrs().value().unwrap();
+    assert!(before.contains(&attributes(b"before")[0]));
     copy_file(&source, &target, &Arc::new(entry.clone()), CopyOptions::default(), None).await?;
     source
         .storage()
@@ -185,8 +199,14 @@ async fn xattr_changes_after_copy_keep_both_original_target_and_changed_source()
         if families == [MetadataFamily::Xattrs]));
     let actual_source = observe_path_with_plan(source.storage(), Path::new("file"), plan).await?;
     let actual_target = observe_path_with_plan(target.storage(), Path::new("file"), plan).await?;
-    assert_eq!(actual_source.metadata().xattrs().value(), Some(&attributes(b"after")));
-    assert_eq!(actual_target.metadata().xattrs().value(), Some(&attributes(b"before")));
+    let mut after = before.clone();
+    let attr = after
+        .iter_mut()
+        .find(|attr| attr.name() == b"user.cleanup-proof")
+        .unwrap();
+    *attr = attributes(b"after").remove(0);
+    assert_eq!(actual_source.metadata().xattrs().value(), Some(&after));
+    assert_eq!(actual_target.metadata().xattrs().value(), Some(before));
     assert_eq!(std::fs::read(source_root.path().join("file"))?, b"payload");
     assert_eq!(std::fs::read(target_root.path().join("file"))?, b"payload");
     Ok(())

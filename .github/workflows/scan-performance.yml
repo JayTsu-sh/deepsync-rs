@@ -1,0 +1,91 @@
+name: Scan performance
+
+on:
+  workflow_dispatch:
+    inputs:
+      baseline:
+        description: Earlier main SHA for a version comparison. Leave empty for fixed vs unique suffixes.
+        type: string
+        required: false
+      max_loss_percent:
+        description: Maximum throughput loss against the same-host baseline (%)
+        type: number
+        required: true
+      max_rss_growth_mib:
+        description: Maximum additional peak RSS (MiB)
+        type: number
+        required: true
+      max_topology_queries:
+        description: Maximum quorum policy lookups per candidate scan
+        type: number
+        required: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: deepsync-lab
+  cancel-in-progress: false
+
+jobs:
+  full:
+    if: github.ref == 'refs/heads/main'
+    runs-on: [self-hosted, linux, x64, terrasync-lab, terrasync-rs]
+    timeout-minutes: 360
+    env:
+      BASE: ${{ inputs.baseline }}
+      SOURCE: ${{ vars.SCAN_PERF_SOURCE }}
+      FIXED_SOURCE: ${{ vars.SCAN_PERF_FIXED_SOURCE }}
+      CLUSTER: ${{ vars.SCAN_PERF_CLUSTER }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Validate fixture and baseline
+        run: |
+          [[ "$SOURCE" == /* && -d "$SOURCE" && -n "$CLUSTER" ]]
+          if [[ -n "$BASE" ]]; then
+            [[ "$BASE" =~ ^[a-f0-9]{40}$ && "$BASE" != "$GITHUB_SHA" ]]
+            git merge-base --is-ancestor "$BASE" HEAD
+          else
+            [[ "$FIXED_SOURCE" == /* && -d "$FIXED_SOURCE" ]]
+          fi
+          echo "OUTPUT=$RUNNER_TEMP/scan-perf-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" >> "$GITHUB_ENV"
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          echo "CARGO_TARGET_DIR=$RUNNER_TEMP/scan-build-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" >> "$GITHUB_ENV"
+      - name: Build the version baseline
+        if: inputs.baseline != ''
+        run: |
+          mkdir -p "$CARGO_TARGET_DIR"
+          git worktree add --detach "$CARGO_TARGET_DIR/base" "$BASE"
+          trap 'git worktree remove --force "$CARGO_TARGET_DIR/base"' EXIT
+          cargo build --target-dir "$CARGO_TARGET_DIR/baseline-build" --manifest-path "$CARGO_TARGET_DIR/base/Cargo.toml" --locked --release --bin deepsync
+          cp "$CARGO_TARGET_DIR/baseline-build/release/deepsync" "$CARGO_TARGET_DIR/baseline"
+      - name: Build the candidate
+        run: cargo build --locked --release --bin deepsync
+      - name: Compare full scans and enforce dispatch budgets
+        env:
+          LOSS: ${{ inputs.max_loss_percent }}
+          RSS: ${{ inputs.max_rss_growth_mib }}
+          QUERIES: ${{ inputs.max_topology_queries }}
+        run: |
+          control=(--fixed-source "$FIXED_SOURCE")
+          if [[ -n "$BASE" ]]; then
+            control=(--base "$CARGO_TARGET_DIR/baseline" --base-commit "$BASE")
+          fi
+          exec flock --no-fork --wait 10800 /tmp/terrasync-lab-tests.lock \
+            python3 tests/lab/scan_performance.py "${control[@]}" \
+              --candidate-commit "$GITHUB_SHA" \
+              --candidate "$CARGO_TARGET_DIR/release/deepsync" --source "$SOURCE" \
+              --cluster "$CLUSTER" --output "$OUTPUT" --max-loss-percent "$LOSS" \
+              --max-rss-growth-mib "$RSS" --max-topology-queries "$QUERIES"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: scan-perf-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/scan-perf-${{ github.run_id }}-${{ github.run_attempt }}
+          if-no-files-found: warn
+      - name: Remove isolated build directory
+        if: always()
+        run: rm -rf -- "$RUNNER_TEMP/scan-build-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
