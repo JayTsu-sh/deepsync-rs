@@ -41,7 +41,10 @@ jobs:
           container=$(docker run --detach --rm -p 127.0.0.1::8123 -e CLICKHOUSE_SKIP_USER_SETUP=1 clickhouse/clickhouse-server:26.3-alpine)
           trap 'docker stop "$container" >/dev/null' EXIT
           address=$(docker port "$container" 8123/tcp)
-          curl --fail --retry 45 --retry-delay 1 --retry-all-errors --max-time 5 --retry-max-time 60 "http://$address/ping"
+          # 连接重置可重试。永久 HTTP 错误直接检查状态码，避免把鉴权失败当作启动延迟。
+          status=$(curl --silent --show-error --output "$RUNNER_TEMP/clickhouse-ping" --write-out '%{http_code}' \
+            --retry 45 --retry-delay 1 --retry-all-errors --max-time 5 --retry-max-time 60 "http://$address/ping")
+          [[ "$status" == 200 ]] || { echo "ClickHouse readiness returned HTTP $status"; exit 1; }
           "$RUNNER_TEMP/slow-complete/bin/python" tests/lab/ci_s3_complete.py target/debug/deepsync --clickhouse-port "${address##*:}"
 
   web:
