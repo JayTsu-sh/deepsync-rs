@@ -1,5 +1,6 @@
 """Run the real sync CLI through a loopback delay on the final S3 XML only."""
 import argparse
+from contextlib import contextmanager, nullcontext
 import hashlib
 import http.client
 import http.server
@@ -79,42 +80,55 @@ class Relay(http.server.BaseHTTPRequestHandler):
     do_HEAD = do_GET = do_PUT = do_POST = do_DELETE = relay
 
 
-def run(args, *, drop_reply=False):
+@contextmanager
+def proxy(endpoint, delay, drop_reply, handler=Relay):
+    with http.server.ThreadingHTTPServer(("127.0.0.1", 0), handler) as server:
+        server.endpoint, server.delay = endpoint, delay
+        server.attempts, server.lock, server.delivered = 0, threading.Lock(), threading.Event()
+        server.drop_reply, server.dropped = drop_reply, threading.Event()
+        thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.05})
+        thread.start()
+        try:
+            yield server
+        finally:
+            server.shutdown()
+            thread.join()
+
+
+def sync(args, port, job, *, receiver=None):
+    credentials = ":".join(urllib.parse.quote(os.environ[name], safe="")
+                           for name in ("LAB_S3_ACCESS_KEY", "LAB_S3_SECRET_KEY"))
+    target = f"s3://{credentials}@{args.bucket}.127.0.0.1:{port}/{args.prefix}"
+    cli = [str(args.binary.resolve()), "-c", str(args.config.resolve())]
+    cmd = [*cli, "sync", "--id", job, "--enable-integrity-check"]
+    if not args.direct:
+        cmd.append("--resume")
+    with tempfile.TemporaryDirectory() as work:
+        try:
+            with receiver(cli, work, target) if receiver else nullcontext([]) as extra:
+                return subprocess.run([*cmd, *extra, args.source, target], cwd=work, timeout=900,
+                                      stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+        except subprocess.TimeoutExpired:
+            raise RuntimeError("slow Complete sync exceeded 900 seconds") from None
+
+
+def run(args, *, drop_reply=False, receiver=None):
     access, secret = os.environ["LAB_S3_ACCESS_KEY"], os.environ["LAB_S3_SECRET_KEY"]
     client = boto3.client("s3", endpoint_url="http://" + args.endpoint, aws_access_key_id=access,
                           aws_secret_access_key=secret, region_name="us-east-1",
                           config=Config(s3={"addressing_style": "path"}, proxies={}))
-    with tempfile.TemporaryDirectory() as work, http.server.ThreadingHTTPServer(("127.0.0.1", 0), Relay) as server:
-        server.endpoint, server.delay = args.endpoint, args.delay
-        server.attempts, server.lock, server.delivered = 0, threading.Lock(), threading.Event()
-        server.drop_reply, server.dropped = drop_reply, threading.Event()
-        thread = threading.Thread(target=server.serve_forever)
-        thread.start()
-        try:
-            credentials = ":".join(urllib.parse.quote(item, safe="") for item in (access, secret))
-            target = f"s3://{credentials}@{args.bucket}.127.0.0.1:{server.server_port}/{args.prefix}"
-            cmd = [str(args.binary.resolve()), "-c", str(args.config.resolve()), "sync",
-                   "--id", "slow_complete", "--enable-integrity-check"]
-            if not args.direct:
-                cmd.append("--resume")
-            try:
-                result = subprocess.run([*cmd, args.source, target], cwd=work, timeout=900,
-                                        stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
-            except subprocess.TimeoutExpired:
-                raise RuntimeError("slow Complete sync exceeded 900 seconds") from None
-            expected = server.dropped if drop_reply else server.delivered
-            if result.returncode or server.attempts != 1 or not expected.is_set():
-                raise RuntimeError(f"sync exit={result.returncode}, Complete attempts={server.attempts}, "
-                                   f"delivered={server.delivered.is_set()}, dropped={server.dropped.is_set()}")
-            # 不回显完整命令或日志，避免暴露实验室凭据。
-            summary = result.stdout
-            if (not re.search(rb"Regular Files:\s+1\s+\(", summary)
-                    or b"Skipped entries: 0" not in summary
-                    or b"ERROR STATISTICS:" in summary or b"Task errors:" in summary):
-                raise RuntimeError("expected one regular file, no skips and no task or entry errors")
-        finally:
-            server.shutdown()
-            thread.join()
+    with proxy(args.endpoint, args.delay, drop_reply) as server:
+        result = sync(args, server.server_port, "slow_complete", receiver=receiver)
+        expected = server.dropped if drop_reply else server.delivered
+        if result.returncode or server.attempts != 1 or not expected.is_set():
+            raise RuntimeError(f"sync exit={result.returncode}, Complete attempts={server.attempts}, "
+                               f"delivered={server.delivered.is_set()}, dropped={server.dropped.is_set()}")
+        # 不回显完整命令或日志，避免暴露实验室凭据。
+        summary = result.stdout
+        if (not re.search(rb"Regular Files:\s+1\s+\(", summary)
+                or b"Skipped entries: 0" not in summary
+                or b"ERROR STATISTICS:" in summary or b"Task errors:" in summary):
+            raise RuntimeError("expected one regular file, no skips and no task or entry errors")
     key = args.prefix + "/payload"
     obj = client.get_object(Bucket=args.bucket, Key=key)
     digest = hashlib.sha256()

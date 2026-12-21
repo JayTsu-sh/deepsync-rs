@@ -196,6 +196,7 @@ def inside(arguments):
                 else:
                     assert gets, mode
                     if removed:
+                        assert len(gets) == (2 if mode in ("flash", "recover_stall") else 1), (mode, gets)
                         assert not payload.exists(), mode
                     else:
                         after = payload.stat()

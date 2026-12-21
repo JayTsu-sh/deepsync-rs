@@ -135,11 +135,11 @@ V4.1 闪断和丢回复恢复；v3 对已经发送的删源请求保留不确定
 回归通过，使用本机 rustc 1.98.1；SDK 另使用 Rust 1.95.0 完成规定 Rust 检查。
 本轮实验前缀、私有服务和工作节点产物均已清理。并发源修改、统一任务故障预算、整轮
 CLI／ClickHouse／callback、NFSv4.0／4.2／pNFS、掉电及吞吐／RSS 仍不在上述验收范围。
-当前源清理仍位于数据库收尾后；本轮没有解除该屏障。
+该历史验证发生在源清理仍位于数据库收尾后的版本。
 
 ### NFS 元数据计划的实际请求审计
 
-在锁定的 data-mover-rs（`1837566`）仓库根目录运行。将 `APP_LIB_TEST_BINARY` 设为预编译的 app lib 测试程序绝对路径，
+在 Cargo.lock 锁定的 data-mover-rs 仓库根目录运行。将 `APP_LIB_TEST_BINARY` 设为预编译的 app lib 测试程序绝对路径，
 `NFS_SOURCE_URL` 设为已准备好的独占 NFS 源 URL（路径须匹配 `/srv/nfs/v4:/ci/nightly-nfs-direct-[A-Za-z0-9_-]+`），
 `NFS_TARGET_URL` 设为独立的 NFS 目标 URL。两个前缀不得重叠。
 
@@ -189,7 +189,7 @@ TargetPersistenceUnconfirmed 及 PermissionDenied／Connectivity／Timeout／Can
 最终 workspace 测试程序另复跑同一物理矩阵通过。容器、网络命名空间和 tmpfs 随 runner 退出清理，未修改防火墙或共享服务。
 
 本用例不执行整轮 CLI、数据库或外部 callback，不覆盖非版本化真实目标、其他 S3 厂商、
-NAS 桶持久化、掉电、全历史永久删除、统一网络预算或整轮吞吐／RSS。此用例验证已有目标的删源门槛，未执行完整数据复制。当前删源仍等待数据库收尾。
+NAS 桶持久化、掉电、全历史永久删除、统一网络预算或整轮吞吐／RSS。此用例验证已有目标的删源门槛，未执行完整数据复制。迁移在目标就绪后可受保护地删源，入库异步进行。结合[慢合并测试](README.md#s3-慢合并)分别核对目标、源、代次和终态报告。
 
 ### 全量 worker 的共享失败与初始化取消
 
