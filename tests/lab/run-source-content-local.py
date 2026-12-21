@@ -25,7 +25,8 @@ import boto3
 from botocore.config import Config
 
 
-TEST = "real_existing_s3_content_verification_gates_source_removal"
+CONTENT_TEST = "real_existing_s3_content_verification_gates_source_removal"
+PERSISTENCE_TEST = "real_target_s3_persistence_gates_unchanged_source_removal"
 PAYLOAD = b"verified payload"
 
 
@@ -35,7 +36,7 @@ def docker(*arguments):
 
 def isolated(arguments):
     binary = str(Path(arguments.binary).resolve())
-    binary_case(binary, TEST)
+    binary_case(binary, arguments.test)
     name = f"deepsync-content-{uuid.uuid4().hex[:12]}"
     image = os.environ.get("CONTENT_TEST_S3_IMAGE", "rustfs/rustfs:latest")
     container = docker(
@@ -48,13 +49,16 @@ def isolated(arguments):
     try:
         print(f"owned content image={docker('inspect', container, '--format', '{{.Image}}')}", flush=True)
         pid = docker("inspect", container, "--format", "{{.State.Pid}}")
-        subprocess.run(["timeout", "120", "nsenter", "-t", pid, "-n", sys.executable,
-                        __file__, "--inside", "--binary", binary], check=True)
+        command = ["timeout", "120", "nsenter", "-t", pid, "-n", sys.executable, __file__, "--inside", "--binary", binary]
+        if arguments.persistence:
+            command.append("--persistence")
+        subprocess.run(command, check=True)
     finally:
         docker("rm", "-f", "-v", container)
 
 
 def inside(arguments):
+    case = binary_case(arguments.binary, arguments.test)
     client = boto3.client(
         "s3", endpoint_url="http://127.0.0.1:9000", aws_access_key_id="content-test",
         aws_secret_access_key="content-test-isolated-only", region_name="us-east-1",
@@ -98,10 +102,13 @@ def inside(arguments):
                     if mutation:
                         self.send_error(403, "content verification cannot mutate target")
                         return
-                    if data_get:
+                    # 持久化用例由 Rust 在最终确认前才启用 HEAD 故障。
+                    confirmation = self.command == "HEAD" and self.path.partition("?")[0].endswith("/payload")
+                    inject = confirmation if arguments.persistence else data_get
+                    if inject:
                         seen.write_text("seen")
                         if mode == "readonly":
-                            body = b"<Error><Code>AccessDenied</Code><Message>injected content read denied</Message></Error>"
+                            body = b"<Error><Code>AccessDenied</Code><Message>injected target verification denied</Message></Error>"
                             self.send_response(403)
                             self.send_header("Content-Length", str(len(body)))
                             self.end_headers()
@@ -146,30 +153,33 @@ def inside(arguments):
         server.daemon_threads = True
         threading.Thread(target=server.serve_forever, daemon=True).start()
         try:
-            for mode in ("quick", "normal", "mismatch", "readonly", "disconnect", "stall", "cancel", "flash", "recover_stall"):
+            common = ("normal", "readonly", "disconnect", "stall", "cancel", "flash", "recover_stall")
+            modes = common if arguments.persistence else ("quick", "mismatch", *common)
+            for mode in modes:
                 prefix = f"case-{mode}"
                 target_body = b"corrupt! payload" if mode == "mismatch" else PAYLOAD
                 versions = [client.put_object(Bucket=bucket, Key=f"{prefix}/payload", Body=target_body)["VersionId"]
                             for _ in range(3)]
                 sentinel = client.put_object(Bucket=bucket, Key=f"{prefix}/sentinel", Body=b"retained")["VersionId"]
-                source = root / prefix
-                source.mkdir()
-                payload = source / "payload"
-                payload.write_bytes(PAYLOAD)
-                payload.chmod(0o640)
-                before = payload.stat()
                 seen.unlink(missing_ok=True)
-                control.write_text(mode)
+                control.write_text("normal" if arguments.persistence else mode)
                 with lock:
                     state["data_get"] = []
                     state["writes"] = 0
                 environment = dict(os.environ, S3_CONNECT_TIMEOUT="1", S3_OPERATION_TIMEOUT="2", S3_READ_TIMEOUT="1")
-                environment.update(
-                    LAB_CONTENT_SOURCE=str(source), LAB_CONTENT_FAULT=mode, LAB_CONTENT_SEEN=str(seen),
-                    LAB_CONTENT_CONTROL=str(control),
-                    LAB_CONTENT_TARGET=f"s3://content-test:content-test-isolated-only@{bucket}.127.0.0.1:{server.server_port}/{prefix}",
-                )
-                subprocess.run(["timeout", "15", arguments.binary, binary_case(arguments.binary, TEST), "--ignored", "--exact", "--nocapture"],
+                target = f"s3://content-test:content-test-isolated-only@{bucket}.127.0.0.1:{server.server_port}/{prefix}"
+                if arguments.persistence:
+                    environment.update(LAB_S3_PURGE_FAULT=mode, LAB_S3_PURGE_CONTROL=str(control), LAB_S3_PURGE_URL=target)
+                else:
+                    source = root / prefix
+                    source.mkdir()
+                    payload = source / "payload"
+                    payload.write_bytes(PAYLOAD)
+                    payload.chmod(0o640)
+                    before = payload.stat()
+                    environment.update(LAB_CONTENT_SOURCE=str(source), LAB_CONTENT_FAULT=mode, LAB_CONTENT_SEEN=str(seen),
+                                       LAB_CONTENT_CONTROL=str(control), LAB_CONTENT_TARGET=target)
+                subprocess.run(["timeout", "15", arguments.binary, case, "--ignored", "--exact", "--nocapture"],
                                env=environment, check=True)
                 deadline = time.monotonic() + 2
                 while state["active"] and time.monotonic() < deadline:
@@ -177,15 +187,21 @@ def inside(arguments):
                 assert state["active"] == 0, "test process exit must release relay connections"
                 gets = state["data_get"]
                 assert state["writes"] == 0, state
-                assert (len(gets) == 0) if mode == "quick" else (len(gets) > 0), gets
+                # 没有本轮发布凭据。即便 quick 也需要读回内容，持久化失败则不能继续读取。
+                removed = mode in ("quick", "normal", "flash", "recover_stall")
                 assert all(selected == [versions[-1]] for selected in gets), (mode, versions, gets)
-                if mode in ("quick", "normal", "flash", "recover_stall"):
-                    assert not payload.exists(), mode
+                if arguments.persistence:
+                    # 持久化用例的源文件由 Rust 测试创建并检查。
+                    assert len(gets) == (1 if removed else 0), (mode, gets)
                 else:
-                    after = payload.stat()
-                    assert payload.read_bytes() == PAYLOAD
-                    assert (after.st_mode, after.st_size, after.st_mtime_ns, after.st_ctime_ns) == (
-                        before.st_mode, before.st_size, before.st_mtime_ns, before.st_ctime_ns), mode
+                    assert gets, mode
+                    if removed:
+                        assert not payload.exists(), mode
+                    else:
+                        after = payload.stat()
+                        assert payload.read_bytes() == PAYLOAD
+                        assert (after.st_mode, after.st_size, after.st_mtime_ns, after.st_ctime_ns) == (
+                            before.st_mode, before.st_size, before.st_mtime_ns, before.st_ctime_ns), mode
                 records = client.list_object_versions(Bucket=bucket, Prefix=f"{prefix}/")
                 assert not records.get("DeleteMarkers"), records
                 assert {record["VersionId"] for record in records["Versions"]} == {*versions, sentinel}, records
@@ -204,5 +220,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--binary", required=True)
     parser.add_argument("--inside", action="store_true", help=argparse.SUPPRESS)
+    parser.add_argument("--persistence", action="store_true", help="inject faults at the final persistence HEAD")
     arguments = parser.parse_args()
+    arguments.test = PERSISTENCE_TEST if arguments.persistence else CONTENT_TEST
     inside(arguments) if arguments.inside else isolated(arguments)
