@@ -178,7 +178,7 @@ SourceMetadataAcquisitionFailed 的 ACL／PermissionDenied 原因；目标数据
 播种三份相同内容的目标版本及哨兵；Local 源文件与既有目标一致，用于模拟本轮跳过数据的项。
 测试只在 Namespace::persist_observed 调用前启用代理故障，前面的目标属性校验正常运行。
 
-本次以 data-mover `1837566` 和隔离 RustFS 验证，成功、权限拒绝、持续断连、静默超时、取消、闪断恢复和超时恢复
+以 data-mover `252d94d` 和隔离 RustFS 复验，成功、权限拒绝、持续断连、静默超时、取消、闪断恢复和超时恢复
 7 类场景通过。只有目标确认并核对内容后才删除 Local 源项。持久化拒绝时保留源内容，错误携带
 TargetPersistenceUnconfirmed 及 PermissionDenied／Connectivity／Timeout／Cancelled。
 瞬时失败保留源，用例显式恢复代理并重试后才删除。成功和两项恢复场景各读取一次固定最新版本的目标，
