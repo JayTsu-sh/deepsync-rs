@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Called under the shared lab lock, after prepare-run.sh.
+# 在 prepare-run.sh 之后持有实验室共享锁运行。
 set -euo pipefail
 umask 077
 source "$(dirname "$0")/common.sh"
@@ -32,4 +32,5 @@ python3 tests/lab/s3_complete.py --binary "$binary" --config "$work/config.toml"
   --source "nfs://${LAB_SOURCE_DATA}${LAB_NFS3_EXPORT}:/ci/$run_id/slow-complete?version=3&noresvport=true" \
   --endpoint "$LAB_DEST_DATA:9000" --bucket "$LAB_S3_BUCKET" --prefix "${prefix%/}" \
   --size 4294967296 --sha256 "$expected" --delay 70
-ssh_lab_root "$LAB_SOURCE_MGMT" "test -f '$directory/payload'"
+actual="$(ssh_lab_root "$LAB_SOURCE_MGMT" "sha256sum '$directory/payload'" | cut -d' ' -f1)"
+[[ "$actual" == "$expected" ]]

@@ -35,9 +35,12 @@ def main(binary):
             payload.write_bytes(data)
             config = Path(root) / "config.toml"
             config.write_text("[sync]\nis_source_reserved = true\n[database]\nenabled = false\n")
-            run(argparse.Namespace(binary=binary, config=config, endpoint=endpoint, bucket="slow-complete",
-                                   source=str(source), prefix="direct", size=len(data), delay=44,
-                                   sha256=hashlib.sha256(data).hexdigest(), direct=True))
+            case = argparse.Namespace(binary=binary, config=config, endpoint=endpoint, bucket="slow-complete",
+                                      source=str(source), prefix="direct", size=len(data), delay=44,
+                                      sha256=hashlib.sha256(data).hexdigest(), direct=True)
+            run(case)
+            case.prefix = "lost-reply"
+            run(case, drop_reply=True)
             if payload.read_bytes() != data:
                 raise RuntimeError("source changed")
     finally:

@@ -654,13 +654,14 @@ reconciliation; unknown outcomes are omitted and unconfirmed exit codes remain n
 
 Dispatch Release validation from `main`. It defaults to the dispatch commit.
 A supplied branch, commit or tag must resolve to a commit reachable from
-`main` and include `TS-SINGLE lifecycle contract v7`. The job checks the
+`main` and include `TS-SINGLE lifecycle contract v7`, `tests/lab/run-s3-complete.sh`
+and `tests/lab/s3_complete.py`. The job checks the
 selected checkout before starting lab checks or fixture setup. Version 7
 requires `target/release/deepsync` and the `deepsync-single-matrix` evidence
 root. A v6 checkout can still produce the old binary and evidence paths.
-Release compiles all features for compatibility, then builds and starts the
-default-feature release CLI for runtime gates and the release validation
-artifact. The opt-in profiling build needs Tokio tracing configuration, and
+Release runs the slow Complete test with the default-feature CLI, then builds
+the all-features binary for the matrix, checksum and release validation artifact.
+The opt-in profiling build needs Tokio tracing configuration, and
 the licensed build needs its own runtime credentials.
 
 Enforcing the dispatch ref at runner admission requires GitHub runner-group
@@ -907,7 +908,7 @@ for the original timing and cleanup results.
 
 ## S3 慢合并
 
-- CI 用 `moto[server]==5.1.17` 提供进程内 S3，执行 `python3 tests/lab/ci_s3_complete.py target/debug/deepsync`。真实 CLI 通过 Direct 上传 12 MiB，Complete 返回响应头后静默 44 秒。此项覆盖 deepsync 锁定的 SDK 组合。
+- CI 用 `moto[server]==5.1.17` 提供进程内 S3，执行 `python3 tests/lab/ci_s3_complete.py target/debug/deepsync`。真实 CLI 通过 Direct 上传 12 MiB，Complete 返回响应头后静默 44 秒。另一次写入使用独立前缀，服务端成功后丢弃整个响应，核验发布结果并确认没有重复提交。
 - Nightly 和 Release 在 `prepare-run.sh` 后、共享实验室锁内执行 `bash tests/lab/run-s3-complete.sh "$RUN_ID"`。用本轮 NFSv3 目录创建带运行标识的 4 GiB 文件，通过 `sync --resume --enable-integrity-check` 复制到未开启版本控制的 RustFS 桶。检查目标前缀为空后才启用清理，退出时只清理本轮专用前缀，NFS 源由既有 `cleanup-run.sh` 清理。
-- 两条路径都通过仅监听回环地址的代理转发真实 SDK 请求。网关成功返回响应头后，代理延迟发送最终 XML（实验室 70 秒）。必须恰好一次 Complete、连接保留到正文送达、CLI 成功、源文件保留、目标大小和 SHA-256 一致且无残留上传。代理按块转发，独立回读不经过代理。仅检查退出码或目标存在会漏掉客户端提前断开后通过目标复核恢复的情况。
+- 两条路径都通过仅监听回环地址的代理转发真实 SDK 请求。网关成功返回响应头后，代理延迟发送最终 XML（实验室 70 秒）。必须恰好一次 Complete、慢响应连接保留到正文送达、CLI 汇总一份普通文件且无跳过或错误、源文件内容不变、目标大小和 SHA-256 一致且无残留上传。代理按块转发，独立回读不经过代理。仅检查退出码或目标存在会漏掉客户端提前断开后通过目标复核恢复的情况。
 - 测试关闭数据库，验证复制和目标发布，不覆盖 ClickHouse 记账、源删除或真实网关的合并性能。扫描性能工作流只比较扫描，不作为迁移性能证据。

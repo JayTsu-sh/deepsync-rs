@@ -5,6 +5,7 @@ import http.client
 import http.server
 import os
 from pathlib import Path
+import re
 import select
 import shutil
 import subprocess
@@ -28,7 +29,7 @@ class Relay(http.server.BaseHTTPRequestHandler):
     def relay(self):
         upstream = http.client.HTTPConnection(self.server.endpoint, timeout=120)
         try:
-            # Preserve the signed Host and stream each request in bounded chunks.
+            # 保留签名中的 Host，按块转发请求体。
             headers = dict(self.headers)
             if self.headers.get("Transfer-Encoding"):
                 raise ValueError("expected fixed-length S3 requests")
@@ -43,8 +44,17 @@ class Relay(http.server.BaseHTTPRequestHandler):
                     raise ConnectionError("incomplete request")
                 upstream.send(chunk)
                 remaining -= len(chunk)
-            response = upstream.getresponse()
             complete = is_complete(self.command, self.path)
+            if complete:
+                with self.server.lock:
+                    self.server.attempts += 1
+            response = upstream.getresponse()
+            if complete and self.server.drop_reply and response.status == 200:
+                # 后端已提交，客户端没有收到响应头或正文，必须走发布核验。
+                response.read()
+                self.server.dropped.set()
+                self.close_connection = True
+                return
             self.send_response_only(response.status)
             for name, value in response.getheaders():
                 if name.lower() not in ("connection", "transfer-encoding", "content-type"):
@@ -54,20 +64,22 @@ class Relay(http.server.BaseHTTPRequestHandler):
             self.send_header("Connection", "close")
             self.end_headers()
             if complete:
-                with self.server.lock:
-                    self.server.attempts += 1
                 if response.status != 200 or select.select([self.connection], [], [], self.server.delay)[0]:
                     raise ConnectionError("Complete failed or client disconnected during merge")
-            shutil.copyfileobj(response, self.wfile, 65536)
-            if complete:
+                xml = response.read()
+                if b"CompleteMultipartUploadResult" not in xml or b"ETag" not in xml:
+                    raise ValueError("missing successful Complete XML")
+                self.wfile.write(xml)
                 self.server.delivered.set()
+            else:
+                shutil.copyfileobj(response, self.wfile, 65536)
         finally:
             upstream.close()
 
     do_HEAD = do_GET = do_PUT = do_POST = do_DELETE = relay
 
 
-def run(args):
+def run(args, *, drop_reply=False):
     access, secret = os.environ["LAB_S3_ACCESS_KEY"], os.environ["LAB_S3_SECRET_KEY"]
     client = boto3.client("s3", endpoint_url="http://" + args.endpoint, aws_access_key_id=access,
                           aws_secret_access_key=secret, region_name="us-east-1",
@@ -75,6 +87,7 @@ def run(args):
     with tempfile.TemporaryDirectory() as work, http.server.ThreadingHTTPServer(("127.0.0.1", 0), Relay) as server:
         server.endpoint, server.delay = args.endpoint, args.delay
         server.attempts, server.lock, server.delivered = 0, threading.Lock(), threading.Event()
+        server.drop_reply, server.dropped = drop_reply, threading.Event()
         thread = threading.Thread(target=server.serve_forever)
         thread.start()
         try:
@@ -86,12 +99,19 @@ def run(args):
                 cmd.append("--resume")
             try:
                 result = subprocess.run([*cmd, args.source, target], cwd=work, timeout=900,
-                                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                                        stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
             except subprocess.TimeoutExpired:
                 raise RuntimeError("slow Complete sync exceeded 900 seconds") from None
-            if result.returncode or server.attempts != 1 or not server.delivered.is_set():
+            expected = server.dropped if drop_reply else server.delivered
+            if result.returncode or server.attempts != 1 or not expected.is_set():
                 raise RuntimeError(f"sync exit={result.returncode}, Complete attempts={server.attempts}, "
-                                   f"delivered={server.delivered.is_set()}")
+                                   f"delivered={server.delivered.is_set()}, dropped={server.dropped.is_set()}")
+            # 不回显完整命令或日志，避免暴露实验室凭据。
+            summary = result.stdout
+            if (not re.search(rb"Regular Files:\s+1\s+\(", summary)
+                    or b"Skipped entries: 0" not in summary
+                    or b"ERROR STATISTICS:" in summary or b"Task errors:" in summary):
+                raise RuntimeError("expected one regular file, no skips and no task or entry errors")
         finally:
             server.shutdown()
             thread.join()
@@ -105,7 +125,8 @@ def run(args):
         raise RuntimeError("S3 payload size or SHA-256 mismatch")
     if client.list_multipart_uploads(Bucket=args.bucket, Prefix=args.prefix + "/").get("Uploads"):
         raise RuntimeError("multipart upload left open")
-    print(f"verified one Complete, {args.delay}s silent body, {args.size} bytes and SHA-256")
+    mode = "lost reply reconciled" if drop_reply else f"{args.delay}s silent body"
+    print(f"verified one Complete, {mode}, one file, no errors, {args.size} bytes and SHA-256")
 
 
 if __name__ == "__main__":
