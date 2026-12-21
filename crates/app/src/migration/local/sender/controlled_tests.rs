@@ -1,6 +1,6 @@
 //! 本地真实复制与受控 role 故障；远程链路和性能另行验收。
 #![allow(clippy::unwrap_used)]
-use super::{ControlledCopyCounters, DirectoryBudget, run};
+use super::{ControlledCopyCounters, DirectoryBudget, remote_scan_terminal, run};
 use crate::copy_bytes::CopyBytes;
 use crate::{
     broadcast::BroadcastForwarder,
@@ -13,9 +13,9 @@ use crate::{
 use async_trait::async_trait;
 use data_mover::{
     model::{
-        AclMetadata, BackendSessionFailure, EntryIdentityKey, EntryKind, EntryOperationFailure, FailureClass,
-        MetadataCapabilities, MetadataObservation, MetadataObservationParts, MetadataObservations, ObservationMode,
-        ObservationPlan, Operation, SourceIdentity, StoragePath, SymlinkTarget, Transience,
+        AclMetadata, BackendKind, BackendSessionFailure, EntryIdentityKey, EntryKind, EntryOperationFailure,
+        FailureClass, MetadataCapabilities, MetadataObservation, MetadataObservationParts, MetadataObservations,
+        ObservationMode, ObservationPlan, Operation, SourceIdentity, StoragePath, SymlinkTarget, Transience,
     },
     storage::{
         BackendCapabilities, ByteStream, CapabilityAvailability, CheckpointObservation, CopiedMetadataObservation,
@@ -24,6 +24,7 @@ use data_mover::{
         PublicationFailure, PublishRequest, SourceDescriptor, StagedDestination, StorageBuilder, StorageRoleFailure,
         UnsupportedReason, VerificationEvidence, VerifyRequest, WriteEvidence,
     },
+    traversal::{RemoteScanFailure, RemoteScanFailureKind, TraversalTerminalFailure},
 };
 use futures::StreamExt;
 use std::{
@@ -1586,3 +1587,59 @@ async fn source_failure_then_identity_change_preserves_both_errors_and_never_pro
 
 #[path = "controlled_freshness_tests.rs"]
 mod freshness_tests;
+
+#[test]
+fn terminal_replay_conflict_keeps_the_original_network_failure() -> TestResult {
+    let path = StoragePath::new("subtree")?;
+    let first = RemoteScanFailure {
+        backend: BackendKind::Nfs,
+        operation: Operation::Traverse,
+        path: path.clone(),
+        kind: RemoteScanFailureKind::ConnectionLost,
+        operation_timeout: Duration::from_secs(1),
+        source: Some(StorageRoleFailure::Session(BackendSessionFailure::new(
+            Operation::Traverse,
+            FailureClass::Connectivity,
+            Transience::Transient,
+            "源目录扫描连接中断",
+        )?)),
+    };
+    let permanent = BackendSessionFailure::new(
+        Operation::Traverse,
+        FailureClass::Connectivity,
+        Transience::Permanent,
+        "重连永久失败",
+    )?;
+    assert!(matches!(
+        remote_scan_terminal(first.clone(), Some(TraversalTerminalFailure::Session(permanent.clone()))),
+        StorageError::RemoteScanRecovery {source: TraversalTerminalFailure::Session(actual), ..} if actual == permanent
+    ));
+    let cause = EntryOperationFailure::new(
+        path,
+        Operation::Traverse,
+        FailureClass::Conflict,
+        Transience::Permanent,
+        "源目录身份或前缀变化",
+    )?;
+    let budget = TraversalTerminalFailure::ConsumerCompletionBudgetExceeded {
+        limit: 1024,
+        required: 4096,
+    };
+    assert!(matches!(
+        remote_scan_terminal(first.clone(), Some(budget)),
+        StorageError::RemoteScanRecovery {
+            source: TraversalTerminalFailure::ConsumerCompletionBudgetExceeded {
+                limit: 1024,
+                required: 4096
+            },
+            ..
+        }
+    ));
+    let error = remote_scan_terminal(first, Some(TraversalTerminalFailure::ConsumerSource(Box::new(cause))));
+    assert!(
+        matches!(&error, StorageError::RemoteScanRecovery { first, source: TraversalTerminalFailure::ConsumerSource(cause) }
+        if first.kind == RemoteScanFailureKind::ConnectionLost && cause.class() == FailureClass::Conflict)
+    );
+    assert!(error.to_string().contains("源目录身份或前缀变化"));
+    Ok(())
+}

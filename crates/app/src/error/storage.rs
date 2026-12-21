@@ -135,6 +135,13 @@ pub enum StorageError {
     ScanSetup(#[from] ScanSetupError),
     #[error(transparent)]
     RemoteScan(#[from] Box<RemoteScanFailure>),
+    #[error("源端扫描恢复失败。首次故障 {first}。最终原因 {source}{diagnostic}",
+        diagnostic = traversal_diagnostic_suffix(.source))]
+    RemoteScanRecovery {
+        first: Box<RemoteScanFailure>,
+        #[source]
+        source: TraversalTerminalFailure,
+    },
     #[error("{backend:?} backend does not support {mode:?} transfer mode: {reason}")]
     UnsupportedTransferMode {
         backend: BackendKind,
