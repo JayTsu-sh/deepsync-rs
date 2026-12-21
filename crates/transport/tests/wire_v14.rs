@@ -100,6 +100,13 @@ fn wire_v14_receiver_messages() {
     assert_wire_bytes(ReceiverMsg::Success { ndx: 7 }, &[12, 14]);
     assert_wire_bytes(ReceiverMsg::AllDone, &[16]);
     assert_wire_bytes(ReceiverMsg::DirectoriesFinalized { count: 3 }, &[22, 3]);
+    assert_wire_bytes(
+        ReceiverMsg::FileFinalizing {
+            ndx: 7,
+            budget_millis: 90,
+        },
+        &[25, 14, 90],
+    );
 }
 
 const FILE_PAGE_V14: [u8; 152] = [
