@@ -4,7 +4,7 @@
 
 ## 合并主线后的复验
 
-DeepSync 在 `9e7d4a4` 上用默认特性构建，运行时代码与 `d5f4e89` 一致。锁文件中的 13 个 data-mover 包来自上游 `252d94d`，包含主线 `6b6fdfa` 的受控读取恢复。data-mover PR 后续的 `ae2e6fd` 只修订两个文档。回归脚本见 DeepSync `4564b32`。
+DeepSync 本机复验以主线 `9e7d4a4` 为基线，应用与 `d5f4e89` 相同的 Cargo.toml 和 Cargo.lock 后，用默认特性构建 CLI。锁文件中的 13 个 data-mover 包来自上游 `252d94d`，包含主线 `6b6fdfa` 的受控读取恢复。data-mover PR 后续的 `ae2e6fd` 只修订两个文档。回归脚本见 DeepSync `4564b32`。
 
 ### 错误回复与回复丢失
 
