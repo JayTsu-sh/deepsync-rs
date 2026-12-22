@@ -616,9 +616,10 @@ unknown or failed HDFS cleanup, use the recorded scope and routing details to lo
 the original cluster and verify it independently before manual cleanup.
 A known alias or routing fingerprint alone does not prove cluster identity.
 
-The pinned upstream HDFS client cannot verify namespace identity on each
-connection. The current driver refuses `--delete-verified-hdfs-run` before
-connecting. Keep guarded scopes for independent operator verification.
+The data-mover HDFS configuration supports an administrator-verified list of exact
+NameNode Kerberos service principals. The driver still refuses `--delete-verified-hdfs-run`
+until the new registration, scope ownership and cross-gateway acceptance conditions are met.
+Keep existing Block Pool ID scopes for independent operator verification.
 Never retry a guarded cleanup with the unverified command.
 See the [acceptance criteria for future cross-gateway cleanup](../../docs/specs/2026-12-13-hdfs-cross-gateway-cleanup.md).
 
@@ -744,8 +745,8 @@ period and worker reaping.
 The matrix refuses to start if either `LAB_HDFS_NAMESPACE_ANCHOR` or
 `LAB_HDFS_BLOCK_POOL_ID` has a nonempty value. The runner treats two empty
 Actions secrets as unset. Keep identity requirements in place for guarded
-deployments. Those deployments need a driver with per-connection namespace
-verification before they can resume certification. Test admission locally with
+deployments. Those deployments require a new independently registered service-principal identity and scope ownership
+contract before they can resume certification. Test admission locally with
 `python3 -m unittest discover -s tests/lab -p test_matrix_guard.py`.
 
 Runs without a requested identity check retain the producer's one-time cleanup
