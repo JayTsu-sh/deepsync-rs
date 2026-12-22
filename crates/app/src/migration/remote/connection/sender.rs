@@ -693,7 +693,10 @@ async fn process_requests_and_acks(context: RequestLoopContext<'_>) -> Result<()
     let mut finalized = 0;
     let mut basis = None;
     let mut listing = 0;
+    let mut last_sent_file = None;
+    let mut finalizing: Option<(i32, Instant)> = None;
     loop {
+        let wait_deadline = finalizing.map_or(deadline, |(_, deadline)| deadline);
         let message = tokio::select! {
             biased;
             _ = cancel.cancelled() => return Err(AppError::RemoteSenderInterrupted),
@@ -702,11 +705,12 @@ async fn process_requests_and_acks(context: RequestLoopContext<'_>) -> Result<()
                 deadline = Instant::now() + idle_timeout;
                 continue;
             }
-            _ = sleep_until(deadline), if inventory_sent => {
+            _ = sleep_until(wait_deadline), if inventory_sent || finalizing.is_some() => {
                 return Err(AppError::RemoteSessionIdle {
-                    phase: if ledger.transfer_done_sent() { "AllDone" } else { "RequestsDone" },
+                    phase: if finalizing.is_some() { "file finalization" } else if ledger.transfer_done_sent() { "AllDone" } else { "RequestsDone" },
                 });
             }
+            error = transport.inner.closed(), if finalizing.is_some() => return Err(error.into()),
             message = transport.inner.recv() => message,
         };
         match message {
@@ -721,8 +725,17 @@ async fn process_requests_and_acks(context: RequestLoopContext<'_>) -> Result<()
                         record_classification(stats_consumer, decision, entry.clone()).await?;
                         ledger.record_transfer();
                     }
-                    if let SourceTransferOutcome::SourceFailed(reason) = source.send_full(cancel, &entry, ndx).await? {
-                        source_failure(ledger, ndx, &entry, reason).await?;
+                    if matches!(request, ReceiverMsg::Redo { .. })
+                        && finalizing.is_some_and(|(active, _)| active == ndx)
+                    {
+                        finalizing = None;
+                    }
+                    match source.send_full(cancel, &entry, ndx).await? {
+                        SourceTransferOutcome::Sent => last_sent_file = Some(ndx),
+                        SourceTransferOutcome::SourceFailed(reason) => {
+                            last_sent_file = None;
+                            source_failure(ledger, ndx, &entry, reason).await?;
+                        }
                     }
                 } else {
                     error!("[Sender Remote] Unknown NDX {ndx}");
@@ -748,8 +761,12 @@ async fn process_requests_and_acks(context: RequestLoopContext<'_>) -> Result<()
                     )
                     .await?
                     {
-                        SourceTransferOutcome::Sent => ledger.record_transfer(),
+                        SourceTransferOutcome::Sent => {
+                            last_sent_file = Some(ndx);
+                            ledger.record_transfer();
+                        }
                         SourceTransferOutcome::SourceFailed(reason) => {
+                            last_sent_file = None;
                             source_failure(ledger, ndx, &entry, reason).await?;
                         }
                     }
@@ -817,7 +834,30 @@ async fn process_requests_and_acks(context: RequestLoopContext<'_>) -> Result<()
                     continue;
                 }
             }
+            Some(ReceiverMsg::FileFinalizing { ndx, budget_millis }) => {
+                if finalizing.is_some() || last_sent_file != Some(ndx) || lookup(ndx).is_none() {
+                    // Stale, duplicate, or unassociated messages cannot renew the wait.
+                    continue;
+                }
+                if budget_millis == 0 {
+                    return Err(AppError::RemoteAdvertisementProtocol {
+                        reason: "Zero file finalization budget".into(),
+                    });
+                }
+                let deadline = Instant::now()
+                    .checked_add(Duration::from_millis(budget_millis))
+                    .ok_or_else(|| AppError::RemoteAdvertisementProtocol {
+                        reason: "File finalization budget overflow".into(),
+                    })?;
+                finalizing = Some((ndx, deadline));
+            }
             Some(ReceiverMsg::Success { ndx }) => {
+                if finalizing.is_some_and(|(active, _)| active == ndx) {
+                    finalizing = None;
+                }
+                if last_sent_file == Some(ndx) {
+                    last_sent_file = None;
+                }
                 // 编号只发布一次，首次终态取走观察，迟到的成功和错误均不再计数。
                 if let Some(entry) = release(ndx) {
                     let path = entry.get_relative_path().to_string_lossy().into_owned();
@@ -871,6 +911,14 @@ async fn process_requests_and_acks(context: RequestLoopContext<'_>) -> Result<()
                 | ReceiverMsg::Error { .. }
                 | ReceiverMsg::TargetPreserved { .. }),
             ) => {
+                if let ReceiverMsg::Error { ndx, .. } = &frame {
+                    if finalizing.is_some_and(|(active, _)| active == *ndx) {
+                        finalizing = None;
+                    }
+                    if last_sent_file == Some(*ndx) {
+                        last_sent_file = None;
+                    }
+                }
                 if !ledger.record_diagnostic(stats_consumer, ndx_table, frame).await? {
                     continue;
                 }

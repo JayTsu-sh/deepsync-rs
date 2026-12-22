@@ -1,10 +1,12 @@
 //! 清单与差分基准读取共用的文件帧路由。
 use super::{
-    AppError, CancellationToken, Deadline, DiskCommitMsg, NdxEntry, ObservedEntryExt, Ordering, ReceiverMsg,
-    ReceiverTransport, RemoteReceiverSession, RemoteSessionState, Result, Sender, SenderMsg, copy_metadata,
-    copy_namespace, disk_worker_stopped, protocol, run_metadata_operation, validate_relative_path,
+    AppError, CancellationToken, DcAck, Deadline, DiskCommitMsg, FileFinalizationWait, NdxEntry, ObservedEntryExt,
+    Ordering, ReceiverEvents, ReceiverMsg, ReceiverTransport, RemoteReceiverSession, RemoteSessionState, Result,
+    Sender, SenderMsg, copy_metadata, copy_namespace, disk_worker_stopped, protocol, run_metadata_operation,
+    validate_relative_path,
 };
 use std::future::Future;
+use std::time::Duration;
 use tracing::{info, warn};
 
 pub(super) enum Route {
@@ -139,6 +141,77 @@ impl RemoteReceiverSession {
             }
         }
         read.await
+    }
+
+    /// 回发落盘结果时继续路由已经请求的文件数据，避免回执流背压阻塞信用返还。
+    pub(super) async fn send_disk_outcome(
+        &self, transport: &dyn ReceiverTransport, state: &mut RemoteSessionState, dc_tx: &Sender<DiskCommitMsg>,
+        DcAck { ndx, outcome }: DcAck,
+    ) -> Result<()> {
+        let Some(ack) = state.outcome_ack(&self.progress, ndx, outcome) else {
+            return Ok(());
+        };
+        // 新一轮 Redo 可能在回发完成前收到数据，所以先清除上一轮截止时间和落盘状态。
+        if matches!(ack, ReceiverMsg::Redo { .. })
+            && let Some(wait) = state.finalizing.as_mut()
+            && wait.ndx == ndx
+        {
+            wait.deadline = None;
+        }
+        state.ledger.disk_finished(ndx);
+        self.send_with_payload(transport, state, dc_tx, ack).await?;
+        state.last_activity = Some(Deadline::now());
+        Ok(())
+    }
+
+    pub(super) async fn wait_for_file_finalization(
+        &self, transport: &dyn ReceiverTransport, state: &mut RemoteSessionState, dc_tx: &Sender<DiskCommitMsg>,
+        events: &mut ReceiverEvents, ndx: i32, budget: Duration,
+    ) -> Result<()> {
+        state.finalizing = Some(FileFinalizationWait {
+            ndx,
+            budget,
+            deadline: None,
+        });
+        state.last_activity = Some(Deadline::now());
+        while state.ledger.pending(ndx) {
+            let deadline = state
+                .finalizing
+                .as_ref()
+                .and_then(|wait| wait.deadline)
+                .unwrap_or_else(|| state.last_activity.unwrap_or_else(Deadline::now) + self.operation_timeout);
+            tokio::select! {
+                biased;
+                () = transport.closed() => return Err(protocol("Transport closed while waiting for file finalization")),
+                () = tokio::time::sleep_until(deadline) => return Err(AppError::RemoteSessionIdle { phase: "file finalization" }),
+                ack = events.acknowledgements.recv() => {
+                    self.send_disk_outcome(transport, state, dc_tx, ack.ok_or_else(disk_worker_stopped)?).await?;
+                }
+                Some(snapshot) = events.progress.recv() => {
+                    self.send_with_payload(transport,state,dc_tx,ReceiverMsg::Progress(snapshot)).await?;
+                }
+                frame = state.receive_frame(transport) => {
+                    let frame = frame?.ok_or_else(|| protocol("Transport closed while waiting for file finalization"))?;
+                    match frame {
+                        SenderMsg::FileListError { path, reason } => return Err(AppError::RemoteAdvertisementPeerFailed { diagnostic: format!("{path}: {reason}") }),
+                        SenderMsg::FilePage(_) | SenderMsg::FileListDone { .. } | SenderMsg::MirrorInventoryDone { .. } => {
+                            if matches!(state.inventory.back(), Some(SenderMsg::FileListDone { .. } | SenderMsg::MirrorInventoryDone { .. })) {
+                                return Err(protocol("Inventory after terminal"));
+                            }
+                            state.defer_frame(frame)?;
+                        }
+                        SenderMsg::TransferDone | SenderMsg::MirrorTransferDone => return Err(protocol("Transfer terminal during file classification")),
+                        frame => {
+                            if matches!(self.route_payload(transport, state, dc_tx, frame).await?, Route::Progress) {
+                                state.last_activity = Some(Deadline::now());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        state.finalizing = None;
+        Ok(())
     }
 
     pub(super) async fn route_payload(
@@ -295,8 +368,34 @@ impl RemoteReceiverSession {
                     .indexed_entry(ndx)
                     .cloned()
                     .ok_or_else(|| protocol("Unknown EndOfFile index"))?;
-                if !state.commit_full(dc_tx, ndx, &entry.entry, &source_hash).await? {
-                    state.commit_delta(dc_tx, ndx, &entry.entry, &source_hash).await?;
+                let submitted = if state.commit_full(dc_tx, ndx, &entry.entry, &source_hash).await? {
+                    true
+                } else {
+                    state.commit_delta(dc_tx, ndx, &entry.entry, &source_hash).await?
+                };
+                if submitted
+                    && let Some(wait) = state.finalizing.as_mut()
+                    && wait.ndx == ndx
+                    && wait.deadline.is_none()
+                {
+                    let budget = wait
+                        .budget
+                        .checked_add(self.operation_timeout)
+                        .ok_or_else(|| protocol("Invalid publication wait budget"))?;
+                    let deadline = Deadline::now()
+                        .checked_add(budget)
+                        .ok_or_else(|| protocol("Publication wait deadline overflow"))?;
+                    let budget_millis =
+                        u64::try_from(budget.as_millis()).map_err(|_| protocol("Publication wait budget overflow"))?;
+                    wait.deadline = Some(deadline);
+                    tokio::time::timeout(
+                        self.operation_timeout,
+                        transport.send(ReceiverMsg::FileFinalizing { ndx, budget_millis }),
+                    )
+                    .await
+                    .map_err(|_| AppError::RemoteSessionIdle {
+                        phase: "file finalization notification",
+                    })??;
                 }
             }
 

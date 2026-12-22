@@ -170,6 +170,7 @@ pub(crate) fn receiver_stream_kind(msg: &ReceiverMsg) -> StreamKind {
         | ReceiverMsg::Success { .. }
         | ReceiverMsg::Redo { .. }
         | ReceiverMsg::Error { .. }
+        | ReceiverMsg::FileFinalizing { .. }
         | ReceiverMsg::Progress(_)
         | ReceiverMsg::DirectoriesFinalized { .. }
         | ReceiverMsg::AllDone

@@ -449,6 +449,18 @@ impl ListingProgress {
     }
 }
 
+struct ReceiverEvents {
+    acknowledgements: mpsc::UnboundedReceiver<DcAck>,
+    progress: Receiver<ProgressSnapshot>,
+}
+
+#[derive(Debug)]
+struct FileFinalizationWait {
+    ndx: i32,
+    budget: Duration,
+    deadline: Option<Deadline>,
+}
+
 /// 接收会话的在途传输、目录收尾和请求状态。
 #[derive(Debug, Default)]
 pub(crate) struct RemoteSessionState {
@@ -466,6 +478,8 @@ pub(crate) struct RemoteSessionState {
     active_transfer: ActiveTransfer,
     credit: ReceiverCreditState,
     attempts: HashMap<i32, u8>,
+    // Only set while an extended-budget destination has one admitted file.
+    finalizing: Option<FileFinalizationWait>,
 }
 
 fn disk_worker_stopped() -> AppError {
@@ -965,6 +979,8 @@ impl RemoteSessionState {
 struct RemoteReceiverSession {
     exclusive_target: bool,
     operation_timeout: Duration,
+    #[cfg(test)]
+    publication_wait_budget_override: Option<Duration>,
     dest_storage: Arc<StorageContext>,
     session_config: SessionConfig,
     negotiated_features: FeatureFlags,
@@ -991,12 +1007,27 @@ impl RemoteReceiverSession {
         Self {
             exclusive_target: false,
             operation_timeout,
+            #[cfg(test)]
+            publication_wait_budget_override: None,
             dest_storage,
             session_config,
             negotiated_features,
             delta_size_threshold,
             progress,
         }
+    }
+
+    fn publication_wait_budget(&self, size: u64) -> Option<Duration> {
+        #[cfg(test)]
+        if let Some(budget) = self.publication_wait_budget_override {
+            return Some(budget);
+        }
+        self.dest_storage
+            .storage()
+            .staged_destination()
+            .ok()?
+            .publication_wait_budget(size)
+            .filter(|budget| *budget > self.operation_timeout)
     }
 
     /// 收到 `TransferDone` 后仍要等待所有请求和落盘结果。
@@ -1008,7 +1039,7 @@ impl RemoteReceiverSession {
     /// 需要对端供数时，发出请求和准备签名都不能阻塞前一个文件的接收。
     async fn request_file(
         &self, transport: &dyn ReceiverTransport, state: &mut RemoteSessionState, dc_tx: &Sender<DiskCommitMsg>,
-        indexed: &NdxEntry, decision: TransferDecision, basis_size: u64,
+        indexed: &NdxEntry, decision: TransferDecision, basis_size: u64, events: &mut ReceiverEvents,
     ) -> Result<bool> {
         if !matches!(
             decision,
@@ -1058,6 +1089,12 @@ impl RemoteReceiverSession {
         }
         self.send_with_payload(transport, state, dc_tx, request).await?;
         state.ledger.record_request(ndx);
+        // The worker has one file lifecycle, so do not queue a new source payload behind a
+        // potentially long finalization. Continue routing input and terminal acknowledgements.
+        if let Some(budget) = self.publication_wait_budget(size) {
+            self.wait_for_file_finalization(transport, state, dc_tx, events, ndx, budget)
+                .await?;
+        }
         Ok(true)
     }
 
@@ -1226,7 +1263,7 @@ impl RemoteReceiverSession {
     /// 逐项决定跳过、元数据更新、全量或差分传输，再处理当前目录的剩余目标。
     async fn classify_page(
         &self, transport: &dyn ReceiverTransport, state: &mut RemoteSessionState, page: &DirPageResult,
-        dest_index: &mut DestIndex, keeps_history: bool, dc_tx: &Sender<DiskCommitMsg>,
+        dest_index: &mut DestIndex, keeps_history: bool, dc_tx: &Sender<DiskCommitMsg>, events: &mut ReceiverEvents,
     ) -> Result<()> {
         let dest_storage = &self.dest_storage;
         let progress = &self.progress;
@@ -1303,7 +1340,7 @@ impl RemoteReceiverSession {
             }
             let basis_size = dest_index.observed(&nf.entry.entry).map_or(0, |entry| entry.get_size());
             if self
-                .request_file(transport, state, dc_tx, nf, decision, basis_size)
+                .request_file(transport, state, dc_tx, nf, decision, basis_size, events)
                 .await?
             {
                 continue;
@@ -1330,7 +1367,7 @@ impl RemoteReceiverSession {
     }
 
     async fn run_with_state(
-        &self, transport: &dyn ReceiverTransport, mut progress_rx: Receiver<ProgressSnapshot>,
+        &self, transport: &dyn ReceiverTransport, progress_rx: Receiver<ProgressSnapshot>,
         state: &mut RemoteSessionState,
     ) -> Result<()> {
         let transport = &SessionReceiver {
@@ -1351,7 +1388,11 @@ impl RemoteReceiverSession {
         // ack_tx.send 的双向死锁。
         let keeps_history = dest_storage.storage().staged_destination()?.keeps_history().await?;
         let (dc_tx, dc_rx) = mpsc::channel::<DiskCommitMsg>(16);
-        let (ack_tx, mut ack_rx) = mpsc::unbounded_channel::<DcAck>();
+        let (ack_tx, ack_rx) = mpsc::unbounded_channel::<DcAck>();
+        let mut events = ReceiverEvents {
+            acknowledgements: ack_rx,
+            progress: progress_rx,
+        };
         let disk_cancel = CancellationToken::new();
         let _cancel_on_drop = disk_cancel.clone().drop_guard();
         let dc_join = tokio::spawn(disk_commit_task(
@@ -1377,17 +1418,13 @@ impl RemoteReceiverSession {
                             phase: if state.list_done { "transfer completion" } else { "inventory completion" },
                         });
                     }
-                    Some(snapshot) = progress_rx.recv() => {
+                    Some(snapshot) = events.progress.recv() => {
                         self.send_with_payload(transport,state,&dc_tx,ReceiverMsg::Progress(snapshot)).await?;
                         continue;
                     }
                     // 落盘结果由会话统一决定确认、重试或失败。
-                    ack = ack_rx.recv() => {
-                        let DcAck { ndx, outcome } = ack.ok_or_else(disk_worker_stopped)?;
-                        let Some(ack) = state.outcome_ack(progress,ndx,outcome) else {continue;};
-                        self.send_with_payload(transport,state,&dc_tx,ack).await?;
-                        state.ledger.disk_finished(ndx);
-                        state.last_activity = Some(Deadline::now());
+                    ack = events.acknowledgements.recv() => {
+                        self.send_disk_outcome(transport, state, &dc_tx, ack.ok_or_else(disk_worker_stopped)?).await?;
                         continue;
                     }
                     msg = state.next_frame(transport) => msg?,
@@ -1405,8 +1442,16 @@ impl RemoteReceiverSession {
                         }
                         let mut dest_index = self.read_destination_index(transport, state, &dc_tx, &page).await?;
 
-                        self.classify_page(transport, state, &page, &mut dest_index, keeps_history, &dc_tx)
-                            .await?;
+                        self.classify_page(
+                            transport,
+                            state,
+                            &page,
+                            &mut dest_index,
+                            keeps_history,
+                            &dc_tx,
+                            &mut events,
+                        )
+                        .await?;
                     }
                     Some(SenderMsg::FileListError { path, reason }) => {
                         return Err(AppError::RemoteAdvertisementPeerFailed {
@@ -1474,7 +1519,7 @@ impl RemoteReceiverSession {
             state.discard_directory_metadata();
         }
         let shutdown_result = state
-            .shutdown_disk_commit(dc_tx, dc_join, &mut ack_rx, transport, progress)
+            .shutdown_disk_commit(dc_tx, dc_join, &mut events.acknowledgements, transport, progress)
             .await;
         // 即使落盘任务退出失败，连接上的剩余信用也必须清零。
         state.discard_residual_credit();

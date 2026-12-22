@@ -693,7 +693,11 @@ async fn mixed_page_base_classifications_share_session_state_and_observable_outp
                         &mpsc::channel(1).0,
                         indexed,
                         decision,
-                        0
+                        0,
+                        &mut ReceiverEvents {
+                            acknowledgements: mpsc::unbounded_channel().1,
+                            progress: mpsc::channel(1).1
+                        },
                     )
                     .await
                     .unwrap()
@@ -786,7 +790,11 @@ async fn delta_basis_read_failure_falls_back_to_full_request() {
             &mpsc::channel(1).0,
             indexed,
             TransferDecision::DeltaTransfer,
-            0
+            0,
+            &mut ReceiverEvents {
+                acknowledgements: mpsc::unbounded_channel().1,
+                progress: mpsc::channel(1).1
+            },
         )
         .await
         .unwrap()
@@ -877,6 +885,10 @@ async fn orphan_part_file_is_preserved_when_target_deletion_is_enabled() {
             &mut dest_index,
             false,
             &mpsc::channel(1).0,
+            &mut ReceiverEvents {
+                acknowledgements: mpsc::unbounded_channel().1,
+                progress: mpsc::channel(1).1,
+            },
         )
         .await
         .unwrap();
@@ -939,6 +951,102 @@ async fn full_state_routes_valid_sequence_and_rejects_malformed_order() {
 
     state.abort_active_file(&dc_tx).await;
     assert!(matches!(dc_rx.recv().await, Some(DiskCommitMsg::AbortFile)));
+}
+
+#[tokio::test]
+async fn slow_publication_admits_next_file_only_after_terminal_ack() -> Result<()> {
+    let root = tempdir()?;
+    let dest = Arc::new(create_storage(root.path().to_str().unwrap(), None, true).await?);
+    let mut session = RemoteReceiverSession::new(
+        Duration::from_millis(100),
+        dest,
+        session_config(),
+        FeatureFlags::current(),
+        u64::MAX,
+        Arc::new(ReceiverProgress::new()),
+    );
+    session.publication_wait_budget_override = Some(Duration::from_millis(400));
+    let page = DirPageResult {
+        dir_path: String::new(),
+        ndx_start: 0,
+        gap_ndx: 2,
+        subdirs: vec![],
+        files: vec![
+            NdxEntry {
+                ndx: 0,
+                entry: nas_entry("one", PathBuf::from("one"), false).into(),
+            },
+            NdxEntry {
+                ndx: 1,
+                entry: nas_entry("two", PathBuf::from("two"), false).into(),
+            },
+        ],
+    };
+    let (sender, receiver) = create_in_process_pair();
+    let (dc_tx, mut dc_rx) = mpsc::channel(8);
+    let (ack_tx, ack_rx) = mpsc::unbounded_channel();
+    let (progress_tx, progress_rx) = mpsc::channel(1);
+    let mut events = ReceiverEvents {
+        acknowledgements: ack_rx,
+        progress: progress_rx,
+    };
+    let mut state = RemoteSessionState::default();
+    state.ingest_page(&page)?;
+    let requests = async {
+        for entry in &page.files {
+            assert!(
+                session
+                    .request_file(
+                        &receiver,
+                        &mut state,
+                        &dc_tx,
+                        entry,
+                        TransferDecision::FullTransfer,
+                        0,
+                        &mut events
+                    )
+                    .await?
+            );
+        }
+        Ok::<_, AppError>(())
+    };
+    let peer = async {
+        for ndx in 0..2 {
+            assert!(
+                matches!(sender.recv().await, Some(ReceiverMsg::TransferRequest { ndx: received, .. }) if received == ndx)
+            );
+            sender.send(SenderMsg::FileBegin { ndx }).await.unwrap();
+            sender
+                .send(SenderMsg::EndOfFile { ndx, source_hash: None })
+                .await
+                .unwrap();
+            assert!(
+                matches!(dc_rx.recv().await, Some(DiskCommitMsg::FileBegin { ndx: received, .. }) if received == ndx)
+            );
+            assert!(
+                matches!(dc_rx.recv().await, Some(DiskCommitMsg::FileCommit { ndx: received, .. }) if received == ndx)
+            );
+            assert!(
+                matches!(sender.recv().await, Some(ReceiverMsg::FileFinalizing { ndx: received, budget_millis: 500 }) if received == ndx)
+            );
+            progress_tx.send(progress_snapshot()).await.unwrap();
+            assert!(matches!(sender.recv().await, Some(ReceiverMsg::Progress(_))));
+            assert!(timeout(Duration::from_millis(150), sender.recv()).await.is_err());
+            ack_tx
+                .send(DcAck {
+                    ndx,
+                    outcome: FileOutcome::Success,
+                })
+                .unwrap();
+            assert!(matches!(sender.recv().await, Some(ReceiverMsg::Success { ndx: received }) if received == ndx));
+        }
+    };
+    let (result, ()) = timeout(Duration::from_secs(3), async { tokio::join!(requests, peer) })
+        .await
+        .unwrap();
+    result?;
+    assert_eq!(state.counts(), (2, 2));
+    Ok(())
 }
 
 #[tokio::test]
@@ -1461,7 +1569,18 @@ async fn filtered_inventory_does_not_authorize_early_deletion() -> Result<()> {
         .await?;
     assert_eq!(index.orphaned_entries().count(), 0);
     session
-        .classify_page(&receiver, &mut state, &page, &mut index, false, &mpsc::channel(1).0)
+        .classify_page(
+            &receiver,
+            &mut state,
+            &page,
+            &mut index,
+            false,
+            &mpsc::channel(1).0,
+            &mut ReceiverEvents {
+                acknowledgements: mpsc::unbounded_channel().1,
+                progress: mpsc::channel(1).1,
+            },
+        )
         .await?;
     assert!(src.path().join("keep.txt").exists());
     assert!(
@@ -1853,7 +1972,18 @@ async fn assert_link_limit(target: &str, expected: i32) -> Result<()> {
             gap_ndx: -1,
         };
         let result = session
-            .classify_page(&receiver, &mut state, &page, &mut index, false, &mpsc::channel(1).0)
+            .classify_page(
+                &receiver,
+                &mut state,
+                &page,
+                &mut index,
+                false,
+                &mpsc::channel(1).0,
+                &mut ReceiverEvents {
+                    acknowledgements: mpsc::unbounded_channel().1,
+                    progress: mpsc::channel(1).1,
+                },
+            )
             .await;
         if let Err(error) = result {
             assert!(error.to_string().contains("Pending link"), "{error}");
@@ -1993,6 +2123,10 @@ async fn classified_skips_do_not_accumulate_acl_budget() -> Result<()> {
                 &mut dest_index,
                 false,
                 &mpsc::channel(1).0,
+                &mut ReceiverEvents {
+                    acknowledgements: mpsc::unbounded_channel().1,
+                    progress: mpsc::channel(1).1,
+                },
             )
             .await?;
         assert!(
@@ -2901,6 +3035,10 @@ async fn remote_skip_reports_once_per_entry_without_creating_target_or_requestin
                 &mut DestIndex::new(),
                 false,
                 &mpsc::channel(1).0,
+                &mut ReceiverEvents {
+                    acknowledgements: mpsc::unbounded_channel().1,
+                    progress: mpsc::channel(1).1,
+                },
             )
             .await
     };
