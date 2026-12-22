@@ -640,12 +640,12 @@ class SingleProcessMatrixTest(unittest.TestCase):
         for name in ("nfs3", "nfs41", "s3_standard"):
             self.assertIn("src-to-dst", evidence.fingerprint(name, env))
 
-    def test_dxn_defaults_target_the_private_matrix_resources(self):
+    def test_dxn_defaults_target_the_matrix_resources(self):
         result = subprocess.run(
-            ["bash", "-ec", 'source tests/lab/common.sh; echo "$LAB_NFS40_EXPORT $LAB_DXN_S3_BUCKET"'],
+            ["bash", "-ec", 'source tests/lab/common.sh; echo "$LAB_NFS40_DATA:$LAB_NFS40_EXPORT $LAB_DXN_S3_BUCKET"'],
             cwd=ROOT, env={"PATH": "/usr/bin:/bin"}, capture_output=True, text=True, check=True,
         )
-        self.assertEqual(result.stdout.strip(), "/deepsync_nightly deepsync-rs-nightly-dxn")
+        self.assertEqual(result.stdout.strip(), "10.128.135.141:/labenv-nfs deepsync-rs-nightly-dxn")
 
     def test_hdfs_run_root_preserves_nameservice_case(self):
         command = (

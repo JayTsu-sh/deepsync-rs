@@ -478,8 +478,9 @@ HTTP proxy. Rust 1.95.0 with Clippy and rustfmt must be preinstalled; nightly
 sets `RUSTUP_TOOLCHAIN=1.95.0` and verifies it instead of downloading tools at
 runtime.
 
-The DXN-1 matrix uses the dedicated NFSv4.0 export `/deepsync_nightly`
+The DXN matrix uses the NFSv4.0 export `10.128.135.141:/labenv-nfs`
 and private unversioned bucket `deepsync-rs-nightly-dxn` at `10.131.7.201:8184`.
+The runner must be authorized by the NFS export client allowlist.
 The full `TS-SINGLE` matrix reads the dedicated CIFS identity from
 `LAB_CIFS_NIGHTLY_USERNAME` and `LAB_CIFS_NIGHTLY_PASSWORD`. Nightly and Release
 validation bind these Actions secrets to the matrix and its recovery step. The DXN profile
