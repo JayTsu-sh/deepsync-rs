@@ -8,6 +8,8 @@
 
 [矩阵驱动](../../crates/app/examples/single_process_matrix.rs)在登记、运行目录归属及跨网关真实验收完成前，仍拒绝 `--delete-verified-hdfs-run`。旧 Block Pool ID 记录保留供人工核验。普通任务在原隧道内执行本轮清理，见[实验室规程](../../tests/lab/README.md)。
 
+隔离 MiniDFS + MiniKdc 已通过精确主体、有限 HA 主体集合、错误主体拒绝、活动 NameNode 切换及真实 CLI 内容核验。验收使用 `ConfiguredFailoverProxyProvider`。官方夹具的 Observer 模式在旧、新客户端 pin 均出现源观察不一致并安全失败，尚未完成该模式的清理一致性验收。真实实验室的独立主体及权限登记仍需管理员确认。
+
 ## 启用前必须验证的边界
 
 ### 登记与连接校验
