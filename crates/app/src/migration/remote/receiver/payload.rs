@@ -1,10 +1,12 @@
 //! 清单与差分基准读取共用的文件帧路由。
 use super::{
-    AppError, CancellationToken, Deadline, DiskCommitMsg, NdxEntry, ObservedEntryExt, Ordering, ReceiverMsg,
-    ReceiverTransport, RemoteReceiverSession, RemoteSessionState, Result, Sender, SenderMsg, copy_metadata,
-    copy_namespace, disk_worker_stopped, protocol, run_metadata_operation, validate_relative_path,
+    AppError, CancellationToken, DcAck, Deadline, DiskCommitMsg, FileFinalizationWait, NdxEntry, ObservedEntryExt,
+    Ordering, ReceiverEvents, ReceiverMsg, ReceiverTransport, RemoteReceiverSession, RemoteSessionState, Result,
+    Sender, SenderMsg, copy_metadata, copy_namespace, disk_worker_stopped, protocol, run_metadata_operation,
+    validate_relative_path,
 };
 use std::future::Future;
+use std::time::Duration;
 use tracing::{info, warn};
 
 pub(super) enum Route {
@@ -141,11 +143,32 @@ impl RemoteReceiverSession {
         read.await
     }
 
+    /// 回发落盘结果时继续路由已经请求的文件数据，避免回执流背压阻塞信用返还。
+    pub(super) async fn send_disk_outcome(
+        &self, transport: &dyn ReceiverTransport, state: &mut RemoteSessionState, dc_tx: &Sender<DiskCommitMsg>,
+        DcAck { ndx, outcome }: DcAck,
+    ) -> Result<()> {
+        let Some(ack) = state.outcome_ack(&self.progress, ndx, outcome) else {
+            return Ok(());
+        };
+        // 新一轮 Redo 可能在回发完成前收到数据，所以先清除上一轮截止时间和落盘状态。
+        if matches!(ack, ReceiverMsg::Redo { .. })
+            && let Some(wait) = state.finalizing.as_mut()
+            && wait.ndx == ndx
+        {
+            wait.deadline = None;
+        }
+        state.ledger.disk_finished(ndx);
+        self.send_with_payload(transport, state, dc_tx, ack).await?;
+        state.last_activity = Some(Deadline::now());
+        Ok(())
+    }
+
     pub(super) async fn wait_for_file_finalization(
         &self, transport: &dyn ReceiverTransport, state: &mut RemoteSessionState, dc_tx: &Sender<DiskCommitMsg>,
-        ack_rx: &mut tokio::sync::mpsc::UnboundedReceiver<super::DcAck>, ndx: i32, budget: std::time::Duration,
+        events: &mut ReceiverEvents, ndx: i32, budget: Duration,
     ) -> Result<()> {
-        state.finalizing = Some(super::FileFinalizationWait {
+        state.finalizing = Some(FileFinalizationWait {
             ndx,
             budget,
             deadline: None,
@@ -161,16 +184,11 @@ impl RemoteReceiverSession {
                 biased;
                 () = transport.closed() => return Err(protocol("Transport closed while waiting for file finalization")),
                 () = tokio::time::sleep_until(deadline) => return Err(AppError::RemoteSessionIdle { phase: "file finalization" }),
-                ack = ack_rx.recv() => {
-                    let super::DcAck { ndx: completed, outcome } = ack.ok_or_else(disk_worker_stopped)?;
-                    state.handle_file_outcome(transport, &self.progress, completed, outcome).await?;
-                    if completed == ndx {
-                        // Explicit redo is a new transfer attempt. Heartbeats never renew the deadline.
-                        if let Some(wait) = state.finalizing.as_mut() {
-                            wait.deadline = None;
-                        }
-                        state.last_activity = Some(Deadline::now());
-                    }
+                ack = events.acknowledgements.recv() => {
+                    self.send_disk_outcome(transport, state, dc_tx, ack.ok_or_else(disk_worker_stopped)?).await?;
+                }
+                Some(snapshot) = events.progress.recv() => {
+                    self.send_with_payload(transport,state,dc_tx,ReceiverMsg::Progress(snapshot)).await?;
                 }
                 frame = state.receive_frame(transport) => {
                     let frame = frame?.ok_or_else(|| protocol("Transport closed while waiting for file finalization"))?;

@@ -694,7 +694,10 @@ async fn mixed_page_base_classifications_share_session_state_and_observable_outp
                         indexed,
                         decision,
                         0,
-                        &mut mpsc::unbounded_channel().1,
+                        &mut ReceiverEvents {
+                            acknowledgements: mpsc::unbounded_channel().1,
+                            progress: mpsc::channel(1).1
+                        },
                     )
                     .await
                     .unwrap()
@@ -788,7 +791,10 @@ async fn delta_basis_read_failure_falls_back_to_full_request() {
             indexed,
             TransferDecision::DeltaTransfer,
             0,
-            &mut mpsc::unbounded_channel().1,
+            &mut ReceiverEvents {
+                acknowledgements: mpsc::unbounded_channel().1,
+                progress: mpsc::channel(1).1
+            },
         )
         .await
         .unwrap()
@@ -879,7 +885,10 @@ async fn orphan_part_file_is_preserved_when_target_deletion_is_enabled() {
             &mut dest_index,
             false,
             &mpsc::channel(1).0,
-            &mut mpsc::unbounded_channel().1,
+            &mut ReceiverEvents {
+                acknowledgements: mpsc::unbounded_channel().1,
+                progress: mpsc::channel(1).1,
+            },
         )
         .await
         .unwrap();
@@ -975,7 +984,12 @@ async fn slow_publication_admits_next_file_only_after_terminal_ack() -> Result<(
     };
     let (sender, receiver) = create_in_process_pair();
     let (dc_tx, mut dc_rx) = mpsc::channel(8);
-    let (ack_tx, mut ack_rx) = mpsc::unbounded_channel();
+    let (ack_tx, ack_rx) = mpsc::unbounded_channel();
+    let (progress_tx, progress_rx) = mpsc::channel(1);
+    let mut events = ReceiverEvents {
+        acknowledgements: ack_rx,
+        progress: progress_rx,
+    };
     let mut state = RemoteSessionState::default();
     state.ingest_page(&page)?;
     let requests = async {
@@ -989,7 +1003,7 @@ async fn slow_publication_admits_next_file_only_after_terminal_ack() -> Result<(
                         entry,
                         TransferDecision::FullTransfer,
                         0,
-                        &mut ack_rx
+                        &mut events
                     )
                     .await?
             );
@@ -1015,6 +1029,8 @@ async fn slow_publication_admits_next_file_only_after_terminal_ack() -> Result<(
             assert!(
                 matches!(sender.recv().await, Some(ReceiverMsg::FileFinalizing { ndx: received, budget_millis: 500 }) if received == ndx)
             );
+            progress_tx.send(progress_snapshot()).await.unwrap();
+            assert!(matches!(sender.recv().await, Some(ReceiverMsg::Progress(_))));
             assert!(timeout(Duration::from_millis(150), sender.recv()).await.is_err());
             ack_tx
                 .send(DcAck {
@@ -1560,7 +1576,10 @@ async fn filtered_inventory_does_not_authorize_early_deletion() -> Result<()> {
             &mut index,
             false,
             &mpsc::channel(1).0,
-            &mut mpsc::unbounded_channel().1,
+            &mut ReceiverEvents {
+                acknowledgements: mpsc::unbounded_channel().1,
+                progress: mpsc::channel(1).1,
+            },
         )
         .await?;
     assert!(src.path().join("keep.txt").exists());
@@ -1960,7 +1979,10 @@ async fn assert_link_limit(target: &str, expected: i32) -> Result<()> {
                 &mut index,
                 false,
                 &mpsc::channel(1).0,
-                &mut mpsc::unbounded_channel().1,
+                &mut ReceiverEvents {
+                    acknowledgements: mpsc::unbounded_channel().1,
+                    progress: mpsc::channel(1).1,
+                },
             )
             .await;
         if let Err(error) = result {
@@ -2101,7 +2123,10 @@ async fn classified_skips_do_not_accumulate_acl_budget() -> Result<()> {
                 &mut dest_index,
                 false,
                 &mpsc::channel(1).0,
-                &mut mpsc::unbounded_channel().1,
+                &mut ReceiverEvents {
+                    acknowledgements: mpsc::unbounded_channel().1,
+                    progress: mpsc::channel(1).1,
+                },
             )
             .await?;
         assert!(
@@ -3010,7 +3035,10 @@ async fn remote_skip_reports_once_per_entry_without_creating_target_or_requestin
                 &mut DestIndex::new(),
                 false,
                 &mpsc::channel(1).0,
-                &mut mpsc::unbounded_channel().1,
+                &mut ReceiverEvents {
+                    acknowledgements: mpsc::unbounded_channel().1,
+                    progress: mpsc::channel(1).1,
+                },
             )
             .await
     };
