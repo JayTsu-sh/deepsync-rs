@@ -677,7 +677,14 @@ HEAD and the resolved data-mover commit from the lockfile before building, then
 checks the source again after building and before finishing. A dirty source
 report has no exact commit and cannot pass validation.
 
-The CIFS profile pins the `deepsync_nightly` share at source `10.128.61.102`
+This fork's Nightly sets `LAB_CIFS_NIGHTLY_SHARE=ds_fork_ci` in both the
+matrix and recovery steps. Its separate 2 GiB volume has no NFS export rules,
+disables symlinks on the share and grants access only to the configured test
+account. Keep the same share and identity for the entire run, including retries.
+The driver rejects other shares and mismatched identities. The DXN S3 endpoint
+and bucket come from the fork's Actions variables.
+
+With no share override, the CIFS profile pins the `deepsync_nightly` share at source `10.128.61.102`
 and destination `10.128.61.103`. Both LIFs serve the same private namespace.
 Keep the UNIX volume root owned by UID/GID 32001 with mode 0700, restrict the
 share ACL to `USMP_TEST\dsnightly`, and keep `unix_symlink` disabled. The client

@@ -22,6 +22,9 @@ use super::diagnostic::{Cause, emit, record};
 
 const SHARE: &str = "deepsync_nightly";
 const USERNAME: &str = r"USMP_TEST\dsnightly";
+const FORK_SHARE: &str = "ds_fork_ci";
+// Pin the fork account without publishing its login in the test source.
+const FORK_USER_DIGEST: &str = "e65149404d9166ad0e2cd68f834d1a7feabe2629b95397afb82cf67e59324901";
 const MATRIX_DIR: &str = "single-process-matrix";
 
 #[derive(Debug, Error)]
@@ -142,12 +145,21 @@ impl Role {
     }
 
     fn config(self, root: Option<String>, username: String, password: String) -> Result<CifsBackendConfig, CifsError> {
-        if !username.eq_ignore_ascii_case(USERNAME) || password.trim().is_empty() {
+        let share = match env::var("LAB_CIFS_NIGHTLY_SHARE").as_deref() {
+            Err(env::VarError::NotPresent) | Ok(SHARE) if username.eq_ignore_ascii_case(USERNAME) => SHARE,
+            Ok(FORK_SHARE)
+                if blake3::hash(username.to_ascii_lowercase().as_bytes()).to_hex().as_str() == FORK_USER_DIGEST =>
+            {
+                FORK_SHARE
+            }
+            _ => return Err(CifsError::Credentials),
+        };
+        if password.trim().is_empty() {
             return Err(CifsError::Credentials);
         }
         Ok(CifsBackendConfig {
             server: self.server().into(),
-            share: SHARE.into(),
+            share: share.into(),
             root,
             username,
             password,

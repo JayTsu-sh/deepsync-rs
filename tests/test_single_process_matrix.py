@@ -385,6 +385,7 @@ class SingleProcessMatrixTest(unittest.TestCase):
         self.assertIn("TS-SINGLE 64-cell matrix", release)
         self.assertIn('TS_SINGLE_DEFER_CIFS: "false"', release)
         self.assertIn("TS-SINGLE 64-cell matrix", workflow)
+        self.assertEqual(workflow.count("LAB_CIFS_NIGHTLY_SHARE: ds_fork_ci"), 2)
         self.assertIn('TS_SINGLE_DEFER_CIFS: "false"', workflow)
         self.assertNotIn("/var/lib/data-mover-lab/", release)
         for workflow_text in (workflow, release):
@@ -634,6 +635,11 @@ class SingleProcessMatrixTest(unittest.TestCase):
             self.assertIn(f'Self::{key} => "{value}"', driver)
         self.assertIn(f'const SHARE: &str = "{evidence.CIFS_SHARE}"', driver)
         self.assertEqual(evidence.fingerprint("cifs_fas2750", env), "fas2750/10.128.61.102+10.128.61.103/deepsync_nightly")
+        env["LAB_CIFS_NIGHTLY_SHARE"] = "ds_fork_ci"
+        self.assertEqual(evidence.fingerprint("cifs_fas2750", env), "fas2750/10.128.61.102+10.128.61.103/ds_fork_ci")
+        env["LAB_CIFS_NIGHTLY_SHARE"] = "unrelated"
+        with self.assertRaises(ValueError):
+            evidence.fingerprint("cifs_fas2750", env)
         self.assertEqual(evidence.fingerprint("nfs40", env), "dxn-nfs40/dxn/isolated")
         self.assertEqual(evidence.fingerprint("s3_dxn", env), "shared-real-dxn/http://dxn:8184/private-bucket")
         self.assertEqual(evidence.fingerprint("hdfs", env), "test-route")
