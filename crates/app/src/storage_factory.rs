@@ -39,6 +39,7 @@ fn configured_hdfs(config: &HdfsClientConfig) -> HdfsConfig {
     HdfsConfig {
         config_dir: config.config_dir.clone(),
         overrides: config.overrides.clone(),
+        expected_namenode_principals: config.expected_namenode_principals.clone(),
         kerberos_credentials: config.kerberos.as_ref().map(|kerberos| HdfsKerberosCredentials {
             principal: kerberos.principal.clone(),
             keytab: kerberos.keytab.clone(),
@@ -344,6 +345,7 @@ mod tests {
                 hdfs: Some(HdfsClientConfig {
                     config_dir: Some(PathBuf::from("/hadoop/source")),
                     overrides: HashMap::from([("dfs.nameservices".to_string(), "source-ha".to_string())]),
+                    expected_namenode_principals: Some(vec!["nn/source.example.com@EXAMPLE.COM".into()]),
                     kerberos: Some(HdfsKerberosConfig {
                         principal: Some("source@EXAMPLE.COM".to_string()),
                         keytab: Some(PathBuf::from("/secret/source.keytab")),
@@ -367,6 +369,11 @@ mod tests {
         let destination = destination.hdfs.unwrap();
         assert_eq!(source.config_dir, Some(PathBuf::from("/hadoop/source")));
         assert_eq!(destination.config_dir, Some(PathBuf::from("/hadoop/destination")));
+        assert_eq!(
+            source.expected_namenode_principals.as_deref(),
+            Some(["nn/source.example.com@EXAMPLE.COM".to_string()].as_slice())
+        );
+        assert!(destination.expected_namenode_principals.is_none());
         assert_eq!(
             source.kerberos_credentials.unwrap().principal.as_deref(),
             Some("source@EXAMPLE.COM")
