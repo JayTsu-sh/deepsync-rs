@@ -679,7 +679,7 @@ HEAD and the resolved data-mover commit from the lockfile before building, then
 checks the source again after building and before finishing. A dirty source
 report has no exact commit and cannot pass validation.
 
-This fork's Nightly sets `LAB_CIFS_NIGHTLY_SHARE=ds_fork_ci` in both the
+Upstream Nightly keeps `deepsync_nightly`. The `charkywj/deepsync-rs` fork sets `LAB_CIFS_NIGHTLY_SHARE=ds_fork_ci` in both the
 matrix and recovery steps. Its separate 2 GiB volume has no NFS export rules,
 disables symlinks on the share and grants access only to the configured test
 account. Keep the same share and identity for the entire run, including retries.
