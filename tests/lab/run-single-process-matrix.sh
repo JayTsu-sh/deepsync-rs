@@ -139,10 +139,6 @@ hdfs_base="$(matrix_hdfs_base)"
 hdfs_root="$hdfs_base/$hdfs_scope/hdfs/single-process-matrix"
 evidence mark dxn_target "$LAB_DXN_S3_ENDPOINT/$LAB_DXN_S3_BUCKET"
 
-# Use the fixture owner's AUTH_SYS identity. Root is squashed on the DXN export.
-nfs40_uid="$(id -u)"
-nfs40_gid="$(id -g)"
-
 profile_root_url() {
   local role="$1" profile="$2" host
   [[ "$role" == source ]] && host="$LAB_SOURCE_DATA" || host="$LAB_DEST_DATA"
@@ -202,6 +198,9 @@ PY
   expected="$(sha256sum "$fixture" | cut -d' ' -f1)"
   source_root="$(storage_url source "$source" "$cell")"
   destination_root="$(storage_url destination "$destination" "$cell")"
+  if [[ "$source" == nfs40 || "$destination" == nfs40 ]] && [[ ! -e "$state_root/nfs40.mount" ]]; then
+    printf '%s\n' "$nfs40_mount" >"$state_root/nfs40.mount"
+  fi
   if [[ "$hdfs_touched" == false && ( "$source" == hdfs || "$destination" == hdfs ) ]]; then
     evidence mark touched hdfs
     hdfs_touched=true

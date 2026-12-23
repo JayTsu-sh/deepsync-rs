@@ -385,7 +385,8 @@ class SingleProcessMatrixTest(unittest.TestCase):
         self.assertIn("TS-SINGLE 64-cell matrix", release)
         self.assertIn('TS_SINGLE_DEFER_CIFS: "false"', release)
         self.assertIn("TS-SINGLE 64-cell matrix", workflow)
-        self.assertEqual(workflow.count("LAB_CIFS_NIGHTLY_SHARE: ${{ github.repository == 'charkywj/deepsync-rs' && 'ds_fork_ci' || 'deepsync_nightly' }}"), 2)
+        self.assertEqual(workflow.count("LAB_CIFS_NIGHTLY_SHARE: ${{ github.repository == 'charkywj/deepsync-rs' && 'ds_fork_ci' || 'deepsync_nightly' }}"), 1)
+        self.assertLess(workflow.index("LAB_CIFS_NIGHTLY_SHARE:"), workflow.index("    steps:"))
         self.assertIn('TS_SINGLE_DEFER_CIFS: "false"', workflow)
         self.assertNotIn("/var/lib/data-mover-lab/", release)
         for workflow_text in (workflow, release):
@@ -648,7 +649,9 @@ class SingleProcessMatrixTest(unittest.TestCase):
 
     def test_nfs40_uses_fixture_owner_and_run_scoped_path(self):
         runner = (ROOT / "tests/lab/run-single-process-matrix.sh").read_text()
-        functions = runner[runner.index("nfs40_uid="):runner.index("cell_transfer()")]
+        common = (ROOT / "tests/lab/single-process-matrix-common.sh").read_text()
+        functions = common[common.index("nfs40_uid="):common.index("matrix_prefix=")]
+        functions += runner[runner.index("profile_root_url()"):runner.index("cell_transfer()")]
         script = """
             set -eu
             id() { case "$1" in -u) echo 1001 ;; -g) echo 2002 ;; esac; }
@@ -747,6 +750,10 @@ def diagnostic(phase, role, cause_class, write_outcome="not_indicated", cause=No
 def save(state):
     receipt.write_text(json.dumps(state))
 
+if args[0] == "--delete-nfs40-run":
+    assert args[2] == run_id and args[3] == str(os.getuid())
+    record(args)
+    sys.exit(0)
 if args[0] == "--delete-hdfs-run":
     record(args)
     if mode == "hdfs_cleanup_failure":
@@ -986,6 +993,7 @@ class MatrixRunnerTest(unittest.TestCase):
             "matrix-copy-cifs_fas2750__cifs_fas2750",
         ], events)
         self.assertEqual([event[2] for event in events if event[0] == "--delete-cifs-run"], ["source", "destination"])
+        self.assertEqual(sum(event[0] == "--delete-nfs40-run" for event in events), 1)
         hdfs_delete = [event for event in events if event[0] == "--delete-hdfs-run"]
         self.assertEqual(len(hdfs_delete), 1)
         self.assertLess(events.index(hdfs_delete[0]), next(i for i, event in enumerate(events) if event[0] == "--delete-cifs-run"))
