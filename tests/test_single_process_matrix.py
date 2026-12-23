@@ -385,8 +385,11 @@ class SingleProcessMatrixTest(unittest.TestCase):
         self.assertIn("TS-SINGLE 64-cell matrix", release)
         self.assertIn('TS_SINGLE_DEFER_CIFS: "false"', release)
         self.assertIn("TS-SINGLE 64-cell matrix", workflow)
-        self.assertEqual(workflow.count("LAB_CIFS_NIGHTLY_SHARE: ${{ github.repository == 'charkywj/deepsync-rs' && 'ds_fork_ci' || 'deepsync_nightly' }}"), 1)
-        self.assertLess(workflow.index("LAB_CIFS_NIGHTLY_SHARE:"), workflow.index("    steps:"))
+        self.assertEqual(workflow.count("MATRIX_CIFS_SHARE: ${{ github.repository == 'charkywj/deepsync-rs' && 'ds_fork_ci' || 'deepsync_nightly' }}"), 1)
+        share_binding = "LAB_CIFS_NIGHTLY_SHARE: ${{ env.MATRIX_CIFS_SHARE }}"
+        self.assertNotIn("LAB_CIFS_NIGHTLY_SHARE:", workflow[:workflow.index("id: single_matrix")])
+        self.assertIn(share_binding, workflow[workflow.index("id: single_matrix"):workflow.index("id: reconcile_matrix")])
+        self.assertIn(share_binding, workflow[workflow.index("id: reconcile_matrix"):])
         self.assertIn('TS_SINGLE_DEFER_CIFS: "false"', workflow)
         self.assertNotIn("/var/lib/data-mover-lab/", release)
         for workflow_text in (workflow, release):
