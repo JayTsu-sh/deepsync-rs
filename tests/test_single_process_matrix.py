@@ -646,6 +646,19 @@ class SingleProcessMatrixTest(unittest.TestCase):
         for name in ("nfs3", "nfs41", "s3_standard"):
             self.assertIn("src-to-dst", evidence.fingerprint(name, env))
 
+    def test_nfs40_uses_fixture_owner_and_run_scoped_path(self):
+        runner = (ROOT / "tests/lab/run-single-process-matrix.sh").read_text()
+        functions = runner[runner.index("nfs40_uid="):runner.index("cell_transfer()")]
+        script = """
+            set -eu
+            id() { case "$1" in -u) echo 1001 ;; -g) echo 2002 ;; esac; }
+            LAB_SOURCE_DATA=src LAB_DEST_DATA=dst LAB_NFS40_DATA=dxn LAB_NFS40_EXPORT=/lab
+            run_id=nightly-123-1
+        """ + functions + "storage_url destination nfs40 local__nfs40"
+        result = subprocess.run(["bash", "-c", script], capture_output=True, text=True, check=True)
+        self.assertEqual(result.stdout, "nfs://dxn/lab:/ci-1001/nightly-123-1/single-process-matrix/"
+                         "local__nfs40/destination?version=4.0&noresvport=true&uid=1001&gid=2002")
+
     def test_dxn_defaults_target_the_matrix_resources(self):
         result = subprocess.run(
             ["bash", "-ec", 'source tests/lab/common.sh; echo "$LAB_NFS40_DATA:$LAB_NFS40_EXPORT $LAB_DXN_S3_BUCKET"'],

@@ -139,13 +139,18 @@ hdfs_base="$(matrix_hdfs_base)"
 hdfs_root="$hdfs_base/$hdfs_scope/hdfs/single-process-matrix"
 evidence mark dxn_target "$LAB_DXN_S3_ENDPOINT/$LAB_DXN_S3_BUCKET"
 
+# Use the fixture owner's AUTH_SYS identity. Root is squashed on the DXN export.
+nfs40_uid="$(id -u)"
+nfs40_gid="$(id -g)"
+
 profile_root_url() {
   local role="$1" profile="$2" host
   [[ "$role" == source ]] && host="$LAB_SOURCE_DATA" || host="$LAB_DEST_DATA"
   case "$profile" in
     local) printf '%s' "$lab_root" ;;
     nfs3) printf 'nfs://%s%s:/%s?version=3&noresvport=true' "$host" "$LAB_NFS3_EXPORT" "$matrix_prefix" ;;
-    nfs40) printf 'nfs://%s%s:/%s?version=4.0&noresvport=true&uid=0&gid=0' "$LAB_NFS40_DATA" "$LAB_NFS40_EXPORT" "$matrix_prefix" ;;
+    nfs40) printf 'nfs://%s%s:/ci-%s/%s/single-process-matrix?version=4.0&noresvport=true&uid=%s&gid=%s' \
+      "$LAB_NFS40_DATA" "$LAB_NFS40_EXPORT" "$nfs40_uid" "$run_id" "$nfs40_uid" "$nfs40_gid" ;;
     nfs41) printf 'nfs://%s%s:/%s?version=4.1&noresvport=true' "$host" "$LAB_NFS41_EXPORT" "$matrix_prefix" ;;
     s3_standard|s3_dxn) printf '%s' "$matrix_prefix" ;;
     hdfs) printf '%s' "$hdfs_root" ;;
