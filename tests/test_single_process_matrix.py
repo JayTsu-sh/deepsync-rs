@@ -765,6 +765,13 @@ def save(state):
 
 if args[0] == "--delete-nfs40-run":
     assert args[2] == run_id and args[3] == str(os.getuid())
+    if mode == "nfs_cleanup_worker":
+        if os.fork() == 0:
+            signal.signal(signal.SIGTERM, signal.SIG_IGN)
+            (root / "ready").write_text(str(os.getpid()))
+            while True:
+                signal.pause()
+        signal.pause()
     record(args)
     sys.exit(0)
 if args[0] == "--delete-hdfs-run":
@@ -1288,6 +1295,23 @@ class MatrixRunnerTest(unittest.TestCase):
         transfer = next(op for op in report["operations"] if op["operation"] == "local__cifs_fas2750.copy")
         self.assertEqual((transfer["status"], transfer["cause"], transfer["write_outcome"]), ("failed", "Cancelled", "unknown"))
         self.assertLess(events.index(["transfer-stopped"]), next(i for i, event in enumerate(events) if event[0] == "--delete-cifs-run"))
+
+    def test_nfs_cancel_reaps_worker_and_preserves_receipt(self):
+        with self.start("inaccessible") as producer:
+            self.finish(producer)
+        receipt = self.state / "nfs40.mount"
+        subprocess.run(
+            ["bash", "-ec", 'source tests/lab/single-process-matrix-common.sh; matrix_paths "$1"; '
+             'printf "%s" "$nfs40_mount" >"$state_root/nfs40.mount"', "_", self.run_id],
+            cwd=ROOT, env=self.env, check=True,
+        )
+        with self.start("nfs_cleanup_worker", reconcile=True, producer_outcome="failure") as process:
+            self.stop_when_ready(process, signal.SIGTERM)
+        self.assertEqual(process.returncode, 143)
+        self.assertFalse(pathlib.Path(f"/proc/{int((self.root / 'ready').read_text())}").exists())
+        self.assertTrue(receipt.exists())
+        self.assertTrue((self.state / "driver").exists())
+        subprocess.run(["flock", "--nonblock", str(self.state / "run.lock"), "true"], check=True)
 
     def test_lifecycle_keeps_locks_until_cancelled_cleanup_workers_exit(self):
         with self.start("cleanup_worker", lifecycle=True) as process:
