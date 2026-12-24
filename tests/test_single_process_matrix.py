@@ -650,6 +650,16 @@ class SingleProcessMatrixTest(unittest.TestCase):
         for name in ("nfs3", "nfs41", "s3_standard"):
             self.assertIn("src-to-dst", evidence.fingerprint(name, env))
 
+    def test_run_id_is_cleanable_before_matrix_setup(self):
+        for run, expected in (("nightly-a..b", 2), ("release-../peer", 2),
+                              ("nightly-123-1", 0), ("release-a.b", 0)):
+            with self.subTest(run=run):
+                result = subprocess.run(
+                    ["bash", "-ec", 'source tests/lab/single-process-matrix-common.sh; matrix_paths "$1"', "_", run],
+                    cwd=ROOT, capture_output=True, text=True, check=False,
+                )
+                self.assertEqual(result.returncode, expected, result.stderr)
+
     def test_nfs40_uses_fixture_owner_and_run_scoped_path(self):
         runner = (ROOT / "tests/lab/run-single-process-matrix.sh").read_text()
         common = (ROOT / "tests/lab/single-process-matrix-common.sh").read_text()

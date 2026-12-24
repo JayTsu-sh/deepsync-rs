@@ -179,7 +179,7 @@ ssh_lab_root() {
 
 validate_run_id() {
   local run_id="$1"
-  [[ "$run_id" =~ ^(nightly|release)-[A-Za-z0-9._-]{1,80}$ ]] || {
+  [[ "$run_id" =~ ^(nightly|release)-[A-Za-z0-9._-]{1,80}$ && "$run_id" != *..* ]] || {
     echo "unsafe run id: $run_id" >&2
     return 2
   }

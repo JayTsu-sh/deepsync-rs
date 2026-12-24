@@ -12,12 +12,12 @@ use std::path::PathBuf;
 use app::error::StorageError;
 use app::migration::local_transfer::{LocalTransferConfig, LocalTransferSink, run_local_transfer};
 use async_trait::async_trait;
-use data_mover::model::{FailureClass, ModelValueError, ObservedEntry, StoragePath};
-use data_mover::storage::HdfsConfig;
+use data_mover::model::{EntryKind, FailureClass, ModelValueError, ObservedEntry, StoragePath};
 use data_mover::storage::{
     BackendConfig, BackendConnectError, HdfsBackendConfig, LocalBackendConfig, NfsBackendConfig, S3BackendConfig,
     StorageRoleFailure, connect_backend,
 };
+use data_mover::storage::{DeleteTreeOutcome, DeleteTreeRequest, DeleteTreeTerminalFailure, HdfsConfig, delete_tree};
 use data_mover::transfer::{TransferFailure, TransferOutcome, TransferPolicy, TransferSide, TransferValueError};
 use data_mover::traversal::{TraversalCompletion, TraversalItem, TraversalOutcome, TraversalSession};
 use thiserror::Error;
@@ -49,7 +49,7 @@ enum MatrixError {
     #[error("NFSv4.0 matrix cleanup incomplete")]
     NfsCleanup,
     #[error(transparent)]
-    DeleteTree(#[from] data_mover::storage::DeleteTreeTerminalFailure),
+    DeleteTree(#[from] DeleteTreeTerminalFailure),
     #[error("matrix transfer did not complete exactly one file without failures")]
     TransferFailed,
     #[error("matrix transfer cancelled")]
@@ -368,7 +368,6 @@ fn nfs40_run_path(run: &str, uid: u32) -> Option<StoragePath> {
 }
 
 async fn cleanup_nfs40(mount: &str, run: &str, uid: u32) -> Result<(), MatrixError> {
-    use data_mover::storage::{DeleteTreeOutcome, DeleteTreeRequest, delete_tree};
     let root = nfs40_run_path(run, uid).ok_or(MatrixError::Usage)?;
     let storage = connect_backend(BackendConfig::Nfs(NfsBackendConfig {
         url: mount.to_owned(),
@@ -381,7 +380,7 @@ async fn cleanup_nfs40(mount: &str, run: &str, uid: u32) -> Result<(), MatrixErr
     match namespace.stat(&root, false).await {
         Err(StorageRoleFailure::Entry(e)) if e.class() == FailureClass::NotFound => return Ok(()),
         Err(error) => return Err(error.into()),
-        Ok(entry) if entry.kind == data_mover::model::EntryKind::Directory => {}
+        Ok(entry) if entry.kind == EntryKind::Directory => {}
         Ok(_) => return Err(MatrixError::NfsCleanup),
     }
     let limit = NonZeroUsize::new(4).ok_or(MatrixError::Usage)?;
