@@ -283,6 +283,8 @@ pub struct HdfsClientConfig {
     pub overrides: HashMap<String, String>,
     #[serde(default)]
     pub kerberos: Option<HdfsKerberosConfig>,
+    #[serde(default)]
+    pub expected_namenode_principals: Option<Vec<String>>,
 }
 
 impl fmt::Debug for HdfsClientConfig {
@@ -292,6 +294,10 @@ impl fmt::Debug for HdfsClientConfig {
             .field("config_dir", &self.config_dir)
             .field("override_keys", &override_keys)
             .field("kerberos", &self.kerberos)
+            .field(
+                "expected_namenode_principals",
+                &self.expected_namenode_principals.as_ref().map(Vec::len),
+            )
             .finish()
     }
 }
@@ -602,7 +608,7 @@ username = "default"
         let source_secret = "/secrets/source.keytab";
         let destination_secret = "FILE:/secrets/destination.ccache";
         let contents = format!(
-            "{BASE_CONFIG}\n[storage.source.hdfs]\nconfig_dir = \"/etc/hadoop/source\"\n\
+            "{BASE_CONFIG}\n[storage.source.hdfs]\nconfig_dir = \"/etc/hadoop/source\"\nexpected_namenode_principals = [\"nn/source.example.com@EXAMPLE.COM\"]\n\
              [storage.source.hdfs.kerberos]\nkeytab = \"{source_secret}\"\n\
              [storage.destination.hdfs]\nconfig_dir = \"/etc/hadoop/destination\"\n\
              [storage.destination.hdfs.kerberos]\ncache = \"{destination_secret}\"\n"
@@ -621,7 +627,29 @@ username = "default"
             config.storage.destination.hdfs.as_ref().unwrap().config_dir.as_deref(),
             Some(Path::new("/etc/hadoop/destination"))
         );
+        assert_eq!(
+            config
+                .storage
+                .source
+                .hdfs
+                .as_ref()
+                .unwrap()
+                .expected_namenode_principals
+                .as_deref(),
+            Some(["nn/source.example.com@EXAMPLE.COM".to_string()].as_slice())
+        );
+        assert!(
+            config
+                .storage
+                .destination
+                .hdfs
+                .as_ref()
+                .unwrap()
+                .expected_namenode_principals
+                .is_none()
+        );
         let debug = format!("{:?}", config.storage);
+        assert!(!debug.contains("nn/source.example.com@EXAMPLE.COM"));
         assert!(!debug.contains(source_secret));
         assert!(!debug.contains(destination_secret));
         assert!(debug.contains("<redacted>"));

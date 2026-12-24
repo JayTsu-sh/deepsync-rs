@@ -36,7 +36,7 @@ const PAYLOAD: &str = "payload.bin";
 enum MatrixError {
     #[error("matrix environment variable {name} must not be blank")]
     MissingConfiguration { name: &'static str },
-    #[error("the upstream HDFS client cannot verify namespace identity; refusing guarded operation")]
+    #[error("HDFS cleanup scope and identity registration have not been certified; refusing guarded operation")]
     NamespaceGuardUnavailable,
     #[error("matrix endpoint role must be source or destination")]
     UnknownEndpointRole,
@@ -167,7 +167,7 @@ fn hdfs_client(role: &str, require_guard: bool) -> Result<HdfsConfig, MatrixErro
         || env::var_os("LAB_HDFS_NAMESPACE_ANCHOR").is_some()
         || env::var_os("LAB_HDFS_BLOCK_POOL_ID").is_some()
     {
-        // 上游客户端不识别 fork 的身份校验配置，不能将需要验证的删除降级为普通删除。
+        // 旧的 Block Pool ID 登记及尚未验收的新跨网关登记均不能降级为普通删除。
         return Err(MatrixError::NamespaceGuardUnavailable);
     }
     let config_dir = env::var("LAB_HDFS_CONFIG_DIR")
@@ -181,9 +181,14 @@ fn hdfs_client(role: &str, require_guard: bool) -> Result<HdfsConfig, MatrixErro
         "destination" => "LAB_HDFS_DESTINATION_CCACHE",
         _ => return Err(MatrixError::UnknownEndpointRole),
     })?;
+    let expected_namenode_principals = env::var_os("LAB_HDFS_EXPECTED_NAMENODE_PRINCIPALS")
+        .map(|_| required("LAB_HDFS_EXPECTED_NAMENODE_PRINCIPALS"))
+        .transpose()?
+        .map(|principals| principals.split(',').map(str::to_owned).collect());
     Ok(HdfsConfig {
         config_dir,
         overrides: HashMap::new(),
+        expected_namenode_principals,
         kerberos_credentials: Some(data_mover::storage::HdfsKerberosCredentials {
             principal: Some(principal),
             keytab: Some(keytab),

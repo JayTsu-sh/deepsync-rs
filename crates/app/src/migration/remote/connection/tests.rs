@@ -828,6 +828,96 @@ async fn missing_requests_done_or_all_done_expires_despite_heartbeats() {
 }
 
 #[tokio::test]
+async fn file_finalization_wait_allows_slow_publication_but_duplicate_reports_do_not_extend_it() {
+    for complete in [true, false] {
+        let dir = tempdir().unwrap();
+        fs::write(dir.path().join("file"), b"payload").unwrap();
+        let storage = Arc::new(create_storage(dir.path().to_str().unwrap(), None, false).await.unwrap());
+        let pages = directory_pages(
+            &storage,
+            WalkOptions {
+                concurrency: 1,
+                ..Default::default()
+            },
+            false,
+        )
+        .unwrap();
+        let (sender, peer) = create_in_process_pair();
+        let checkpoint = dir.path().join("checkpoint");
+        let stats = test_stats_consumer();
+        let session = RemoteSenderSession::new(RemoteSenderSessionDeps {
+            idle_timeout: Duration::from_millis(250),
+            transport: &sender,
+            src_storage: &storage,
+            walkdir_iter: &pages,
+            mirror: None,
+            qos: None,
+            checkpoint_path: &checkpoint,
+            stats_consumer: &stats,
+        });
+        let cancel = CancellationToken::new();
+        let responses = async {
+            let mut ndx = None;
+            while let Some(message) = peer.recv().await {
+                match message {
+                    SenderMsg::FilePage(page) => ndx = page.files.first().map(|item| item.ndx).or(ndx),
+                    SenderMsg::FileListDone { .. } => break,
+                    _ => {}
+                }
+            }
+            let ndx = ndx.unwrap();
+            peer.send(ReceiverMsg::TransferRequest {
+                ndx,
+                decision: TransferDecision::FullTransfer,
+            })
+            .await
+            .unwrap();
+            while let Some(message) = peer.recv().await {
+                if matches!(message, SenderMsg::EndOfFile { ndx: sent, .. } if sent == ndx) {
+                    break;
+                }
+            }
+            peer.send(ReceiverMsg::FileFinalizing {
+                ndx,
+                budget_millis: 900,
+            })
+            .await
+            .unwrap();
+            if complete {
+                sleep(Duration::from_millis(500)).await;
+                peer.send(ReceiverMsg::Success { ndx }).await.unwrap();
+                peer.send(ReceiverMsg::RequestsDone).await.unwrap();
+                assert!(matches!(peer.recv().await, Some(SenderMsg::TransferDone)));
+                peer.send(ReceiverMsg::AllDone).await.unwrap();
+                std::future::pending::<()>().await;
+            } else {
+                loop {
+                    sleep(Duration::from_millis(100)).await;
+                    peer.send(ReceiverMsg::FileFinalizing {
+                        ndx,
+                        budget_millis: 900,
+                    })
+                    .await
+                    .unwrap();
+                }
+            }
+        };
+        tokio::select! {
+            result = timeout(Duration::from_secs(3), session.run(&cancel)) => {
+                let result = result.expect("publication wait must be bounded");
+                if complete { assert!(result.is_ok(), "{result:?}"); }
+                else {
+                    let error = result.unwrap_err();
+                    assert!(matches!(&error, AppError::SenderSessionStage { source, .. }
+                        if matches!(**source, AppError::RemoteSessionIdle { phase: "file finalization" })), "{error:?}");
+                }
+            }
+            () = responses => unreachable!(),
+        }
+    }
+}
+
+#[tokio::test]
 async fn blocked_source_status_expires_within_check_budget() {
     assert_blocked_status(
         SourcePresence::Present,

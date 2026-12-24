@@ -38,7 +38,10 @@ concurrency = 8            # Concurrency level for delete operations (default: 8
 
 # HDFS client state is role-scoped. Add `[storage.source.hdfs]` and/or
 # `[storage.destination.hdfs]` only when an hdfs:// location is used.
+# [storage.source.hdfs]
 # config_dir = "/etc/hadoop/conf"
+# expected_namenode_principals = ["nn/primary.example.com@EXAMPLE.COM", "nn/standby.example.com@EXAMPLE.COM"]
+# The optional exact NameNode principal list requires Kerberos credentials.
 # [storage.source.hdfs.kerberos]
 # principal = "hdfs/user@REALM"
 # keytab = "/run/secrets/source.keytab"

@@ -389,6 +389,8 @@ pub enum ReceiverMsg {
     BasisProgress { ndx: i32, bytes: u64 },
     /// 目标枚举已访问条目及已完成目录的累计和，独立于发布统计。
     ListingProgress { steps: u64 },
+    /// 当前 NDX 已结束输入，接收端正在有界终结和发布；不代表成功或确认字节。
+    FileFinalizing { ndx: i32, budget_millis: u64 },
 }
 
 // ============================================================
@@ -432,13 +434,14 @@ pub enum ReceiverMsg {
 /// 18：确认流增加目录属性回写进度，避免长期收尾误判为空闲。
 /// 19：按编号确认新建链接，差分请求前通报基准读取进度。
 /// 20：控制流独立授信，清单流增加目标枚举进度。
-pub const PROTOCOL_VERSION: u32 = 20;
+/// 21：增加按 NDX 绑定的文件终结等待状态。
+pub const PROTOCOL_VERSION: u32 = 21;
 
 /// 当前 binary 能接受的最低对端协议版本
 ///
 /// 对端版本低于此值时握手拒绝，避免 bincode schema 不兼容导致反序列化失败
 /// 或部分文件已写入、部分未写入的"半执行"不一致状态。
-pub const MIN_SUPPORTED_PROTOCOL_VERSION: u32 = 20;
+pub const MIN_SUPPORTED_PROTOCOL_VERSION: u32 = 21;
 
 /// 完整性校验使用的 hash 算法
 ///

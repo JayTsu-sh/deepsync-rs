@@ -72,8 +72,7 @@ def main(binary, clickhouse_port):
             run(case, drop_reply=True)
             if payload.read_bytes() != data:
                 raise RuntimeError("source changed")
-            # 两端的无进度时限独立于 S3 请求时限。只在本次双进程测试中显式配置。
-            config.write_text(config.read_text() + "[scan]\noperation_timeout_secs = 90\n")
+            # 保留默认会话时限，慢发布使用文件独立预算。
             case.prefix, case.direct = "remote", False
             run(case, receiver=remote_receiver)
             if payload.read_bytes() != data:

@@ -65,9 +65,9 @@ reqwest      = { version = "0.13", default-features = false, features = ["rustls
 url          = "2.5"
 
 # 外部 fork（固定精确提交，保证可复现）
-data-mover = { git = "https://github.com/JayTsu-sh/data-mover-rs.git", rev = "d7f1a5e5b1d13d254ab4b7b8d91cb2dcff085e14" }
+data-mover = { git = "https://github.com/JayTsu-sh/data-mover-rs.git", rev = "d42917d5ac79692ae8286dd8cbe5f465bc8da27f" }
 
-data-mover-model = { git = "https://github.com/JayTsu-sh/data-mover-rs.git", rev = "d7f1a5e5b1d13d254ab4b7b8d91cb2dcff085e14" }
+data-mover-model = { git = "https://github.com/JayTsu-sh/data-mover-rs.git", rev = "d42917d5ac79692ae8286dd8cbe5f465bc8da27f" }
 
 # 内部 path crate
 app          = { path = "crates/app" }
