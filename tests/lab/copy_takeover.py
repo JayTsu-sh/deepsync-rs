@@ -155,8 +155,11 @@ dial_timeout = 5
 read_timeout = 60
 """)
 
-        def launch(name, retain, directory=work, subcommand="sync"):
+        def launch(name, retain, directory=work, subcommand="sync", *, reconcile=False):
             command = [str(binary), "-c", str(fixture / f"retain-{retain}.toml"), subcommand, "--id", job]
+            if reconcile:
+                # The prior writer has exited and this test owns the temporary target.
+                command.extend(["--delete-target", "--exclusive-target"])
             if checkpoint:
                 command.append("--resume")
             operands = [str(source), str(target)] if subcommand == "sync" else [str(source)]
@@ -254,7 +257,7 @@ read_timeout = 60
                     physical = rows(f"SELECT copy_execution_id FROM {table} WHERE relative_path='changed'", port)
                     assert {row["copy_execution_id"] for row in physical} == {previous_id, successor_id}, physical
 
-            assert finish(launch("next_incremental", True, contender_dir), "next incremental") == 0, case_logs
+            assert finish(launch("next_incremental", True, contender_dir, reconcile=True), "next incremental") == 0, case_logs
             _, detail = check_completed(database, job, 4, "incremental")
             assert (target / "changed").read_bytes() == fresh
             late_target_retained = (target / "added").exists()
@@ -270,7 +273,7 @@ read_timeout = 60
             # An incremental after another restart must remember the last full boundary
             # and still reconcile a real deletion based on the retained catalogue.
             (source / "changed").unlink()
-            assert finish(launch("real_deletion", True, contender_dir), "real deletion") == 0, case_logs
+            assert finish(launch("real_deletion", True, contender_dir, reconcile=True), "real deletion") == 0, case_logs
             _, detail = check_completed(database, job, 5, "incremental")
             assert detail["deleted_count"] == 1 and detail["transferred_bytes"] == 0, detail
             assert record_contents(target) == {"unchanged": b"stable", "added": added}
