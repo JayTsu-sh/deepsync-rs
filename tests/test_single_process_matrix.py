@@ -638,6 +638,8 @@ class SingleProcessMatrixTest(unittest.TestCase):
         for key, value in zip(("Source", "Destination"), evidence.CIFS_SERVERS, strict=True):
             self.assertIn(f'Self::{key} => "{value}"', driver)
         self.assertIn(f'const SHARE: &str = "{evidence.CIFS_SHARE}"', driver)
+        self.assertIn("share: String", driver)
+        self.assertIn("owned.share != share", driver)
         self.assertEqual(evidence.fingerprint("cifs_fas2750", env), "fas2750/10.128.61.102+10.128.61.103/deepsync_nightly")
         env["LAB_CIFS_NIGHTLY_SHARE"] = "ds_fork_ci"
         self.assertEqual(evidence.fingerprint("cifs_fas2750", env), "fas2750/10.128.61.102+10.128.61.103/ds_fork_ci")
