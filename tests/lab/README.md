@@ -591,6 +591,11 @@ and the copies it stages for the worker. The runner UID shares the existing
 trust boundary across repositories. Docker, shared ClickHouse, and the HDFS
 SSH forwards use their existing runner configuration.
 
+Nightly first waits up to three hours for the shared lab lock, subject to the
+job timeout. It releases the lock before launching the managed attempt so
+queueing does not consume the service runtime. A competing job can still
+acquire the lock during handoff. The worker always acquires its own lock.
+
 Each attempt gets a private loopback ClickHouse server and data directory.
 The systemd unit owns the test processes, SSH and ClickHouse in one cgroup.
 It keeps a copy of the existing lab lock descriptor even if the main

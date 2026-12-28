@@ -139,9 +139,14 @@ jobs:
           name: single-process-matrix-${{ env.RUN_ID }}
           path: ~/.local/state/deepsync-single-matrix/${{ env.RUN_ID }}/evidence
           if-no-files-found: ${{ steps.single_matrix.outcome == 'success' && 'error' || 'warn' }}
+      - name: Wait for the shared lab before HDFS certification
+        id: hdfs_queue
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        # 在受管服务的 40 分钟运行预算外排队。worker 启动后自行获取并托管锁。
+        run: flock --wait 10800 /tmp/terrasync-lab-tests.lock true
       - name: HDFS single and remote process E2E
         id: hdfs
-        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        if: ${{ !cancelled() && steps.hdfs_queue.outcome == 'success' }}
         timeout-minutes: 45
         run: |
           export XDG_RUNTIME_DIR="/run/user/$(id -u)"

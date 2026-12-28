@@ -486,6 +486,24 @@ class HdfsLabTest(unittest.TestCase):
         self.assertFalse(self.scratch.exists())
         self.assertTrue(unrelated.is_dir())
 
+    def test_nightly_queues_outside_the_managed_attempt(self):
+        workflow = (LAB.parents[1] / ".github/workflows/nightly.yml").read_text()
+        before, step = workflow.split("      - name: HDFS single and remote process E2E", 1)
+        queue = before.rsplit("      - name:", 1)[1]
+        self.assertIn("id: hdfs_queue", queue)
+        self.assertIn("steps.hdfs_queue.outcome == 'success'", step.split("run: |", 1)[0])
+        # 等待在受管服务外完成。不能持锁启动服务，否则 worker 自身无法获得同一把锁。
+        command = queue.split("        run: ", 1)[1].strip().split()
+        self.assertEqual(command, ["flock", "--wait", "10800", str(load_controller().LAB_LOCK), "true"])
+        command[3] = str(self.lab_lock)
+        with self.lab_lock.open("a+") as owner:
+            fcntl.flock(owner, fcntl.LOCK_EX)
+            with self.assertRaises(subprocess.TimeoutExpired):
+                subprocess.run(command, timeout=0.2, check=True)
+            fcntl.flock(owner, fcntl.LOCK_UN)
+            subprocess.run(command, timeout=5, check=True)
+            fcntl.flock(owner, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
     def test_reconcile_preserves_files_and_lock_until_cgroup_drains(self):
         self.controller.claim(RUN_ID)
         self.worker_state(populated=True, active="failed", test="running")
