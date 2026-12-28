@@ -8,7 +8,7 @@ on:
       suite:
         description: Select all, original SMB cases, protocol extensions, or a read-only preflight
         type: choice
-        options: [all, smb-lisa, smb-lisa-preflight, protocol-lisa, protocol-lisa-preflight]
+        options: [all, nfs-lisa, smb-lisa, smb-lisa-preflight, protocol-lisa, protocol-lisa-preflight]
         default: all
       certify_hdfs_kdcs:
         description: Verify both HDFS KDCs independently on a dual-KDC runner
@@ -243,7 +243,7 @@ jobs:
         run: |
           python3 - <<'PYTHON'
           import json, os
-          count = 1 if os.environ["FI_SUITE"] == "smb-lisa" else 6
+          count = 1 if os.environ["FI_SUITE"] in ("smb-lisa", "nfs-lisa") else 6
           with open(os.environ["GITHUB_OUTPUT"], "a") as out:
               print("shards=" + json.dumps([f"{i}/{count}" for i in range(count)]), file=out)
           PYTHON
@@ -260,6 +260,10 @@ jobs:
     runs-on: [self-hosted, linux, x64, deepsync-isolated-lab]
     timeout-minutes: 350
     env:
+      FI_LEASE_SOCKET: /run/deepsync-fi/lease.sock
+      FI_MOUNT_NFS3: /mnt/fi8-nfs3
+      FI_MOUNT_NFS40: /mnt/fi8-nfs40
+      FI_MOUNT_NFS41: /mnt/fi8-nfs41
       FI_NET_002_PORT_R1: "49323"
       FI_NET_002_PORT_R2: "49324"
       FI_PROC_005_PORT_R1: "49321"
@@ -270,7 +274,10 @@ jobs:
           persist-credentials: false
       - if: github.event_name == 'schedule' || inputs.suite == 'all'
         run: python3 -m unittest discover -s tests/lab/fault-injection
-      - run: cargo build --locked --release --features lab-fault-injection --bin deepsync
+      - name: Resolve runner user services
+        run: echo "XDG_RUNTIME_DIR=/run/user/$(id -u)" >> "$GITHUB_ENV"
+      - if: inputs.suite != 'nfs-lisa'
+        run: cargo build --locked --release --features lab-fault-injection --bin deepsync
       - name: Build scan and migration callback entrypoints for the isolated driver
         shell: bash
         run: |
