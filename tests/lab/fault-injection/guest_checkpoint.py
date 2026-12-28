@@ -1,0 +1,83 @@
+"""Capture a real scan checkpoint on both sides of a guest restart."""
+import json
+import os
+from pathlib import Path
+import re
+import subprocess as sp
+import sys
+import time
+
+
+def require(condition, message):
+    if not condition:
+        raise ValueError(message)
+
+
+def snapshot(sql, db, total):
+    if not sql(f"EXISTS TABLE {db}.scan_resume")[0]["result"]:
+        return None
+    cursors = sql(f"SELECT phase,generation,observed_entries,event_time,checkpoint_snapshot,notEmpty(checkpoint) AS saved "
+                  f"FROM {db}.scan_resume FINAL WHERE job_id='scan_result'")
+    if not cursors:
+        return None
+    cursor, = cursors
+    count = int(cursor["observed_entries"])
+    if cursor["phase"] != 0 or not cursor["saved"] or not 0 < count < total:
+        return None
+    token = cursor["checkpoint_snapshot"]
+    require(re.fullmatch("[0-9a-f]{32}", token), "invalid snapshot token")
+    table, = sql(f"SELECT name FROM system.tables WHERE database='{db}' "
+                 f"AND endsWith(name,'_{token}_base_local')")
+    name = table["name"]
+    require(re.fullmatch("[a-zA-Z0-9_]+", name), "snapshot table")
+    generation = cursor["generation"]
+    require(type(generation) is int and 0 <= generation <= 255, "invalid generation")
+    rows, = sql(f"SELECT count() AS n FROM cluster('clickhouse','{db}','{name}') FINAL "
+                f"WHERE current_state={generation} AND is_deleted=0")
+    require(int(rows["n"]) == count, "inconsistent checkpoint rows")
+    state = sql(f"SELECT generation FROM {db}.state FINAL WHERE job_id='scan_result'")
+    require(len(state) <= 1, "ambiguous published generation")
+    return dict(checkpoint=count, durable_rows=int(rows["n"]), token=token, epoch=cursor["event_time"],
+                generation=state[0]["generation"] if state else None, progress=count/total)
+
+
+def barrier(command, env, work, sql, db, total, out, previous, rounds, interrupted):
+    env = dict(env, DEEPSYNC_LAB_SCAN_CHECKPOINT_EVERY_MS="1",
+               DEEPSYNC_LAB_SCAN_PAUSE_AFTER_CHECKPOINT_MS="15000")
+    deadline = time.monotonic() + 150
+    with sp.Popen(command, cwd=work, env=env, stdout=sp.DEVNULL, stderr=sp.DEVNULL) as task:
+        try:
+            while task.poll() is None and time.monotonic() < deadline:
+                point = snapshot(sql, db, total)
+                if point and (not interrupted or point["checkpoint"] > int(interrupted["observed_entries"])):
+                    require(point["generation"] == (previous or {}).get("scan_state"), "premature commit")
+                    info = dict(previous=previous, rounds=rounds, interrupted=interrupted,
+                                stage=out.name, point=point, boot=Path("/proc/sys/kernel/random/boot_id").read_text().strip(),
+                                pid=task.pid)
+                    with (work/"restart.json").open("x") as f:
+                        json.dump(info, f)
+                        f.flush()
+                        os.fsync(f.fileno())
+                    os.sync()
+                    require(task.poll() is None, "task exited before injection")
+                    print(json.dumps(dict(checkpoint=point, boot=info["boot"], pid=task.pid)), flush=True)
+                    action = sys.stdin.readline().strip()
+                    require(action == "rehearse-stop", "unexpected checkpoint command")
+                    task.kill()
+                    require(task.wait(timeout=10) == -9, "stop failed")
+                    print(json.dumps(dict(stopped=True)), flush=True)
+                    raise SystemExit(0)
+                time.sleep(0.15)
+            raise ValueError("task did not persist a partial scan")
+        finally:
+            if task.poll() is None:
+                task.kill()
+                task.wait()
+
+
+def check_restored(state, sql, db, total):
+    current = snapshot(sql, db, total)
+    require(current and current == state["point"], "checkpoint or published generation changed during outage")
+    print(json.dumps(dict(snapshot=current, boot=Path("/proc/sys/kernel/random/boot_id").read_text().strip())),
+          flush=True)
+    require(sys.stdin.readline().strip() == "resume", "resume not authorized")

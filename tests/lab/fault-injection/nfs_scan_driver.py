@@ -265,7 +265,11 @@ def run(action, work, request, *, guest=None):
     degraded = (guest is not None and case["fault"] == "node-power"
                 and case.get("role") == "before-start" and case["phase"] == "scan.full"
                 and case["path"] in ("local->local", "nfs41->local"))
-    require(degraded or (case["fault"] == "normal" and (case["phase"] in ("scan.full", "scan.incremental", "scan.resume") or
+    power_scan = (guest is not None and case["fault"] == "cluster-power"
+                  and case["phase"] in ("scan.full", "scan.incremental", "scan.resume")
+                  and case["path"] in ("local->local", "nfs3->local", "nfs40->local", "nfs41->local"))
+    restart = guest.restart if power_scan else None
+    require(degraded or power_scan or (case["fault"] == "normal" and (case["phase"] in ("scan.full", "scan.incremental", "scan.resume") or
             (migration and case["path"] in ("nfs3->nfs41", "nfs40->s3_standard",
                                            "nfs41->s3_dxn", "s3_dxn->nfs3", "hdfs->nfs40", "s3_standard->hdfs")))), "unsupported scenario")
     profile, destination_profile = case["path"].split("->")
@@ -355,7 +359,7 @@ def run(action, work, request, *, guest=None):
     fixture = json.loads(payload)
     require(("after" in fixture) == case["phase"].endswith("incremental"), "fixture phase")
     config = work / "config.toml"
-    config.touch(mode=0o600, exist_ok=False)
+    config.touch(mode=0o600, exist_ok=bool(restart))
     config.write_text(f'''[sync]
 is_source_reserved = true
 enable_integrity_check = true
@@ -379,12 +383,15 @@ read_timeout = 30
         with config.open("a") as handle:
             handle.write(hdfs.config())
     job = work / "jobs" / job_id
-    job.mkdir(parents=True)
-    interrupted = None
-    previous = None
-    rounds = []
+    job.mkdir(parents=True, exist_ok=bool(restart))
+    interrupted = restart["interrupted"] if restart else None
+    previous = restart["previous"] if restart else None
+    rounds = restart["rounds"] if restart else []
     for stage in ("baseline", "after") if "after" in fixture else ("baseline",):
-        if stage == "baseline":
+        if restart:
+            if stage != restart["stage"]:
+                continue
+        elif stage == "baseline":
             require(root.is_dir(), "missing isolated root")
             for directory in fixture["baseline"]["dirs"]:
                 (root / directory).mkdir(parents=True, exist_ok=True)
@@ -404,7 +411,7 @@ read_timeout = 30
         if src:
             src.stage(root, fixture, stage)
             src.read_tree(expected)
-        out = work / stage
+        out = work / ("restarted" if restart else stage)
         out.mkdir()
         with capture(out) as port:
             env = dict(os.environ, CARGO_MANIFEST_DIR=str(out/"fixture"), RUST_MIN_STACK="8388608")
@@ -428,10 +435,17 @@ read_timeout = 30
                 require(int(first["sequence"]) == 1 and first["phase"] == "prepared", "interrupted generation")
                 rounds.append(dict(stage="interrupted", execution=first["execution_id"], generation=1,
                                    checkpoint_before=before))
-            if case["phase"] == "scan.resume":
+            if case["phase"] == "scan.resume" and not restart:
                 env["LAB_SCAN_CALLBACK_RESUME"] = "1"
                 interrupted = interrupt_scan(command, env, work, db, sql,
                                              len(expected["dirs"]) + len(expected["files"]))
+            if power_scan and stage == ("after" if "after" in fixture else "baseline"):
+                import guest_checkpoint
+                env["LAB_SCAN_CALLBACK_RESUME"] = "1"
+                total = len(expected["dirs"]) + len(expected["files"])
+                if not restart:
+                    guest_checkpoint.barrier(command, env, work, sql, db, total, out, previous, rounds, interrupted)
+                guest_checkpoint.check_restored(restart, sql, db, total)
             if degraded:
                 guest.before_start(sql, db)
             result = sp.run(command, env=env, cwd=work, stdout=sp.PIPE, stderr=sp.STDOUT,

@@ -46,23 +46,36 @@ def main():
     work = Path.cwd()
     require(work == Path("/var/tmp") / db / "work", "guest directory")
     session = work / "session"
-    session.touch(mode=0o600, exist_ok=False)
+    restarting = info["mode"] == "restart"
+    session.touch(mode=0o600, exist_ok=restarting)
     session.write_text(db + "\n" + info["password"] + "\n")
     os.environ.update(FI_CH_SESSION=str(session), LAB_SCAN_CALLBACK_DRIVER=str(work.parent/"scan.sh"),
                       FI_NFS_ROOT="/mnt/fi8-nfs41", NO_PROXY="*", no_proxy="*")
     spec = info["manifest"]
+    source = spec["scenario"]["path"].split("->")[0]
+    if source in ("nfs3", "nfs40", "nfs41"):
+        os.environ["FI_NFS_ROOT"] = "/mnt/fi8-" + source
     require(prepare(work/"dataset", spec["keywords"]["dataset"]) == info["dataset_sha256"], "fixture")
     guest = Guest(db, info["mode"], info["pod"])
-    run("prepare", work, info, guest=guest)
+    guest.restart = json.loads((work/"restart.json").read_text()) if restarting else None
+    if not restarting:
+        run("prepare", work, info, guest=guest)
     try:
         result = run("run", work, info, guest=guest)
         print(json.dumps(dict(result=result)), flush=True)
     except (ValueError, OSError, subprocess.SubprocessError) as error:
         # Preserve the failure across SSH without copying paths, messages, config or credentials.
-        path = work / "baseline" / "callback.jsonl"
+        stage = "restarted" if restarting else ("after" if (work/"after").exists() else "baseline")
+        path = work / stage / "callback.jsonl"
         rows = [row for row in map(json.loads, path.read_text().splitlines())
                 if row["is_final"]] if path.exists() else []
         failure = {"error": type(error).__name__, "terminal_count": len(rows)}
+        reasons = ("inconsistent checkpoint rows", "premature commit", "task did not persist a partial scan",
+                   "invalid snapshot token", "checkpoint or published generation changed during outage",
+                   "partial cursor after interruption", "no durable partial checkpoint", "CH paths",
+                   "advance", "restarted instead of resuming", "round kind", "scan not completed")
+        if str(error) in reasons:
+            failure["reason"] = str(error)
         if rows:
             last = rows[-1]
             events = {}
