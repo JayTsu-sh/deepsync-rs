@@ -36,3 +36,7 @@ class GuestTest(unittest.TestCase):
         self.assertEqual(attempt_diagnostics([row], "other"), ({}, 0))
         with self.assertRaisesRegex(ValueError, "conflicting"):
             attempt_diagnostics([row, dict(row, diagnostics=dict(batch, omitted_count=3))], "a")
+
+    def test_cleanup_has_no_restart_context(self):
+        guest = Guest("fi8_0123456789ab", "cleanup", "10.42.1.3")
+        self.assertIsNone(guest.restart)

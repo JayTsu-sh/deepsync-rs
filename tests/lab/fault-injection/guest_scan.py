@@ -21,6 +21,7 @@ class Guest:
         self.url = f"http://{pod}:8123"
         self.db = db
         self.mode = mode
+        self.restart = None
 
     def watchdog(self):
         return subprocess.run(["systemctl", "is-active", "--quiet", f"cleanup-{self.db}.timer"]).returncode == 0
