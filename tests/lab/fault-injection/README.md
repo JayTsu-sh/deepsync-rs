@@ -108,3 +108,7 @@ LISA_FI_DRIVER="$PWD/nfs_scan_driver.py" python3 run-fault-case.py --run --case 
 驱动通过独立内核挂载部署及复核数据，产品使用 nfs:// 地址。每轮核对 HTTP 终报与同一 attempt 的 CH 归档、两类错误数、基线文件大小、目录和文件清单、状态代次及扫描游标。增量轮另检查代次切换。最终快照无法证明中途从未短暂发布或删除，故障时序仍需独立观察。
 
 续扫只在首次执行设置实验室检查点间隔与暂停钩子。确认 CH 有非空游标后终止该测试进程，恢复轮必须保持原 event_time。续迁在独立目标观察挂载设置 lookupcache=none,actimeo=0，避免负缓存遮蔽短时指针。续迁依赖 b3sum，先校验目标端 DMDPTR02 指针、校验和与持久前缀，再检查恢复轮传输量和最终散列。增量迁移按当前代次核对活动路径，删除及改名的旧路径须具备 absent/preserved 事件和保留的目标字节。同一执行的多个终报按序号逐一比对，重复投递内容须一致。
+
+### LiSA 执行节点兼容性
+
+在 x86_64 隔离 runner 上构建上述两个测试入口后，运行 `./pack-executor.sh > "$RUNNER_TEMP/executor.tar"`。包中仅有两个测试入口、动态加载器和所需的三个运行库。只在受信任的专用测试节点临时目录内使用。以非特权账号执行 `./ld-linux-x86-64.so.2 --library-path . ./scan --ignored --exact scan_generation_callback_entrypoint --list`，迁移入口用 copy 和 copy_generation_callback_entrypoint。此步骤仅验证可加载性。实际断电需另行采集任务位置、进度、故障窗口、降级写入、重跑和副本恢复证据。禁止对共享集群执行。
