@@ -12,7 +12,7 @@ import urllib.error
 
 from fixtures.smb_tree import prepare
 import guest_storage
-from nfs_scan_driver import diagnostic_markers, require, run
+from nfs_scan_driver import attempt_diagnostics, diagnostic_markers, require, run
 
 
 class Guest:
@@ -40,21 +40,6 @@ class Guest:
             require(response.read().strip() == b"1", "probe read")
         print(json.dumps(dict(probe=True)), flush=True)
         require(sys.stdin.readline().strip() == "start", "start barrier")
-
-
-def attempt_diagnostics(deliveries, attempt):
-    events, batches = {}, {}
-    for row in deliveries:
-        if row["callback_identity"]["attempt_id"] != attempt:
-            continue
-        batch = row.get("diagnostics")
-        if not batch:
-            continue
-        require(batches.setdefault(batch["batch_id"], batch) == batch, "conflicting diagnostic batch")
-        for event in batch["events"]:
-            require(event["attempt_id"] == attempt, "foreign diagnostic event")
-            require(events.setdefault(event["event_id"], event) == event, "conflicting diagnostic event")
-    return events, sum(b["omitted_count"] for b in batches.values())
 
 
 def main():

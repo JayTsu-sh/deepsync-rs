@@ -1,5 +1,5 @@
 from unittest.mock import Mock, patch
-from io import StringIO
+from io import BytesIO, StringIO
 import unittest
 
 import guest_checkpoint as checkpoint
@@ -48,3 +48,21 @@ class ObservationRetry(unittest.TestCase):
         with self.assertRaises(HTTPError):
             checkpoint.restored_snapshot(None, "db", 1000)
         sleep.assert_called_once()
+
+
+class ObserverReadTests(unittest.TestCase):
+    @patch("guest_checkpoint.time.sleep")
+    @patch("guest_checkpoint.snapshot")
+    def test_only_transient_unknown_table_is_retried(self, snapshot, sleep):
+        from urllib.error import HTTPError
+        def error(code):
+            return HTTPError("fixture", 404, "fixture", {"X-ClickHouse-Exception-Code": code}, BytesIO())
+        snapshot.side_effect = [error("60"), {"checkpoint": 15}]
+        self.assertEqual(checkpoint.active_snapshot(None, "db", 20), {"checkpoint": 15})
+        sleep.assert_called_once_with(0.1)
+        for code, expected in [("60", 5), ("516", 1)]:
+            snapshot.reset_mock()
+            snapshot.side_effect = [error(code) for _ in range(expected)]
+            with self.assertRaises(HTTPError):
+                checkpoint.active_snapshot(None, "db", 20)
+            self.assertEqual(snapshot.call_count, expected)

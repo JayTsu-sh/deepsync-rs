@@ -9,7 +9,7 @@ import sys
 import threading
 import time
 
-from guest_checkpoint import require, snapshot
+from guest_checkpoint import active_snapshot, require
 
 
 HOSTS = {"business-loss": "10.20.2.20", "management-loss": "10.131.5.2"}
@@ -126,7 +126,7 @@ def run(command, env, work, sql, db, total, fault, interrupted, sequence=None, w
             deadline = time.monotonic() + 180
             while task.poll() is None and time.monotonic() < deadline:
                 point = (migration_progress(sql, db, total, sequence, prior, read_prefix) if sequence
-                         else snapshot(sql, db, total))
+                         else active_snapshot(sql, db, total))
                 if point and (not interrupted or point["checkpoint"] > int(interrupted["observed_entries"])):
                     break
                 time.sleep(0.15)

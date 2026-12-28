@@ -167,10 +167,26 @@ def prefix_at(pointer):
     return int.from_bytes(data[76:84], "little")
 
 
+def attempt_diagnostics(deliveries, attempt):
+    events, batches = {}, {}
+    for row in deliveries:
+        if row["callback_identity"]["attempt_id"] != attempt:
+            continue
+        batch = row.get("diagnostics")
+        if not batch:
+            continue
+        require(batches.setdefault(batch["batch_id"], batch) == batch, "conflicting diagnostic batch")
+        for event in batch["events"]:
+            require(event["attempt_id"] == attempt, "foreign diagnostic event")
+            require(events.setdefault(event["event_id"], event) == event, "conflicting diagnostic event")
+    return events, sum(b["omitted_count"] for b in batches.values())
+
+
 def failed_terminal(out, sql, db, job):
     """Report only counts and archive equality. Never return callback payloads to logs."""
     path = out / "callback.jsonl"
-    finals = [row for row in map(json.loads, path.read_text().splitlines()) if row["is_final"]] if path.exists() else []
+    deliveries = list(map(json.loads, path.read_text().splitlines())) if path.exists() else []
+    finals = [row for row in deliveries if row["is_final"]]
     if not finals:
         return "HTTP final absent"
     last = finals[-1]
@@ -180,14 +196,11 @@ def failed_terminal(out, sql, db, job):
     tasks = last["task_error_count"]
     entries = last["detail"]["error_count"]
     require(type(tasks) is int and type(entries) is int, "failure counters")
-    events = {}
-    for row in finals:
-        if row["callback_identity"]["attempt_id"] != attempt:
-            continue
-        batch = row.get("diagnostics") or {}
-        for event in batch.get("events", []):
-            require(events.setdefault(event["event_id"], event) == event, "conflicting failure event")
-    summary = f"task_errors={tasks} entry_errors={entries} diagnostic_events={len(events)}"
+    events, omitted = attempt_diagnostics(deliveries, attempt)
+    summary = f"task_errors={tasks} entry_errors={entries} diagnostic_events={len(events)} omitted_count={omitted}"
+    markers = diagnostic_markers(json.dumps(events).encode())
+    if markers:
+        summary += " markers=" + ",".join(markers)
     query = f"SELECT payload_json FROM {db}.notifications_{job} FINAL WHERE kind=2 AND attempt_id='{attempt}'"
     for retry in range(6):
         try:

@@ -130,11 +130,18 @@ class TaskDiagnosticTests(unittest.TestCase):
             self.assertEqual(driver.failed_terminal(out, None, "db", "job"), "HTTP final absent")
             row = dict(is_final=True, callback_identity=dict(attempt_id="a"),
                        task_error_count=1, detail=dict(error_count=2),
-                       diagnostics=dict(events=[dict(event_id="e", message="private")]))
+                       diagnostics=dict(batch_id="b", omitted_count=0, events=[dict(event_id="e", attempt_id="a", message="private")]))
             (out/"callback.jsonl").write_text((json.dumps(row)+"\n")*2)
             saved = dict(payload_json=json.dumps(dict(payload_json=json.dumps(row))))
             self.assertEqual(driver.failed_terminal(out, lambda _: [saved], "db", "job"),
-                             "task_errors=1 entry_errors=2 diagnostic_events=1 CH_final_equal=True")
+                             "task_errors=1 entry_errors=2 diagnostic_events=1 omitted_count=0 CH_final_equal=True")
+            progress = dict(row, is_final=False, diagnostics=dict(batch_id="progress", omitted_count=1,
+                events=[dict(event_id="p", attempt_id="a", message="private RequireExact")]))
+            with (out/"callback.jsonl").open("a") as handle:
+                handle.write((json.dumps(progress)+"\n")*2)
+            summary = driver.failed_terminal(out, lambda _: [saved], "db", "job")
+            self.assertIn("diagnostic_events=2 omitted_count=1 markers=RequireExact", summary)
+            self.assertNotIn("private", summary)
             with patch.object(driver.time, "sleep"):
                 self.assertIn("CH_final_missing", driver.failed_terminal(out, lambda _: [], "db", "job"))
                 replies = iter([[], [saved]])

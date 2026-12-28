@@ -14,6 +14,20 @@ def require(condition, message):
         raise ValueError(message)
 
 
+def active_snapshot(sql, db, total):
+    # A distributed table may still be appearing while the task creates its
+    # schema. Retry the read only. Never inject without a validated snapshot.
+    for attempt in range(5):
+        try:
+            return snapshot(sql, db, total)
+        except urllib.error.HTTPError as error:
+            error.close()
+            if (error.code != 404 or error.headers.get("X-ClickHouse-Exception-Code") != "60"
+                    or attempt == 4):
+                raise
+            time.sleep(0.1)
+
+
 def snapshot(sql, db, total):
     if not sql(f"EXISTS TABLE {db}.scan_resume")[0]["result"]:
         return None
@@ -49,7 +63,7 @@ def barrier(command, env, work, sql, db, total, out, previous, rounds, interrupt
     with sp.Popen(command, cwd=work, env=env, stdout=sp.DEVNULL, stderr=sp.DEVNULL) as task:
         try:
             while task.poll() is None and time.monotonic() < deadline:
-                point = snapshot(sql, db, total)
+                point = active_snapshot(sql, db, total)
                 if point and (not interrupted or point["checkpoint"] > int(interrupted["observed_entries"])):
                     require(point["generation"] == (previous or {}).get("scan_state"), "premature commit")
                     info = dict(previous=previous, rounds=rounds, interrupted=interrupted,
@@ -108,7 +122,7 @@ def peer_scan(command, env, work, sql, db, total, interrupted):
         try:
             deadline = time.monotonic() + 180
             while task.poll() is None and time.monotonic() < deadline:
-                point = snapshot(sql, db, total)
+                point = active_snapshot(sql, db, total)
                 if point and (not interrupted or point["checkpoint"] > int(interrupted["observed_entries"])):
                     break
                 time.sleep(0.15)
