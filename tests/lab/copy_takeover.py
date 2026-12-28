@@ -157,7 +157,7 @@ read_timeout = 60
         def launch(name, retain, directory=work, subcommand="sync", *, reconcile=False):
             command = [str(binary), "-c", str(fixture / f"retain-{retain}.toml"), subcommand, "--id", job]
             if reconcile:
-                # The prior writer has exited and this test owns the temporary target.
+                # 旧写入进程已退出，本测试独占临时目标目录。
                 command.extend(["--delete-target", "--exclusive-target"])
             if checkpoint:
                 command.append("--resume")
