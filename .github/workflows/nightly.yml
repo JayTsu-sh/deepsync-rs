@@ -218,7 +218,7 @@ jobs:
 
   smb-lisa-preflight:
     if: endsWith(inputs.suite, '-preflight')
-    runs-on: [self-hosted, linux, x64, terrasync-lab, terrasync-rs]
+    runs-on: [self-hosted, linux, x64, deepsync-isolated-lab]
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v5
