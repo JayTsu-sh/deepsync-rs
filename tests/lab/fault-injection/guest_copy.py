@@ -21,12 +21,13 @@ def prepared(sql, db, sequence):
 
 def power(command, env, work, sql, db, total, out, rounds, peer):
     sequence = len(rounds) + 1
+    prior = rounds[0]["execution"] if rounds and rounds[0]["stage"] == "interrupted" else None
     deadline = time.monotonic() + 220
     with tempfile.TemporaryFile() as trace, sp.Popen(
             command, cwd=work, env=env, stdout=trace, stderr=sp.STDOUT) as task:
         try:
             while task.poll() is None and time.monotonic() < deadline:
-                if migration_progress(sql, db, total, sequence):
+                if migration_progress(sql, db, total, sequence, prior):
                     break
                 time.sleep(0.1)
             else:
@@ -38,7 +39,7 @@ def power(command, env, work, sql, db, total, out, rounds, peer):
             task.send_signal(signal.SIGSTOP)
             status = os.waitpid(task.pid, os.WUNTRACED)[1]
             require(os.WIFSTOPPED(status) and os.WSTOPSIG(status) == signal.SIGSTOP, "copy exited")
-            point = migration_progress(sql, db, total, sequence)
+            point = migration_progress(sql, db, total, sequence, prior)
             require(point, "migration finished before interruption")
             if peer:
                 print(json.dumps(dict(progress=point["progress"], hostname=os.uname().nodename)), flush=True)
@@ -71,7 +72,9 @@ def restored(state, sql, db, total):
     point = state["point"]
     seq = point["generation"]
     require(prepared(sql, db, seq) == point["execution"], "wrong migration after restart")
-    observed = migration_progress(sql, db, total, seq)
+    rounds = state.get("rounds", [])
+    prior = rounds[0]["execution"] if seq == 2 and rounds and rounds[0]["stage"] == "interrupted" else None
+    observed = migration_progress(sql, db, total, seq, prior)
     require(observed and observed["checkpoint"] >= point["checkpoint"], "lost migration progress")
     print(json.dumps(dict(snapshot=point, boot=Path("/proc/sys/kernel/random/boot_id").read_text().strip(),
                           durable_after=observed["checkpoint"])), flush=True)

@@ -135,4 +135,10 @@ class TaskDiagnosticTests(unittest.TestCase):
             saved = dict(payload_json=json.dumps(dict(payload_json=json.dumps(row))))
             self.assertEqual(driver.failed_terminal(out, lambda _: [saved], "db", "job"),
                              "task_errors=1 entry_errors=2 diagnostic_events=1 CH_final_equal=True")
-            self.assertIn("CH_final_equal=False", driver.failed_terminal(out, lambda _: [], "db", "job"))
+            with patch.object(driver.time, "sleep"):
+                self.assertIn("CH_final_missing", driver.failed_terminal(out, lambda _: [], "db", "job"))
+                replies = iter([[], [saved]])
+                self.assertIn("CH_final_delayed", driver.failed_terminal(out, lambda _: next(replies), "db", "job"))
+            changed = dict(payload_json=json.dumps(dict(payload_json=json.dumps(dict(row, task_error_count=0)))))
+            self.assertIn("CH_final_changed", driver.failed_terminal(out, lambda _: [saved, changed], "db", "job"))
+            self.assertIn("CH_invalid_payload", driver.failed_terminal(out, lambda _: [{}], "db", "job"))

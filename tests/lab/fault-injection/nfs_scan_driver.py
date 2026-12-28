@@ -188,12 +188,22 @@ def failed_terminal(out, sql, db, job):
         for event in batch.get("events", []):
             require(events.setdefault(event["event_id"], event) == event, "conflicting failure event")
     summary = f"task_errors={tasks} entry_errors={entries} diagnostic_events={len(events)}"
-    try:
-        saved = sql(f"SELECT payload_json FROM {db}.notifications_{job} FINAL WHERE kind=2 AND attempt_id='{attempt}'")
-        matches = any(json.loads(json.loads(r["payload_json"])["payload_json"]) == last for r in saved)
-    except (OSError, KeyError, ValueError):
-        return summary + " CH unavailable"
-    return summary + f" CH_final_equal={matches}"
+    query = f"SELECT payload_json FROM {db}.notifications_{job} FINAL WHERE kind=2 AND attempt_id='{attempt}'"
+    for retry in range(6):
+        try:
+            archived = [json.loads(json.loads(r["payload_json"])["payload_json"]) for r in sql(query)]
+            same = [r for r in archived if r["callback_identity"] == identity]
+        except OSError:
+            return summary + " CH unavailable"
+        except (TypeError, KeyError, ValueError):
+            return summary + " CH_invalid_payload"
+        if same:
+            if not all(r == last for r in same):
+                return summary + " CH_final_equal=False CH_final_changed"
+            return summary + " CH_final_equal=True" + (" CH_final_delayed" if retry else "")
+        if retry < 5:
+            time.sleep(1)
+    return summary + " CH_final_equal=False CH_final_missing"
 
 
 def diagnostic_markers(output):
@@ -491,6 +501,10 @@ read_timeout = 30
                     require(int(first["sequence"]) == 1 and first["phase"] == "prepared", "interrupted generation")
                     rounds.append(dict(stage="interrupted", execution=first["execution_id"], generation=1,
                                        checkpoint_before=before))
+                prior = None
+                if case["phase"] == "migrate.resume" and (power_copy or network_scan):
+                    env["LAB_COPY_RESULT_QOS"] = "4MiB/s"
+                    prior = rounds[0]["execution"]
                 if case["phase"] == "scan.resume" and not restart:
                     env["LAB_SCAN_CALLBACK_RESUME"] = "1"
                     interrupted = interrupt_scan(command, env, work, db, sql,
@@ -523,7 +537,7 @@ read_timeout = 30
                     import guest_network
                     total = len(expected["dirs"]) + len(expected["files"])
                     result = guest_network.run(command, env, work, sql, db, total, case["fault"], interrupted,
-                                               len(rounds) + 1 if migration else None, window)
+                                               len(rounds) + 1 if migration else None, window, prior)
                 else:
                     result = sp.run(command, env=env, cwd=work, stdout=sp.PIPE, stderr=sp.STDOUT,
                                     timeout=100 if degraded else 900)

@@ -74,7 +74,7 @@ def recovery_events(stream, events):
             events.put(("exhausted", time.monotonic_ns()))
 
 
-def migration_progress(sql, db, total, sequence):
+def migration_progress(sql, db, total, sequence, prior=None):
     for table in ("base_mig_result", "generations_mig_result"):
         if not sql(f"EXISTS TABLE {db}.{table}")[0]["result"]:
             return None
@@ -85,14 +85,21 @@ def migration_progress(sql, db, total, sequence):
     item, = active
     execution = item["execution_id"]
     require(re.fullmatch("[a-zA-Z0-9_-]+", execution), "execution id")
-    rows, = sql(f"SELECT count() AS n FROM {db}.base_mig_result FINAL WHERE copy_sequence={sequence} "
-                f"AND copy_execution_id='{execution}' AND copy_data_confirmed AND copy_path_confirmed")
+    scope = f"(copy_sequence={sequence} AND copy_execution_id='{execution}')"
+    if prior is not None:
+        # Resume reuses confirmed paths from the interrupted execution. An incremental
+        # baseline must never count as progress in the new generation.
+        require(sequence == 2 and prior != execution and re.fullmatch("[a-zA-Z0-9_-]+", prior),
+                "invalid interrupted execution")
+        scope += f" OR (copy_sequence=1 AND copy_execution_id='{prior}')"
+    rows, = sql(f"SELECT count() AS n FROM {db}.base_mig_result FINAL WHERE ({scope}) "
+                "AND copy_data_confirmed AND copy_path_confirmed")
     count = int(rows["n"])
     if 0 < count < total:
         return dict(progress=count/total, checkpoint=count)
 
 
-def run(command, env, work, sql, db, total, fault, interrupted, sequence=None, window=None):
+def run(command, env, work, sql, db, total, fault, interrupted, sequence=None, window=None, prior=None):
     def exchange(event):
         if window is not None:
             window.send(event)
@@ -113,7 +120,7 @@ def run(command, env, work, sql, db, total, fault, interrupted, sequence=None, w
         try:
             deadline = time.monotonic() + 180
             while task.poll() is None and time.monotonic() < deadline:
-                point = (migration_progress(sql, db, total, sequence) if sequence
+                point = (migration_progress(sql, db, total, sequence, prior) if sequence
                          else snapshot(sql, db, total))
                 if point and (not interrupted or point["checkpoint"] > int(interrupted["observed_entries"])):
                     break

@@ -52,3 +52,19 @@ class TransportEvents(unittest.TestCase):
         with patch.object(network, "link_up", return_value=True), patch("time.monotonic", side_effect=[0,1,3]), patch("time.sleep"):
             with self.assertRaisesRegex(ValueError, "network isolation"):
                 network.wait_isolated("target", "other")
+
+    def test_resume_includes_only_known_interrupted_execution_with_active_successor(self):
+        queries = []
+        replies = iter([[{"result": 1}], [{"result": 1}], [{"execution_id": "next"}], [{"n": 4}]])
+        def sql(statement):
+            queries.append(statement)
+            return next(replies)
+        self.assertEqual(network.migration_progress(sql, "db", 8, 2, "prior")["checkpoint"], 4)
+        self.assertIn("sequence=2", queries[2])
+        self.assertIn("copy_sequence=1 AND copy_execution_id='prior'", queries[-1])
+        self.assertIn("copy_sequence=2 AND copy_execution_id='next'", queries[-1])
+        replies = iter([[{"result": 1}], [{"result": 1}], []])
+        self.assertIsNone(network.migration_progress(sql, "db", 8, 2, "prior"))
+        replies = iter([[{"result": 1}], [{"result": 1}], [{"execution_id": "prior"}]])
+        with self.assertRaisesRegex(ValueError, "invalid interrupted execution"):
+            network.migration_progress(sql, "db", 8, 2, "prior")
