@@ -26,6 +26,23 @@ def ping(host):
         connection.close()
 
 
+def wait_for_links(target, other):
+    # This observer runs after a product recovery event. It cannot extend the product budget.
+    deadline = time.monotonic() + 6
+    while time.monotonic() < deadline:
+        if ping(target) and ping(other):
+            return
+        time.sleep(0.2)
+    raise ValueError("network still down")
+
+
+def next_event(events, timeout):
+    try:
+        return events.get(timeout=timeout)
+    except queue.Empty as exc:
+        raise ValueError("missing transport event") from exc
+
+
 def recovery_events(stream, events):
     for line in stream:
         if b"ClickHouse connection recovery started" in line:
@@ -92,19 +109,20 @@ def run(command, env, work, sql, db, total, fault, interrupted, sequence=None, w
                     window.send(dict(link_down=True, other_network_up=True))
                 else:
                     print(json.dumps(dict(link_down=True, other_network_up=True)), flush=True)
-                event = events.get(timeout=30)
+                event = next_event(events, 30)
                 require(event[0] == "detected", "missing transport detection")
                 require(exchange(dict(detected=True, other_network_up=True)) == "reconnected", "missing recovery permit")
-                end = events.get(timeout=8)
+                end = next_event(events, 8)
                 print(f"transport status={end[0]} elapsed_ms={(end[1]-event[1])//1000000}", file=sys.stderr)
-                if end[0] != "finished":
+                require(end[0] in ("finished", "exhausted"), "ambiguous recovery events")
+                if end[0] == "exhausted":
                     # The exhausted attempt must finish reporting before cleanup.
                     task.wait(timeout=90)
                     require(not window, "network recovery exhausted")
                     print(json.dumps(dict(exhausted=True, exit_code=task.returncode)), flush=True)
                 else:
                     require(end[2] is not None, "recovery not observed")
-                    require(ping(target) and ping(other), "network still down")
+                    wait_for_links(target, other)
                     if window:
                         window.send(dict(recovery_ms=end[2]))
                         window.evidence = window.read()["evidence"]

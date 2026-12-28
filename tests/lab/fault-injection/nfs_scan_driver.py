@@ -3,6 +3,7 @@
 from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import guest_session
+import guest_storage
 import json
 import os
 from pathlib import Path
@@ -278,13 +279,19 @@ def run(action, work, request, *, guest=None):
             and case["path"] in ("local->local", "nfs3->local", "nfs40->local", "nfs41->local"))
     if migration and guest is not None:
         degraded = (case["fault"] == "node-power" and case.get("role") == "before-start"
-                    and case["path"] == "local->nfs41")
+                    and case["path"] in ("local->nfs41", "nfs3->smb-rs"))
         network_scan = (case["fault"] == "business-loss"
                         and case["path"] in ("nfs3->nfs40", "nfs40->nfs41"))
     power_copy = (guest is not None and migration and
                   ((case["fault"] == "cluster-power" and case["path"] == "nfs41->nfs3") or
-                   (case["fault"] == "node-power" and case["path"] == "local->nfs41"
+                   (case["fault"] == "node-power" and case["path"] in ("local->nfs41", "nfs3->smb-rs")
                     and case["role"] in ("peer", "executor"))))
+    if guest is not None and guest_storage.services(case):
+        degraded = case.get("role") == "before-start"
+        peer = not migration and case.get("role") == "peer"
+        interrupt = case["fault"] == "cluster-power" or case.get("role") == "executor"
+        power_scan = not migration and interrupt
+        power_copy = migration and (interrupt or case.get("role") == "peer")
     runner_network = guest is None and guest_session.runner_network(case)
     network_scan = network_scan or runner_network
     restart = guest.restart if power_scan or power_copy else None
@@ -329,7 +336,13 @@ def run(action, work, request, *, guest=None):
     if migration:
         destination = work if dst else Path(os.environ["FI_NFS_TARGET"])
         target = destination / (db + "_dst")
-        target_url = dst.url if dst else nfs_endpoint(destination_profile, destination).format(name=target.name)
+        if destination_profile == "smb-rs":
+            # The independent observer sees server files through a separate NFS mount.
+            require(guest and destination == Path("/mnt/fi8-nfs3/smb-target"), "SMB observer path")
+            secret = os.environ["FI_SMB_TEST_PASSWORD"]
+            target_url = f"smb://fi_smb_test:{secret}@10.131.5.8:1445/fi/{target.name}"
+        else:
+            target_url = dst.url if dst else nfs_endpoint(destination_profile, destination).format(name=target.name)
         roots.append(target)
         observed["target"] = destination_profile
     ownership = json.dumps([str(path) for path in roots] + [[o.host, o.bucket, o.prefix] for o in objects])
@@ -347,9 +360,9 @@ def run(action, work, request, *, guest=None):
             for path in roots:
                 path.mkdir(mode=0o755)
                 created.append(path)
+            marker.write_text(ownership)
             if hdfs:
                 hdfs.run("init")
-            marker.write_text(ownership)
             if guest:
                 require(guest.watchdog(), "guest watchdog")
                 return dict(isolated=True, watchdog_armed=True)
@@ -434,7 +447,8 @@ read_timeout = 30
             expected = fixture[stage]
             inventory(root, expected)
             if src:
-                src.stage(root, fixture, stage)
+                if not restart:
+                    src.stage(root, fixture, stage)
                 src.read_tree(expected)
             out = work / ("restarted" if restart else stage)
             out.mkdir()

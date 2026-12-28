@@ -19,7 +19,8 @@
 | 手动选择 | 范围 |
 | --- | --- |
 | protocol-lisa | 只运行本次新增的 102 条扫描和 93 条迁移 |
-| guest-lisa | 来宾机执行的 48 条本地和 NFS 扫描、12 条迁移故障用例 |
+| guest-lisa | 来宾机执行的 48 条本地和 NFS 扫描、15 条迁移故障用例 |
+| storage-lisa | 在 LiSA 执行节点使用独立存储配置的 48 条断电用例 |
 | network-lisa | 独立执行机执行的 48 条涉及 S3、DXN 或 HDFS 的断网用例 |
 | protocol-lisa-preflight | 只核对扩展清单、夹具及本机驱动，不注入故障 |
 | smb-lisa | 原有 156 条，编号和数据集不变 |
@@ -113,7 +114,7 @@ LISA_FI_DRIVER="$PWD/nfs_scan_driver.py" python3 run-fault-case.py --run --case 
 
 ### 受控故障执行
 
-手动指定子集时，使用 guest-lisa 或 network-lisa，case_ids 填入用逗号分隔的清单编号。不得跨组或重复。定时任务不传 case_ids。两组共覆盖 78 条断网和 30 条断电计划。其余 51 条断电计划走外部驱动，缺少驱动时记录 blocked。清单覆盖和实机结果分别统计。
+手动指定子集时，使用 guest-lisa、storage-lisa 或 network-lisa，case_ids 填入用逗号分隔的清单编号。不得跨组或重复。定时任务不传 case_ids。三组共覆盖 78 条断网和 81 条断电计划。storage-lisa 先检查实际执行节点的专用配置，缺少配置时返回 blocked，不创建会话、不触发断电。只读预检只检查执行入口和清单，无法证明存储配置有效。清单覆盖和实机结果分别统计。
 
 控制机独立保存批准的提交、运行包及用例白名单。切换版本前核对工作流提交与运行包来源。仅允许指定 Nightly 工作流的自托管任务通过 Actions OIDC 提交单个编号。同一运行尝试不能重复提交同一编号。执行机不得指定宿主机、设备、命令或电源操作。故障窗口由带外控制端和独立回滚定时器管理。恢复未确认时停止执行。
 
@@ -136,11 +137,11 @@ LISA_FI_DRIVER="$PWD/nfs_scan_driver.py" python3 run-fault-case.py --run --case 
 
 ### 按编号复跑
 
-手动触发 Nightly 时，nfs-lisa、object-lisa、hdfs-lisa 可通过 case_ids 指定逗号分隔的完整编号。例如在 object-lisa 选择 FT_STD-CSYNC_S3DXN_NFS3-0101。空值执行整个分组，重复或跨分组编号直接失败。定时任务仍执行完整清单。三组共享隔离 runner 的串行队列和实验室锁。观察 NFS 目标的断点文件时，使用 lookupcache=none,actimeo=0 避免缓存先前查无文件的结果。早退日志只输出固定错误类型、计数和归档比对结果。
+手动触发 Nightly 时，nfs-lisa、object-lisa、hdfs-lisa、guest-lisa、storage-lisa、network-lisa 可通过 case_ids 指定逗号分隔的完整编号。例如在 object-lisa 选择 FT_STD-CSYNC_S3DXN_NFS3-0101。空值执行整个分组，重复或跨分组编号直接失败。定时任务仍执行完整清单。三组共享隔离 runner 的串行队列和实验室锁。观察 NFS 目标的断点文件时，使用 lookupcache=none,actimeo=0 避免缓存先前查无文件的结果。早退日志只输出固定错误类型、计数和归档比对结果。
 
 ### 来宾机降级启动
 
-guest_scan.py 由可信控制端启动，只允许非 root 账号和本轮隔离目录。当前支持 FI_PWR-FSCAN_LOC-0101 和 FI_PWR-FSCAN_NFS41-0101。控制端通过标准输入传送短期会话、测试计划和清单摘要。来宾机先验证清理定时器和数据集，再等待控制端提供启动许可。探针在存活的指定副本执行独立写入和读回，随后才放行扫描。预演不计为断电通过。正常用例驱动不能自行声明已执行断电。控制端工具位于 labenv 的 cicd_local/deepsync-fi。
+guest_scan.py 由可信控制端启动，只允许非 root 账号和本轮隔离目录。例如 FI_PWR-FSCAN_LOC-0101 和 FI_PWR-FSCAN_NFS41-0101。控制端通过标准输入传送短期会话、测试计划和清单摘要。来宾机先验证清理定时器和数据集，再等待控制端提供启动许可。探针在存活的指定副本执行独立写入和读回，随后才放行扫描。预演不计为断电通过。正常用例驱动不能自行声明已执行断电。控制端工具位于 labenv 的 cicd_local/deepsync-fi。
 
 ### 整集群断电扫描
 

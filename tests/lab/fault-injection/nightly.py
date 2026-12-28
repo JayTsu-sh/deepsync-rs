@@ -3,6 +3,7 @@ import argparse
 from collections import Counter
 import lab_session
 import guest_session
+import guest_storage
 import fault_steps
 import importlib
 import shutil
@@ -285,6 +286,8 @@ def verified_guest(case, evidence):
 
 
 def adapter_for(case):
+    if guest_storage.services(case.raw.get("scenario") or {}):
+        return "guest-storage"
     if guest_session.supports(case):
         return "guest"
     if guest_session.runner_network(case.raw.get("scenario") or {}):
@@ -297,7 +300,7 @@ def adapter_for(case):
 def configured(adapter):
     guest = Path(os.getenv("FI_GUEST_SOCKET", "")).is_socket()
     lease = Path(os.getenv("FI_LEASE_SOCKET", "")).is_socket()
-    return {"guest": guest, "runner-network": guest and lease,
+    return {"guest": guest, "guest-storage": guest, "runner-network": guest and lease,
             "runner-normal": lease, "external": False}[adapter]
 
 
@@ -310,7 +313,7 @@ def run_isolated(c, summary=None):
         if route.startswith("runner-") and configured(route):
             with lab_session.lease(c) as adapter:
                 isolated(adapter, {"manifest": c.raw}, evidence)
-        elif route == "guest" and configured(route):
+        elif route in ("guest", "guest-storage") and configured(route):
             verified_guest(c, evidence)
         elif not driver or not shutil.which(driver):
             evidence.mkdir(mode=0o700, parents=True)
@@ -320,6 +323,9 @@ def run_isolated(c, summary=None):
             isolated(driver, {"manifest": c.raw}, evidence)
         verdict["status"] = "passed"
         return 0
+    except guest_session.MissingStorage:
+        verdict.update(status="blocked", reason="guest storage profile unavailable")
+        return 2
     except (ValueError, KeyError, TypeError, subprocess.SubprocessError, OSError) as exc:
         verdict["reason"] = type(exc).__name__
         return 1
@@ -374,9 +380,15 @@ def network_inventory():
     return cases
 
 
+def storage_inventory():
+    cases = [case for case in protocol_inventory() if adapter_for(case) == "guest-storage"]
+    require(len(cases) == 48, "guest storage inventory")
+    return cases
+
+
 def guest_inventory():
-    cases = [case for case in protocol_inventory() if guest_session.supports(case)]
-    require(len(cases) == 60, "guest inventory")
+    cases = [case for case in protocol_inventory() if adapter_for(case) == "guest"]
+    require(len(cases) == 63, "guest inventory")
     return cases
 
 
@@ -422,6 +434,8 @@ def preflight(cases):
         print(f"{route}: {count} plans, built-in sockets present={ready}")
         if not ready and not available:
             missing += count
+    if routes.get("guest-storage"):
+        print("Guest credentials and endpoint reachability are only checked during execution.")
     if missing:
         print(f"BLOCKED: {missing} plans lack a configured adapter or executable LISA_FI_DRIVER.")
         return 2
@@ -431,7 +445,7 @@ def preflight(cases):
 def select_ids(cases, suite, raw):
     if not raw:
         return cases
-    require(suite in ("nfs-lisa", "object-lisa", "hdfs-lisa", "guest-lisa", "network-lisa"), "case selection requires a scoped suite")
+    require(suite in ("nfs-lisa", "object-lisa", "hdfs-lisa", "guest-lisa", "network-lisa", "storage-lisa"), "case selection requires a scoped suite")
     ids = [part.strip() for part in raw.split(",")]
     require(len(set(ids)) == len(ids) and set(ids) <= {case.id for case in cases},
             "unknown or duplicated case ID")
@@ -448,10 +462,10 @@ def partition(cases, shard):
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--shard", help="zero-based index/count, e.g. 0/6")
-    parser.add_argument("--suite", choices=["all", "network-lisa", "guest-lisa", "nfs-lisa", "object-lisa", "hdfs-lisa", "smb-lisa", "smb-lisa-preflight", "protocol-lisa", "protocol-lisa-preflight"], default="all")
+    parser.add_argument("--suite", choices=["all", "storage-lisa", "network-lisa", "guest-lisa", "nfs-lisa", "object-lisa", "hdfs-lisa", "smb-lisa", "smb-lisa-preflight", "protocol-lisa", "protocol-lisa-preflight"], default="all")
     args = parser.parse_args()
     suite = args.suite
-    inventory = {"all": engine.load_cases, "guest-lisa": guest_inventory, "network-lisa": network_inventory, "nfs-lisa": nfs_inventory, "object-lisa": object_inventory, "hdfs-lisa": hdfs_inventory, "smb-lisa": smb_inventory, "protocol-lisa": protocol_inventory}
+    inventory = {"all": engine.load_cases, "guest-lisa": guest_inventory, "storage-lisa": storage_inventory, "network-lisa": network_inventory, "nfs-lisa": nfs_inventory, "object-lisa": object_inventory, "hdfs-lisa": hdfs_inventory, "smb-lisa": smb_inventory, "protocol-lisa": protocol_inventory}
     cases = inventory[suite.removesuffix("-preflight")]()
     require(all(c.gate == "nightly" for c in cases), "non-nightly case")
     if suite == "all":

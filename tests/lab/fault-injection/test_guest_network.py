@@ -36,3 +36,11 @@ class TransportEvents(unittest.TestCase):
             self.assertIn("copy_sequence=2", queries[-1])
             self.assertIn("copy_execution_id='current'", queries[-1])
             self.assertEqual(point and point["progress"], 0.23 if n == 23 else None)
+
+    def test_probe_rechecks_both_links_without_changing_product_elapsed_time(self):
+        from unittest.mock import patch
+        with patch.object(network, "ping", side_effect=[False, True, True]) as ping, patch("time.sleep"):
+            network.wait_for_links("target", "other")
+            self.assertEqual([call.args[0] for call in ping.call_args_list], ["target", "target", "other"])
+        with self.assertRaisesRegex(ValueError, "missing transport event"):
+            network.next_event(Queue(), 0)

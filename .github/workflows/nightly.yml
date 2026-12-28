@@ -8,7 +8,7 @@ on:
       suite:
         description: Select all, original SMB cases, protocol extensions, or a read-only preflight
         type: choice
-        options: [all, network-lisa, guest-lisa, nfs-lisa, object-lisa, hdfs-lisa, smb-lisa, smb-lisa-preflight, protocol-lisa, protocol-lisa-preflight]
+        options: [all, storage-lisa, network-lisa, guest-lisa, nfs-lisa, object-lisa, hdfs-lisa, smb-lisa, smb-lisa-preflight, protocol-lisa, protocol-lisa-preflight]
         default: all
       case_ids:
         description: Optional comma-separated IDs within a normal suite, guest-lisa or network-lisa
@@ -23,7 +23,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: ${{ endsWith(inputs.suite, '-preflight') && 'smb-lisa-preflight' || (inputs.suite == 'network-lisa' || inputs.suite == 'guest-lisa' || inputs.suite == 'nfs-lisa' || inputs.suite == 'object-lisa' || inputs.suite == 'hdfs-lisa') && 'deepsync-isolated-normal' || 'deepsync-lab' }}
+  group: ${{ endsWith(inputs.suite, '-preflight') && 'smb-lisa-preflight' || (inputs.suite == 'storage-lisa' || inputs.suite == 'network-lisa' || inputs.suite == 'guest-lisa' || inputs.suite == 'nfs-lisa' || inputs.suite == 'object-lisa' || inputs.suite == 'hdfs-lisa') && 'deepsync-isolated-normal' || 'deepsync-lab' }}
   cancel-in-progress: false
 
 jobs:
@@ -293,7 +293,7 @@ jobs:
           fi
           echo "CARGO_TARGET_DIR=$HOME/fi-target" >> "$GITHUB_ENV"
           echo "CARGO_PROFILE_DEV_DEBUG=0" >> "$GITHUB_ENV"
-      - if: inputs.suite != 'network-lisa' && inputs.suite != 'guest-lisa' && inputs.suite != 'nfs-lisa' && inputs.suite != 'object-lisa' && inputs.suite != 'hdfs-lisa'
+      - if: inputs.suite != 'storage-lisa' && inputs.suite != 'network-lisa' && inputs.suite != 'guest-lisa' && inputs.suite != 'nfs-lisa' && inputs.suite != 'object-lisa' && inputs.suite != 'hdfs-lisa'
         run: cargo build --locked --release --features lab-fault-injection --bin deepsync
       - name: Build scan and migration callback entrypoints for the isolated driver
         shell: bash

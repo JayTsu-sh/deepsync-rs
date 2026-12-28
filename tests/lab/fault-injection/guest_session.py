@@ -1,15 +1,22 @@
 """Submit a manifest ID to a trusted operator. No guest commands or credentials cross the API."""
 import json
+import guest_storage
 import os
 import socket
 import urllib.parse
 import urllib.request
 
 
+class MissingStorage(Exception):
+    pass
+
+
 def supports(case):
     spec = case.raw.get("scenario") or {}
+    if guest_storage.services(spec):
+        return True
     if spec.get("phase", "").startswith("migrate.") and "protocol_code" in spec:
-        return ((spec["path"] == "local->nfs41" and spec["fault"] == "node-power"
+        return ((spec["path"] in ("local->nfs41", "nfs3->smb-rs") and spec["fault"] == "node-power"
                  and spec.get("role") in ("before-start", "peer", "executor"))
                 or (spec["path"] == "nfs41->nfs3" and spec["fault"] == "cluster-power")
                 or (spec["path"] in ("nfs3->nfs40", "nfs40->nfs41")
@@ -47,6 +54,8 @@ def execute(case):
             data = json.loads(stream.readline(4*1024*1024))
     if data.get("restored") is not True:
         raise RuntimeError("guest controller did not confirm restore")
+    if data.get("missing_storage") is True:
+        raise MissingStorage()
     if data.get("failed") is True:
         raise ValueError("guest task failed")
     return data["result"]

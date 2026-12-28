@@ -11,6 +11,7 @@ import urllib.request
 import urllib.error
 
 from fixtures.smb_tree import prepare
+import guest_storage
 from nfs_scan_driver import require, run
 
 
@@ -47,19 +48,32 @@ def main():
     work = Path.cwd()
     require(work == Path("/var/tmp") / db / "work", "guest directory")
     session = work / "session"
-    restarting = info["mode"] == "restart"
+    restarting = info["mode"] in ("restart", "cleanup")
     session.touch(mode=0o600, exist_ok=restarting)
     session.write_text(db + "\n" + info["password"] + "\n")
     os.environ.update(FI_CH_SESSION=str(session), LAB_SCAN_CALLBACK_DRIVER=str(work.parent/"scan.sh"),
                       FI_NFS_ROOT="/mnt/fi8-nfs41", NO_PROXY="*", no_proxy="*")
     spec = info["manifest"]
+    guest_storage.configure(spec["scenario"])
     source, destination = spec["scenario"]["path"].split("->")
     if spec["scenario"]["phase"].startswith("migrate."):
+        if destination == "smb-rs":
+            password = info.pop("smb_password")
+            require(re.fullmatch("[A-Za-z0-9_-]{30,50}", password), "invalid share profile")
+            os.environ["FI_SMB_TEST_PASSWORD"] = password
         os.environ.update(LAB_COPY_RESULT_CALLBACK_DRIVER=str(work.parent/"copy.sh"),
-                          FI_NFS_TARGET="/mnt/fi8-" + destination,
+                          FI_NFS_TARGET=("/mnt/fi8-nfs3/smb-target" if destination == "smb-rs" else "/mnt/fi8-" + destination),
                           PATH=str(work.parent) + os.pathsep + os.environ["PATH"])
     if source in ("nfs3", "nfs40", "nfs41"):
         os.environ["FI_NFS_ROOT"] = "/mnt/fi8-" + source
+    if info["mode"] == "cleanup":
+        require(guest_storage.services(spec["scenario"]), "no remote storage")
+        if (work/"owned-nfs-path").exists():
+            require(run("restore", work, info, guest=Guest(db, "cleanup", info["pod"]))["healthy"],
+                    "storage cleanup")
+        session.unlink(missing_ok=True)
+        print(json.dumps({"clean": True}), flush=True)
+        return
     require(prepare(work/"dataset", spec["keywords"]["dataset"]) == info["dataset_sha256"], "fixture")
     guest = Guest(db, info["mode"], info["pod"])
     guest.restart = json.loads((work/"restart.json").read_text()) if restarting else None
@@ -80,7 +94,9 @@ def main():
             code = error.headers.get("X-ClickHouse-Exception-Code", "")
             if re.fullmatch("[0-9]{1,6}", code):
                 failure["ch_code"] = int(code)
-        reasons = ("network still down", "recovery not observed", "network isolation", "inconsistent checkpoint rows", "premature commit", "task did not persist a partial scan",
+        reasons = ("missing transport event", "ambiguous recovery events", "missing active scan",
+                   "missing network baseline", "failure before injection", "missing migration progress",
+                   "network still down", "recovery not observed", "network isolation", "inconsistent checkpoint rows", "premature commit", "task did not persist a partial scan",
                    "invalid snapshot token", "checkpoint or published generation changed during outage",
                    "partial cursor after interruption", "no durable partial checkpoint", "CH paths",
                    "advance", "restarted instead of resuming", "round kind", "scan not completed")
