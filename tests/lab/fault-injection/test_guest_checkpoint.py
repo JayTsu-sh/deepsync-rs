@@ -32,3 +32,19 @@ class Checkpoints(unittest.TestCase):
         with patch("sys.stdin", StringIO("no\n")), patch("sys.stdout", StringIO()):
             with self.assertRaisesRegex(ValueError, "authorized"):
                 checkpoint.check_restored(state, self.source(), "db", 1000)
+
+
+class ObservationRetry(unittest.TestCase):
+    @patch("guest_checkpoint.time.sleep")
+    @patch("guest_checkpoint.snapshot")
+    def test_only_transient_observer_errors_retry(self, snapshot, sleep):
+        from urllib.error import HTTPError
+        snapshot.side_effect = [HTTPError("", 500, "", {"X-ClickHouse-Exception-Code": "279"}, StringIO()),
+                                {"checkpoint": 227}]
+        with patch("sys.stderr", StringIO()):
+            self.assertEqual(checkpoint.restored_snapshot(None, "db", 1000), {"checkpoint": 227})
+        sleep.assert_called_once_with(1)
+        snapshot.side_effect = HTTPError("", 403, "", {}, StringIO())
+        with self.assertRaises(HTTPError):
+            checkpoint.restored_snapshot(None, "db", 1000)
+        sleep.assert_called_once()

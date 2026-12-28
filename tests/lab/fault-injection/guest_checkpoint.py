@@ -6,6 +6,7 @@ import re
 import subprocess as sp
 import sys
 import time
+import urllib.error
 
 
 def require(condition, message):
@@ -75,8 +76,23 @@ def barrier(command, env, work, sql, db, total, out, previous, rounds, interrupt
                 task.wait()
 
 
+def restored_snapshot(sql, db, total):
+    # Retry only observation, before authorizing a new product attempt.
+    for attempt in range(4):
+        try:
+            return snapshot(sql, db, total)
+        except urllib.error.HTTPError as error:
+            code = error.headers.get("X-ClickHouse-Exception-Code", "")
+            error.close()
+            if attempt == 3 or (error.code not in (502, 503, 504)
+                                and code not in ("60", "209", "210", "242", "279", "319", "999")):
+                raise
+            print(f"snapshot observer retry {attempt+1}, HTTP {error.code}", file=sys.stderr)
+            time.sleep(2 ** attempt)
+
+
 def check_restored(state, sql, db, total):
-    current = snapshot(sql, db, total)
+    current = restored_snapshot(sql, db, total)
     require(current and current == state["point"], "checkpoint or published generation changed during outage")
     print(json.dumps(dict(snapshot=current, boot=Path("/proc/sys/kernel/random/boot_id").read_text().strip())),
           flush=True)
