@@ -233,6 +233,8 @@ jobs:
         working-directory: smb-lisa-preflight
         env:
           FI_SUITE: ${{ inputs.suite }}
+          FI_LEASE_SOCKET: /run/deepsync-fi/lease.sock
+          FI_GUEST_SOCKET: /run/deepsync-fi/guest.sock
         run: python3 tests/lab/fault-injection/nightly.py --suite "$FI_SUITE"
 
   fault-plan:

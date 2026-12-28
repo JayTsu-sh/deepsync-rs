@@ -1,5 +1,6 @@
 """Nightly inventory and independent assertions for isolated lab observations."""
 import argparse
+from collections import Counter
 import lab_session
 import guest_session
 import fault_steps
@@ -276,8 +277,28 @@ def verified_guest(case, evidence):
         require(result["dataset_sha256"] == digest, "guest dataset")
         require(sorted(result["observed_paths"]) == sorted(final["dirs"] + list(final["files"])),
                 "guest source inventory")
+        if case.raw["scenario"]["phase"].startswith("migrate"):
+            require(result["source_hashes"] == {k: v["sha256"] for k, v in final["files"].items()},
+                    "guest source bytes")
         verify({"manifest": case.raw}, result, fixture)
         (evidence/"run.json").write_text(json.dumps(result))
+
+
+def adapter_for(case):
+    if guest_session.supports(case):
+        return "guest"
+    if guest_session.runner_network(case.raw.get("scenario") or {}):
+        return "runner-network"
+    if lab_session.nfs_case(case) or lab_session.object_case(case) or lab_session.hdfs_case(case):
+        return "runner-normal"
+    return "external"
+
+
+def configured(adapter):
+    guest = Path(os.getenv("FI_GUEST_SOCKET", "")).is_socket()
+    lease = Path(os.getenv("FI_LEASE_SOCKET", "")).is_socket()
+    return {"guest": guest, "runner-network": guest and lease,
+            "runner-normal": lease, "external": False}[adapter]
 
 
 def run_isolated(c, summary=None):
@@ -285,12 +306,11 @@ def run_isolated(c, summary=None):
     evidence = engine.EVIDENCE_ROOT / uuid.uuid4().hex / c.id
     verdict = dict(case_id=c.id, started_at=engine.utcnow(), status="failed")
     try:
-        if os.getenv("FI_LEASE_SOCKET") and (lab_session.nfs_case(c) or lab_session.object_case(c) or lab_session.hdfs_case(c)
-                or (guest_session.runner_network(c.raw.get("scenario") or {})
-                    and Path(os.getenv("FI_GUEST_SOCKET", "")).is_socket())):
+        route = adapter_for(c)
+        if route.startswith("runner-") and configured(route):
             with lab_session.lease(c) as adapter:
                 isolated(adapter, {"manifest": c.raw}, evidence)
-        elif guest_session.supports(c) and Path(os.getenv("FI_GUEST_SOCKET", "")).is_socket():
+        elif route == "guest" and configured(route):
             verified_guest(c, evidence)
         elif not driver or not shutil.which(driver):
             evidence.mkdir(mode=0o700, parents=True)
@@ -395,8 +415,15 @@ def preflight(cases):
                 checked[datasets] = digest
             print("validated", c.id, "+".join(datasets), checked[datasets][:12])
         print(f"Validated {len(cases)} LiSA plans and {len(checked)} fixture sets. E2E executed: 0.")
-    if not available:
-        print("BLOCKED: LISA_FI_DRIVER executable not found on this runner.")
+    routes = Counter(map(adapter_for, cases))
+    missing = 0
+    for route, count in sorted(routes.items()):
+        ready = configured(route)
+        print(f"{route}: {count} plans, built-in sockets present={ready}")
+        if not ready and not available:
+            missing += count
+    if missing:
+        print(f"BLOCKED: {missing} plans lack a configured adapter or executable LISA_FI_DRIVER.")
         return 2
     return 0
 

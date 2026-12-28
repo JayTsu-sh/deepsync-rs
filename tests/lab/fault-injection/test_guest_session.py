@@ -29,3 +29,8 @@ class GuestSuite(unittest.TestCase):
         self.assertEqual(expected, direct | {cid for cid in guest if cid.startswith("FI_NET-")})
         self.assertEqual(len(expected), 78)
         self.assertEqual(len(nightly.select_ids(nightly.network_inventory(), "network-lisa", min(direct))), 1)
+
+    def test_adapter_counts(self):
+        from collections import Counter
+        self.assertEqual(Counter(map(nightly.adapter_for, nightly.protocol_inventory())),
+                         {"guest": 60, "runner-network": 48, "runner-normal": 36, "external": 51})
