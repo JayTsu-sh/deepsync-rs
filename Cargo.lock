@@ -154,6 +154,7 @@ dependencies = [
  "data-mover",
  "db",
  "futures",
+ "hdfs-native",
  "indicatif",
  "licensing",
  "reqwest 0.13.4",

@@ -28,3 +28,9 @@ class Sessions(unittest.TestCase):
                     raise ValueError("injected")
             self.assertFalse(path.exists())
             request.assert_called_with("close", key="lease")
+
+    def test_normal_suites_cover_each_case_once(self):
+        normal = [c.id for c in nightly.protocol_inventory() if c.raw["scenario"]["fault"] == "normal"]
+        merged = nightly.nfs_inventory() + nightly.object_inventory() + nightly.hdfs_inventory()
+        self.assertCountEqual(normal, [c.id for c in merged])
+        self.assertEqual(len(normal), 36)

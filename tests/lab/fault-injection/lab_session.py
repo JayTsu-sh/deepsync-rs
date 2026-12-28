@@ -34,6 +34,11 @@ def object_case(case):
         "s3_standard->local", "s3_dxn->local", "nfs40->s3_standard", "nfs41->s3_dxn", "s3_dxn->nfs3")
 
 
+def hdfs_case(case):
+    scenario = case.raw.get("scenario", {})
+    return scenario.get("fault") == "normal" and "hdfs" in scenario["path"].split("->")
+
+
 @contextmanager
 def lease(case):
     source, target = case.raw["scenario"]["path"].split("->")

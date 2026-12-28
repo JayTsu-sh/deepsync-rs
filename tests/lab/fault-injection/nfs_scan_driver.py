@@ -14,6 +14,7 @@ import urllib.request
 
 from remote_callback import capture
 from object_fixture import Objects
+from hdfs_fixture import HdfsTree
 
 
 def require(ok, field):
@@ -170,7 +171,10 @@ def interrupt_copy(command, env, work, target, source, objects=None):
                   stdout=sp.DEVNULL, stderr=sp.DEVNULL) as child:
         try:
             while child.poll() is None and time.monotonic() < deadline:
-                if objects:
+                if isinstance(objects, HdfsTree):
+                    objects.pointer(pointer)
+                    ready = 64 * 1024**2 <= prefix_at(pointer) < 96 * 1024**2
+                elif objects:
                     part = objects.checkpoint()
                     ready = part and 5 * 1024**2 <= part[1] < 96 * 1024**2
                 else:
@@ -186,6 +190,12 @@ def interrupt_copy(command, env, work, target, source, objects=None):
             if child.poll() is None:
                 child.kill()
                 child.wait()
+    if isinstance(objects, HdfsTree):
+        objects.pointer(pointer)
+        before = prefix_at(pointer)
+        require(64 * 1024**2 <= before < 96 * 1024**2, "HDFS durable prefix")
+        pointer.unlink()
+        return before
     if objects:
         persisted = objects.checkpoint()
         require(persisted and persisted[0] == part[0] and part[1] <= persisted[1] < 96 * 1024**2, "multipart prefix")
@@ -204,7 +214,7 @@ def run(action, work, request):
     migration = case["phase"] in ("migrate.full", "migrate.incremental", "migrate.resume")
     require(case["fault"] == "normal" and (case["phase"] in ("scan.full", "scan.incremental", "scan.resume") or
             (migration and case["path"] in ("nfs3->nfs41", "nfs40->s3_standard",
-                                           "nfs41->s3_dxn", "s3_dxn->nfs3"))), "unsupported scenario")
+                                           "nfs41->s3_dxn", "s3_dxn->nfs3", "hdfs->nfs40", "s3_standard->hdfs"))), "unsupported scenario")
     profile, destination_profile = case["path"].split("->")
     binary = "LAB_COPY_RESULT_CALLBACK_DRIVER" if migration else "LAB_SCAN_CALLBACK_DRIVER"
     job_id = "mig_result" if migration else "scan_result"
@@ -221,11 +231,16 @@ def run(action, work, request):
             return [json.loads(line) for line in reply]
     src = Objects(profile, db, "src") if profile.startswith("s3_") else None
     dst = Objects(destination_profile, db, "dst") if destination_profile.startswith("s3_") else None
+    hdfs = None
+    if profile == "hdfs":
+        hdfs = src = HdfsTree(db, work, "src")
+    if destination_profile == "hdfs":
+        hdfs = dst = HdfsTree(db, work, "dst")
     mount = work if src else Path(os.environ["FI_NFS_ROOT"])
     source = src.url if src else nfs_endpoint(profile, mount).format(name=db)
     root = mount / db
     roots = [root]
-    objects = [o for o in (src, dst) if o]
+    objects = [o for o in (src, dst) if isinstance(o, Objects)]
     observed = {"source": profile}
     if migration:
         destination = work if dst else Path(os.environ["FI_NFS_TARGET"])
@@ -246,6 +261,8 @@ def run(action, work, request):
             for path in roots:
                 path.mkdir(mode=0o755)
                 created.append(path)
+            if hdfs:
+                hdfs.run("init")
             marker.write_text(ownership)
             sp.run(["systemd-run", "--user", "--quiet", "--unit", timer, "--on-active=45min",
                     "/usr/bin/rm", "-rf", "--", *roots], check=True)
@@ -258,6 +275,8 @@ def run(action, work, request):
         return dict(isolated=True, watchdog_armed=armed)
     require(marker.read_text() == ownership and not any(p.is_symlink() for p in roots), "unowned path")
     if action == "restore":
+        if hdfs:
+            hdfs.run("remove")
         for obj in objects:
             obj.cleanup()
         for root in roots:
@@ -294,6 +313,9 @@ password = "{password}"
 dial_timeout = 5
 read_timeout = 30
 ''')
+    if hdfs:
+        with config.open("a") as handle:
+            handle.write(hdfs.config())
     job = work / "jobs" / job_id
     job.mkdir(parents=True)
     interrupted = None
@@ -329,7 +351,7 @@ read_timeout = 30
                 env.update(LAB_COPY_RESULT_CONFIG=str(config), LAB_COPY_RESULT_JOB_DIR=str(job),
                            LAB_COPY_RESULT_SOURCE=source, LAB_COPY_RESULT_TARGET=target_url,
                            LAB_COPY_RESULT_CALLBACK=cb, LAB_COPY_RESULT_RESUME="1")
-                if dst and case["phase"] != "migrate.resume":
+                if isinstance(dst, Objects) and case["phase"] != "migrate.resume":
                     env.pop("LAB_COPY_RESULT_RESUME", None)
                 test = "copy_generation_callback_entrypoint"
             else:
@@ -361,7 +383,8 @@ read_timeout = 30
             if dst:
                 retained = {**fixture["baseline"]["files"], **expected["files"]}
                 dst.read_tree(dict(dirs=expected["dirs"], files=retained), target)
-                require(not dst.uploads(), "multipart leftovers")
+                if isinstance(dst, Objects):
+                    require(not dst.uploads(), "multipart leftovers")
             paths = check_copy(sql, db, stage, final, expected, target, fixture, rounds)
             continue
         state, = sql(f"SELECT generation AS scan_state,epoch AS scan_epoch FROM {db}.state FINAL WHERE job_id='scan_result'")
@@ -408,7 +431,7 @@ read_timeout = 30
         transferred = int(final["detail"]["transferred_bytes"])
         total = sum(f["size"] for f in expected["files"].values())
         require(0 < transferred <= total - before, "recovery did not reuse durable bytes")
-        if dst:
+        if isinstance(dst, Objects):
             evidence.update(multipart_checkpoint_persisted=True, remaining_uploads=dst.uploads())
         evidence.update(transferred_after_resume=transferred, checkpoint_before=before, checkpoint_file="transfer/large.bin", resume_started=True)
     if interrupted:
