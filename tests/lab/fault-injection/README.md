@@ -93,9 +93,9 @@ Nightly 从本次 checkout 构建两个测试入口，校验精确测试名，�
 - LiSA 电源场景由带外观察者记录 power_windows，每个受影响节点提供 node、off_ms、on_ms。三节点断电区间必须有共同交集，全部上电后才能复跑。单节点提供 executor_node、probe_ms 和 degraded_write_ok，启动前关机另给 task_started_ms。写入探针和降级启动须落在下电区间。restore 按实际副本检查结果返回 healthy_replica_nodes，要求覆盖 0、1、2。
 - ListMultipartUploads 不设 Delimiter，保留原始 CommonPrefixes，出现未展开分组即失败。HTTP 回调按作业、轮次、尝试和序号核验，同序号仅接受完全一致的重投，最后一批必须交付完整终报。
 
-## NFS 正常扫描与迁移的独立执行
+## 正常扫描与迁移的独立执行
 
-[nfs_scan_driver.py](nfs_scan_driver.py) 支持 NFSv3、v4.0、v4.1 全量扫描、增量扫描、断点续扫及 NFSv3 → NFSv4.1 全量迁移、增量迁移、断点续迁。按编号单独运行。它不支持断电、断网和其他协议组合，不能作为整个 protocol-lisa 套件的默认驱动。
+[nfs_scan_driver.py](nfs_scan_driver.py) 支持 NFSv3、v4.0、v4.1 全量扫描、增量扫描、断点续扫及 NFSv3 → NFSv4.1 全量迁移、增量迁移、断点续迁。按编号单独运行。Nightly 的 nfs-lisa、object-lisa、hdfs-lisa 分别选择 12、15、9 条互斥的正常用例。后两组通过独立 S3 客户端和 lab_hdfs_tree 校验数据，包含 S3 Standard、DXN 以及 HDFS 跨协议迁移。所有分组都要求 FI_LEASE_SOCKET。断电和断网用例仍需要单独的 LISA_FI_DRIVER。
 
 执行机需要可用的 systemd 用户服务、独立挂载和限时 ClickHouse 测试会话。控制端每条用例创建一个空库和同名临时账号，在本机回环地址 29123 提供到 LiSA ClickHouse 的受保护转发。会话文件仅允许执行账号读取，首行是 fi8_ 开头加 12 位十六进制的随机库名，第二行是 48 位十六进制随机口令。使用独占测试库，不传入集群管理员凭据。执行结束由控制端删除测试库与临时账号，并移除会话。执行机的清理定时器只负责本次 NFS 目录。
 

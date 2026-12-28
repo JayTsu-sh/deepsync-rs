@@ -87,7 +87,11 @@ class ScanAdapter(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "conflicting delivery"):
             driver.match_reports(sql, "db", "job", [first, dict(first, extra=True)])
         with patch.object(driver.time, "sleep"):
-            with self.assertRaisesRegex(ValueError, "differ"):
+            with self.assertRaisesRegex(ValueError, r"missing_in_ch=\[9\]"):
+                driver.match_reports(lambda _: [], "db", "job", [first])
+            with self.assertRaisesRegex(ValueError, r"changed=\[10\]"):
+                driver.match_reports(sql, "db", "job", [first, dict(last, extra=True)])
+            with self.assertRaisesRegex(ValueError, r"extra_in_ch=\[10\]"):
                 driver.match_reports(sql, "db", "job", [first])
 
     def test_resume_requires_nonempty_partial_cursor(self):

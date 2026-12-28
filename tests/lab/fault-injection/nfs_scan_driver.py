@@ -105,7 +105,11 @@ def match_reports(sql, db, job_id, finals):
             return received[latest], saved[latest]
         if retry < 5:
             time.sleep(1)
-    raise ValueError("HTTP and CH terminal reports differ")
+    missing = sorted(received.keys() - saved.keys())
+    extra = sorted(saved.keys() - received.keys())
+    changed = sorted(seq for seq in received.keys() & saved.keys() if received[seq] != saved[seq])
+    raise ValueError(f"HTTP and CH terminal reports differ: missing_in_ch={missing}, "
+                     f"extra_in_ch={extra}, changed={changed}")
 
 
 def interrupt_scan(command, env, work, db, sql, count):
