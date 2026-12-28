@@ -5,7 +5,8 @@ umask 077
 source "$(dirname "$0")/single-process-matrix-common.sh"
 matrix_paths "${1:?run id required}"
 if [[ -v LAB_HDFS_NAMESPACE_ANCHOR || -v LAB_HDFS_BLOCK_POOL_ID ]]; then
-  echo "The current driver cannot verify HDFS namespace identity. Refusing the guarded matrix before setup." >&2
+  echo "The current driver cannot verify HDFS namespace identity from the legacy anchor or Block Pool ID." >&2
+  echo "Migrate to administrator-verified LAB_HDFS_EXPECTED_NAMENODE_PRINCIPALS before running the matrix." >&2
   exit 2
 fi
 cd "$repo_root"

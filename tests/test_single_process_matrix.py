@@ -647,6 +647,29 @@ class SingleProcessMatrixTest(unittest.TestCase):
         )
         self.assertEqual(result.stdout.strip(), "/deepsync_nightly deepsync-rs-nightly-dxn")
 
+    def test_nightly_hdfs_identity_reaches_only_the_producer(self):
+        workflow = (ROOT / ".github/workflows/nightly.yml").read_text()
+        matrix = workflow.split("id: single_matrix", 1)[1].split("id: reconcile_matrix", 1)[0]
+        key = "LAB_HDFS_EXPECTED_NAMENODE_PRINCIPALS"
+        self.assertIn(f"{key}: ${{{{ secrets.{key} }}}}", matrix)
+        self.assertEqual(workflow.count(f"secrets.{key}"), 1)
+        command = textwrap.dedent(matrix.split("        run: |", 1)[1].split("          exec flock", 1)[0])
+        for value in ("", "nn/a@EXAMPLE,nn/b@EXAMPLE"):
+            with self.subTest(configured=bool(value)):
+                env = {key: value, "LAB_DXN_S3_ENDPOINT": "fixture", "LAB_DXN_S3_BUCKET": "fixture",
+                       "LAB_HDFS_NAMESPACE_ANCHOR": "anchor", "LAB_HDFS_BLOCK_POOL_ID": "pool"}
+                result = subprocess.run(
+                    ["bash", "-eu", "-c", command + """
+                        [[ "$LAB_HDFS_NAMESPACE_ANCHOR" == anchor && "$LAB_HDFS_BLOCK_POOL_ID" == pool ]]
+                        if [[ -v LAB_HDFS_EXPECTED_NAMENODE_PRINCIPALS ]]; then
+                          printf '%s' "$LAB_HDFS_EXPECTED_NAMENODE_PRINCIPALS"
+                        else
+                          printf unset
+                        fi
+                    """], env=env, capture_output=True, text=True, check=True,
+                )
+                self.assertEqual(result.stdout, value or "unset")
+
     def test_hdfs_run_root_preserves_nameservice_case(self):
         command = (
             'source tests/lab/common.sh; '

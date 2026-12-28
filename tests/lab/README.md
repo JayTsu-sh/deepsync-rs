@@ -750,9 +750,14 @@ period and worker reaping.
 
 The matrix refuses to start if either `LAB_HDFS_NAMESPACE_ANCHOR` or
 `LAB_HDFS_BLOCK_POOL_ID` has a nonempty value. The runner treats two empty
-Actions secrets as unset. Keep identity requirements in place for guarded
-deployments. Those deployments require a new independently registered service-principal identity and scope ownership
-contract before they can resume certification. Test admission locally with
+Actions secrets as unset. For new Nightly runs, an administrator can register
+the comma-separated list of exact NameNode Kerberos service principals in the
+`LAB_HDFS_EXPECTED_NAMENODE_PRINCIPALS` Actions secret. Confirm the identities
+and exclusive scope independently before retiring the legacy settings. Both
+forms together still fail closed. Check other workflows using the same legacy
+secrets before changing them. The new registration applies to this run on the
+original tunnel only. It never authorizes cross-gateway recovery or cleanup
+of older scopes. Test admission locally with
 `python3 -m unittest discover -s tests/lab -p test_matrix_guard.py`.
 
 Runs without a requested identity check retain the producer's one-time cleanup

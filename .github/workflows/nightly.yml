@@ -90,6 +90,7 @@ jobs:
         if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         env:
           TS_SINGLE_DEFER_CIFS: "false"
+          LAB_HDFS_EXPECTED_NAMENODE_PRINCIPALS: ${{ secrets.LAB_HDFS_EXPECTED_NAMENODE_PRINCIPALS }}
           LAB_HDFS_NAMESPACE_ANCHOR: ${{ secrets.LAB_HDFS_NAMESPACE_ANCHOR }}
           LAB_HDFS_BLOCK_POOL_ID: ${{ secrets.LAB_HDFS_BLOCK_POOL_ID }}
           LAB_CIFS_NIGHTLY_USERNAME: ${{ secrets.LAB_CIFS_NIGHTLY_USERNAME }}
@@ -101,6 +102,10 @@ jobs:
         run: |
           : "${LAB_DXN_S3_ENDPOINT:?Set the LAB_DXN_NIGHTLY_ENDPOINT repository variable}"
           : "${LAB_DXN_S3_BUCKET:?Set the LAB_DXN_NIGHTLY_BUCKET repository variable}"
+          # Actions 将未设置的 secret 展开为空字符串。保留旧登记，由驱动按原策略拒绝。
+          if [[ -z "$LAB_HDFS_EXPECTED_NAMENODE_PRINCIPALS" ]]; then
+            unset LAB_HDFS_EXPECTED_NAMENODE_PRINCIPALS
+          fi
           exec flock --no-fork --wait 10800 /tmp/terrasync-lab-tests.lock tests/lab/run-and-reconcile-single-process-matrix.sh "$RUN_ID" --hdfs-tunnel
       - name: Recover interrupted TS-SINGLE reconciliation
         id: reconcile_matrix
