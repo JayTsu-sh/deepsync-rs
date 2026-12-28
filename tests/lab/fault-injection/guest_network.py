@@ -131,6 +131,11 @@ def run(command, env, work, sql, db, total, fault, interrupted, sequence=None, w
                     break
                 time.sleep(0.15)
             else:
+                # A task that failed before the window can already have a terminal
+                # callback. Route it through the same archive check as later exits.
+                if task.poll() not in (None, 0):
+                    print("task failed before injection", file=sys.stderr)
+                    return sp.CompletedProcess(command, task.returncode, stdout=b"")
                 raise ValueError("missing active scan")
             require(events.empty() and task.poll() is None, "failure before injection")
             signal = exchange(dict(network_ready=target, progress=point["progress"]))

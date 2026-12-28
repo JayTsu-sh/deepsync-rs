@@ -1,6 +1,7 @@
 from io import BytesIO
 from queue import Queue
 import unittest
+from unittest.mock import patch
 
 import guest_network as network
 
@@ -77,3 +78,19 @@ class TransportEvents(unittest.TestCase):
                 self.assertEqual(point, dict(unit="bytes", progress=2/3, checkpoint=size))
             else:
                 self.assertIsNone(point)
+
+    @patch("guest_network.ping", return_value=True)
+    @patch("guest_network.sp.Popen")
+    def test_pre_window_exit_preserves_failure_but_never_accepts_success(self, popen, ping):
+        child = popen.return_value.__enter__.return_value
+        for code in (101, 0):
+            child.poll.return_value = child.returncode = code
+            child.stdout = BytesIO()
+            args = (["fixture"], {}, ".", None, "db", 100, "business-loss", None)
+            if code:
+                with patch("sys.stderr"):
+                    result = network.run(*args)
+                self.assertEqual(result.returncode, code)
+            else:
+                with self.assertRaisesRegex(ValueError, "missing active scan"):
+                    network.run(*args)
