@@ -18,13 +18,15 @@ def settings(name, data, root):
         keys = {"ENDPOINT", "BUCKET", "ACCESS_KEY", "SECRET_KEY"}
     elif name == "hdfs":
         prefix = "LAB_HDFS_"
-        keys = {"LOCATION", "BASE_PATH", "ADMIN_USER", "NAMESPACE_ANCHOR", "BLOCK_POOL_ID"}
+        keys = {"LOCATION", "BASE_PATH", "ADMIN_USER"}
     else:
         raise ValueError("unsupported service")
     if set(data) != keys or any(not isinstance(v, str) or not v or "\x00" in v for v in data.values()):
         raise ValueError("invalid storage profile")
     config = {prefix+k:v for k,v in data.items()}
     if name == "hdfs":
+        if data["BASE_PATH"] != "/tmp/terrasync-nightly/terrasync-lab-ci":
+            raise ValueError("unexpected HDFS namespace")
         config.update(FI_HDFS_HELPER="/usr/local/libexec/deepsync-fi/lab_hdfs_tree",
                       KRB5_CONFIG="/etc/deepsync-fi/hdfs/krb5.conf",
                       LAB_HDFS_CONFIG_DIR="/etc/deepsync-fi/hdfs",

@@ -19,3 +19,12 @@ class StoragePower(unittest.TestCase):
                 storage.settings(name, dict(sample, PATH="/tmp"), Path("/test"))
         self.assertIn("LAB_DXN_S3_BUCKET", storage.settings("s3_dxn", sample, Path("/test")))
         self.assertIn("LAB_S3_BUCKET", storage.settings("s3_standard", sample, Path("/test")))
+
+    def test_kerberos_observer_only_uses_its_ci_namespace(self):
+        data = dict(ADMIN_USER="test", LOCATION="hdfs://hdfscluster/", BASE_PATH="/")
+        with self.assertRaisesRegex(ValueError, "namespace"):
+            storage.settings("hdfs", data, Path("/test"))
+        data["BASE_PATH"] = "/tmp/terrasync-nightly/terrasync-lab-ci"
+        env = storage.settings("hdfs", data, Path("/test"))
+        self.assertNotIn("LAB_HDFS_NAMESPACE_ANCHOR", env)
+        self.assertNotIn("LAB_HDFS_BLOCK_POOL_ID", env)

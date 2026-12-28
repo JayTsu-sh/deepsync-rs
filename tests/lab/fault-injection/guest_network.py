@@ -2,6 +2,7 @@
 import http.client
 import json
 import queue
+import socket
 import re
 import subprocess as sp
 import sys
@@ -24,6 +25,25 @@ def ping(host):
         return False
     finally:
         connection.close()
+
+
+def link_up(host):
+    # Check the selected NIC independently of the relay's upstream ClickHouse route.
+    try:
+        with socket.create_connection((host, 29137), timeout=0.35):
+            return True
+    except OSError:
+        return False
+
+
+def wait_isolated(target, other):
+    # libvirt can acknowledge the link change before the guest loses connectivity.
+    deadline = time.monotonic() + 2
+    while time.monotonic() < deadline:
+        if not link_up(target) and link_up(other):
+            return
+        time.sleep(0.05)
+    raise ValueError("network isolation")
 
 
 def wait_for_links(target, other):
@@ -104,7 +124,7 @@ def run(command, env, work, sql, db, total, fault, interrupted, sequence=None, w
             signal = exchange(dict(network_ready=target, progress=point["progress"]))
             require(signal in ("disconnected", "rehearse"), "missing network permit")
             if signal == "disconnected":
-                require(not ping(target) and ping(other), "network isolation")
+                wait_isolated(target, other)
                 if window:
                     window.send(dict(link_down=True, other_network_up=True))
                 else:

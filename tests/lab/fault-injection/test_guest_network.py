@@ -44,3 +44,11 @@ class TransportEvents(unittest.TestCase):
             self.assertEqual([call.args[0] for call in ping.call_args_list], ["target", "target", "other"])
         with self.assertRaisesRegex(ValueError, "missing transport event"):
             network.next_event(Queue(), 0)
+
+    def test_isolation_requires_opposite_link_and_allows_propagation(self):
+        from unittest.mock import patch
+        with patch.object(network, "link_up", side_effect=[True,False,False,False,True]), patch("time.sleep"):
+            network.wait_isolated("target", "other")
+        with patch.object(network, "link_up", return_value=True), patch("time.monotonic", side_effect=[0,1,3]), patch("time.sleep"):
+            with self.assertRaisesRegex(ValueError, "network isolation"):
+                network.wait_isolated("target", "other")
