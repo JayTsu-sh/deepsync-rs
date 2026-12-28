@@ -230,6 +230,21 @@ def task_failure(output, code):
     return ValueError(f"task exit={code}, markers={','.join(found) or 'unknown'}")
 
 
+def hdfs_prefix(dst, pointer):
+    # File status and read_range are separate HDFS calls. A pointer replacement
+    # between them can mix the old length with a new payload. Validate every read.
+    for attempt in range(3):
+        dst.pointer(pointer)
+        try:
+            return prefix_at(pointer)
+        except ValueError as exc:
+            if str(exc) not in ("pointer checksum", "checkpoint payload") or attempt == 2:
+                raise
+            time.sleep(0.1)
+        finally:
+            pointer.unlink(missing_ok=True)
+
+
 def resumed_prefix(target, dst, minimum):
     """Read the actual D7 destination checkpoint while the successor is prepared."""
     if isinstance(dst, Objects):
@@ -239,13 +254,7 @@ def resumed_prefix(target, dst, minimum):
         name = b"large.bin"
         digest = b3(b"data-mover/artifact-name/v1\0" + len(name).to_bytes(8, "little") + name)[:32]
         pointer = target / "transfer" / (".data-mover-" + digest + ".pointer")
-        if isinstance(dst, HdfsTree):
-            dst.pointer(pointer)
-        try:
-            size = prefix_at(pointer)
-        finally:
-            if isinstance(dst, HdfsTree):
-                pointer.unlink(missing_ok=True)
+        size = hdfs_prefix(dst, pointer) if isinstance(dst, HdfsTree) else prefix_at(pointer)
     return size if size >= minimum else 0
 
 
@@ -262,8 +271,7 @@ def interrupt_copy(command, env, work, target, source, objects=None):
         try:
             while child.poll() is None and time.monotonic() < deadline:
                 if isinstance(objects, HdfsTree):
-                    objects.pointer(pointer)
-                    ready = 64 * 1024**2 <= prefix_at(pointer) < 96 * 1024**2
+                    ready = 64 * 1024**2 <= hdfs_prefix(objects, pointer) < 96 * 1024**2
                 elif objects:
                     part = objects.checkpoint()
                     ready = part and 5 * 1024**2 <= part[1] < 96 * 1024**2

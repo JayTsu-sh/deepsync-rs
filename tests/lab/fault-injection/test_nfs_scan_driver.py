@@ -142,3 +142,17 @@ class TaskDiagnosticTests(unittest.TestCase):
             changed = dict(payload_json=json.dumps(dict(payload_json=json.dumps(dict(row, task_error_count=0)))))
             self.assertIn("CH_final_changed", driver.failed_terminal(out, lambda _: [saved, changed], "db", "job"))
             self.assertIn("CH_invalid_payload", driver.failed_terminal(out, lambda _: [{}], "db", "job"))
+
+    @patch("nfs_scan_driver.time.sleep")
+    @patch("nfs_scan_driver.prefix_at")
+    def test_hdfs_pointer_reread_never_accepts_invalid_payload(self, prefix, sleep):
+        from unittest.mock import Mock
+        dst = Mock()
+        pointer = Mock()
+        prefix.side_effect = [ValueError("pointer checksum"), 64 * 1024**2]
+        self.assertEqual(driver.hdfs_prefix(dst, pointer), 64 * 1024**2)
+        self.assertEqual(dst.pointer.call_count, 2)
+        prefix.side_effect = ValueError("checkpoint payload")
+        with self.assertRaisesRegex(ValueError, "checkpoint payload"):
+            driver.hdfs_prefix(dst, pointer)
+        self.assertEqual(pointer.unlink.call_count, 5)
