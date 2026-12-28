@@ -3,7 +3,7 @@ import argparse
 import importlib
 import shutil
 from fixtures.smb_tree import prepare
-from smb_cases import PHASES
+from smb_cases import PHASES, checkpoint_minimum, profiles
 from suite_report import SuiteReport
 import json
 import os
@@ -159,14 +159,26 @@ def verify(case, data, fixture=None):
         return
     phase = case["phase"]
     fault = case["fault"]
-    require(data["case"] == case and data["client"] == "smb-rs", "identity")
+    require(data["case"] == case, "identity")
+    if "protocol_code" in case:
+        require(data["observed_profiles"] == profiles(case), "actual storage profiles")
+    if "smb-rs" in case["path"].split("->"):
+        require(data["client"] == "smb-rs", "SMB client")
     if phase.endswith("incremental"):
         require(data["baseline_committed"] and data["delta_applied"], "delta")
     if phase.endswith("resume"):
         require(data["checkpoint_before"] > 0 and data["resume_started"], "resume")
         if phase == "migrate.resume":
-            require(64 * 1024**2 <= data["checkpoint_before"] < 96 * 1024**2
-                    and data["checkpoint_file"] == "SMB 专项/large file.bin", "durable prefix")
+            extended = "protocol_code" in case
+            destination = case["path"].split("->")[1]
+            minimum = checkpoint_minimum(destination)
+            name = "transfer/large.bin" if extended else "SMB 专项/large file.bin"
+            require(type(data["checkpoint_before"]) is int
+                    and minimum <= data["checkpoint_before"] < 96 * 1024**2
+                    and data["checkpoint_file"] == name, "durable prefix")
+            if destination.startswith("s3_"):
+                require(data["multipart_checkpoint_persisted"] is True
+                        and data["remaining_uploads"] == [], "multipart resume")
     if fault != "normal":
         require(data["injected"] == fault and data["hits"] > 0, "fault")
         if case.get("role") != "before-start":
@@ -184,7 +196,7 @@ def verify(case, data, fixture=None):
             require(data["other_network_up"] is True, "network")
             bounded = phase.startswith("scan") and data["dependency"] in ("source", "clickhouse")
             verify_timing(data, 30000, 3000 if bounded else None)
-    verify_sessions(case, data["smb_sessions"])
+    verify_sessions(case, data.get("smb_sessions", {}))
     errors = data["expected_errors"]
     if fault in ("access-denied", "share-unavailable", "disk-full", "rename-denied", "sharing-violation"):
         failed = data["fault_round"]
@@ -307,6 +319,13 @@ def smb_inventory():
     return cases
 
 
+def protocol_inventory():
+    cases = [c for c in engine.load_cases() if c.source == "manifest/protocol-lisa.json"]
+    require(len(cases) == 2706 and all("protocol_code" in c.raw["scenario"] for c in cases),
+            "protocol inventory")
+    return cases
+
+
 def preflight(cases):
     # No driver calls or changes to any shared storage during preflight.
     driver = os.getenv("LISA_FI_DRIVER")
@@ -323,23 +342,35 @@ def preflight(cases):
                 require(prepare(root, list(datasets), verify=True) == digest, "fixture digest")
                 checked[datasets] = digest
             print("validated", c.id, "+".join(datasets), checked[datasets][:12])
-        print(f"Validated {len(cases)} SMB/LiSA plans and {len(checked)} fixture sets. E2E executed: 0.")
+        print(f"Validated {len(cases)} LiSA plans and {len(checked)} fixture sets. E2E executed: 0.")
     if not available:
         print("BLOCKED: LISA_FI_DRIVER executable not found on this runner.")
         return 2
     return 0
 
 
+def partition(cases, shard):
+    index, count = map(int, shard.split("/"))
+    require(0 <= index < count <= len(cases), "shard range")
+    # Interleave phases and fault families. The full manifest order is stable for a given SHA.
+    return cases[index::count]
+
+
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("--suite", choices=["all", "smb-lisa", "smb-lisa-preflight"], default="all")
-    suite = parser.parse_args().suite
-    cases = engine.load_cases() if suite == "all" else smb_inventory()
+    parser.add_argument("--shard", help="zero-based index/count, e.g. 0/48")
+    parser.add_argument("--suite", choices=["all", "smb-lisa", "smb-lisa-preflight", "protocol-lisa", "protocol-lisa-preflight"], default="all")
+    args = parser.parse_args()
+    suite = args.suite
+    inventory = {"all": engine.load_cases, "smb-lisa": smb_inventory, "protocol-lisa": protocol_inventory}
+    cases = inventory[suite.removesuffix("-preflight")]()
     require(all(c.gate == "nightly" for c in cases), "non-nightly case")
     if suite == "all":
         require(LOCAL <= {c.id for c in cases}, "missing local cases")
-    if suite == "smb-lisa-preflight":
+    if suite.endswith("-preflight"):
         return preflight(cases)
+    if args.shard:
+        cases = partition(cases, args.shard)
     return run_selected(cases, {})
 
 

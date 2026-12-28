@@ -2,11 +2,28 @@
 
 由 .github/workflows/nightly.yml 在专用 deepsync-isolated-lab runner 上串行运行 nightly.py。需要独占网络命名空间、tc 权限、预装 Rust 和带外控制器。禁止把共享 VM 104 或共享集群绑定到该 runner。历史工作区副本只用于查阅旧证据。
 
-清单共 165 个编号，含 12 个正常用例、152 个故障用例、1 个元用例。3 个使用本地引擎，其余 162 个走隔离驱动。coverage.py 只统计 manifest 设计，执行状态看本次 CI 日志和 verdict。缺失驱动返回非零。未部署驱动前不可宣称具备集群验收能力。
+清单共 2,871 个编号，含 216 个正常用例、2,654 个故障用例、1 个元用例。3 个使用本地引擎，其余 2,868 个走隔离驱动。coverage.py 只统计 manifest 设计，执行状态看本次 CI 日志和 verdict。缺失驱动返回非零。未部署驱动前不可宣称具备集群验收能力。
 
 ## Nightly 手动选择
 
 在 workflow_dispatch 中选择 suite。默认 all 和定时触发保留全套流程。smb-lisa 只向 deepsync-isolated-lab 调度新增 156 项。smb-lisa-preflight 在普通 lab runner 校验这批编号、结构、三种夹具及本机驱动可执行性，不调用驱动，不执行 E2E。缺少驱动时退出码为 2。普通 runner 的检查结果只代表该机器，不能证明隔离 runner 已就绪。
+
+## 多协议扩展
+
+[protocol-lisa.json](manifest/protocol-lisa.json) 按 [protocol_cases.py](protocol_cases.py) 展开为 2,706 条新增用例。与原有 156 条按阶段、方向、故障、节点及角色去重。扫描按源端计数，路径中的 local 仅占位。迁移按源、目标有序对计数，同类型两端也要使用独立根目录或前缀。
+
+| 手动选择 | 范围 |
+| --- | --- |
+| protocol-lisa | 只运行本次新增的 273 条扫描和 2,433 条迁移 |
+| protocol-lisa-preflight | 只核对扩展清单、夹具及本机驱动，不注入故障 |
+| smb-lisa | 原有 156 条，编号和数据集不变 |
+| all 或定时触发 | 上述两组和原有 9 条 |
+
+全套及协议扩展按清单顺序交错拆为 48 个串行批次。用 `--shard 0/48` 可复现第一个批次。单批失败会停止后续批次，未执行的编号不可计作通过。批次各自上传结果。单个隔离环境能否在每晚窗口完成全套仍需实测，禁止为缩短时长在同一集群并发注入。
+
+扩展用例按 stage.profiles 配置源端和目标端。驱动从真实连接独立记录 observed_profiles，按 source 和 target 核对，扫描只有 source。NFS 版本与 S3 Standard、DXN 必须区分。仅实际包含 CIFS 的路径提交 client=smb-rs 和对应端的 smb_sessions。纯本地路径的断网场景针对 LiSA 网络与依赖，保留对照探针，不能伪造源存储错误。
+
+扩展全量与续扫使用 D1，增量使用 D1+D2。续迁使用 D3+D7，D7 为确定性 96 MiB 文件 transfer/large.bin。文件目标观察至少 64 MiB 持久前缀；S3 观察持久化分片检查点（至少 5 MiB、未传完），提交 multipart_checkpoint_persisted=true 及针对本轮前缀的独立残留查询 remaining_uploads=[]。驱动不支持对应端点或缺失证据时须报告阻塞或失败。
 
 ## 逐项运行记录
 
@@ -21,6 +38,9 @@ python3 run-fault-case.py --list --keywords phase=scan.incremental,dataset=D6
 python3 run-fault-case.py --describe --case FI_PWR-ISYNC_CIFS_LOC-0010
 python3 run-fault-case.py --dry-run --case FI_NET-CSCAN_CIFS-0002
 python3 run-fault-case.py --run --case FT_STD-FSCAN_CIFS-0001
+python3 run-fault-case.py --describe --case FI_NET-ISCAN_HDFS-0101
+python3 run-fault-case.py --describe --case FI_PWR-CSYNC_NFS41_S3DXN-0110
+python3 nightly.py --suite protocol-lisa-preflight
 python3 coverage.py --json
 python3 -m unittest discover
 ```
@@ -38,7 +58,7 @@ python3 -m fixtures.smb_tree build --dir /tmp/fi-example/dataset --datasets D1 D
 python3 -m fixtures.smb_tree verify --dir /tmp/fi-example/dataset --datasets D1 D2 D6
 ```
 
-新增用例及原有 D2 用例自动在 WORKDIR/dataset 下生成 baseline 和 manifest.json。D2 另有 after 及 changes，驱动先提交 baseline，按 changes 在原源树上变更，再对照 after。D6 与基础树合并。请求中的 dataset_sha256 为清单摘要，驱动独立校验已部署内容后返回该摘要。工作目录随运行结束删除，证据目录保留 dataset.json。
+两组矩阵及原有 D2 用例自动在 WORKDIR/dataset 下生成 baseline 和 manifest.json。D2 另有 after 及 changes，驱动先提交 baseline，按 changes 在原源树上变更，再对照 after。D6 与基础树合并。请求中的 dataset_sha256 为清单摘要，驱动独立校验已部署内容后返回该摘要。工作目录随运行结束删除，证据目录保留 dataset.json。
 
 新增用例的 steps 和 checks 使用 kind=driver。按 steps 顺序执行，prepare/run/restore 共享 manifest，run 返回 id、case（原样的 manifest.scenario）、exit_code（恢复后的最终退出码）、dataset_sha256、observed_paths（独立客户端枚举的最终相对路径，含目录）及下文证据。迁移 source_hashes、target_hashes 为相对路径到 SHA-256 的映射。迁移使用 delete_target=false，D2 目标必须保留删除和重命名前的旧路径及原始内容。引擎用 baseline 叠加 after 校验目标，拒绝其他多余文件。缺少驱动时单例退出码为 2，查看 evidence/<run-id>/<case-id>/verdict.json。
 
@@ -46,7 +66,7 @@ python3 -m fixtures.smb_tree verify --dir /tmp/fi-example/dataset --datasets D1 
 
 - 每个实际 SMB 端点均须提交 smb_sessions，以 source 或 target 为键，双端须同时提供。每项从协商和会话观测提取 dialect（2.0.2、2.1、3.0、3.0.2 或 3.1.1）、signing_required（策略是否要求签名）和 signed（会话是否启用签名）。禁止用配置值代替实测协商结果。
 - callback 和 ch_report 分别从 HTTP 与归档提取 execution、errors、task_error_count、error_count。每条错误按 category 标为 task 或 entry，分别核对任务累计数与条目累计数。expected_errors 使用同样的分类。
-- 每阶段都使用产品内置 smb-rs，记录实际 backend，禁止内核挂载替代。源树包含空文件、空目录、中文、空格、深目录、大文件。迁移增加 SMB 目标及双端组合。增量必须先提交基线，再增删改名、同尺寸覆写。续跑先中断形成非零 checkpoint，随后对恢复轮注入。
+- 涉及 SMB 的阶段都使用产品内置 smb-rs，记录实际 backend，禁止内核挂载替代。原 SMB 专项的源树包含空文件、空目录、中文、空格、深目录、大文件。迁移增加 SMB 目标及双端组合。增量必须先提交基线，再增删改名、同尺寸覆写。续跑先中断形成非零 checkpoint，随后对恢复轮注入。
 - 普通场景不注入。业务网和管理网分别隔离，保留另一路探针和带外通道。单节点逐台覆盖启动前下电、执行节点中途下电、非执行节点中途下电，核对实际角色。整集群须同时离线，再恢复至健康后复跑。启动前下电用例必须记录降级启动轮的 degraded_execution 和 degraded_exit_code。该轮须退出成功，execution、callback 和 CH 终报须对应同一轮。恢复后重跑只用于排查，不能覆盖降级启动失败。硬断电以带外电源状态为准。进程突然消失时由外部观察者取证，不要求死进程发送回调。
 - SMB 故障由服务端测试共享或隔离代理制造。临时断连恢复不计错，永久权限、共享、配额、发布失败按指定路径和原因计错。永久故障的 fault_round 独立提供 execution、exit_code、committed、callback 和 ch_report。失败轮对照 expected_errors，恢复轮须用不同的执行身份且两类错误均为零。
 - run 返回字段以 nightly.verify 为准。expected_errors 来自注入计划与独立观察，按执行 ID 和批次去掉重投，callback 来自 HTTP 捕获，ch_report 和 ch_rows 独立查询 CH，expected_rows 根据数据集清单和增量变更生成唯一规范记录，含路径、状态、版本和代次。源目标散列由独立客户端读取。禁用从实际结果反推期望。双进程本地测试不接 CH。
@@ -55,7 +75,7 @@ python3 -m fixtures.smb_tree verify --dir /tmp/fi-example/dataset --datasets D1 
 
 使用 `cargo test --locked -p app --features lab-fault-injection --test scan_resume --test copy_generation_result --no-run` 构建真实任务回调入口。调试版集成测试进程设置 `RUST_MIN_STACK=8388608`，避免增量轮的大型 future 耗尽测试线程栈。
 
-Nightly 从本次 checkout 构建两个测试入口，校验精确测试名，通过 LAB_SCAN_CALLBACK_DRIVER 和 LAB_COPY_RESULT_CALLBACK_DRIVER 向隔离驱动传递路径。驱动启动测试进程时应继承 RUST_MIN_STACK。扫描入口为 scan_generation_callback_entrypoint，仅续扫轮设置 LAB_SCAN_CALLBACK_RESUME。迁移入口为 copy_generation_callback_entrypoint，按 start.transfer_mode 显式选择传输方式。checkpoint 设置 LAB_COPY_RESULT_RESUME=1，direct 应移除此变量。增量基线使用和 start 相同的配置。CIFS 续迁需在专属临时目录预检 READ_CONTROL、WRITE_DAC 以及受保护 DACL 写入和读回一致性，不能保持时报告环境不支持。CIFS 目标不支持 Direct，全量和增量也必须使用 Checkpoint。是否执行增量由同一作业是否存在已提交基线决定。只有断点续迁用例要求先形成中断证据。使用每个用例独占的 ClickHouse 数据库和工作目录，禁止跨用例混用固定作业 ID。
+Nightly 从本次 checkout 构建两个测试入口，校验精确测试名，通过 LAB_SCAN_CALLBACK_DRIVER 和 LAB_COPY_RESULT_CALLBACK_DRIVER 向隔离驱动传递路径。驱动启动测试进程时应继承 RUST_MIN_STACK。扫描入口为 scan_generation_callback_entrypoint，仅续扫轮设置 LAB_SCAN_CALLBACK_RESUME。迁移入口为 copy_generation_callback_entrypoint，按 start.transfer_mode 显式选择传输方式。checkpoint 设置 LAB_COPY_RESULT_RESUME=1，direct 应移除此变量。增量基线使用和 start 相同的配置。CIFS 续迁需在专属临时目录预检 READ_CONTROL、WRITE_DAC 以及受保护 DACL 写入和读回一致性，不能保持时报告环境不支持。CIFS、NFS 和 HDFS 目标在本矩阵中统一使用 Checkpoint。是否执行增量由同一作业是否存在已提交基线决定。只有断点续迁用例要求先形成中断证据。使用每个用例独占的 ClickHouse 数据库和工作目录，禁止跨用例混用固定作业 ID。
 
 ## 恢复证据与超时
 

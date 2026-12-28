@@ -57,7 +57,7 @@
 | `ch_deployment` | `single` `cluster-2x2` `cluster-3node` `none` | `none` 用于双进程无库用例(硬约束 1);`cluster-3node` 为 LiSA 3 节点集群,节点清单由用例变量提供(当前 lab:10.131.5.2/3/4) |
 | `verify` | `exit` `report-stats` `callback-payload` `callback-error-count` `ch-rows` `target-bytes` `no-dup-events` `no-skips` `resume-completeness` `identity-stable` `idempotent` `dataset-identity` `interruption` | 逐条校验点索引 |
 | `gate` | `ci` `nightly` `release` `manual` | 执行门禁;`manual` 含 PVE 等需人工授权的操作 |
-| `dataset` | `D1` `D2` `D3` `D4` `D5` `D6` | 夹具 ID,见 §5 |
+| `dataset` | `D1` `D2` `D3` `D4` `D5` `D6` `D7` | 夹具 ID,见 §5 |
 
 #### 用例编码规则(通用,适用全部 lab 用例)
 
@@ -162,7 +162,8 @@ tests/lab/fault-injection/
 | `D1` | 固定树 1000 条目 = 30 目录 + 970 文件(20 目录×27 文件、10 目录×26 文件、170 根文件);内容按相对路径 SHA-256 扩展生成(跨机器确定);`manifest.json` 记录全部 size/sha256 | 扫描全量/续扫、断电恢复对账基准 | `fixtures/d1_tree/build.py`(幂等:`build`/`verify`/`count`) |
 | `D2` | 在 D1 完成基线后的变更集:新增、修改、删除、改名、同尺寸覆写、(S3)版本槽变化 | 增量扫描/增量迁移 | [smb_tree.py](../../tests/lab/fault-injection/fixtures/smb_tree.py) 已实现文件树五类变更，S3 版本槽仍待实现 |
 | `D3` | 6MiB 大文件 + 小文件混合,配合 `--qos 64KiB/s --block-size 64KiB` | 断点续迁的中断窗口(防"其实已传完"假阳性,手法同 `test_remote_process_e2e_resume_after_sender_kill`) | `fixtures/d3_window/build.py`(已实现,幂等:`build`/`verify`/`count`) |
-| `D6` | 空文件、空目录、含空格及中文的 12 层深路径、8 MiB 确定性文件，续迁时使用 96 MiB 以越过 64 MiB 检查点门槛 | 全部 SMB 用例叠加到基础树 | fixtures/smb_tree.py |
+| `D6` | 空文件、空目录、含空格及中文的 12 层深路径、8 MiB 确定性文件，续迁时使用 96 MiB 以越过 64 MiB 检查点门槛 | 原有 156 条 SMB 用例叠加到基础树 | fixtures/smb_tree.py |
+| `D7` | transfer/large.bin，96 MiB 确定性内容，清单记录 SHA-256 | 多协议续迁使用 D3+D7 | fixtures/smb_tree.py |
 | `D5` | 64 MiB 确定性文件，分片 8 MiB | S3 multipart | fixtures/d5.py |
 | `D4` | 高基数目录树(可选,性能门禁) | 性能/规模回归 | 复用 `SCAN_PERF_*` 预置约定 |
 
@@ -192,7 +193,7 @@ tests/lab/fault-injection/
 
 ### 6.3 覆盖度量
 
-coverage.py 从同一清单统计设计覆盖。正常用例单列在 normal_cases，故障协议矩阵不计入正常用例。已有 run-e2e.sh 与 single-process-matrix 的其他正常场景不计入这 165 个编号。运行通过情况另查 verdict.json。
+coverage.py 从同一清单统计设计覆盖。正常用例单列在 normal_cases，故障协议矩阵不计入正常用例。已有 run-e2e.sh 与 single-process-matrix 的其他正常场景不计入这 2,871 个编号。运行通过情况另查 verdict.json。
 
 ## 7. 原有九个用例（SMB 与 LiSA 扩展见 §8）
 
@@ -372,6 +373,22 @@ coverage.py 从同一清单统计设计覆盖。正常用例单列在 normal_cas
 - 整集群下电要求三个节点的带外断电区间有共同交集，最后一个节点上电后再启动任务。单节点核对实际执行节点和角色，降级写入探针必须在下电期间成功。恢复后逐节点核对副本健康，缺失即停止后续破坏性测试。
 - 双进程按每个作业的轮次、尝试身份和序号核验回调，完全相同的重投去重。分区轮每批终报均须有一个任务错误、零条目错误，且只有一个独立的 QUIC 错误事件。含待交付诊断的中间终报不能替代最后一批完整终报。
 - 对每个尚未退出的进程组独立终止和回收。单组失败记入结果，继续清理其余进程。
+
+### 8.2 多协议矩阵
+
+[扩展清单](../../tests/lab/fault-injection/manifest/protocol-lisa.json) 使用与单进程矩阵相同的 8 种配置。Local、NFSv3、NFSv4.0、NFSv4.1、CIFS、S3 Standard、S3 DXN 和 HDFS 分别用 LOC、NFS3、NFS40、NFS41、CIFS、S3、S3DXN 和 HDFS 编号。扫描只计算源，迁移含全部 64 个有向组合。单进程使用三节点 CH，原有 QUIC 双进程继续无库。
+
+每个方向覆盖正常、断业务网、断管理网、三个节点分别按启动前、执行节点、非执行节点下电，以及整集群下电恢复，共 13 种。扩展编号中正常为 0101，网络为 0101/0102，单节点为 0101 至 0109，整集群为 0110。原 156 条已覆盖的组合沿用原编号，另保留 54 条 SMB 专项故障。不同注入层、运行形态或对象的旧用例不作等价替换。
+
+| 阶段 | 各阶段新增 | 各阶段合计 | 扩展数据集 |
+| --- | ---: | ---: | --- |
+| 全量扫描、断点续扫 | 91 | 107 | D1 |
+| 增量扫描 | 91 | 107 | D1+D2 |
+| 全量迁移 | 811 | 847 | D1 |
+| 增量迁移 | 811 | 847 | D1+D2 |
+| 断点续迁 | 811 | 847 | D3+D7 |
+
+扩展部分共 2,706 条，合并 SMB 组为 2,862 条，另有原 9 条。所有扩展条目均须独立核验端点配置、HTTP、CH 和恢复证据。文件目标检查持久前缀，S3 目标检查已持久化的分片与恢复后残留。详见[执行协议](../../tests/lab/fault-injection/README.md)。上述为设计与调度范围，未证明真实设备覆盖或每晚能在窗口内跑完。
 
 ## 9. 未测项与风险
 

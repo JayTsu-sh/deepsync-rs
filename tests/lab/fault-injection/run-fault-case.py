@@ -97,13 +97,20 @@ def utcnow() -> str:
 def load_cases(manifest_dir: Path = MANIFEST_DIR) -> List[Case]:
     cases: List[Case] = []
     seen: Dict[str, str] = {}
-    if manifest_dir == MANIFEST_DIR and not (manifest_dir / "smb-lisa.json").is_file():
-        raise Blocked("missing smb-lisa.json")
+    if manifest_dir == MANIFEST_DIR:
+        for required in ("smb-lisa.json", "protocol-lisa.json"):
+            if not (manifest_dir / required).is_file():
+                raise Blocked(f"missing {required}")
     for path in sorted(manifest_dir.glob("*.json")):
         try:
             data = json.loads(path.read_text(encoding="utf-8"))
         except json.JSONDecodeError as exc:
             raise Blocked(f"{path.name}: JSON 解析失败: {exc}") from exc
+        if path.name == "protocol-lisa.json":
+            from protocol_cases import expand
+            data["cases"] = list(expand(data))
+            if len(data["cases"]) != data["expected_cases"]:
+                raise Blocked("incomplete protocol matrix")
         if path.name == "smb-lisa.json":
             from smb_cases import generate
             expected = sorted(generate(), key=lambda item: item["id"])

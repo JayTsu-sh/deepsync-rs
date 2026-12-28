@@ -17,8 +17,8 @@ ROOT = Path(__file__).resolve().parent
 class Catalog(unittest.TestCase):
     def test_inventory(self):
         all_cases = nightly.engine.load_cases()
-        cases = [c for c in all_cases if "scenario" in c.raw]
-        self.assertEqual(len({c.id for c in all_cases}), 165)
+        cases = nightly.smb_inventory()
+        self.assertEqual(len({c.id for c in all_cases}), 2871)
         self.assertEqual(len(cases), 156)
         counts = collections.Counter(c.keywords["phase"] for c in cases)
         for phase in nightly.PHASES:
@@ -30,13 +30,11 @@ class Catalog(unittest.TestCase):
             self.assertEqual(c.dataset == "D3", c.keywords["phase"] == "migrate.resume")
             self.assertTrue({"callback-payload", "callback-error-count", "ch-rows"} <= set(c.keywords["verify"]))
         report = json.loads(subprocess.check_output([sys.executable, ROOT/"coverage.py", "--json"]))
-        self.assertEqual(report["by_type"], {"FT": 12, "FI": 152, "MT": 1})
+        self.assertEqual(report["by_type"], {"FT": 216, "FI": 2654, "MT": 1})
         self.assertNotIn("FT_STD", str(report["matrix"]["phase_x_protocol_path"]))
 
     def test_explicit_transfer_mode(self):
-        for c in nightly.engine.load_cases():
-            if "scenario" not in c.raw:
-                continue
+        for c in nightly.smb_inventory():
             scenario = c.raw["scenario"]
             start, = [step for step in c.steps if step["name"] == "start"]
             if scenario["phase"].endswith(".incremental"):
@@ -52,7 +50,7 @@ class Catalog(unittest.TestCase):
             self.assertEqual(start["transfer_mode"], expected, c.id)
 
     def test_resume_requires_durable_partial_file(self):
-        case = next(c for c in nightly.matrix() if c["phase"] == "migrate.resume" and c["fault"] == "normal")
+        case = next(c for c in nightly.matrix() if "protocol_code" not in c and c["phase"] == "migrate.resume" and c["fault"] == "normal")
         for size, name in [(1, "large file.bin"), (96 * 1024**2, "large file.bin"),
                            (64 * 1024**2, "wrong.bin")]:
             with self.assertRaisesRegex(ValueError, "durable prefix"):

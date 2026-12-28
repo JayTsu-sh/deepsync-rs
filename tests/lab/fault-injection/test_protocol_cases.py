@@ -1,0 +1,101 @@
+"""Cross-check every protocol/phase against the product matrix and existing IDs."""
+import itertools
+import json
+from pathlib import Path
+import sys
+import tempfile
+import unittest
+from unittest.mock import patch
+
+import nightly as n
+from fixtures.smb_tree import prepare
+
+ROOT = Path(__file__).resolve().parent
+
+
+class ProtocolMatrix(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.extra = n.protocol_inventory()
+        cls.original = n.smb_inventory()
+
+    def test_full_cartesian_product_without_overlap(self):
+        shell = (ROOT.parent / "run-single-process-matrix.sh").read_text()
+        storage = shell.split("profiles=(", 1)[1].split(")", 1)[0].split()
+        self.assertEqual(len(storage), 8)
+        keys = set()
+        for case in self.original + self.extra:
+            s = case.raw["scenario"]
+            if s["fault"] not in {"normal", "business-loss", "management-loss", "node-power", "cluster-power"}:
+                continue
+            key = (s["phase"], case.keywords["protocol_path"][0], s["fault"], s.get("node"), s.get("role"))
+            self.assertNotIn(key, keys)
+            keys.add(key)
+        expected = set()
+        for phase in n.PHASES:
+            for src, dst in itertools.product(storage, ["local"] if phase.startswith("scan.") else storage):
+                path = f"{src}->{dst}"
+                for fault in ("normal", "business-loss", "management-loss", "cluster-power"):
+                    expected.add((phase, path, fault, None, None))
+                for node, role in itertools.product(range(3), ("before-start", "executor", "peer")):
+                    expected.add((phase, path, "node-power", node, role))
+        self.assertEqual(expected, keys)
+
+    def test_real_profiles_and_dataset_contract(self):
+        for c in self.extra:
+            phase = c.keywords["phase"]
+            stages = {step["name"]: step for step in c.steps}
+            endpoints = stages["stage"]["profiles"]
+            self.assertEqual("smb-rs" in c.preconditions, "cifs_fas2750" in endpoints.values())
+            self.assertEqual("target" in endpoints, phase.startswith("migrate."))
+            self.assertEqual(c.keywords["dataset"], ["D3", "D7"] if phase == "migrate.resume"
+                             else ["D1", "D2"] if phase.endswith("incremental") else ["D1"])
+            if phase.endswith("incremental"):
+                self.assertEqual(stages["apply-delta"]["dataset"], "D2")
+            if phase.endswith("resume"):
+                self.assertIn("interrupt-after-checkpoint", stages)
+            if endpoints.get("target") in ("nfs3", "nfs40", "nfs41", "hdfs", "cifs_fas2750"):
+                self.assertEqual(stages["start"]["transfer_mode"], "checkpoint")
+            self.assertTrue({"ch-rows", "callback-error-count", "callback-payload"} <= set(c.keywords["verify"]))
+
+    def test_s3_resume_requires_multipart_evidence_and_correct_endpoint(self):
+        c, = n.engine.select(self.extra, "FT_STD-CSYNC_NFS41_S3DXN-0101")
+        case = c.raw["scenario"]
+        report = dict(execution="new", errors=[], task_error_count=0, error_count=0)
+        data = dict(case=case, execution="new", observed_profiles=dict(source="nfs41", target="s3_dxn"),
+                    checkpoint_file="transfer/large.bin", checkpoint_before=8388608,
+                    resume_started=True, multipart_checkpoint_persisted=True, remaining_uploads=[],
+                    callback=report, ch_report=report, expected_errors=[], committed=True,
+                    premature_commit=False, expected_rows=["a"], ch_rows=["a"],
+                    source_hashes={"a":"x"}, target_hashes={"a":"x"}, partial_files=[])
+        n.verify(case, data)
+        for change in (dict(remaining_uploads=["leftover"]), dict(multipart_checkpoint_persisted=False),
+                       dict(observed_profiles=dict(source="nfs41", target="s3_standard")),
+                       dict(checkpoint_before=96*1024**2), dict(smb_sessions={"source":{}})):
+            with self.assertRaises(ValueError):
+                n.verify(case, dict(data, **change))
+
+    def test_d7(self):
+        with tempfile.TemporaryDirectory() as work:
+            root = Path(work)/"fixture"
+            digest = prepare(root, ["D3", "D7"])
+            self.assertEqual(digest, prepare(root, ["D3", "D7"], verify=True))
+            spec = json.loads((root/"manifest.json").read_text())
+            self.assertEqual(spec["baseline"]["files"]["transfer/large.bin"]["size"], 96*1024**2)
+
+    def test_shards_cover_each_case_once(self):
+        for cases in (self.extra, n.engine.load_cases()):
+            shards = [n.partition(cases, f"{i}/48") for i in range(48)]
+            self.assertCountEqual([c.id for shard in shards for c in shard], [c.id for c in cases])
+            self.assertLessEqual(max(map(len, shards)), 60)
+            for bad in ("1/1", "-1/48", "0/0"):
+                with self.assertRaises(ValueError):
+                    n.partition(cases, bad)
+
+    def test_dispatch_is_disjoint(self):
+        with patch.object(sys, "argv", ["nightly.py", "--suite", "protocol-lisa"]), \
+             patch.object(n, "run_selected", return_value=0) as dispatch:
+            self.assertEqual(n.main(), 0)
+        cases, _ = dispatch.call_args.args
+        self.assertEqual({c.id for c in cases}, {c.id for c in self.extra})
+        self.assertTrue({c.id for c in cases}.isdisjoint(c.id for c in self.original))

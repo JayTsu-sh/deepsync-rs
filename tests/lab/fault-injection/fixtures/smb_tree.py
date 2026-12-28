@@ -34,6 +34,11 @@ def plan(datasets):
     else:
         raise ValueError("D2 requires D1")
     files = {name: base.file_content(name, base.file_size(name)) for name in names}
+    if "D7" in datasets:
+        if datasets != ["D3", "D7"]:
+            raise ValueError("D7 requires the migration resume fixture D3")
+        dirs.append("transfer")
+        files["transfer/large.bin"] = hashlib.shake_256(b"D7").digest(96 * 1024 * 1024)
     if "D6" in datasets:
         root = Path("SMB 专项")
         deep = root.joinpath(*(f"层 {i}" for i in range(12)))
@@ -90,6 +95,6 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("action", choices=["build", "verify"])
     parser.add_argument("--dir", required=True)
-    parser.add_argument("--datasets", nargs="+", required=True, choices=["D1", "D2", "D3", "D6"])
+    parser.add_argument("--datasets", nargs="+", required=True, choices=["D1", "D2", "D3", "D6", "D7"])
     args = parser.parse_args()
     print(prepare(args.dir, args.datasets, args.action == "verify"))

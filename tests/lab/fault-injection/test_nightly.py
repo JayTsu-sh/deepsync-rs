@@ -9,6 +9,8 @@ SESSIONS = {"source": dict(dialect="3.1.1", signing_required=True, signed=True)}
 class Contracts(unittest.TestCase):
     def test_inventory(self):
         cases = list(n.matrix())
+        self.assertEqual(2862, len({str(c) for c in cases}))
+        cases = [c for c in cases if "protocol_code" not in c]
         self.assertEqual(156, len({str(c) for c in cases}))
         for phase in n.PHASES:
             rows = [c for c in cases if c["phase"] == phase]
@@ -20,7 +22,7 @@ class Contracts(unittest.TestCase):
             self.assertEqual([], n.engine.validate_structure(c))
 
     def test_invalid_observations(self):
-        case = next(c for c in n.matrix() if c["phase"] == "scan.full" and c["fault"] == "normal")
+        case = next(c for c in n.matrix() if "protocol_code" not in c and c["phase"] == "scan.full" and c["fault"] == "normal")
         report = dict(execution="x", errors=[], error_count=0, task_error_count=0)
         data = dict(case=case, client="smb-rs", smb_sessions=SESSIONS, execution="x", expected_errors=[],
                     callback=report, ch_report=report, expected_rows=["a"], ch_rows=["a"],

@@ -6,9 +6,9 @@ on:
   workflow_dispatch:
     inputs:
       suite:
-        description: Select all jobs, the 156 isolated SMB/LiSA cases, or their read-only preflight
+        description: Select all, original SMB cases, protocol extensions, or a read-only preflight
         type: choice
-        options: [all, smb-lisa, smb-lisa-preflight]
+        options: [all, smb-lisa, smb-lisa-preflight, protocol-lisa, protocol-lisa-preflight]
         default: all
       certify_hdfs_kdcs:
         description: Verify both HDFS KDCs independently on a dual-KDC runner
@@ -19,7 +19,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: ${{ inputs.suite == 'smb-lisa-preflight' && 'smb-lisa-preflight' || 'deepsync-lab' }}
+  group: ${{ endsWith(inputs.suite, '-preflight') && 'smb-lisa-preflight' || 'deepsync-lab' }}
   cancel-in-progress: false
 
 jobs:
@@ -217,7 +217,7 @@ jobs:
       ref: ${{ github.sha }}
 
   smb-lisa-preflight:
-    if: inputs.suite == 'smb-lisa-preflight'
+    if: endsWith(inputs.suite, '-preflight')
     runs-on: [self-hosted, linux, x64, terrasync-lab, terrasync-rs]
     timeout-minutes: 10
     steps:
@@ -227,10 +227,36 @@ jobs:
           path: smb-lisa-preflight
       - name: Validate only the new cases without executing the lab driver
         working-directory: smb-lisa-preflight
-        run: python3 tests/lab/fault-injection/nightly.py --suite smb-lisa-preflight
+        env:
+          FI_SUITE: ${{ inputs.suite }}
+        run: python3 tests/lab/fault-injection/nightly.py --suite "$FI_SUITE"
+
+  fault-plan:
+    if: ${{ !endsWith(inputs.suite, '-preflight') }}
+    runs-on: ubuntu-latest
+    outputs:
+      shards: ${{ steps.plan.outputs.shards }}
+    steps:
+      - id: plan
+        env:
+          FI_SUITE: ${{ inputs.suite || 'all' }}
+        run: |
+          python3 - <<'PYTHON'
+          import json, os
+          count = 1 if os.environ["FI_SUITE"] == "smb-lisa" else 48
+          with open(os.environ["GITHUB_OUTPUT"], "a") as out:
+              print("shards=" + json.dumps([f"{i}/{count}" for i in range(count)]), file=out)
+          PYTHON
 
   fault-injection:
-    if: inputs.suite != 'smb-lisa-preflight'
+    needs: fault-plan
+    strategy:
+      # A lab must recover before the next shard may touch its nodes.
+      max-parallel: 1
+      fail-fast: true
+      matrix:
+        shard: ${{ fromJSON(needs.fault-plan.outputs.shards) }}
+    if: ${{ !endsWith(inputs.suite, '-preflight') }}
     runs-on: [self-hosted, linux, x64, deepsync-isolated-lab]
     timeout-minutes: 350
     env:
@@ -242,7 +268,7 @@ jobs:
       - uses: actions/checkout@v5
         with:
           persist-credentials: false
-      - if: inputs.suite != 'smb-lisa'
+      - if: github.event_name == 'schedule' || inputs.suite == 'all'
         run: python3 -m unittest discover -s tests/lab/fault-injection
       - run: cargo build --locked --release --features lab-fault-injection --bin deepsync
       - name: Build scan and migration callback entrypoints for the isolated driver
@@ -269,16 +295,17 @@ jobs:
           printf 'RUST_MIN_STACK=8388608\n' >> "$GITHUB_ENV"
       - name: Run selected fault and recovery cases
         env:
-          FI_SUITE_REPORT: ${{ runner.temp }}/fault-${{ github.run_id }}-${{ github.run_attempt }}.json
+          FI_SHARD: ${{ matrix.shard }}
+          FI_SUITE_REPORT: ${{ runner.temp }}/fault-${{ github.run_id }}-${{ github.run_attempt }}-${{ strategy.job-index }}.json
           FI_SUITE: ${{ inputs.suite || 'all' }}
         run: |
           export DEEPSYNC_BIN="$PWD/target/release/deepsync"
           export FI_LOCK_FILE="$RUNNER_TEMP/fi-case-$GITHUB_RUN_ID.lock"
-          flock --wait 300 /tmp/terrasync-lab-tests.lock python3 tests/lab/fault-injection/nightly.py --suite "$FI_SUITE"
+          flock --wait 300 /tmp/terrasync-lab-tests.lock python3 tests/lab/fault-injection/nightly.py --suite "$FI_SUITE" --shard "$FI_SHARD"
       - name: Upload only the sanitized per-case report
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: fault-results-${{ github.run_id }}-${{ github.run_attempt }}
-          path: ${{ runner.temp }}/fault-${{ github.run_id }}-${{ github.run_attempt }}.json
+          name: fault-results-${{ github.run_id }}-${{ github.run_attempt }}-${{ strategy.job-index }}
+          path: ${{ runner.temp }}/fault-${{ github.run_id }}-${{ github.run_attempt }}-${{ strategy.job-index }}.json
           if-no-files-found: error

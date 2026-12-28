@@ -1,0 +1,19 @@
+{
+  "schema_version": 1,
+  "profiles": {
+    "local": "LOC",
+    "nfs3": "NFS3",
+    "nfs40": "NFS40",
+    "nfs41": "NFS41",
+    "cifs_fas2750": "CIFS",
+    "s3_standard": "S3",
+    "s3_dxn": "S3DXN",
+    "hdfs": "HDFS"
+  },
+  "phases": ["scan.full", "scan.incremental", "scan.resume", "migrate.full", "migrate.incremental", "migrate.resume"],
+  "faults": ["normal", "business-loss", "management-loss", "node-power", "cluster-power"],
+  "roles": ["before-start", "executor", "peer"],
+  "nodes": [0, 1, 2],
+  "exclude_existing": "smb-lisa.json",
+  "expected_cases": 2706
+}
