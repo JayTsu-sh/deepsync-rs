@@ -68,3 +68,12 @@ class TransportEvents(unittest.TestCase):
         replies = iter([[{"result": 1}], [{"result": 1}], [{"execution_id": "prior"}]])
         with self.assertRaisesRegex(ValueError, "invalid interrupted execution"):
             network.migration_progress(sql, "db", 8, 2, "prior")
+
+    def test_resume_observes_partial_bytes_only_during_prepared_successor(self):
+        for size in (0, 64 * 1024**2, 96 * 1024**2):
+            replies = iter([[{"result": 1}], [{"result": 1}], [{"execution_id": "second"}]])
+            point = network.migration_progress(lambda _: next(replies), "db", 8, 2, "first", lambda: size)
+            if size == 64 * 1024**2:
+                self.assertEqual(point, dict(unit="bytes", progress=2/3, checkpoint=size))
+            else:
+                self.assertIsNone(point)

@@ -230,6 +230,25 @@ def task_failure(output, code):
     return ValueError(f"task exit={code}, markers={','.join(found) or 'unknown'}")
 
 
+def resumed_prefix(target, dst, minimum):
+    """Read the actual D7 destination checkpoint while the successor is prepared."""
+    if isinstance(dst, Objects):
+        part = dst.checkpoint()
+        size = part[1] if part else 0
+    else:
+        name = b"large.bin"
+        digest = b3(b"data-mover/artifact-name/v1\0" + len(name).to_bytes(8, "little") + name)[:32]
+        pointer = target / "transfer" / (".data-mover-" + digest + ".pointer")
+        if isinstance(dst, HdfsTree):
+            dst.pointer(pointer)
+        try:
+            size = prefix_at(pointer)
+        finally:
+            if isinstance(dst, HdfsTree):
+                pointer.unlink(missing_ok=True)
+    return size if size >= minimum else 0
+
+
 def interrupt_copy(command, env, work, target, source, objects=None):
     name = b"large.bin"
     digest = b3(b"data-mover/artifact-name/v1\0" + len(name).to_bytes(8, "little") + name)[:32]
@@ -501,10 +520,12 @@ read_timeout = 30
                     require(int(first["sequence"]) == 1 and first["phase"] == "prepared", "interrupted generation")
                     rounds.append(dict(stage="interrupted", execution=first["execution_id"], generation=1,
                                        checkpoint_before=before))
-                prior = None
+                prior = read_prefix = None
                 if case["phase"] == "migrate.resume" and (power_copy or network_scan):
                     env["LAB_COPY_RESULT_QOS"] = "4MiB/s"
                     prior = rounds[0]["execution"]
+                    def read_prefix():
+                        return resumed_prefix(target, dst, rounds[0]["checkpoint_before"])
                 if case["phase"] == "scan.resume" and not restart:
                     env["LAB_SCAN_CALLBACK_RESUME"] = "1"
                     interrupted = interrupt_scan(command, env, work, db, sql,
@@ -523,9 +544,9 @@ read_timeout = 30
                     total = len(expected["dirs"]) + len(expected["files"])
                     if not restart:
                         result = guest_copy.power(command, env, work, sql, db, total, out, rounds,
-                                                  case.get("role") == "peer")
+                                                  case.get("role") == "peer", read_prefix)
                     else:
-                        guest_copy.restored(restart, sql, db, total)
+                        guest_copy.restored(restart, sql, db, total, read_prefix)
                         before = rounds[0].get("checkpoint_before")
                         result = sp.run(command, env=env, cwd=work, stdout=sp.PIPE,
                                         stderr=sp.STDOUT, timeout=900)
@@ -537,7 +558,7 @@ read_timeout = 30
                     import guest_network
                     total = len(expected["dirs"]) + len(expected["files"])
                     result = guest_network.run(command, env, work, sql, db, total, case["fault"], interrupted,
-                                               len(rounds) + 1 if migration else None, window, prior)
+                                               len(rounds) + 1 if migration else None, window, prior, read_prefix)
                 else:
                     result = sp.run(command, env=env, cwd=work, stdout=sp.PIPE, stderr=sp.STDOUT,
                                     timeout=100 if degraded else 900)

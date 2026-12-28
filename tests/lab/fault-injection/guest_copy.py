@@ -19,7 +19,7 @@ def prepared(sql, db, sequence):
     return row["execution_id"]
 
 
-def power(command, env, work, sql, db, total, out, rounds, peer):
+def power(command, env, work, sql, db, total, out, rounds, peer, read_prefix=None):
     sequence = len(rounds) + 1
     prior = rounds[0]["execution"] if rounds and rounds[0]["stage"] == "interrupted" else None
     deadline = time.monotonic() + 220
@@ -27,7 +27,7 @@ def power(command, env, work, sql, db, total, out, rounds, peer):
             command, cwd=work, env=env, stdout=trace, stderr=sp.STDOUT) as task:
         try:
             while task.poll() is None and time.monotonic() < deadline:
-                if migration_progress(sql, db, total, sequence, prior):
+                if migration_progress(sql, db, total, sequence, prior, read_prefix):
                     break
                 time.sleep(0.1)
             else:
@@ -39,7 +39,7 @@ def power(command, env, work, sql, db, total, out, rounds, peer):
             task.send_signal(signal.SIGSTOP)
             status = os.waitpid(task.pid, os.WUNTRACED)[1]
             require(os.WIFSTOPPED(status) and os.WSTOPSIG(status) == signal.SIGSTOP, "copy exited")
-            point = migration_progress(sql, db, total, sequence, prior)
+            point = migration_progress(sql, db, total, sequence, prior, read_prefix)
             require(point, "migration finished before interruption")
             if peer:
                 print(json.dumps(dict(progress=point["progress"], hostname=os.uname().nodename)), flush=True)
@@ -47,7 +47,8 @@ def power(command, env, work, sql, db, total, out, rounds, peer):
                 task.send_signal(signal.SIGCONT)
                 return sp.CompletedProcess(command, task.wait(timeout=110), stdout=b"")
             execution = prepared(sql, db, sequence)
-            point.update(durable_rows=point["checkpoint"], generation=sequence, execution=execution)
+            point.update(generation=sequence, execution=execution)
+            point["durable_bytes" if point.get("unit") == "bytes" else "durable_rows"] = point["checkpoint"]
             boot = Path("/proc/sys/kernel/random/boot_id").read_text().strip()
             info = dict(stage=out.name, point=point, rounds=rounds + [dict(stage="interrupted",
                         execution=execution, generation=sequence)], previous=None, interrupted=None)
@@ -68,13 +69,13 @@ def power(command, env, work, sql, db, total, out, rounds, peer):
                 task.wait()
 
 
-def restored(state, sql, db, total):
+def restored(state, sql, db, total, read_prefix=None):
     point = state["point"]
     seq = point["generation"]
     require(prepared(sql, db, seq) == point["execution"], "wrong migration after restart")
     rounds = state.get("rounds", [])
     prior = rounds[0]["execution"] if seq == 2 and rounds and rounds[0]["stage"] == "interrupted" else None
-    observed = migration_progress(sql, db, total, seq, prior)
+    observed = migration_progress(sql, db, total, seq, prior, read_prefix)
     require(observed and observed["checkpoint"] >= point["checkpoint"], "lost migration progress")
     print(json.dumps(dict(snapshot=point, boot=Path("/proc/sys/kernel/random/boot_id").read_text().strip(),
                           durable_after=observed["checkpoint"])), flush=True)

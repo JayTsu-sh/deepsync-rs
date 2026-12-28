@@ -74,7 +74,7 @@ def recovery_events(stream, events):
             events.put(("exhausted", time.monotonic_ns()))
 
 
-def migration_progress(sql, db, total, sequence, prior=None):
+def migration_progress(sql, db, total, sequence, prior=None, read_prefix=None):
     for table in ("base_mig_result", "generations_mig_result"):
         if not sql(f"EXISTS TABLE {db}.{table}")[0]["result"]:
             return None
@@ -91,6 +91,11 @@ def migration_progress(sql, db, total, sequence, prior=None):
         # baseline must never count as progress in the new generation.
         require(sequence == 2 and prior != execution and re.fullmatch("[a-zA-Z0-9_-]+", prior),
                 "invalid interrupted execution")
+        if read_prefix:
+            size = read_prefix()
+            if 0 < size < 96 * 1024**2:
+                return dict(progress=size / (96 * 1024**2), checkpoint=size, unit="bytes")
+            return None
         scope += f" OR (copy_sequence=1 AND copy_execution_id='{prior}')"
     rows, = sql(f"SELECT count() AS n FROM {db}.base_mig_result FINAL WHERE ({scope}) "
                 "AND copy_data_confirmed AND copy_path_confirmed")
@@ -99,7 +104,7 @@ def migration_progress(sql, db, total, sequence, prior=None):
         return dict(progress=count/total, checkpoint=count)
 
 
-def run(command, env, work, sql, db, total, fault, interrupted, sequence=None, window=None, prior=None):
+def run(command, env, work, sql, db, total, fault, interrupted, sequence=None, window=None, prior=None, read_prefix=None):
     def exchange(event):
         if window is not None:
             window.send(event)
@@ -120,7 +125,7 @@ def run(command, env, work, sql, db, total, fault, interrupted, sequence=None, w
         try:
             deadline = time.monotonic() + 180
             while task.poll() is None and time.monotonic() < deadline:
-                point = (migration_progress(sql, db, total, sequence, prior) if sequence
+                point = (migration_progress(sql, db, total, sequence, prior, read_prefix) if sequence
                          else snapshot(sql, db, total))
                 if point and (not interrupted or point["checkpoint"] > int(interrupted["observed_entries"])):
                     break
