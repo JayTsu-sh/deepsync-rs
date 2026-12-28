@@ -275,7 +275,13 @@ jobs:
       - if: github.event_name == 'schedule' || inputs.suite == 'all'
         run: python3 -m unittest discover -s tests/lab/fault-injection
       - name: Resolve runner user services
-        run: echo "XDG_RUNTIME_DIR=/run/user/$(id -u)" >> "$GITHUB_ENV"
+        run: |
+          echo "XDG_RUNTIME_DIR=/run/user/$(id -u)" >> "$GITHUB_ENV"
+          if test -x "$HOME/.cargo/bin/cargo"; then
+            echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          fi
+          echo "CARGO_TARGET_DIR=$HOME/fi-target" >> "$GITHUB_ENV"
+          echo "CARGO_PROFILE_DEV_DEBUG=0" >> "$GITHUB_ENV"
       - if: inputs.suite != 'nfs-lisa'
         run: cargo build --locked --release --features lab-fault-injection --bin deepsync
       - name: Build scan and migration callback entrypoints for the isolated driver
@@ -306,7 +312,7 @@ jobs:
           FI_SUITE_REPORT: ${{ runner.temp }}/fault-${{ github.run_id }}-${{ github.run_attempt }}-${{ strategy.job-index }}.json
           FI_SUITE: ${{ inputs.suite || 'all' }}
         run: |
-          export DEEPSYNC_BIN="$PWD/target/release/deepsync"
+          export DEEPSYNC_BIN="$CARGO_TARGET_DIR/release/deepsync"
           export FI_LOCK_FILE="$RUNNER_TEMP/fi-case-$GITHUB_RUN_ID.lock"
           flock --wait 300 /tmp/terrasync-lab-tests.lock python3 tests/lab/fault-injection/nightly.py --suite "$FI_SUITE" --shard "$FI_SHARD"
       - name: Upload only the sanitized per-case report
