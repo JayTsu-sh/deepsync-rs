@@ -114,6 +114,18 @@ def expected_target(fixture):
     return {path: item["sha256"] for path, item in files.items()}
 
 
+def verify_report(data, errors):
+    report = data["callback"]
+    require(valid_id(data["execution"]) and report["execution"] == data["execution"]
+            and report["errors"] == errors, "callback")
+    require(all(e["category"] in ("task", "entry") for e in errors), "error category")
+    tasks = sum(e["category"] == "task" for e in errors)
+    require(type(report["task_error_count"]) is int and report["task_error_count"] == tasks
+            and type(report["error_count"]) is int and report["error_count"] == len(errors) - tasks,
+            "count")
+    require(data["ch_report"] == report, "ch_report")
+
+
 def verify_sessions(case, sessions):
     endpoints = {side for side, backend in zip(("source", "target"), case["path"].split("->"))
                  if backend == "smb-rs"}
@@ -175,20 +187,17 @@ def verify(case, data, fixture=None):
     verify_sessions(case, data["smb_sessions"])
     errors = data["expected_errors"]
     if fault in ("access-denied", "share-unavailable", "disk-full", "rename-denied", "sharing-violation"):
+        failed = data["fault_round"]
+        require(failed["execution"] != data["execution"] and failed["committed"] is False
+                and failed["exit_code"] != 0, "failed attempt")
         require(errors and all(e["reason"] == fault and e["path"] for e in errors), "cause")
+        verify_report(failed, errors)
+        errors = []
     elif fault == "normal":
         require(not errors, "normal")
     if fault == "session-reset":
         require(not errors and data["reconnected"], "transient")
-    report = data["callback"]
-    require(valid_id(data["execution"]) and report["execution"] == data["execution"]
-            and report["errors"] == errors, "callback")
-    require(all(e["category"] in ("task", "entry") for e in errors), "error category")
-    tasks = sum(e["category"] == "task" for e in errors)
-    require(type(report["task_error_count"]) is int and report["task_error_count"] == tasks
-            and type(report["error_count"]) is int and report["error_count"] == len(errors) - tasks,
-            "count")
-    require(data["ch_report"] == report, "ch_report")
+    verify_report(data, errors)
     expected = data["expected_rows"]
     require(expected and sorted(data["ch_rows"]) == sorted(expected)
             and len(set(expected)) == len(expected), "ch_rows")

@@ -19,8 +19,11 @@ class SuiteReport:
                     row[name] = result[name]
             if isinstance(result.get("ch_rows"), list):
                 row["ch_rows"] = len(result["ch_rows"])
-            for name in ("callback", "ch_report"):
-                report = result.get(name)
+            reports = {key: result.get(key) for key in ("callback", "ch_report")}
+            if isinstance(result.get("fault_round"), dict):
+                for key in ("callback", "ch_report"):
+                    reports["fault_" + key] = result["fault_round"].get(key)
+            for name, report in reports.items():
                 if isinstance(report, dict):
                     row[name] = {k: report[k] for k in ("task_error_count", "error_count")
                                  if type(report.get(k)) is int}

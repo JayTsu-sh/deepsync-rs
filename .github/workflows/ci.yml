@@ -67,6 +67,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v5
+      - name: Validate fault manifests, fixtures and evidence contracts without lab access
+        run: python3 -m unittest discover -s tests/lab/fault-injection
       - name: Scan performance report and gate contract
         run: python3 -m unittest discover -s tests/lab -p "test_scan_performance.py"
       - name: HDFS attempt lifecycle contract
