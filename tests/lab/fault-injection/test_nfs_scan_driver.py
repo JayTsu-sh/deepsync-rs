@@ -29,7 +29,7 @@ class ScanAdapter(unittest.TestCase):
             driver.inventory(self.root, expected)
 
     def test_no_fallback_to_normal(self):
-        for phase, fault in [("scan.resume", "normal"), ("scan.full", "node-power"), ("migrate.full", "normal")]:
+        for phase, fault in [("migrate.resume", "normal"), ("scan.full", "node-power"), ("migrate.full", "normal")]:
             self.scenario.update(phase=phase, fault=fault)
             with self.assertRaisesRegex(ValueError, "unsupported"):
                 driver.run("prepare", self.root, self.request)
@@ -49,3 +49,62 @@ class ScanAdapter(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "unowned"):
                 driver.run("restore", self.root, self.request)
             self.assertTrue((self.root/db).exists())
+
+    def test_copy_requires_confirmed_facts_and_target_bytes(self):
+        target = self.root/"target"
+        target.mkdir()
+        (target/"file").write_bytes(b"a")
+        tree = dict(dirs=[], files={"file": {"sha256": hashlib.sha256(b"a").hexdigest()}})
+        state = dict(scan_state=0, baseline_committed=True, copy_execution_id="exec", copy_baseline_sequence=1)
+        fact = dict(current_state=0, relative_path="file", copy_execution_id="exec", copy_sequence=1,
+                    copy_path_confirmed=True, copy_data_confirmed=True)
+        final = dict(migration=dict(generation=1, phase="completed", execution_id="exec"),
+                     detail=dict(error_count=0), task_error_count=0)
+
+        def check():
+            def sql(query):
+                return [state] if ".state_" in query else [fact]
+            return driver.check_copy(sql, "db", "baseline", final, tree, target, {"baseline": tree}, [])
+
+        self.assertEqual(check(), ["file"])
+        fact["copy_data_confirmed"] = False
+        with self.assertRaisesRegex(ValueError, "copy facts"):
+            check()
+        fact["copy_data_confirmed"] = True
+        (target/"file").write_bytes(b"b")
+        with self.assertRaisesRegex(ValueError, "hash"):
+            check()
+
+    def test_terminal_sequences_and_redelivery(self):
+        import json
+        def terminal(seq):
+            return dict(callback_identity=dict(attempt_id="one", sequence=seq), task_error_count=0,
+                        detail=dict(error_count=0), generation_commit_result="committed")
+        first, last = terminal(9), terminal(10)
+        def sql(_):
+            return [dict(payload_json=json.dumps(dict(payload_json=json.dumps(r)))) for r in (last, first)]
+        self.assertEqual(driver.match_reports(sql, "db", "job", [first, last, first]), (last, last))
+        with self.assertRaisesRegex(ValueError, "conflicting delivery"):
+            driver.match_reports(sql, "db", "job", [first, dict(first, extra=True)])
+        with patch.object(driver.time, "sleep"):
+            with self.assertRaisesRegex(ValueError, "differ"):
+                driver.match_reports(sql, "db", "job", [first])
+
+    def test_resume_requires_nonempty_partial_cursor(self):
+        row = dict(saved=1, phase=0, observed_entries="100")
+        self.assertTrue(driver.partial(row, 1000))
+        for change in [dict(saved=0), dict(phase=2), dict(observed_entries="0"), dict(observed_entries=1000)]:
+            self.assertFalse(driver.partial(dict(row, **change), 1000))
+
+    def test_durable_pointer_requires_checkpoint_and_checksum(self):
+        pointer = self.root/"sample.pointer"
+        self.assertEqual(driver.prefix_at(pointer), 0)
+        size = 64 * 1024**2
+        header = b"DMDPTR02" + bytes([1]) + bytes(67) + size.to_bytes(8, "little")
+        encoded = header + bytes([1, 0, 0, 0, 42]) + bytes(32)
+        pointer.write_bytes(encoded)
+        with patch.object(driver, "b3", return_value=bytes(32).hex()):
+            self.assertEqual(driver.prefix_at(pointer), size)
+            pointer.write_bytes(encoded[:-1] + b"x")
+            with self.assertRaisesRegex(ValueError, "checksum"):
+                driver.prefix_at(pointer)
