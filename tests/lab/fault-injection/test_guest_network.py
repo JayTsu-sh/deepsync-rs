@@ -24,3 +24,15 @@ class TransportEvents(unittest.TestCase):
             b"ClickHouse connection recovery finished\n"), events)
         self.assertEqual(events.get_nowait()[0], "exhausted")
         self.assertIsNone(events.get_nowait()[2])
+
+    def test_migration_requires_current_execution_and_partial_confirmations(self):
+        for n in (0, 23, 100):
+            replies = iter([[{"result": 1}], [{"result": 1}], [{"execution_id": "current"}], [{"n": n}]])
+            queries = []
+            def sql(statement):
+                queries.append(statement)
+                return next(replies)
+            point = network.migration_progress(sql, "test_db", 100, 2)
+            self.assertIn("copy_sequence=2", queries[-1])
+            self.assertIn("copy_execution_id='current'", queries[-1])
+            self.assertEqual(point and point["progress"], 0.23 if n == 23 else None)

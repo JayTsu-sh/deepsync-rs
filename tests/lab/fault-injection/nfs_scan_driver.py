@@ -2,6 +2,7 @@
 """Normal NFS scan and migration adapter. Requires an isolated, empty database per invocation."""
 from concurrent.futures import ThreadPoolExecutor
 import hashlib
+import guest_session
 import json
 import os
 from pathlib import Path
@@ -275,6 +276,13 @@ def run(action, work, request, *, guest=None):
     peer = (guest is not None and case["fault"] == "node-power" and case.get("role") == "peer"
             and case["phase"] in ("scan.full", "scan.incremental", "scan.resume")
             and case["path"] in ("local->local", "nfs3->local", "nfs40->local", "nfs41->local"))
+    if migration and guest is not None:
+        degraded = (case["fault"] == "node-power" and case.get("role") == "before-start"
+                    and case["path"] == "local->nfs41")
+        network_scan = (case["fault"] == "business-loss"
+                        and case["path"] in ("nfs3->nfs40", "nfs40->nfs41"))
+    runner_network = guest is None and guest_session.runner_network(case)
+    network_scan = network_scan or runner_network
     restart = guest.restart if power_scan else None
     require(degraded or power_scan or peer or network_scan or (case["fault"] == "normal" and (case["phase"] in ("scan.full", "scan.incremental", "scan.resume") or
             (migration and case["path"] in ("nfs3->nfs41", "nfs40->s3_standard",
@@ -394,149 +402,159 @@ read_timeout = 30
     if hdfs:
         with config.open("a") as handle:
             handle.write(hdfs.config())
-    job = work / "jobs" / job_id
-    job.mkdir(parents=True, exist_ok=bool(restart))
-    interrupted = restart["interrupted"] if restart else None
-    previous = restart["previous"] if restart else None
-    rounds = restart["rounds"] if restart else []
-    for stage in ("baseline", "after") if "after" in fixture else ("baseline",):
-        if restart:
-            if stage != restart["stage"]:
-                continue
-        elif stage == "baseline":
-            require(root.is_dir(), "missing isolated root")
-            for directory in fixture["baseline"]["dirs"]:
-                (root / directory).mkdir(parents=True, exist_ok=True)
-            with ThreadPoolExecutor(16) as pool:
-                list(pool.map(lambda f: shutil.copyfile(data / stage / f, root / f), fixture["baseline"]["files"]))
-        else:
-            for change in fixture["changes"]:
-                path = root / change["path"]
-                if change["operation"] == "delete":
-                    path.unlink()
-                elif change["operation"] == "rename":
-                    path.rename(root / change["to"])
+    def workload(window):
+        job = work / "jobs" / job_id
+        job.mkdir(parents=True, exist_ok=bool(restart))
+        interrupted = restart["interrupted"] if restart else None
+        previous = restart["previous"] if restart else None
+        rounds = restart["rounds"] if restart else []
+        for stage in ("baseline", "after") if "after" in fixture else ("baseline",):
+            if restart:
+                if stage != restart["stage"]:
+                    continue
+            elif stage == "baseline":
+                require(root.is_dir(), "missing isolated root")
+                for directory in fixture["baseline"]["dirs"]:
+                    (root / directory).mkdir(parents=True, exist_ok=True)
+                with ThreadPoolExecutor(16) as pool:
+                    list(pool.map(lambda f: shutil.copyfile(data / stage / f, root / f), fixture["baseline"]["files"]))
+            else:
+                for change in fixture["changes"]:
+                    path = root / change["path"]
+                    if change["operation"] == "delete":
+                        path.unlink()
+                    elif change["operation"] == "rename":
+                        path.rename(root / change["to"])
+                    else:
+                        shutil.copyfile(data / stage / change["path"], path)
+            expected = fixture[stage]
+            inventory(root, expected)
+            if src:
+                src.stage(root, fixture, stage)
+                src.read_tree(expected)
+            out = work / ("restarted" if restart else stage)
+            out.mkdir()
+            with capture(out) as port:
+                env = dict(os.environ, CARGO_MANIFEST_DIR=str(out/"fixture"), RUST_MIN_STACK="8388608")
+                cb = f"http://127.0.0.1:{port}/callback"
+                if migration:
+                    env.update(LAB_COPY_RESULT_CONFIG=str(config), LAB_COPY_RESULT_JOB_DIR=str(job),
+                               LAB_COPY_RESULT_SOURCE=source, LAB_COPY_RESULT_TARGET=target_url,
+                               LAB_COPY_RESULT_CALLBACK=cb, LAB_COPY_RESULT_RESUME="1")
+                    if isinstance(dst, Objects) and case["phase"] != "migrate.resume":
+                        env.pop("LAB_COPY_RESULT_RESUME", None)
+                    test = "copy_generation_callback_entrypoint"
                 else:
-                    shutil.copyfile(data / stage / change["path"], path)
-        expected = fixture[stage]
-        inventory(root, expected)
-        if src:
-            src.stage(root, fixture, stage)
-            src.read_tree(expected)
-        out = work / ("restarted" if restart else stage)
-        out.mkdir()
-        with capture(out) as port:
-            env = dict(os.environ, CARGO_MANIFEST_DIR=str(out/"fixture"), RUST_MIN_STACK="8388608")
-            cb = f"http://127.0.0.1:{port}/callback"
+                    env.update(LAB_SCAN_CALLBACK_CONFIG=str(config), LAB_SCAN_CALLBACK_JOB_DIR=str(job),
+                               LAB_SCAN_CALLBACK_SOURCE=source, LAB_SCAN_CALLBACK_URL=cb)
+                    test = "scan_generation_callback_entrypoint"
+                command = [env[binary], "--ignored", "--exact", test, "--nocapture"]
+                if case["phase"] == "migrate.resume":
+                    before = interrupt_copy(command, env, work, target, root, dst)
+                    first, = sql(f"SELECT sequence,execution_id,JSONExtractString(descriptor,'phase') AS phase "
+                                 f"FROM {db}.generations_mig_result FINAL")
+                    require(int(first["sequence"]) == 1 and first["phase"] == "prepared", "interrupted generation")
+                    rounds.append(dict(stage="interrupted", execution=first["execution_id"], generation=1,
+                                       checkpoint_before=before))
+                if case["phase"] == "scan.resume" and not restart:
+                    env["LAB_SCAN_CALLBACK_RESUME"] = "1"
+                    interrupted = interrupt_scan(command, env, work, db, sql,
+                                                 len(expected["dirs"]) + len(expected["files"]))
+                if power_scan and stage == ("after" if "after" in fixture else "baseline"):
+                    import guest_checkpoint
+                    env["LAB_SCAN_CALLBACK_RESUME"] = "1"
+                    total = len(expected["dirs"]) + len(expected["files"])
+                    if not restart:
+                        guest_checkpoint.barrier(command, env, work, sql, db, total, out, previous, rounds, interrupted)
+                    guest_checkpoint.check_restored(restart, sql, db, total)
+                if degraded and stage == ("after" if "after" in fixture else "baseline"):
+                    guest.before_start(sql, db)
+                if peer and stage == ("after" if "after" in fixture else "baseline"):
+                    import guest_checkpoint
+                    total = len(expected["dirs"]) + len(expected["files"])
+                    result = guest_checkpoint.peer_scan(command, env, work, sql, db, total, interrupted)
+                elif network_scan and stage == ("after" if "after" in fixture else "baseline"):
+                    import guest_network
+                    total = len(expected["dirs"]) + len(expected["files"])
+                    result = guest_network.run(command, env, work, sql, db, total, case["fault"], interrupted,
+                                               len(rounds) + 1 if migration else None, window)
+                else:
+                    result = sp.run(command, env=env, cwd=work, stdout=sp.PIPE, stderr=sp.STDOUT,
+                                    timeout=100 if degraded else 900)
+                if result.returncode:
+                    print(failed_terminal(out, sql, db, job_id), file=sys.stderr)
+                    raise task_failure(result.stdout, result.returncode)
+            finals = [r for r in map(json.loads, (out/"callback.jsonl").read_text().splitlines()) if r["is_final"]]
+            final, archived = match_reports(sql, db, job_id, finals)
+            attempt = final["callback_identity"]["attempt_id"]
+            require(not final["task_error_count"] and not final["detail"]["error_count"], "unexpected errors")
             if migration:
-                env.update(LAB_COPY_RESULT_CONFIG=str(config), LAB_COPY_RESULT_JOB_DIR=str(job),
-                           LAB_COPY_RESULT_SOURCE=source, LAB_COPY_RESULT_TARGET=target_url,
-                           LAB_COPY_RESULT_CALLBACK=cb, LAB_COPY_RESULT_RESUME="1")
-                if isinstance(dst, Objects) and case["phase"] != "migrate.resume":
-                    env.pop("LAB_COPY_RESULT_RESUME", None)
-                test = "copy_generation_callback_entrypoint"
-            else:
-                env.update(LAB_SCAN_CALLBACK_CONFIG=str(config), LAB_SCAN_CALLBACK_JOB_DIR=str(job),
-                           LAB_SCAN_CALLBACK_SOURCE=source, LAB_SCAN_CALLBACK_URL=cb)
-                test = "scan_generation_callback_entrypoint"
-            command = [env[binary], "--ignored", "--exact", test, "--nocapture"]
-            if case["phase"] == "migrate.resume":
-                before = interrupt_copy(command, env, work, target, root, dst)
-                first, = sql(f"SELECT sequence,execution_id,JSONExtractString(descriptor,'phase') AS phase "
-                             f"FROM {db}.generations_mig_result FINAL")
-                require(int(first["sequence"]) == 1 and first["phase"] == "prepared", "interrupted generation")
-                rounds.append(dict(stage="interrupted", execution=first["execution_id"], generation=1,
-                                   checkpoint_before=before))
-            if case["phase"] == "scan.resume" and not restart:
-                env["LAB_SCAN_CALLBACK_RESUME"] = "1"
-                interrupted = interrupt_scan(command, env, work, db, sql,
-                                             len(expected["dirs"]) + len(expected["files"]))
-            if power_scan and stage == ("after" if "after" in fixture else "baseline"):
-                import guest_checkpoint
-                env["LAB_SCAN_CALLBACK_RESUME"] = "1"
-                total = len(expected["dirs"]) + len(expected["files"])
-                if not restart:
-                    guest_checkpoint.barrier(command, env, work, sql, db, total, out, previous, rounds, interrupted)
-                guest_checkpoint.check_restored(restart, sql, db, total)
-            if degraded and stage == ("after" if "after" in fixture else "baseline"):
-                guest.before_start(sql, db)
-            if peer and stage == ("after" if "after" in fixture else "baseline"):
-                import guest_checkpoint
-                total = len(expected["dirs"]) + len(expected["files"])
-                result = guest_checkpoint.peer_scan(command, env, work, sql, db, total, interrupted)
-            elif network_scan and stage == ("after" if "after" in fixture else "baseline"):
-                import guest_network
-                total = len(expected["dirs"]) + len(expected["files"])
-                result = guest_network.run(command, env, work, sql, db, total, case["fault"], interrupted)
-            else:
-                result = sp.run(command, env=env, cwd=work, stdout=sp.PIPE, stderr=sp.STDOUT,
-                                timeout=100 if degraded else 900)
-            if result.returncode:
-                print(failed_terminal(out, sql, db, job_id), file=sys.stderr)
-                raise task_failure(result.stdout, result.returncode)
-        finals = [r for r in map(json.loads, (out/"callback.jsonl").read_text().splitlines()) if r["is_final"]]
-        final, archived = match_reports(sql, db, job_id, finals)
-        attempt = final["callback_identity"]["attempt_id"]
-        require(not final["task_error_count"] and not final["detail"]["error_count"], "unexpected errors")
+                if dst:
+                    retained = {**fixture["baseline"]["files"], **expected["files"]}
+                    dst.read_tree(dict(dirs=expected["dirs"], files=retained), target)
+                    if isinstance(dst, Objects):
+                        require(not dst.uploads(), "multipart leftovers")
+                paths = check_copy(sql, db, stage, final, expected, target, fixture, rounds)
+                continue
+            state, = sql(f"SELECT generation AS scan_state,epoch AS scan_epoch FROM {db}.state FINAL WHERE job_id='scan_result'")
+            require(int(state["scan_epoch"]) > 0, "epoch")
+            if previous:
+                require(int(state["scan_epoch"]) > int(previous["scan_epoch"]) and state["scan_state"] != previous["scan_state"], "advance")
+            rows = sql(f"SELECT relative_path,size,is_regular_file,current_state FROM {db}.base FINAL WHERE job_id='scan_result' AND is_deleted=0")
+            require(all(r["current_state"] == state["scan_state"] for r in rows), "generation")
+            files = {r["relative_path"]: int(r["size"]) for r in rows if r["is_regular_file"]}
+            require(files == {p: f["size"] for p, f in expected["files"].items()}, "CH files")
+            cursor, = sql(f"SELECT phase,observed_entries,incremental,event_time FROM {db}.scan_resume FINAL WHERE job_id='scan_result'")
+            require(cursor["phase"] == 2, "scan not completed")
+            require(int(cursor["event_time"]) == int(state["scan_epoch"]), "publication epoch")
+            require(bool(cursor["incremental"]) == (stage == "after"), "round kind")
+            paths = [r["relative_path"] for r in rows]
+            require(sorted(paths) == sorted(expected["dirs"] + list(expected["files"])), "CH paths")
+            require(int(cursor["observed_entries"]) == len(paths), "cursor count")
+            rounds.append(dict(stage=stage, attempt=attempt, epoch=state["scan_epoch"], generation=state["scan_state"],
+                               paths=len(paths), files=len(files), observed=int(cursor["observed_entries"]),
+                               archive_equal=archived == final, task_errors=final["task_error_count"],
+                               entry_errors=final["detail"]["error_count"]))
+            previous = state
+        def report(r):
+            return dict(execution=r["callback_identity"]["attempt_id"], task_error_count=r["task_error_count"],
+                        error_count=r["detail"]["error_count"], errors=[])
+        evidence = dict(id=manifest["id"], rounds=rounds, case=case, execution=attempt, exit_code=result.returncode,
+                    dataset_sha256=hashlib.sha256(payload).hexdigest(), observed_profiles=observed,
+                    observed_paths=src.read_tree(expected) if src else inventory(root, expected), baseline_committed=bool(rounds), delta_applied=stage=="after",
+                    callback=report(final), ch_report=report(archived), expected_errors=[],
+                    expected_rows=expected["dirs"] + list(expected["files"]), ch_rows=paths,
+                    committed=final["generation_commit_result"] == "committed")
         if migration:
-            if dst:
-                retained = {**fixture["baseline"]["files"], **expected["files"]}
-                dst.read_tree(dict(dirs=expected["dirs"], files=retained), target)
-                if isinstance(dst, Objects):
-                    require(not dst.uploads(), "multipart leftovers")
-            paths = check_copy(sql, db, stage, final, expected, target, fixture, rounds)
-            continue
-        state, = sql(f"SELECT generation AS scan_state,epoch AS scan_epoch FROM {db}.state FINAL WHERE job_id='scan_result'")
-        require(int(state["scan_epoch"]) > 0, "epoch")
-        if previous:
-            require(int(state["scan_epoch"]) > int(previous["scan_epoch"]) and state["scan_state"] != previous["scan_state"], "advance")
-        rows = sql(f"SELECT relative_path,size,is_regular_file,current_state FROM {db}.base FINAL WHERE job_id='scan_result' AND is_deleted=0")
-        require(all(r["current_state"] == state["scan_state"] for r in rows), "generation")
-        files = {r["relative_path"]: int(r["size"]) for r in rows if r["is_regular_file"]}
-        require(files == {p: f["size"] for p, f in expected["files"].items()}, "CH files")
-        cursor, = sql(f"SELECT phase,observed_entries,incremental,event_time FROM {db}.scan_resume FINAL WHERE job_id='scan_result'")
-        require(cursor["phase"] == 2, "scan not completed")
-        require(int(cursor["event_time"]) == int(state["scan_epoch"]), "publication epoch")
-        require(bool(cursor["incremental"]) == (stage == "after"), "round kind")
-        paths = [r["relative_path"] for r in rows]
-        require(sorted(paths) == sorted(expected["dirs"] + list(expected["files"])), "CH paths")
-        require(int(cursor["observed_entries"]) == len(paths), "cursor count")
-        rounds.append(dict(stage=stage, attempt=attempt, epoch=state["scan_epoch"], generation=state["scan_state"],
-                           paths=len(paths), files=len(files), observed=int(cursor["observed_entries"]),
-                           archive_equal=archived == final, task_errors=final["task_error_count"],
-                           entry_errors=final["detail"]["error_count"]))
-        previous = state
-    def report(r):
-        return dict(execution=r["callback_identity"]["attempt_id"], task_error_count=r["task_error_count"],
-                    error_count=r["detail"]["error_count"], errors=[])
-    evidence = dict(id=manifest["id"], rounds=rounds, case=case, execution=attempt, exit_code=result.returncode,
-                dataset_sha256=hashlib.sha256(payload).hexdigest(), observed_profiles=observed,
-                observed_paths=src.read_tree(expected) if src else inventory(root, expected), baseline_committed=bool(rounds), delta_applied=stage=="after",
-                callback=report(final), ch_report=report(archived), expected_errors=[],
-                expected_rows=expected["dirs"] + list(expected["files"]), ch_rows=paths,
-                committed=final["generation_commit_result"] == "committed")
-    if migration:
-        def hashes(folder):
-            return {str(p.relative_to(folder)): hashlib.sha256(p.read_bytes()).hexdigest()
-                    for p in folder.rglob("*") if p.is_file()}
-        evidence.update(source_hashes=hashes(root), target_hashes=hashes(target),
-                        partial_files=[str(p.relative_to(target)) for p in target.rglob("*.part")],
-                        premature_commit=len(rounds) != int(final["migration"]["generation"]))
-    else:
-        evidence.update(premature_commit=int(cursor["observed_entries"]) < len(paths),
-                        premature_delete=not set(expected["files"]).issubset(paths),
-                        checkpoint=int(cursor["observed_entries"]))
-    if case["phase"] == "migrate.resume":
-        transferred = int(final["detail"]["transferred_bytes"])
-        total = sum(f["size"] for f in expected["files"].values())
-        require(0 < transferred <= total - before, "recovery did not reuse durable bytes")
-        if isinstance(dst, Objects):
-            evidence.update(multipart_checkpoint_persisted=True, remaining_uploads=dst.uploads())
-        evidence.update(transferred_after_resume=transferred, checkpoint_before=before, checkpoint_file="transfer/large.bin", resume_started=True)
-    if interrupted:
-        require(cursor["event_time"] == interrupted["event_time"], "restarted instead of resuming")
-        evidence.update(checkpoint_before=int(interrupted["observed_entries"]), resume_started=True)
-    return evidence
+            def hashes(folder):
+                return {str(p.relative_to(folder)): hashlib.sha256(p.read_bytes()).hexdigest()
+                        for p in folder.rglob("*") if p.is_file()}
+            evidence.update(source_hashes=hashes(root), target_hashes=hashes(target),
+                            partial_files=[str(p.relative_to(target)) for p in target.rglob("*.part")],
+                            premature_commit=len(rounds) != int(final["migration"]["generation"]))
+        else:
+            evidence.update(premature_commit=int(cursor["observed_entries"]) < len(paths),
+                            premature_delete=not set(expected["files"]).issubset(paths),
+                            checkpoint=int(cursor["observed_entries"]))
+        if case["phase"] == "migrate.resume":
+            transferred = int(final["detail"]["transferred_bytes"])
+            total = sum(f["size"] for f in expected["files"].values())
+            require(0 < transferred <= total - before, "recovery did not reuse durable bytes")
+            if isinstance(dst, Objects):
+                evidence.update(multipart_checkpoint_persisted=True, remaining_uploads=dst.uploads())
+            evidence.update(transferred_after_resume=transferred, checkpoint_before=before, checkpoint_file="transfer/large.bin", resume_started=True)
+        if interrupted:
+            require(cursor["event_time"] == interrupted["event_time"], "restarted instead of resuming")
+            evidence.update(checkpoint_before=int(interrupted["observed_entries"]), resume_started=True)
+        return evidence
+
+    if runner_network:
+        with guest_session.NetworkWindow(manifest["id"], db) as window:
+            result = workload(window)
+            result.update(window.evidence)
+            return result
+    return workload(None)
+
 
 
 if __name__ == "__main__":

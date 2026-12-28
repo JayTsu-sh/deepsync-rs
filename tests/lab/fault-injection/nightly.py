@@ -285,7 +285,9 @@ def run_isolated(c, summary=None):
     evidence = engine.EVIDENCE_ROOT / uuid.uuid4().hex / c.id
     verdict = dict(case_id=c.id, started_at=engine.utcnow(), status="failed")
     try:
-        if os.getenv("FI_LEASE_SOCKET") and (lab_session.nfs_case(c) or lab_session.object_case(c) or lab_session.hdfs_case(c)):
+        if os.getenv("FI_LEASE_SOCKET") and (lab_session.nfs_case(c) or lab_session.object_case(c) or lab_session.hdfs_case(c)
+                or (guest_session.runner_network(c.raw.get("scenario") or {})
+                    and Path(os.getenv("FI_GUEST_SOCKET", "")).is_socket())):
             with lab_session.lease(c) as adapter:
                 isolated(adapter, {"manifest": c.raw}, evidence)
         elif guest_session.supports(c) and Path(os.getenv("FI_GUEST_SOCKET", "")).is_socket():
@@ -346,9 +348,15 @@ def protocol_inventory():
     return cases
 
 
+def network_inventory():
+    cases = [c for c in protocol_inventory() if guest_session.runner_network(c.raw["scenario"])]
+    require(len(cases) == 48, "runner network inventory")
+    return cases
+
+
 def guest_inventory():
     cases = [case for case in protocol_inventory() if guest_session.supports(case)]
-    require(len(cases) == 48, "guest inventory")
+    require(len(cases) == 55, "guest inventory")
     return cases
 
 
@@ -396,7 +404,7 @@ def preflight(cases):
 def select_ids(cases, suite, raw):
     if not raw:
         return cases
-    require(suite in ("nfs-lisa", "object-lisa", "hdfs-lisa", "guest-lisa"), "case selection requires a scoped suite")
+    require(suite in ("nfs-lisa", "object-lisa", "hdfs-lisa", "guest-lisa", "network-lisa"), "case selection requires a scoped suite")
     ids = [part.strip() for part in raw.split(",")]
     require(len(set(ids)) == len(ids) and set(ids) <= {case.id for case in cases},
             "unknown or duplicated case ID")
@@ -413,10 +421,10 @@ def partition(cases, shard):
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--shard", help="zero-based index/count, e.g. 0/6")
-    parser.add_argument("--suite", choices=["all", "guest-lisa", "nfs-lisa", "object-lisa", "hdfs-lisa", "smb-lisa", "smb-lisa-preflight", "protocol-lisa", "protocol-lisa-preflight"], default="all")
+    parser.add_argument("--suite", choices=["all", "network-lisa", "guest-lisa", "nfs-lisa", "object-lisa", "hdfs-lisa", "smb-lisa", "smb-lisa-preflight", "protocol-lisa", "protocol-lisa-preflight"], default="all")
     args = parser.parse_args()
     suite = args.suite
-    inventory = {"all": engine.load_cases, "guest-lisa": guest_inventory, "nfs-lisa": nfs_inventory, "object-lisa": object_inventory, "hdfs-lisa": hdfs_inventory, "smb-lisa": smb_inventory, "protocol-lisa": protocol_inventory}
+    inventory = {"all": engine.load_cases, "guest-lisa": guest_inventory, "network-lisa": network_inventory, "nfs-lisa": nfs_inventory, "object-lisa": object_inventory, "hdfs-lisa": hdfs_inventory, "smb-lisa": smb_inventory, "protocol-lisa": protocol_inventory}
     cases = inventory[suite.removesuffix("-preflight")]()
     require(all(c.gate == "nightly" for c in cases), "non-nightly case")
     if suite == "all":

@@ -8,10 +8,10 @@ on:
       suite:
         description: Select all, original SMB cases, protocol extensions, or a read-only preflight
         type: choice
-        options: [all, guest-lisa, nfs-lisa, object-lisa, hdfs-lisa, smb-lisa, smb-lisa-preflight, protocol-lisa, protocol-lisa-preflight]
+        options: [all, network-lisa, guest-lisa, nfs-lisa, object-lisa, hdfs-lisa, smb-lisa, smb-lisa-preflight, protocol-lisa, protocol-lisa-preflight]
         default: all
       case_ids:
-        description: Optional comma-separated IDs within a normal suite or guest-lisa
+        description: Optional comma-separated IDs within a normal suite, guest-lisa or network-lisa
         type: string
         default: ""
       certify_hdfs_kdcs:
@@ -23,7 +23,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: ${{ endsWith(inputs.suite, '-preflight') && 'smb-lisa-preflight' || (inputs.suite == 'guest-lisa' || inputs.suite == 'nfs-lisa' || inputs.suite == 'object-lisa' || inputs.suite == 'hdfs-lisa') && 'deepsync-isolated-normal' || 'deepsync-lab' }}
+  group: ${{ endsWith(inputs.suite, '-preflight') && 'smb-lisa-preflight' || (inputs.suite == 'network-lisa' || inputs.suite == 'guest-lisa' || inputs.suite == 'nfs-lisa' || inputs.suite == 'object-lisa' || inputs.suite == 'hdfs-lisa') && 'deepsync-isolated-normal' || 'deepsync-lab' }}
   cancel-in-progress: false
 
 jobs:
@@ -291,7 +291,7 @@ jobs:
           fi
           echo "CARGO_TARGET_DIR=$HOME/fi-target" >> "$GITHUB_ENV"
           echo "CARGO_PROFILE_DEV_DEBUG=0" >> "$GITHUB_ENV"
-      - if: inputs.suite != 'guest-lisa' && inputs.suite != 'nfs-lisa' && inputs.suite != 'object-lisa' && inputs.suite != 'hdfs-lisa'
+      - if: inputs.suite != 'network-lisa' && inputs.suite != 'guest-lisa' && inputs.suite != 'nfs-lisa' && inputs.suite != 'object-lisa' && inputs.suite != 'hdfs-lisa'
         run: cargo build --locked --release --features lab-fault-injection --bin deepsync
       - name: Build scan and migration callback entrypoints for the isolated driver
         shell: bash
@@ -316,7 +316,7 @@ jobs:
           export_callback copy_generation_result copy_generation_callback_entrypoint LAB_COPY_RESULT_CALLBACK_DRIVER
           printf 'RUST_MIN_STACK=8388608\n' >> "$GITHUB_ENV"
       - name: Build independent HDFS fixture reader
-        if: inputs.suite == 'hdfs-lisa' || inputs.suite == 'all' || inputs.suite == 'protocol-lisa' || github.event_name == 'schedule'
+        if: inputs.suite == 'network-lisa' || inputs.suite == 'hdfs-lisa' || inputs.suite == 'all' || inputs.suite == 'protocol-lisa' || github.event_name == 'schedule'
         run: |
           cargo build --locked -p app --example lab_hdfs_tree
           echo "FI_HDFS_HELPER=$CARGO_TARGET_DIR/debug/examples/lab_hdfs_tree" >> "$GITHUB_ENV"
@@ -332,7 +332,7 @@ jobs:
           FI_SUITE: ${{ inputs.suite || 'all' }}
         run: |
           export DEEPSYNC_BIN="$CARGO_TARGET_DIR/release/deepsync"
-          if [[ "$FI_SUITE" == hdfs-lisa || "$FI_SUITE" == object-lisa || "$FI_SUITE" == all || "$FI_SUITE" == protocol-lisa ]]; then
+          if [[ "$FI_SUITE" == network-lisa || "$FI_SUITE" == hdfs-lisa || "$FI_SUITE" == object-lisa || "$FI_SUITE" == all || "$FI_SUITE" == protocol-lisa ]]; then
             source tests/lab/common.sh
             require_s3_credentials
             export LAB_S3_ENDPOINT="http://$LAB_SOURCE_DATA:9000" LAB_S3_BUCKET=labenv-s3

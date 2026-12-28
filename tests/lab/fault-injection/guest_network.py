@@ -37,7 +37,32 @@ def recovery_events(stream, events):
             events.put(("exhausted", time.monotonic_ns()))
 
 
-def run(command, env, work, sql, db, total, fault, interrupted):
+def migration_progress(sql, db, total, sequence):
+    for table in ("base_mig_result", "generations_mig_result"):
+        if not sql(f"EXISTS TABLE {db}.{table}")[0]["result"]:
+            return None
+    active = sql(f"SELECT execution_id FROM {db}.generations_mig_result FINAL "
+                 f"WHERE sequence={sequence} AND JSONExtractString(descriptor,'phase')='prepared'")
+    if not active:
+        return None
+    item, = active
+    execution = item["execution_id"]
+    require(re.fullmatch("[a-zA-Z0-9_-]+", execution), "execution id")
+    rows, = sql(f"SELECT count() AS n FROM {db}.base_mig_result FINAL WHERE copy_sequence={sequence} "
+                f"AND copy_execution_id='{execution}' AND copy_data_confirmed AND copy_path_confirmed")
+    count = int(rows["n"])
+    if 0 < count < total:
+        return dict(progress=count/total, checkpoint=count)
+
+
+def run(command, env, work, sql, db, total, fault, interrupted, sequence=None, window=None):
+    def exchange(event):
+        if window is not None:
+            window.send(event)
+            return window.read()["permit"]
+        print(json.dumps(event), flush=True)
+        return sys.stdin.readline().strip()
+
     target = HOSTS[fault]
     other, = [host for host in HOSTS.values() if host != target]
     require(ping(target) and ping(other), "missing network baseline")
@@ -51,33 +76,40 @@ def run(command, env, work, sql, db, total, fault, interrupted):
         try:
             deadline = time.monotonic() + 180
             while task.poll() is None and time.monotonic() < deadline:
-                point = snapshot(sql, db, total)
+                point = (migration_progress(sql, db, total, sequence) if sequence
+                         else snapshot(sql, db, total))
                 if point and (not interrupted or point["checkpoint"] > int(interrupted["observed_entries"])):
                     break
                 time.sleep(0.15)
             else:
                 raise ValueError("missing active scan")
             require(events.empty() and task.poll() is None, "failure before injection")
-            print(json.dumps(dict(network_ready=target, progress=point["progress"])), flush=True)
-            signal = sys.stdin.readline().strip()
+            signal = exchange(dict(network_ready=target, progress=point["progress"]))
             require(signal in ("disconnected", "rehearse"), "missing network permit")
             if signal == "disconnected":
                 require(not ping(target) and ping(other), "network isolation")
-                print(json.dumps(dict(link_down=True, other_network_up=True)), flush=True)
+                if window:
+                    window.send(dict(link_down=True, other_network_up=True))
+                else:
+                    print(json.dumps(dict(link_down=True, other_network_up=True)), flush=True)
                 event = events.get(timeout=30)
                 require(event[0] == "detected", "missing transport detection")
-                print(json.dumps(dict(detected=True, other_network_up=True)), flush=True)
-                require(sys.stdin.readline().strip() == "reconnected", "missing recovery permit")
+                require(exchange(dict(detected=True, other_network_up=True)) == "reconnected", "missing recovery permit")
                 end = events.get(timeout=8)
                 print(f"transport status={end[0]} elapsed_ms={(end[1]-event[1])//1000000}", file=sys.stderr)
                 if end[0] != "finished":
                     # The exhausted attempt must finish reporting before cleanup.
                     task.wait(timeout=90)
+                    require(not window, "network recovery exhausted")
                     print(json.dumps(dict(exhausted=True, exit_code=task.returncode)), flush=True)
                 else:
                     require(end[2] is not None, "recovery not observed")
                     require(ping(target) and ping(other), "network still down")
-                    print(json.dumps(dict(recovery_ms=end[2])), flush=True)
+                    if window:
+                        window.send(dict(recovery_ms=end[2]))
+                        window.evidence = window.read()["evidence"]
+                    else:
+                        print(json.dumps(dict(recovery_ms=end[2])), flush=True)
             task.wait(timeout=180)
             return sp.CompletedProcess(command, task.returncode, stdout=b"")
         finally:

@@ -52,7 +52,11 @@ def main():
     os.environ.update(FI_CH_SESSION=str(session), LAB_SCAN_CALLBACK_DRIVER=str(work.parent/"scan.sh"),
                       FI_NFS_ROOT="/mnt/fi8-nfs41", NO_PROXY="*", no_proxy="*")
     spec = info["manifest"]
-    source = spec["scenario"]["path"].split("->")[0]
+    source, destination = spec["scenario"]["path"].split("->")
+    if spec["scenario"]["phase"].startswith("migrate."):
+        os.environ.update(LAB_COPY_RESULT_CALLBACK_DRIVER=str(work.parent/"copy.sh"),
+                          FI_NFS_TARGET="/mnt/fi8-" + destination,
+                          PATH=str(work.parent) + os.pathsep + os.environ["PATH"])
     if source in ("nfs3", "nfs40", "nfs41"):
         os.environ["FI_NFS_ROOT"] = "/mnt/fi8-" + source
     require(prepare(work/"dataset", spec["keywords"]["dataset"]) == info["dataset_sha256"], "fixture")
