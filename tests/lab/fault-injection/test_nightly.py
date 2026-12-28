@@ -9,7 +9,7 @@ SESSIONS = {"source": dict(dialect="3.1.1", signing_required=True, signed=True)}
 class Contracts(unittest.TestCase):
     def test_inventory(self):
         cases = list(n.matrix())
-        self.assertEqual(2862, len({str(c) for c in cases}))
+        self.assertEqual(351, len({str(c) for c in cases}))
         cases = [c for c in cases if "protocol_code" not in c]
         self.assertEqual(156, len({str(c) for c in cases}))
         for phase in n.PHASES:

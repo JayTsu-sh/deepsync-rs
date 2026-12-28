@@ -243,7 +243,7 @@ jobs:
         run: |
           python3 - <<'PYTHON'
           import json, os
-          count = 1 if os.environ["FI_SUITE"] == "smb-lisa" else 48
+          count = 1 if os.environ["FI_SUITE"] == "smb-lisa" else 6
           with open(os.environ["GITHUB_OUTPUT"], "a") as out:
               print("shards=" + json.dumps([f"{i}/{count}" for i in range(count)]), file=out)
           PYTHON

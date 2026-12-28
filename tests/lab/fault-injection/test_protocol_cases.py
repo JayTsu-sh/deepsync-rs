@@ -1,5 +1,8 @@
 """Cross-check every protocol/phase against the product matrix and existing IDs."""
+import csv
+import io
 import itertools
+import inventory
 import json
 from pathlib import Path
 import sys
@@ -19,7 +22,7 @@ class ProtocolMatrix(unittest.TestCase):
         cls.extra = n.protocol_inventory()
         cls.original = n.smb_inventory()
 
-    def test_full_cartesian_product_without_overlap(self):
+    def test_existing_and_supplemental_endpoint_coverage(self):
         shell = (ROOT.parent / "run-single-process-matrix.sh").read_text()
         storage = shell.split("profiles=(", 1)[1].split(")", 1)[0].split()
         self.assertEqual(len(storage), 8)
@@ -31,15 +34,42 @@ class ProtocolMatrix(unittest.TestCase):
             key = (s["phase"], case.keywords["protocol_path"][0], s["fault"], s.get("node"), s.get("role"))
             self.assertNotIn(key, keys)
             keys.add(key)
-        expected = set()
+        extensions = (ROOT.parent / "scan_generation_result.py").read_text()
+        for label in ("extension-full", "extension-incremental", "extension-recovered"):
+            self.assertIn(label, extensions)
         for phase in n.PHASES:
-            for src, dst in itertools.product(storage, ["local"] if phase.startswith("scan.") else storage):
-                path = f"{src}->{dst}"
-                for fault in ("normal", "business-loss", "management-loss", "cluster-power"):
-                    expected.add((phase, path, fault, None, None))
-                for node, role in itertools.product(range(3), ("before-start", "executor", "peer")):
-                    expected.add((phase, path, "node-power", node, role))
-        self.assertEqual(expected, keys)
+            for fault in ("normal", "business-loss", "management-loss", "cluster-power", "node-power"):
+                rows = [(path.split("->"), node, role) for p, path, f, node, role in keys
+                        if p == phase and f == fault]
+                sources = {pair[0] for pair, _, _ in rows}
+                if phase.startswith("scan.") and fault == "normal":
+                    self.assertNotIn("local", sources)
+                    sources.add("local")  # Existing scan-extensions Nightly job.
+                self.assertEqual(set(storage), sources)
+                if phase.startswith("migrate."):
+                    self.assertEqual(set(storage), {pair[1] for pair, _, _ in rows})
+                if fault == "node-power":
+                    self.assertEqual(set(itertools.product(range(3), ("before-start", "executor", "peer"))),
+                                     {(node, role) for _, node, role in rows})
+                # Removing any extension must leave a source or destination uncovered.
+                for case in self.extra:
+                    scenario = case.raw["scenario"]
+                    if (scenario["phase"], scenario["fault"]) != (phase, fault):
+                        continue
+                    src, dst = case.keywords["protocol_path"][0].split("->")
+                    self.assertTrue(sum(a == src for (a, b), _, _ in rows) == 1 or
+                                    (phase.startswith("migrate.") and
+                                     sum(b == dst for (a, b), _, _ in rows) == 1), case.id)
+
+    def test_integrated_inventory(self):
+        out = io.StringIO()
+        inventory.write(out)
+        rows = list(csv.reader(io.StringIO(out.getvalue())))[1:]
+        self.assertTrue(all((ROOT.parent / r[1]).is_file() for r in rows if r[0].startswith("已有")))
+        self.assertEqual(64, len({r[2] for r in rows if r[1] == "run-single-process-matrix.sh"}))
+        self.assertEqual(23, sum(r[1] == "run-e2e.sh" for r in rows))
+        self.assertCountEqual([r[2] for r in rows if r[0] in ("保留", "本次补缺")],
+                              [c.id for c in n.engine.load_cases()])
 
     def test_real_profiles_and_dataset_contract(self):
         for c in self.extra:
@@ -85,10 +115,10 @@ class ProtocolMatrix(unittest.TestCase):
 
     def test_shards_cover_each_case_once(self):
         for cases in (self.extra, n.engine.load_cases()):
-            shards = [n.partition(cases, f"{i}/48") for i in range(48)]
+            shards = [n.partition(cases, f"{i}/6") for i in range(6)]
             self.assertCountEqual([c.id for shard in shards for c in shard], [c.id for c in cases])
             self.assertLessEqual(max(map(len, shards)), 60)
-            for bad in ("1/1", "-1/48", "0/0"):
+            for bad in ("1/1", "-1/6", "0/0"):
                 with self.assertRaises(ValueError):
                     n.partition(cases, bad)
 

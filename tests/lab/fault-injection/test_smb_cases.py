@@ -18,7 +18,7 @@ class Catalog(unittest.TestCase):
     def test_inventory(self):
         all_cases = nightly.engine.load_cases()
         cases = nightly.smb_inventory()
-        self.assertEqual(len({c.id for c in all_cases}), 2871)
+        self.assertEqual(len({c.id for c in all_cases}), 360)
         self.assertEqual(len(cases), 156)
         counts = collections.Counter(c.keywords["phase"] for c in cases)
         for phase in nightly.PHASES:
@@ -30,7 +30,7 @@ class Catalog(unittest.TestCase):
             self.assertEqual(c.dataset == "D3", c.keywords["phase"] == "migrate.resume")
             self.assertTrue({"callback-payload", "callback-error-count", "ch-rows"} <= set(c.keywords["verify"]))
         report = json.loads(subprocess.check_output([sys.executable, ROOT/"coverage.py", "--json"]))
-        self.assertEqual(report["by_type"], {"FT": 216, "FI": 2654, "MT": 1})
+        self.assertEqual(report["by_type"], {"FT": 48, "FI": 311, "MT": 1})
         self.assertNotIn("FT_STD", str(report["matrix"]["phase_x_protocol_path"]))
 
     def test_explicit_transfer_mode(self):

@@ -321,7 +321,7 @@ def smb_inventory():
 
 def protocol_inventory():
     cases = [c for c in engine.load_cases() if c.source == "manifest/protocol-lisa.json"]
-    require(len(cases) == 2706 and all("protocol_code" in c.raw["scenario"] for c in cases),
+    require(len(cases) == 195 and all("protocol_code" in c.raw["scenario"] for c in cases),
             "protocol inventory")
     return cases
 
@@ -358,7 +358,7 @@ def partition(cases, shard):
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("--shard", help="zero-based index/count, e.g. 0/48")
+    parser.add_argument("--shard", help="zero-based index/count, e.g. 0/6")
     parser.add_argument("--suite", choices=["all", "smb-lisa", "smb-lisa-preflight", "protocol-lisa", "protocol-lisa-preflight"], default="all")
     args = parser.parse_args()
     suite = args.suite

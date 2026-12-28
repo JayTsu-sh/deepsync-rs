@@ -2,24 +2,28 @@
 
 由 .github/workflows/nightly.yml 在专用 deepsync-isolated-lab runner 上串行运行 nightly.py。需要独占网络命名空间、tc 权限、预装 Rust 和带外控制器。禁止把共享 VM 104 或共享集群绑定到该 runner。历史工作区副本只用于查阅旧证据。
 
-清单共 2,871 个编号，含 216 个正常用例、2,654 个故障用例、1 个元用例。3 个使用本地引擎，其余 2,868 个走隔离驱动。coverage.py 只统计 manifest 设计，执行状态看本次 CI 日志和 verdict。缺失驱动返回非零。未部署驱动前不可宣称具备集群验收能力。
+清单共 360 个编号，含 48 个正常用例、311 个故障用例、1 个元用例。3 个使用本地引擎，其余 357 个走隔离驱动。coverage.py 只统计 manifest 设计，执行状态看本次 CI 日志和 verdict。缺失驱动返回非零。未部署驱动前不可宣称具备集群验收能力。
 
 ## Nightly 手动选择
 
 在 workflow_dispatch 中选择 suite。默认 all 和定时触发保留全套流程。smb-lisa 只向 deepsync-isolated-lab 调度新增 156 项。smb-lisa-preflight 在普通 lab runner 校验这批编号、结构、三种夹具及本机驱动可执行性，不调用驱动，不执行 E2E。缺少驱动时退出码为 2。普通 runner 的检查结果只代表该机器，不能证明隔离 runner 已就绪。
 
+## 项目 Nightly 覆盖索引
+
+运行 `python3 inventory.py > inventory.csv` 汇总现有作业和故障清单。套件汇总行不参与用例计数。索引列出测试入口，运行状态须查询对应作业。详见[覆盖取舍](../../../docs/specs/2026-12-24-fault-injection-test-design.md#82-多协议矩阵)。
+
 ## 多协议扩展
 
-[protocol-lisa.json](manifest/protocol-lisa.json) 按 [protocol_cases.py](protocol_cases.py) 展开为 2,706 条新增用例。与原有 156 条按阶段、方向、故障、节点及角色去重。扫描按源端计数，路径中的 local 仅占位。迁移按源、目标有序对计数，同类型两端也要使用独立根目录或前缀。
+[protocol-lisa.json](manifest/protocol-lisa.json) 按 [protocol_cases.py](protocol_cases.py) 展开为 195 条新增用例。按阶段和故障类型检查每个源、目标是否已覆盖，复用原 156 条中的节点角色矩阵及 scan-extensions 的本地扫描。扫描按源端计数，路径中的 local 仅占位。迁移按源、目标有序对计数，同类型两端也要使用独立根目录或前缀。
 
 | 手动选择 | 范围 |
 | --- | --- |
-| protocol-lisa | 只运行本次新增的 273 条扫描和 2,433 条迁移 |
+| protocol-lisa | 只运行本次新增的 102 条扫描和 93 条迁移 |
 | protocol-lisa-preflight | 只核对扩展清单、夹具及本机驱动，不注入故障 |
 | smb-lisa | 原有 156 条，编号和数据集不变 |
 | all 或定时触发 | 上述两组和原有 9 条 |
 
-全套及协议扩展按清单顺序交错拆为 48 个串行批次。用 `--shard 0/48` 可复现第一个批次。单批失败会停止后续批次，未执行的编号不可计作通过。批次各自上传结果。单个隔离环境能否在每晚窗口完成全套仍需实测，禁止为缩短时长在同一集群并发注入。
+全套及协议扩展按清单顺序交错拆为 6 个串行批次。用 `--shard 0/6` 可复现第一个批次。单批失败会停止后续批次，未执行的编号不可计作通过。批次各自上传结果。单个隔离环境能否在每晚窗口完成全套仍需实测，禁止为缩短时长在同一集群并发注入。
 
 扩展用例按 stage.profiles 配置源端和目标端。驱动从真实连接独立记录 observed_profiles，按 source 和 target 核对，扫描只有 source。NFS 版本与 S3 Standard、DXN 必须区分。仅实际包含 CIFS 的路径提交 client=smb-rs 和对应端的 smb_sessions。纯本地路径的断网场景针对 LiSA 网络与依赖，保留对照探针，不能伪造源存储错误。
 
@@ -39,7 +43,7 @@ python3 run-fault-case.py --describe --case FI_PWR-ISYNC_CIFS_LOC-0010
 python3 run-fault-case.py --dry-run --case FI_NET-CSCAN_CIFS-0002
 python3 run-fault-case.py --run --case FT_STD-FSCAN_CIFS-0001
 python3 run-fault-case.py --describe --case FI_NET-ISCAN_HDFS-0101
-python3 run-fault-case.py --describe --case FI_PWR-CSYNC_NFS41_S3DXN-0110
+python3 run-fault-case.py --describe --case FI_PWR-CSYNC_NFS41_NFS3-0110
 python3 nightly.py --suite protocol-lisa-preflight
 python3 coverage.py --json
 python3 -m unittest discover

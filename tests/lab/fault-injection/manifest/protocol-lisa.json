@@ -10,10 +10,43 @@
     "s3_dxn": "S3DXN",
     "hdfs": "HDFS"
   },
-  "phases": ["scan.full", "scan.incremental", "scan.resume", "migrate.full", "migrate.incremental", "migrate.resume"],
-  "faults": ["normal", "business-loss", "management-loss", "node-power", "cluster-power"],
-  "roles": ["before-start", "executor", "peer"],
-  "nodes": [0, 1, 2],
+  "phases": [
+    "scan.full",
+    "scan.incremental",
+    "scan.resume",
+    "migrate.full",
+    "migrate.incremental",
+    "migrate.resume"
+  ],
+  "faults": [
+    "normal",
+    "business-loss",
+    "management-loss",
+    "node-power",
+    "cluster-power"
+  ],
+  "roles": [
+    "before-start",
+    "executor",
+    "peer"
+  ],
+  "nodes": [
+    0,
+    1,
+    2
+  ],
   "exclude_existing": "smb-lisa.json",
-  "expected_cases": 2706
+  "expected_cases": 195,
+  "local_scan_reuse": {
+    "scan.full": "tests/lab/scan_generation_result.py#check_extensions",
+    "scan.incremental": "tests/lab/scan_generation_result.py#check_extensions",
+    "scan.resume": "tests/lab/scan_generation_result.py#check_extensions"
+  },
+  "target_shift": {
+    "normal": 2,
+    "business-loss": 1,
+    "management-loss": 3,
+    "node-power": 2,
+    "cluster-power": 4
+  }
 }
