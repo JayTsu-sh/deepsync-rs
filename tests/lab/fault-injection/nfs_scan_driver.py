@@ -13,6 +13,7 @@ import time
 import urllib.request
 
 from remote_callback import capture
+from object_fixture import Objects
 
 
 def require(ok, field):
@@ -158,7 +159,7 @@ def prefix_at(pointer):
     return int.from_bytes(data[76:84], "little")
 
 
-def interrupt_copy(command, env, work, target, source):
+def interrupt_copy(command, env, work, target, source, objects=None):
     name = b"large.bin"
     digest = b3(b"data-mover/artifact-name/v1\0" + len(name).to_bytes(8, "little") + name)[:32]
     stem = target / "transfer" / (".data-mover-" + digest)
@@ -169,7 +170,12 @@ def interrupt_copy(command, env, work, target, source):
                   stdout=sp.DEVNULL, stderr=sp.DEVNULL) as child:
         try:
             while child.poll() is None and time.monotonic() < deadline:
-                if 64 * 1024**2 <= prefix_at(pointer) < 96 * 1024**2:
+                if objects:
+                    part = objects.checkpoint()
+                    ready = part and 5 * 1024**2 <= part[1] < 96 * 1024**2
+                else:
+                    ready = 64 * 1024**2 <= prefix_at(pointer) < 96 * 1024**2
+                if ready:
                     child.kill()
                     require(child.wait(timeout=10) == -9, "copy interruption")
                     break
@@ -180,6 +186,10 @@ def interrupt_copy(command, env, work, target, source):
             if child.poll() is None:
                 child.kill()
                 child.wait()
+    if objects:
+        persisted = objects.checkpoint()
+        require(persisted and persisted[0] == part[0] and part[1] <= persisted[1] < 96 * 1024**2, "multipart prefix")
+        return persisted[1]
     before = prefix_at(pointer)
     require(64 * 1024**2 <= before < 96 * 1024**2, "durable migration prefix")
     require(stage.stat().st_size >= before and not (target/"transfer/large.bin").exists(), "stage size")
@@ -193,10 +203,9 @@ def run(action, work, request):
     case = manifest["scenario"]
     migration = case["phase"] in ("migrate.full", "migrate.incremental", "migrate.resume")
     require(case["fault"] == "normal" and (case["phase"] in ("scan.full", "scan.incremental", "scan.resume") or
-            (migration and case["path"] == "nfs3->nfs41")), "unsupported scenario")
-    profile = case["path"].split("->")[0]
-    mount = Path(os.environ["FI_NFS_ROOT"])
-    source = nfs_endpoint(profile, mount)
+            (migration and case["path"] in ("nfs3->nfs41", "nfs40->s3_standard",
+                                           "nfs41->s3_dxn", "s3_dxn->nfs3"))), "unsupported scenario")
+    profile, destination_profile = case["path"].split("->")
     binary = "LAB_COPY_RESULT_CALLBACK_DRIVER" if migration else "LAB_SCAN_CALLBACK_DRIVER"
     job_id = "mig_result" if migration else "scan_result"
     session = Path(os.environ["FI_CH_SESSION"])
@@ -210,21 +219,28 @@ def run(action, work, request):
                                      headers={"X-ClickHouse-User": db, "X-ClickHouse-Key": password})
         with urllib.request.urlopen(req, timeout=45) as reply:
             return [json.loads(line) for line in reply]
+    src = Objects(profile, db, "src") if profile.startswith("s3_") else None
+    dst = Objects(destination_profile, db, "dst") if destination_profile.startswith("s3_") else None
+    mount = work if src else Path(os.environ["FI_NFS_ROOT"])
+    source = src.url if src else nfs_endpoint(profile, mount).format(name=db)
     root = mount / db
     roots = [root]
+    objects = [o for o in (src, dst) if o]
     observed = {"source": profile}
     if migration:
-        destination = Path(os.environ["FI_NFS_TARGET"])
+        destination = work if dst else Path(os.environ["FI_NFS_TARGET"])
         target = destination / (db + "_dst")
-        target_url = nfs_endpoint("nfs41", destination).format(name=target.name)
+        target_url = dst.url if dst else nfs_endpoint(destination_profile, destination).format(name=target.name)
         roots.append(target)
-        observed["target"] = "nfs41"
-    ownership = json.dumps([str(path) for path in roots])
+        observed["target"] = destination_profile
+    ownership = json.dumps([str(path) for path in roots] + [[o.host, o.bucket, o.prefix] for o in objects])
     marker = work / "owned-nfs-path"
     timer = "cleanup-" + db
     if action == "prepare":
         require(os.access(os.environ[binary], os.X_OK), "callback binary")
         require(not any(p.exists() for p in roots) and not sql(f"SHOW TABLES FROM {db}"), "dirty session")
+        for obj in objects:
+            require(not obj.objects() and not obj.uploads(), "dirty object prefix")
         created = []
         try:
             for path in roots:
@@ -242,6 +258,8 @@ def run(action, work, request):
         return dict(isolated=True, watchdog_armed=armed)
     require(marker.read_text() == ownership and not any(p.is_symlink() for p in roots), "unowned path")
     if action == "restore":
+        for obj in objects:
+            obj.cleanup()
         for root in roots:
             if not root.exists():
                 continue
@@ -299,6 +317,9 @@ read_timeout = 30
                     shutil.copyfile(data / stage / change["path"], path)
         expected = fixture[stage]
         inventory(root, expected)
+        if src:
+            src.stage(root, fixture, stage)
+            src.read_tree(expected)
         out = work / stage
         out.mkdir()
         with capture(out) as port:
@@ -306,16 +327,18 @@ read_timeout = 30
             cb = f"http://127.0.0.1:{port}/callback"
             if migration:
                 env.update(LAB_COPY_RESULT_CONFIG=str(config), LAB_COPY_RESULT_JOB_DIR=str(job),
-                           LAB_COPY_RESULT_SOURCE=source.format(name=db), LAB_COPY_RESULT_TARGET=target_url,
+                           LAB_COPY_RESULT_SOURCE=source, LAB_COPY_RESULT_TARGET=target_url,
                            LAB_COPY_RESULT_CALLBACK=cb, LAB_COPY_RESULT_RESUME="1")
+                if dst and case["phase"] != "migrate.resume":
+                    env.pop("LAB_COPY_RESULT_RESUME", None)
                 test = "copy_generation_callback_entrypoint"
             else:
                 env.update(LAB_SCAN_CALLBACK_CONFIG=str(config), LAB_SCAN_CALLBACK_JOB_DIR=str(job),
-                           LAB_SCAN_CALLBACK_SOURCE=source.format(name=db), LAB_SCAN_CALLBACK_URL=cb)
+                           LAB_SCAN_CALLBACK_SOURCE=source, LAB_SCAN_CALLBACK_URL=cb)
                 test = "scan_generation_callback_entrypoint"
             command = [env[binary], "--ignored", "--exact", test, "--nocapture"]
             if case["phase"] == "migrate.resume":
-                before = interrupt_copy(command, env, work, target, root)
+                before = interrupt_copy(command, env, work, target, root, dst)
                 first, = sql(f"SELECT sequence,execution_id,JSONExtractString(descriptor,'phase') AS phase "
                              f"FROM {db}.generations_mig_result FINAL")
                 require(int(first["sequence"]) == 1 and first["phase"] == "prepared", "interrupted generation")
@@ -327,7 +350,7 @@ read_timeout = 30
                                              len(expected["dirs"]) + len(expected["files"]))
             result = sp.run(command, env=env, cwd=work, stdout=sp.PIPE, stderr=sp.STDOUT, timeout=900)
             if result.returncode:
-                log = result.stdout.decode(errors="replace").replace(password, "***")
+                log = "" if objects else result.stdout.decode(errors="replace").replace(password, "***")
                 print(next((line[:450] for line in log.splitlines() if line.startswith("Error:")), "task error"), file=sys.stderr)
                 raise ValueError("task failed")
         finals = [r for r in map(json.loads, (out/"callback.jsonl").read_text().splitlines()) if r["is_final"]]
@@ -335,6 +358,10 @@ read_timeout = 30
         attempt = final["callback_identity"]["attempt_id"]
         require(not final["task_error_count"] and not final["detail"]["error_count"], "unexpected errors")
         if migration:
+            if dst:
+                retained = {**fixture["baseline"]["files"], **expected["files"]}
+                dst.read_tree(dict(dirs=expected["dirs"], files=retained), target)
+                require(not dst.uploads(), "multipart leftovers")
             paths = check_copy(sql, db, stage, final, expected, target, fixture, rounds)
             continue
         state, = sql(f"SELECT generation AS scan_state,epoch AS scan_epoch FROM {db}.state FINAL WHERE job_id='scan_result'")
@@ -362,7 +389,7 @@ read_timeout = 30
                     error_count=r["detail"]["error_count"], errors=[])
     evidence = dict(id=manifest["id"], rounds=rounds, case=case, execution=attempt, exit_code=result.returncode,
                 dataset_sha256=hashlib.sha256(payload).hexdigest(), observed_profiles=observed,
-                observed_paths=inventory(root, expected), baseline_committed=bool(rounds), delta_applied=stage=="after",
+                observed_paths=src.read_tree(expected) if src else inventory(root, expected), baseline_committed=bool(rounds), delta_applied=stage=="after",
                 callback=report(final), ch_report=report(archived), expected_errors=[],
                 expected_rows=expected["dirs"] + list(expected["files"]), ch_rows=paths,
                 committed=final["generation_commit_result"] == "committed")
@@ -381,6 +408,8 @@ read_timeout = 30
         transferred = int(final["detail"]["transferred_bytes"])
         total = sum(f["size"] for f in expected["files"].values())
         require(0 < transferred <= total - before, "recovery did not reuse durable bytes")
+        if dst:
+            evidence.update(multipart_checkpoint_persisted=True, remaining_uploads=dst.uploads())
         evidence.update(transferred_after_resume=transferred, checkpoint_before=before, checkpoint_file="transfer/large.bin", resume_started=True)
     if interrupted:
         require(cursor["event_time"] == interrupted["event_time"], "restarted instead of resuming")

@@ -1,0 +1,45 @@
+import hashlib
+import io
+from unittest.mock import Mock
+import unittest
+
+import nightly
+from object_fixture import Objects
+
+
+class ObjectFixtureTests(unittest.TestCase):
+    def setUp(self):
+        self.o = object.__new__(Objects)
+        self.o.bucket = "lab"
+        self.o.prefix = "deepsync-fi/fi8_abcdef012345/src/"
+        self.o.client = Mock()
+        self.o.objects = Mock(return_value=[self.o.prefix+"dir/key"])
+        self.o.uploads = Mock(return_value=[])
+
+    def test_objects_are_independently_read(self):
+        tree = dict(dirs=["dir"], files={"dir/key": dict(sha256=hashlib.sha256(b"ok").hexdigest())})
+        self.o.client.get_object.return_value = {"Body": io.BytesIO(b"ok")}
+        self.assertEqual(self.o.read_tree(tree), ["dir", "dir/key"])
+        self.o.client.get_object.return_value = {"Body": io.BytesIO(b"broken")}
+        with self.assertRaisesRegex(ValueError, "digest"):
+            self.o.read_tree(tree)
+
+    def test_cleanup_refuses_foreign_keys(self):
+        self.o.objects.return_value = ["other/key"]
+        with self.assertRaises(ValueError):
+            self.o.cleanup()
+        self.o.client.delete_objects.assert_not_called()
+
+    def test_partition(self):
+        cases = nightly.object_inventory()
+        self.assertEqual(15, len(cases))
+        self.assertTrue(all(c.raw["scenario"]["fault"] == "normal" for c in cases))
+        self.assertTrue(set(c.id for c in cases).isdisjoint(c.id for c in nightly.nfs_inventory()))
+
+    def test_only_contiguous_parts_count(self):
+        self.o.uploads.return_value = [{"Key": self.o.prefix+"transfer/large.bin", "UploadId": "id"}]
+        part = {"PartNumber": 2, "Size": 8388608}
+        self.o.client.list_parts.return_value = {"Parts": [part]}
+        self.assertIsNone(self.o.checkpoint())
+        part["PartNumber"] = 1
+        self.assertEqual(self.o.checkpoint(), ("id", 8388608))

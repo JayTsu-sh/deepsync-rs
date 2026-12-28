@@ -272,7 +272,7 @@ def run_isolated(c, summary=None):
     evidence = engine.EVIDENCE_ROOT / uuid.uuid4().hex / c.id
     verdict = dict(case_id=c.id, started_at=engine.utcnow(), status="failed")
     try:
-        if os.getenv("FI_LEASE_SOCKET") and lab_session.nfs_case(c):
+        if os.getenv("FI_LEASE_SOCKET") and (lab_session.nfs_case(c) or lab_session.object_case(c)):
             with lab_session.lease(c) as adapter:
                 isolated(adapter, {"manifest": c.raw}, evidence)
         elif not driver or not shutil.which(driver):
@@ -337,6 +337,12 @@ def nfs_inventory():
     return selected
 
 
+def object_inventory():
+    selected = [c for c in protocol_inventory() if lab_session.object_case(c)]
+    require(len(selected) == 15, "S3 inventory")
+    return selected
+
+
 def preflight(cases):
     # No driver calls or changes to any shared storage during preflight.
     driver = os.getenv("LISA_FI_DRIVER")
@@ -370,10 +376,10 @@ def partition(cases, shard):
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--shard", help="zero-based index/count, e.g. 0/6")
-    parser.add_argument("--suite", choices=["all", "nfs-lisa", "smb-lisa", "smb-lisa-preflight", "protocol-lisa", "protocol-lisa-preflight"], default="all")
+    parser.add_argument("--suite", choices=["all", "nfs-lisa", "object-lisa", "smb-lisa", "smb-lisa-preflight", "protocol-lisa", "protocol-lisa-preflight"], default="all")
     args = parser.parse_args()
     suite = args.suite
-    inventory = {"all": engine.load_cases, "nfs-lisa": nfs_inventory, "smb-lisa": smb_inventory, "protocol-lisa": protocol_inventory}
+    inventory = {"all": engine.load_cases, "nfs-lisa": nfs_inventory, "object-lisa": object_inventory, "smb-lisa": smb_inventory, "protocol-lisa": protocol_inventory}
     cases = inventory[suite.removesuffix("-preflight")]()
     require(all(c.gate == "nightly" for c in cases), "non-nightly case")
     if suite == "all":

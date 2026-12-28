@@ -8,7 +8,7 @@ on:
       suite:
         description: Select all, original SMB cases, protocol extensions, or a read-only preflight
         type: choice
-        options: [all, nfs-lisa, smb-lisa, smb-lisa-preflight, protocol-lisa, protocol-lisa-preflight]
+        options: [all, nfs-lisa, object-lisa, smb-lisa, smb-lisa-preflight, protocol-lisa, protocol-lisa-preflight]
         default: all
       certify_hdfs_kdcs:
         description: Verify both HDFS KDCs independently on a dual-KDC runner
@@ -243,7 +243,7 @@ jobs:
         run: |
           python3 - <<'PYTHON'
           import json, os
-          count = 1 if os.environ["FI_SUITE"] in ("smb-lisa", "nfs-lisa") else 6
+          count = 1 if os.environ["FI_SUITE"] in ("smb-lisa", "nfs-lisa", "object-lisa") else 6
           with open(os.environ["GITHUB_OUTPUT"], "a") as out:
               print("shards=" + json.dumps([f"{i}/{count}" for i in range(count)]), file=out)
           PYTHON
@@ -282,7 +282,7 @@ jobs:
           fi
           echo "CARGO_TARGET_DIR=$HOME/fi-target" >> "$GITHUB_ENV"
           echo "CARGO_PROFILE_DEV_DEBUG=0" >> "$GITHUB_ENV"
-      - if: inputs.suite != 'nfs-lisa'
+      - if: inputs.suite != 'nfs-lisa' && inputs.suite != 'object-lisa'
         run: cargo build --locked --release --features lab-fault-injection --bin deepsync
       - name: Build scan and migration callback entrypoints for the isolated driver
         shell: bash
@@ -308,11 +308,20 @@ jobs:
           printf 'RUST_MIN_STACK=8388608\n' >> "$GITHUB_ENV"
       - name: Run selected fault and recovery cases
         env:
+          LAB_DXN_S3_ENDPOINT: ${{ vars.LAB_DXN_NIGHTLY_ENDPOINT }}
+          LAB_DXN_S3_BUCKET: ${{ vars.LAB_DXN_NIGHTLY_BUCKET }}
+          LAB_DXN_S3_ACCESS_KEY: ${{ secrets.LAB_DXN_NIGHTLY_ACCESS_KEY }}
+          LAB_DXN_S3_SECRET_KEY: ${{ secrets.LAB_DXN_NIGHTLY_SECRET_KEY }}
           FI_SHARD: ${{ matrix.shard }}
           FI_SUITE_REPORT: ${{ runner.temp }}/fault-${{ github.run_id }}-${{ github.run_attempt }}-${{ strategy.job-index }}.json
           FI_SUITE: ${{ inputs.suite || 'all' }}
         run: |
           export DEEPSYNC_BIN="$CARGO_TARGET_DIR/release/deepsync"
+          if [[ "$FI_SUITE" == object-lisa || "$FI_SUITE" == all || "$FI_SUITE" == protocol-lisa ]]; then
+            source tests/lab/common.sh
+            require_s3_credentials
+            export LAB_S3_ENDPOINT="http://$LAB_SOURCE_DATA:9000" LAB_S3_BUCKET=labenv-s3
+          fi
           export FI_LOCK_FILE="$RUNNER_TEMP/fi-case-$GITHUB_RUN_ID.lock"
           flock --wait 300 /tmp/terrasync-lab-tests.lock python3 tests/lab/fault-injection/nightly.py --suite "$FI_SUITE" --shard "$FI_SHARD"
       - name: Upload only the sanitized per-case report

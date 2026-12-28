@@ -28,11 +28,19 @@ def nfs_case(case):
     return scenario["path"] == "nfs3->nfs41"
 
 
+def object_case(case):
+    scenario = case.raw.get("scenario", {})
+    return scenario.get("fault") == "normal" and scenario["path"] in (
+        "s3_standard->local", "s3_dxn->local", "nfs40->s3_standard", "nfs41->s3_dxn", "s3_dxn->nfs3")
+
+
 @contextmanager
 def lease(case):
     source, target = case.raw["scenario"]["path"].split("->")
-    config = {"FI_NFS_ROOT": os.environ["FI_MOUNT_" + source.upper()]}
-    if target != "local":
+    config = {}
+    if source.startswith("nfs"):
+        config["FI_NFS_ROOT"] = os.environ["FI_MOUNT_" + source.upper()]
+    if target.startswith("nfs"):
         config["FI_NFS_TARGET"] = os.environ["FI_MOUNT_" + target.upper()]
     with tempfile.TemporaryDirectory() as folder:
         session = Path(folder)/"session"
