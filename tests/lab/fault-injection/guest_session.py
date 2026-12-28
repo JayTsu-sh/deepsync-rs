@@ -10,7 +10,8 @@ def supports(case):
     spec = case.raw.get("scenario") or {}
     if spec.get("phase", "").startswith("migrate.") and "protocol_code" in spec:
         return ((spec["path"] == "local->nfs41" and spec["fault"] == "node-power"
-                 and spec.get("role") == "before-start")
+                 and spec.get("role") in ("before-start", "peer", "executor"))
+                or (spec["path"] == "nfs41->nfs3" and spec["fault"] == "cluster-power")
                 or (spec["path"] in ("nfs3->nfs40", "nfs40->nfs41")
                     and spec["fault"] == "business-loss"))
     return ("protocol_code" in spec and spec["phase"].startswith("scan.")

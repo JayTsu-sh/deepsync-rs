@@ -281,10 +281,14 @@ def run(action, work, request, *, guest=None):
                     and case["path"] == "local->nfs41")
         network_scan = (case["fault"] == "business-loss"
                         and case["path"] in ("nfs3->nfs40", "nfs40->nfs41"))
+    power_copy = (guest is not None and migration and
+                  ((case["fault"] == "cluster-power" and case["path"] == "nfs41->nfs3") or
+                   (case["fault"] == "node-power" and case["path"] == "local->nfs41"
+                    and case["role"] in ("peer", "executor"))))
     runner_network = guest is None and guest_session.runner_network(case)
     network_scan = network_scan or runner_network
-    restart = guest.restart if power_scan else None
-    require(degraded or power_scan or peer or network_scan or (case["fault"] == "normal" and (case["phase"] in ("scan.full", "scan.incremental", "scan.resume") or
+    restart = guest.restart if power_scan or power_copy else None
+    require(degraded or power_scan or power_copy or peer or network_scan or (case["fault"] == "normal" and (case["phase"] in ("scan.full", "scan.incremental", "scan.resume") or
             (migration and case["path"] in ("nfs3->nfs41", "nfs40->s3_standard",
                                            "nfs41->s3_dxn", "s3_dxn->nfs3", "hdfs->nfs40", "s3_standard->hdfs")))), "unsupported scenario")
     profile, destination_profile = case["path"].split("->")
@@ -449,7 +453,7 @@ read_timeout = 30
                                LAB_SCAN_CALLBACK_SOURCE=source, LAB_SCAN_CALLBACK_URL=cb)
                     test = "scan_generation_callback_entrypoint"
                 command = [env[binary], "--ignored", "--exact", test, "--nocapture"]
-                if case["phase"] == "migrate.resume":
+                if case["phase"] == "migrate.resume" and not restart:
                     before = interrupt_copy(command, env, work, target, root, dst)
                     first, = sql(f"SELECT sequence,execution_id,JSONExtractString(descriptor,'phase') AS phase "
                                  f"FROM {db}.generations_mig_result FINAL")
@@ -469,7 +473,18 @@ read_timeout = 30
                     guest_checkpoint.check_restored(restart, sql, db, total)
                 if degraded and stage == ("after" if "after" in fixture else "baseline"):
                     guest.before_start(sql, db)
-                if peer and stage == ("after" if "after" in fixture else "baseline"):
+                if power_copy and stage == ("after" if "after" in fixture else "baseline"):
+                    import guest_copy
+                    total = len(expected["dirs"]) + len(expected["files"])
+                    if not restart:
+                        result = guest_copy.power(command, env, work, sql, db, total, out, rounds,
+                                                  case.get("role") == "peer")
+                    else:
+                        guest_copy.restored(restart, sql, db, total)
+                        before = rounds[0].get("checkpoint_before")
+                        result = sp.run(command, env=env, cwd=work, stdout=sp.PIPE,
+                                        stderr=sp.STDOUT, timeout=900)
+                elif peer and stage == ("after" if "after" in fixture else "baseline"):
                     import guest_checkpoint
                     total = len(expected["dirs"]) + len(expected["files"])
                     result = guest_checkpoint.peer_scan(command, env, work, sql, db, total, interrupted)

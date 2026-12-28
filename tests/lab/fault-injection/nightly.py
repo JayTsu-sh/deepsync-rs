@@ -356,7 +356,7 @@ def network_inventory():
 
 def guest_inventory():
     cases = [case for case in protocol_inventory() if guest_session.supports(case)]
-    require(len(cases) == 55, "guest inventory")
+    require(len(cases) == 60, "guest inventory")
     return cases
 
 
