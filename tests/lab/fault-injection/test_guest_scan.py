@@ -20,7 +20,7 @@ class GuestTest(unittest.TestCase):
             Guest("fi8_0123456789ab", "inject", "127.0.0.1")
 
     def test_guest_only_supports_selected_roles(self):
-        case = dict(phase="scan.full", path="local->local", fault="node-power", role="executor")
+        case = dict(phase="scan.full", path="local->local", fault="node-power", role="unknown")
         with self.assertRaisesRegex(ValueError, "unsupported scenario"):
             nfs_scan_driver.run("prepare", None, dict(manifest=dict(scenario=case)), guest=object())
         case["role"] = "before-start"

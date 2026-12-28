@@ -81,3 +81,31 @@ def check_restored(state, sql, db, total):
     print(json.dumps(dict(snapshot=current, boot=Path("/proc/sys/kernel/random/boot_id").read_text().strip())),
           flush=True)
     require(sys.stdin.readline().strip() == "resume", "resume not authorized")
+
+
+def peer_scan(command, env, work, sql, db, total, interrupted):
+    env = dict(env, DEEPSYNC_LAB_SCAN_CHECKPOINT_EVERY_MS="1", LAB_SCAN_CALLBACK_RESUME="1",
+               DEEPSYNC_LAB_SCAN_PAUSE_AFTER_CHECKPOINT_MS="3000")
+    import tempfile
+    with tempfile.TemporaryFile() as output, sp.Popen(command, cwd=work, env=env,
+                                                     stdout=output, stderr=sp.STDOUT) as task:
+        try:
+            deadline = time.monotonic() + 180
+            while task.poll() is None and time.monotonic() < deadline:
+                point = snapshot(sql, db, total)
+                if point and (not interrupted or point["checkpoint"] > int(interrupted["observed_entries"])):
+                    break
+                time.sleep(0.15)
+            else:
+                raise ValueError("missing active peer scan")
+            require(task.poll() is None, "task exited before injection")
+            print(json.dumps(dict(progress=point["progress"], hostname=os.uname().nodename)), flush=True)
+            require(sys.stdin.readline().strip() == "peer-window", "unexpected peer window")
+            require(task.poll() is None, "task exited before peer outage")
+            task.wait(timeout=110)
+            output.seek(0)
+            return sp.CompletedProcess(command, task.returncode, stdout=output.read())
+        finally:
+            if task.poll() is None:
+                task.kill()
+                task.wait()

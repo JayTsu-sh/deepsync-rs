@@ -1,0 +1,87 @@
+"""Observe scan transport recovery on the surviving executor without logging raw requests."""
+import http.client
+import json
+import queue
+import re
+import subprocess as sp
+import sys
+import threading
+import time
+
+from guest_checkpoint import require, snapshot
+
+
+HOSTS = {"business-loss": "10.20.2.20", "management-loss": "10.131.5.2"}
+
+
+def ping(host):
+    connection = http.client.HTTPConnection(host, 29137, timeout=0.4)
+    try:
+        connection.request("GET", "/ping")
+        reply = connection.getresponse()
+        return reply.status == 200 and reply.read().strip() == b"Ok."
+    except (OSError, http.client.HTTPException):
+        return False
+    finally:
+        connection.close()
+
+
+def recovery_events(stream, events):
+    for line in stream:
+        if b"ClickHouse connection recovery started" in line:
+            events.put(("detected", time.monotonic_ns()))
+        elif b"ClickHouse connection recovery finished" in line:
+            numbers = re.search(rb"recovery_ms=(\d+)", re.sub(rb"\x1b\[[0-9;]*m", b"", line))
+            events.put(("finished", time.monotonic_ns(), int(numbers[1]) if numbers else None))
+        elif b"ClickHouse connection recovery window exhausted" in line:
+            events.put(("exhausted", time.monotonic_ns()))
+
+
+def run(command, env, work, sql, db, total, fault, interrupted):
+    target = HOSTS[fault]
+    other, = [host for host in HOSTS.values() if host != target]
+    require(ping(target) and ping(other), "missing network baseline")
+    events = queue.Queue()
+    env = dict(env, DEEPSYNC_LAB_SCAN_CHECKPOINT_EVERY_MS="1", LAB_SCAN_CALLBACK_RESUME="1",
+               DEEPSYNC_LAB_SCAN_PAUSE_AFTER_CHECKPOINT_MS="1800",
+               DEEPSYNC_LAB_TRACE_RECOVERY="1", RUST_LOG="db::execution::recovery=info")
+    with sp.Popen(command, cwd=work, env=env, stdout=sp.PIPE, stderr=sp.STDOUT) as task:
+        thread = threading.Thread(target=recovery_events, args=(task.stdout, events), daemon=True)
+        thread.start()
+        try:
+            deadline = time.monotonic() + 180
+            while task.poll() is None and time.monotonic() < deadline:
+                point = snapshot(sql, db, total)
+                if point and (not interrupted or point["checkpoint"] > int(interrupted["observed_entries"])):
+                    break
+                time.sleep(0.15)
+            else:
+                raise ValueError("missing active scan")
+            require(events.empty() and task.poll() is None, "failure before injection")
+            print(json.dumps(dict(network_ready=target, progress=point["progress"])), flush=True)
+            signal = sys.stdin.readline().strip()
+            require(signal in ("disconnected", "rehearse"), "missing network permit")
+            if signal == "disconnected":
+                require(not ping(target) and ping(other), "network isolation")
+                print(json.dumps(dict(link_down=True, other_network_up=True)), flush=True)
+                event = events.get(timeout=30)
+                require(event[0] == "detected", "missing transport detection")
+                print(json.dumps(dict(detected=True, other_network_up=True)), flush=True)
+                require(sys.stdin.readline().strip() == "reconnected", "missing recovery permit")
+                end = events.get(timeout=8)
+                print(f"transport status={end[0]} elapsed_ms={(end[1]-event[1])//1000000}", file=sys.stderr)
+                if end[0] != "finished":
+                    # The exhausted attempt must finish reporting before cleanup.
+                    task.wait(timeout=90)
+                    print(json.dumps(dict(exhausted=True, exit_code=task.returncode)), flush=True)
+                else:
+                    require(end[2] is not None, "recovery not observed")
+                    require(ping(target) and ping(other), "network still down")
+                    print(json.dumps(dict(recovery_ms=end[2])), flush=True)
+            task.wait(timeout=180)
+            return sp.CompletedProcess(command, task.returncode, stdout=b"")
+        finally:
+            if task.poll() is None:
+                task.kill()
+                task.wait()
+            thread.join(timeout=3)

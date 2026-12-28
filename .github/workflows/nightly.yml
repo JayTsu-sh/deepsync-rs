@@ -8,10 +8,10 @@ on:
       suite:
         description: Select all, original SMB cases, protocol extensions, or a read-only preflight
         type: choice
-        options: [all, nfs-lisa, object-lisa, hdfs-lisa, smb-lisa, smb-lisa-preflight, protocol-lisa, protocol-lisa-preflight]
+        options: [all, guest-lisa, nfs-lisa, object-lisa, hdfs-lisa, smb-lisa, smb-lisa-preflight, protocol-lisa, protocol-lisa-preflight]
         default: all
       case_ids:
-        description: Optional comma-separated IDs within nfs-lisa, object-lisa or hdfs-lisa
+        description: Optional comma-separated IDs within a normal suite or guest-lisa
         type: string
         default: ""
       certify_hdfs_kdcs:
@@ -23,7 +23,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: ${{ endsWith(inputs.suite, '-preflight') && 'smb-lisa-preflight' || (inputs.suite == 'nfs-lisa' || inputs.suite == 'object-lisa' || inputs.suite == 'hdfs-lisa') && 'deepsync-isolated-normal' || 'deepsync-lab' }}
+  group: ${{ endsWith(inputs.suite, '-preflight') && 'smb-lisa-preflight' || (inputs.suite == 'guest-lisa' || inputs.suite == 'nfs-lisa' || inputs.suite == 'object-lisa' || inputs.suite == 'hdfs-lisa') && 'deepsync-isolated-normal' || 'deepsync-lab' }}
   cancel-in-progress: false
 
 jobs:
@@ -243,16 +243,20 @@ jobs:
     steps:
       - id: plan
         env:
+          FI_CASE_IDS: ${{ inputs.case_ids }}
           FI_SUITE: ${{ inputs.suite || 'all' }}
         run: |
           python3 - <<'PYTHON'
           import json, os
-          count = 1 if os.environ["FI_SUITE"] in ("smb-lisa", "nfs-lisa", "object-lisa", "hdfs-lisa") else 6
+          count = 1 if os.environ["FI_CASE_IDS"] or os.environ["FI_SUITE"] in ("smb-lisa", "nfs-lisa", "object-lisa", "hdfs-lisa") else 6
           with open(os.environ["GITHUB_OUTPUT"], "a") as out:
               print("shards=" + json.dumps([f"{i}/{count}" for i in range(count)]), file=out)
           PYTHON
 
   fault-injection:
+    permissions:
+      contents: read
+      id-token: write
     needs: fault-plan
     strategy:
       # A lab must recover before the next shard may touch its nodes.
@@ -265,6 +269,7 @@ jobs:
     timeout-minutes: 350
     env:
       FI_LEASE_SOCKET: /run/deepsync-fi/lease.sock
+      FI_GUEST_SOCKET: /run/deepsync-fi/guest.sock
       FI_MOUNT_NFS3: /mnt/fi8-nfs3
       FI_MOUNT_NFS40: /mnt/fi8-nfs40
       FI_MOUNT_NFS41: /mnt/fi8-nfs41
@@ -286,7 +291,7 @@ jobs:
           fi
           echo "CARGO_TARGET_DIR=$HOME/fi-target" >> "$GITHUB_ENV"
           echo "CARGO_PROFILE_DEV_DEBUG=0" >> "$GITHUB_ENV"
-      - if: inputs.suite != 'nfs-lisa' && inputs.suite != 'object-lisa' && inputs.suite != 'hdfs-lisa'
+      - if: inputs.suite != 'guest-lisa' && inputs.suite != 'nfs-lisa' && inputs.suite != 'object-lisa' && inputs.suite != 'hdfs-lisa'
         run: cargo build --locked --release --features lab-fault-injection --bin deepsync
       - name: Build scan and migration callback entrypoints for the isolated driver
         shell: bash

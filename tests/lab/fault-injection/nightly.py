@@ -1,6 +1,7 @@
 """Nightly inventory and independent assertions for isolated lab observations."""
 import argparse
 import lab_session
+import guest_session
 import fault_steps
 import importlib
 import shutil
@@ -264,6 +265,21 @@ def isolated(driver, case, evidence=None):
                 raise RuntimeError("restore failed, stop suite and recover lab") from exc
 
 
+def verified_guest(case, evidence):
+    evidence.mkdir(mode=0o700, parents=True)
+    with tempfile.TemporaryDirectory() as work:
+        root = Path(work) / "dataset"
+        digest = prepare(root, case.keywords["dataset"])
+        fixture = json.loads((root/"manifest.json").read_text())
+        final = fixture.get("after", fixture["baseline"])
+        result = guest_session.execute(case)
+        require(result["dataset_sha256"] == digest, "guest dataset")
+        require(sorted(result["observed_paths"]) == sorted(final["dirs"] + list(final["files"])),
+                "guest source inventory")
+        verify({"manifest": case.raw}, result, fixture)
+        (evidence/"run.json").write_text(json.dumps(result))
+
+
 def run_isolated(c, summary=None):
     driver = os.getenv("LISA_FI_DRIVER")
     evidence = engine.EVIDENCE_ROOT / uuid.uuid4().hex / c.id
@@ -272,6 +288,8 @@ def run_isolated(c, summary=None):
         if os.getenv("FI_LEASE_SOCKET") and (lab_session.nfs_case(c) or lab_session.object_case(c) or lab_session.hdfs_case(c)):
             with lab_session.lease(c) as adapter:
                 isolated(adapter, {"manifest": c.raw}, evidence)
+        elif guest_session.supports(c) and Path(os.getenv("FI_GUEST_SOCKET", "")).is_socket():
+            verified_guest(c, evidence)
         elif not driver or not shutil.which(driver):
             evidence.mkdir(mode=0o700, parents=True)
             verdict.update(status="blocked", reason="missing executable LISA_FI_DRIVER")
@@ -328,6 +346,12 @@ def protocol_inventory():
     return cases
 
 
+def guest_inventory():
+    cases = [case for case in protocol_inventory() if guest_session.supports(case)]
+    require(len(cases) == 48, "guest inventory")
+    return cases
+
+
 def nfs_inventory():
     selected = [c for c in protocol_inventory() if lab_session.nfs_case(c)]
     require(len(selected) == 12, "NFS inventory")
@@ -372,7 +396,7 @@ def preflight(cases):
 def select_ids(cases, suite, raw):
     if not raw:
         return cases
-    require(suite in ("nfs-lisa", "object-lisa", "hdfs-lisa"), "case selection requires a normal suite")
+    require(suite in ("nfs-lisa", "object-lisa", "hdfs-lisa", "guest-lisa"), "case selection requires a scoped suite")
     ids = [part.strip() for part in raw.split(",")]
     require(len(set(ids)) == len(ids) and set(ids) <= {case.id for case in cases},
             "unknown or duplicated case ID")
@@ -389,10 +413,10 @@ def partition(cases, shard):
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--shard", help="zero-based index/count, e.g. 0/6")
-    parser.add_argument("--suite", choices=["all", "nfs-lisa", "object-lisa", "hdfs-lisa", "smb-lisa", "smb-lisa-preflight", "protocol-lisa", "protocol-lisa-preflight"], default="all")
+    parser.add_argument("--suite", choices=["all", "guest-lisa", "nfs-lisa", "object-lisa", "hdfs-lisa", "smb-lisa", "smb-lisa-preflight", "protocol-lisa", "protocol-lisa-preflight"], default="all")
     args = parser.parse_args()
     suite = args.suite
-    inventory = {"all": engine.load_cases, "nfs-lisa": nfs_inventory, "object-lisa": object_inventory, "hdfs-lisa": hdfs_inventory, "smb-lisa": smb_inventory, "protocol-lisa": protocol_inventory}
+    inventory = {"all": engine.load_cases, "guest-lisa": guest_inventory, "nfs-lisa": nfs_inventory, "object-lisa": object_inventory, "hdfs-lisa": hdfs_inventory, "smb-lisa": smb_inventory, "protocol-lisa": protocol_inventory}
     cases = inventory[suite.removesuffix("-preflight")]()
     require(all(c.gate == "nightly" for c in cases), "non-nightly case")
     if suite == "all":

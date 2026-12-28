@@ -70,7 +70,7 @@ def main():
         rows = [row for row in map(json.loads, path.read_text().splitlines())
                 if row["is_final"]] if path.exists() else []
         failure = {"error": type(error).__name__, "terminal_count": len(rows)}
-        reasons = ("inconsistent checkpoint rows", "premature commit", "task did not persist a partial scan",
+        reasons = ("network still down", "recovery not observed", "network isolation", "inconsistent checkpoint rows", "premature commit", "task did not persist a partial scan",
                    "invalid snapshot token", "checkpoint or published generation changed during outage",
                    "partial cursor after interruption", "no durable partial checkpoint", "CH paths",
                    "advance", "restarted instead of resuming", "round kind", "scan not completed")

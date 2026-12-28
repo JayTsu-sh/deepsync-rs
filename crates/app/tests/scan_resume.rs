@@ -1105,6 +1105,10 @@ async fn relative_time_keeps_the_original_second_until_the_next_round() -> Resul
 #[tokio::test]
 #[ignore = "run via the isolated scan generation callback lab"]
 async fn scan_generation_callback_entrypoint() -> Result {
+    #[cfg(feature = "lab-fault-injection")]
+    if std::env::var_os("DEEPSYNC_LAB_TRACE_RECOVERY").is_some() {
+        utils::logger::init_test_logging();
+    }
     let config = std::env::var("LAB_SCAN_CALLBACK_CONFIG")?;
     let root = std::env::var("LAB_SCAN_CALLBACK_SOURCE")?;
     let job_dir = std::env::var("LAB_SCAN_CALLBACK_JOB_DIR")?;

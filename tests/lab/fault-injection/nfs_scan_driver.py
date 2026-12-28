@@ -263,13 +263,20 @@ def run(action, work, request, *, guest=None):
     case = manifest["scenario"]
     migration = case["phase"] in ("migrate.full", "migrate.incremental", "migrate.resume")
     degraded = (guest is not None and case["fault"] == "node-power"
-                and case.get("role") == "before-start" and case["phase"] == "scan.full"
-                and case["path"] in ("local->local", "nfs41->local"))
-    power_scan = (guest is not None and case["fault"] == "cluster-power"
+                and case.get("role") == "before-start" and case["phase"].startswith("scan.")
+                and case["path"] in ("local->local", "nfs3->local", "nfs40->local", "nfs41->local"))
+    power_scan = (guest is not None and (case["fault"] == "cluster-power"
+                  or (case["fault"] == "node-power" and case.get("role") == "executor"))
                   and case["phase"] in ("scan.full", "scan.incremental", "scan.resume")
                   and case["path"] in ("local->local", "nfs3->local", "nfs40->local", "nfs41->local"))
+    network_scan = (guest is not None and case["fault"] in ("management-loss", "business-loss")
+                    and case["phase"] in ("scan.full", "scan.incremental", "scan.resume")
+                    and case["path"] in ("local->local", "nfs3->local", "nfs40->local", "nfs41->local"))
+    peer = (guest is not None and case["fault"] == "node-power" and case.get("role") == "peer"
+            and case["phase"] in ("scan.full", "scan.incremental", "scan.resume")
+            and case["path"] in ("local->local", "nfs3->local", "nfs40->local", "nfs41->local"))
     restart = guest.restart if power_scan else None
-    require(degraded or power_scan or (case["fault"] == "normal" and (case["phase"] in ("scan.full", "scan.incremental", "scan.resume") or
+    require(degraded or power_scan or peer or network_scan or (case["fault"] == "normal" and (case["phase"] in ("scan.full", "scan.incremental", "scan.resume") or
             (migration and case["path"] in ("nfs3->nfs41", "nfs40->s3_standard",
                                            "nfs41->s3_dxn", "s3_dxn->nfs3", "hdfs->nfs40", "s3_standard->hdfs")))), "unsupported scenario")
     profile, destination_profile = case["path"].split("->")
@@ -281,6 +288,11 @@ def run(action, work, request, *, guest=None):
     db, password = session.read_text().splitlines()
     require(re.fullmatch("fi8_[0-9a-f]{12}", db) and re.fullmatch("[0-9a-f]{48}", password), "session")
     url = "http://10.43.168.195:8123" if guest else "http://127.0.0.1:29123"
+    task_url = url
+    if network_scan:
+        from guest_network import HOSTS
+        task_url = "http://" + HOSTS[case["fault"]] + ":29137"
+
     def sql(statement):
         req = urllib.request.Request(url, data=(statement + " FORMAT JSONEachRow").encode(),
                                      headers={"X-ClickHouse-User": db, "X-ClickHouse-Key": password})
@@ -372,7 +384,7 @@ batch_size = 100
 [database.clickhouse]
 mode = "cluster"
 cluster = "clickhouse"
-dsn = "{url}"
+dsn = "{task_url}"
 database = "{db}"
 username = "{db}"
 password = "{password}"
@@ -446,10 +458,19 @@ read_timeout = 30
                 if not restart:
                     guest_checkpoint.barrier(command, env, work, sql, db, total, out, previous, rounds, interrupted)
                 guest_checkpoint.check_restored(restart, sql, db, total)
-            if degraded:
+            if degraded and stage == ("after" if "after" in fixture else "baseline"):
                 guest.before_start(sql, db)
-            result = sp.run(command, env=env, cwd=work, stdout=sp.PIPE, stderr=sp.STDOUT,
-                            timeout=100 if degraded else 900)
+            if peer and stage == ("after" if "after" in fixture else "baseline"):
+                import guest_checkpoint
+                total = len(expected["dirs"]) + len(expected["files"])
+                result = guest_checkpoint.peer_scan(command, env, work, sql, db, total, interrupted)
+            elif network_scan and stage == ("after" if "after" in fixture else "baseline"):
+                import guest_network
+                total = len(expected["dirs"]) + len(expected["files"])
+                result = guest_network.run(command, env, work, sql, db, total, case["fault"], interrupted)
+            else:
+                result = sp.run(command, env=env, cwd=work, stdout=sp.PIPE, stderr=sp.STDOUT,
+                                timeout=100 if degraded else 900)
             if result.returncode:
                 print(failed_terminal(out, sql, db, job_id), file=sys.stderr)
                 raise task_failure(result.stdout, result.returncode)
