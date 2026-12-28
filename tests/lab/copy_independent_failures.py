@@ -58,11 +58,9 @@ class FailureRelay(Relay):
         super().handle_database(body)
 
 
-def interrupted(case):
-    case.relay.fault = Fault()
+def interrupted_command(case):
     # 单条批次只用于触发故障轮的并发屏障，避免把注入配置留给正常重跑。
-    config = case.work / "interrupted.toml"
-    config.write_text(case.configs[True].read_text().replace("batch_size = 20", "batch_size = 1"))
+    config = case.write_config("interrupted", retain=True, batch_size=1)
     environment = dict(os.environ, CARGO_MANIFEST_DIR=str(case.work / "interrupted" / "fixture"))
     command = [str(case.binary), "-c", str(config), "sync", "--id", "mig_result",
                *MIRROR_OPTIONS, case.source_uri, str(case.target)]
@@ -72,6 +70,12 @@ def interrupted(case):
                            LAB_COPY_RESULT_JOB_DIR=str(case.work / "jobs" / "replicate_mig_result"),
                            LAB_COPY_RESULT_SOURCE=case.source_uri, LAB_COPY_RESULT_TARGET=str(case.target),
                            LAB_COPY_RESULT_CALLBACK=f"http://127.0.0.1:{case.relay.server_port}/callback")
+    return command, environment
+
+
+def interrupted(case):
+    case.relay.fault = Fault()
+    command, environment = interrupted_command(case)
     with (case.work / "interrupted.log").open("wb") as log:
         result = subprocess.run(command, cwd=case.work, env=environment, stdout=log, stderr=subprocess.STDOUT, timeout=35)
 
