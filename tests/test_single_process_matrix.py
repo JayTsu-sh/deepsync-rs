@@ -653,22 +653,35 @@ class SingleProcessMatrixTest(unittest.TestCase):
         key = "LAB_HDFS_EXPECTED_NAMENODE_PRINCIPALS"
         self.assertIn(f"{key}: ${{{{ secrets.{key} }}}}", matrix)
         self.assertEqual(workflow.count(f"secrets.{key}"), 1)
-        command = textwrap.dedent(matrix.split("        run: |", 1)[1].split("          exec flock", 1)[0])
-        for value in ("", "nn/a@EXAMPLE,nn/b@EXAMPLE"):
-            with self.subTest(configured=bool(value)):
-                env = {key: value, "LAB_DXN_S3_ENDPOINT": "fixture", "LAB_DXN_S3_BUCKET": "fixture",
-                       "LAB_HDFS_NAMESPACE_ANCHOR": "anchor", "LAB_HDFS_BLOCK_POOL_ID": "pool"}
-                result = subprocess.run(
-                    ["bash", "-eu", "-c", command + """
-                        [[ "$LAB_HDFS_NAMESPACE_ANCHOR" == anchor && "$LAB_HDFS_BLOCK_POOL_ID" == pool ]]
-                        if [[ -v LAB_HDFS_EXPECTED_NAMENODE_PRINCIPALS ]]; then
-                          printf '%s' "$LAB_HDFS_EXPECTED_NAMENODE_PRINCIPALS"
-                        else
-                          printf unset
-                        fi
-                    """], env=env, capture_output=True, text=True, check=True,
-                )
-                self.assertEqual(result.stdout, value or "unset")
+        command = textwrap.dedent(matrix.split("        run: |", 1)[1].split("      - name:", 1)[0])
+        command = command.replace("/tmp/terrasync-lab-tests.lock", "fixture.lock")
+        with tempfile.TemporaryDirectory() as directory:
+            lab = pathlib.Path(directory) / "tests" / "lab"
+            lab.mkdir(parents=True)
+            shutil.copy2(LIFECYCLE_PATH, lab)
+            # 保留真实的生产、收尾和发布边界，替换隧道与远端操作。
+            for name, body in {
+                "with-hdfs-tunnel.sh": 'exec "$@"',
+                "run-single-process-matrix.sh": """
+                    [[ "$LAB_HDFS_NAMESPACE_ANCHOR" == anchor && "$LAB_HDFS_BLOCK_POOL_ID" == pool ]]
+                    echo "producer ${LAB_HDFS_EXPECTED_NAMENODE_PRINCIPALS-unset}"
+                    echo "$1" > "$TS_SINGLE_CLAIM_FILE"
+                """,
+                "reconcile-single-process-matrix.sh": 'echo "$2 ${LAB_HDFS_EXPECTED_NAMENODE_PRINCIPALS-unset}"',
+            }.items():
+                script = lab / name
+                script.write_text("#!/bin/bash\nset -eu\n" + body + "\n")
+                script.chmod(0o700)
+            for value in ("", "nn/a@EXAMPLE,nn/b@EXAMPLE"):
+                with self.subTest(configured=bool(value)):
+                    env = {key: value, "RUN_ID": "nightly-fixture", "LAB_DXN_S3_ENDPOINT": "fixture",
+                           "LAB_DXN_S3_BUCKET": "fixture", "LAB_HDFS_NAMESPACE_ANCHOR": "anchor",
+                           "LAB_HDFS_BLOCK_POOL_ID": "pool"}
+                    result = subprocess.run(["bash", "-eu", "-c", command], cwd=directory, env=env,
+                                            capture_output=True, text=True, check=True, timeout=10)
+                    self.assertEqual(result.stdout.splitlines(), [
+                        f"producer {value or 'unset'}", "--hdfs-tunnel unset", "--report-only unset",
+                    ])
 
     def test_hdfs_run_root_preserves_nameservice_case(self):
         command = (
@@ -696,6 +709,7 @@ if sys.argv[1] == "metadata":
     print(json.dumps({"target_directory": os.environ["MOCK_ROOT"] + "/target"}))
 elif sys.argv[1] == "build":
     assert "LAB_CIFS_NIGHTLY_PASSWORD" not in os.environ
+    assert "LAB_HDFS_EXPECTED_NAMENODE_PRINCIPALS" not in os.environ
     open(os.environ["MOCK_ROOT"] + "/built", "w").close()
 else:
     raise AssertionError(sys.argv)
@@ -898,6 +912,7 @@ class MatrixRunnerTest(unittest.TestCase):
             "MOCK_ROOT": str(self.root),
             "TS_SINGLE_DEFER_CIFS": "false",
             "LAB_HDFS_LOCATION": "hdfs://hdfs-fixture/",
+            "LAB_HDFS_EXPECTED_NAMENODE_PRINCIPALS": "nn/fixture@EXAMPLE",
             "LAB_HDFS_ADMIN_USER": "test",
             "LAB_HDFS_CONFIG_DIR": str(self.root),
             "LAB_HDFS_KEYTAB": str(self.root / "test.keytab"),

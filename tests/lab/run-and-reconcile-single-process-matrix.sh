@@ -38,6 +38,8 @@ export TS_SINGLE_CLAIM_FILE
 trap 'rm -f -- "$TS_SINGLE_CLAIM_FILE"' EXIT
 producer_status=0
 run_phase "${producer[@]}" || producer_status=$?
+# NameNode 主体登记仅用于原隧道中的本轮生产和清理。
+unset LAB_HDFS_EXPECTED_NAMENODE_PRINCIPALS
 case "$producer_status" in
   0) outcome=success ;;
   130|143) outcome=cancelled ;;
