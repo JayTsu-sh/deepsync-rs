@@ -4,6 +4,7 @@ import importlib
 import shutil
 from fixtures.smb_tree import prepare
 from smb_cases import PHASES
+from suite_report import SuiteReport
 import json
 import os
 from pathlib import Path
@@ -113,6 +114,16 @@ def expected_target(fixture):
     return {path: item["sha256"] for path, item in files.items()}
 
 
+def verify_sessions(case, sessions):
+    endpoints = {side for side, backend in zip(("source", "target"), case["path"].split("->"))
+                 if backend == "smb-rs"}
+    require(set(sessions) == endpoints, "SMB endpoints")
+    for session in sessions.values():
+        require(session["dialect"] in ("2.0.2", "2.1", "3.0", "3.0.2", "3.1.1"), "SMB dialect")
+        require(type(session["signing_required"]) is bool and type(session["signed"]) is bool
+                and (not session["signing_required"] or session["signed"]), "SMB signing")
+
+
 def verify(case, data, fixture=None):
     if "manifest" in case:
         spec = case["manifest"]
@@ -161,6 +172,7 @@ def verify(case, data, fixture=None):
             require(data["other_network_up"] is True, "network")
             bounded = phase.startswith("scan") and data["dependency"] in ("source", "clickhouse")
             verify_timing(data, 30000, 3000 if bounded else None)
+    verify_sessions(case, data["smb_sessions"])
     errors = data["expected_errors"]
     if fault in ("access-denied", "share-unavailable", "disk-full", "rename-denied", "sharing-violation"):
         require(errors and all(e["reason"] == fault and e["path"] for e in errors), "cause")
@@ -169,8 +181,13 @@ def verify(case, data, fixture=None):
     if fault == "session-reset":
         require(not errors and data["reconnected"], "transient")
     report = data["callback"]
-    require(report["execution"] == data["execution"] and report["errors"] == errors, "callback")
-    require(report["error_count"] == len(errors), "count")
+    require(valid_id(data["execution"]) and report["execution"] == data["execution"]
+            and report["errors"] == errors, "callback")
+    require(all(e["category"] in ("task", "entry") for e in errors), "error category")
+    tasks = sum(e["category"] == "task" for e in errors)
+    require(type(report["task_error_count"]) is int and report["task_error_count"] == tasks
+            and type(report["error_count"]) is int and report["error_count"] == len(errors) - tasks,
+            "count")
     require(data["ch_report"] == report, "ch_report")
     expected = data["expected_rows"]
     require(expected and sorted(data["ch_rows"]) == sorted(expected)
@@ -228,7 +245,7 @@ def isolated(driver, case, evidence=None):
                 raise RuntimeError("restore failed, stop suite and recover lab") from exc
 
 
-def run_isolated(c):
+def run_isolated(c, summary=None):
     driver = os.getenv("LISA_FI_DRIVER")
     evidence = engine.EVIDENCE_ROOT / uuid.uuid4().hex / c.id
     verdict = dict(case_id=c.id, started_at=engine.utcnow(), status="failed")
@@ -246,6 +263,10 @@ def run_isolated(c):
     finally:
         if evidence.is_dir():
             engine.finish_verdict(verdict, evidence, verdict["status"])
+        if summary:
+            observed = evidence / "run.json"
+            result = json.loads(observed.read_text()) if observed.is_file() else None
+            summary.update(c, verdict["status"], result if isinstance(result, dict) else None)
         print(verdict["status"], c.id, verdict.get("reason", ""), evidence)
 
 
@@ -254,13 +275,19 @@ def run_selected(cases, overrides):
         issues = engine.validate_structure(c)
         if issues:
             raise engine.Blocked(f"{c.id}: {issues}")
+    path = os.environ.get("FI_SUITE_REPORT")
+    summary = SuiteReport(path, cases) if path else None
     status = 0
     for c in cases:
+        if summary:
+            summary.update(c, "running")
         if c.id in LOCAL:
             result = engine.run_case(c, overrides)
+            if summary:
+                summary.update(c, {0: "passed", 2: "blocked"}.get(result, "failed"))
         else:
             with engine.acquire_lock():
-                result = run_isolated(c)
+                result = run_isolated(c, summary)
         status = max(status, result)
     return status
 

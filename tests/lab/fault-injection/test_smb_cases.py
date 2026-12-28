@@ -111,8 +111,9 @@ else:
     fixture = json.loads((root / "manifest.json").read_text())["baseline"]
     hashes = {k:v["sha256"] for k,v in fixture["files"].items()}
     paths = sorted(fixture["dirs"] + list(hashes))
-    report = dict(execution="one", errors=[], error_count=0)
+    report = dict(execution="one", errors=[], error_count=0, task_error_count=0)
     print(json.dumps(dict(id=spec["id"], case=spec["scenario"], client="smb-rs",
+        smb_sessions={"source":dict(dialect="3.1.1", signing_required=True, signed=True)},
         dataset_sha256=payload["dataset_sha256"], observed_paths=paths, exit_code=0,
         execution="one", callback=report, ch_report=report, expected_errors=[],
         expected_rows=paths, ch_rows=paths, committed=True, premature_commit=False,

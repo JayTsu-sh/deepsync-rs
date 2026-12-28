@@ -1,0 +1,35 @@
+"""Write a public, allowlisted snapshot after every case, including interrupted suites."""
+import json
+from pathlib import Path
+
+
+class SuiteReport:
+    def __init__(self, path, cases):
+        self.path = Path(path)
+        self.rows = {case.id: {"status": "not_run"} for case in cases}
+        self.save()
+
+    def update(self, case, status, result=None):
+        row = {"status": status}
+        if result:
+            # Never export driver text, target paths, credentials or raw evidence.
+            for name in ("hits", "checkpoint_before", "detected_ms", "injected_ms",
+                         "recovered_or_stopped_ms", "degraded_exit_code"):
+                if type(result.get(name)) is int:
+                    row[name] = result[name]
+            if isinstance(result.get("ch_rows"), list):
+                row["ch_rows"] = len(result["ch_rows"])
+            for name in ("callback", "ch_report"):
+                report = result.get(name)
+                if isinstance(report, dict):
+                    row[name] = {k: report[k] for k in ("task_error_count", "error_count")
+                                 if type(report.get(k)) is int}
+            if type(result.get("committed")) is bool:
+                row["committed"] = result["committed"]
+        self.rows[case.id] = row
+        self.save()
+
+    def save(self):
+        temp = self.path.with_suffix(".tmp")
+        temp.write_text(json.dumps(self.rows, indent=2, sort_keys=True) + "\n")
+        temp.replace(self.path)

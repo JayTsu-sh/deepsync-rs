@@ -8,6 +8,10 @@
 
 在 workflow_dispatch 中选择 suite。默认 all 和定时触发保留全套流程。smb-lisa 只向 deepsync-isolated-lab 调度新增 156 项。smb-lisa-preflight 在普通 lab runner 校验这批编号、结构、三种夹具及本机驱动可执行性，不调用驱动，不执行 E2E。缺少驱动时退出码为 2。普通 runner 的检查结果只代表该机器，不能证明隔离 runner 已就绪。
 
+## 逐项运行记录
+
+Nightly 通过 FI_SUITE_REPORT 指定本次运行独占的 JSON 文件。执行前记录所有已选编号，逐例原子更新 not_run、running、passed、blocked 或 failed。中断留下的 running 和 not_run 均不算通过。CI 只上传编号、状态、计数、时间和提交标志等白名单字段。原始 HTTP、CH、恢复记录及驱动输出保留在隔离环境，不上传共享路径、账号或连接串。
+
 ## 查询和运行
 
 在 tests/lab/fault-injection 目录运行以下命令。
@@ -40,6 +44,8 @@ python3 -m fixtures.smb_tree verify --dir /tmp/fi-example/dataset --datasets D1 
 
 ## 新矩阵的执行约定
 
+- 每个实际 SMB 端点均须提交 smb_sessions，以 source 或 target 为键，双端须同时提供。每项从协商和会话观测提取 dialect（2.0.2、2.1、3.0、3.0.2 或 3.1.1）、signing_required（策略是否要求签名）和 signed（会话是否启用签名）。禁止用配置值代替实测协商结果。
+- callback 和 ch_report 分别从 HTTP 与归档提取 execution、errors、task_error_count、error_count。每条错误按 category 标为 task 或 entry，分别核对任务累计数与条目累计数。expected_errors 使用同样的分类。
 - 每阶段都使用产品内置 smb-rs，记录实际 backend，禁止内核挂载替代。源树包含空文件、空目录、中文、空格、深目录、大文件。迁移增加 SMB 目标及双端组合。增量必须先提交基线，再增删改名、同尺寸覆写。续跑先中断形成非零 checkpoint，随后对恢复轮注入。
 - 普通场景不注入。业务网和管理网分别隔离，保留另一路探针和带外通道。单节点逐台覆盖启动前下电、执行节点中途下电、非执行节点中途下电，核对实际角色。整集群须同时离线，再恢复至健康后复跑。启动前下电用例必须记录降级启动轮的 degraded_execution 和 degraded_exit_code。该轮须退出成功，execution、callback 和 CH 终报须对应同一轮。恢复后重跑只用于排查，不能覆盖降级启动失败。硬断电以带外电源状态为准。进程突然消失时由外部观察者取证，不要求死进程发送回调。
 - SMB 故障由服务端测试共享或隔离代理制造。临时断连恢复不计错，永久权限、共享、配额、发布失败按指定路径和原因计错。终态失败先收集失败轮，恢复后再核最终结果。

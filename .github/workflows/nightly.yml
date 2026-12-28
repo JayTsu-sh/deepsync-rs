@@ -240,6 +240,8 @@ jobs:
       FI_PROC_005_PORT_R2: "49322"
     steps:
       - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
       - if: inputs.suite != 'smb-lisa'
         run: python3 -m unittest discover -s tests/lab/fault-injection
       - run: cargo build --locked --release --features lab-fault-injection --bin deepsync
@@ -267,7 +269,16 @@ jobs:
           printf 'RUST_MIN_STACK=8388608\n' >> "$GITHUB_ENV"
       - name: Run selected fault and recovery cases
         env:
+          FI_SUITE_REPORT: ${{ runner.temp }}/fault-${{ github.run_id }}-${{ github.run_attempt }}.json
           FI_SUITE: ${{ inputs.suite || 'all' }}
         run: |
           export DEEPSYNC_BIN="$PWD/target/release/deepsync"
+          export FI_LOCK_FILE="$RUNNER_TEMP/fi-case-$GITHUB_RUN_ID.lock"
           flock --wait 300 /tmp/terrasync-lab-tests.lock python3 tests/lab/fault-injection/nightly.py --suite "$FI_SUITE"
+      - name: Upload only the sanitized per-case report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: fault-results-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/fault-${{ github.run_id }}-${{ github.run_attempt }}.json
+          if-no-files-found: error

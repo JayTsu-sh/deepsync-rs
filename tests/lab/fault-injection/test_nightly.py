@@ -3,6 +3,9 @@ from unittest.mock import patch
 import nightly as n
 
 
+SESSIONS = {"source": dict(dialect="3.1.1", signing_required=True, signed=True)}
+
+
 class Contracts(unittest.TestCase):
     def test_inventory(self):
         cases = list(n.matrix())
@@ -18,12 +21,14 @@ class Contracts(unittest.TestCase):
 
     def test_invalid_observations(self):
         case = next(c for c in n.matrix() if c["phase"] == "scan.full" and c["fault"] == "normal")
-        report = dict(execution="x", errors=[], error_count=0)
-        data = dict(case=case, client="smb-rs", execution="x", expected_errors=[],
+        report = dict(execution="x", errors=[], error_count=0, task_error_count=0)
+        data = dict(case=case, client="smb-rs", smb_sessions=SESSIONS, execution="x", expected_errors=[],
                     callback=report, ch_report=report, expected_rows=["a"], ch_rows=["a"],
                     committed=True, premature_commit=False, premature_delete=False, checkpoint=1)
         n.verify(case, data)
-        for change in [dict(callback=dict(report, error_count=1)), dict(ch_rows=["a","a"]),
+        for change in [dict(callback=dict(report, error_count=1)), dict(smb_sessions={}),
+                       dict(smb_sessions={"source": dict(SESSIONS["source"], signed=False)}),
+                       dict(callback=dict(report, task_error_count=1)), dict(ch_rows=["a","a"]),
                        dict(ch_report={}), dict(checkpoint=2), dict(client="mount"),
                        dict(callback=dict(report, errors=[{"path":"a"}]))]:
             with self.assertRaises(ValueError):
@@ -41,11 +46,11 @@ class Contracts(unittest.TestCase):
 
     def test_power_evidence(self):
         case = dict(phase="scan.full", path="smb-rs->local", fault="cluster-power")
-        report = dict(execution="new", errors=[], error_count=0)
+        report = dict(execution="new", errors=[], error_count=0, task_error_count=0)
         before = dict(job_id="job", execution="old", progress=0.4, exit_observed=True,
                       exit_ms=1, snapshot_ms=2, generation_before=5, generation_at_snapshot=5,
                       delete_detection_started=False, checkpoint=1, durable_rows=1)
-        data = dict(case=case, client="smb-rs", execution="new", job_id="job",
+        data = dict(case=case, client="smb-rs", smb_sessions=SESSIONS, execution="new", job_id="job",
                     callback=report, ch_report=report, expected_errors=[], expected_rows=["a"],
                     ch_rows=["a"], committed=True, premature_commit=False, premature_delete=False,
                     checkpoint=1, injected="cluster-power", hits=1, progress=0.4, offline=[0,1,2],
@@ -62,8 +67,8 @@ class Contracts(unittest.TestCase):
     def test_healthy_retry_cannot_mask_failed_degraded_start(self):
         case = dict(phase="scan.full", path="smb-rs->local", fault="node-power",
                     role="before-start", node=2)
-        report = dict(execution="first", errors=[], error_count=0)
-        data = dict(case=case, client="smb-rs", execution="first", degraded_execution="first",
+        report = dict(execution="first", errors=[], error_count=0, task_error_count=0)
+        data = dict(case=case, client="smb-rs", smb_sessions=SESSIONS, execution="first", degraded_execution="first",
                     degraded_exit_code=0, callback=report, ch_report=report, expected_errors=[],
                     expected_rows=["file"], ch_rows=["file"], committed=True,
                     premature_commit=False, premature_delete=False, checkpoint=1,
@@ -245,3 +250,37 @@ class Contracts(unittest.TestCase):
         self.assertEqual(kill.call_count, 2)
         self.assertIn("reap failed", results[-2]["detail"])
         processes[1].wait.assert_called_once()
+
+    def test_summary_redacts_observations_and_marks_unfinished(self):
+        cases = n.smb_inventory()[:3]
+        with n.tempfile.TemporaryDirectory() as work:
+            path = n.Path(work) / "results.json"
+            report = n.SuiteReport(path, cases)
+            report.update(cases[0], "failed", dict(ch_rows=["private path"], hits="private host",
+                          callback=dict(task_error_count=2, error_count=0, errors=["private data"])))
+            report.update(cases[1], "running")
+            raw = path.read_text()
+            self.assertNotIn("private", raw)
+            result = n.json.loads(raw)
+            self.assertEqual(result[cases[0].id], dict(status="failed", ch_rows=1,
+                             callback=dict(task_error_count=2, error_count=0)))
+            self.assertEqual(result[cases[1].id]["status"], "running")
+            self.assertEqual(result[cases[2].id]["status"], "not_run")
+
+    def test_double_smb_requires_both_negotiated_sessions(self):
+        case = dict(path="smb-rs->smb-rs")
+        both = dict(SESSIONS, target=dict(dialect="3.0", signing_required=False, signed=False))
+        n.verify_sessions(case, both)
+        for invalid in [SESSIONS, dict(both, target=dict(both["target"], dialect="")),
+                        dict(both, source=dict(SESSIONS["source"], signed=1))]:
+            with self.assertRaises(ValueError):
+                n.verify_sessions(case, invalid)
+
+    def test_missing_driver_summary_includes_only_selected_cases(self):
+        cases = n.smb_inventory()[:2]
+        with n.tempfile.TemporaryDirectory() as work, patch.object(n.engine, "EVIDENCE_ROOT", n.Path(work)), \
+             patch.dict(n.os.environ, {"LISA_FI_DRIVER": "", "FI_SUITE_REPORT": work+"/report.json"}), \
+             patch("builtins.print"):
+            self.assertEqual(n.run_selected(cases, {}), 2)
+            self.assertEqual(n.json.loads((n.Path(work)/"report.json").read_text()),
+                             {c.id: {"status": "blocked"} for c in cases})

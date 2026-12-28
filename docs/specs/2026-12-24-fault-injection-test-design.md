@@ -287,7 +287,7 @@ coverage.py 从同一清单统计设计覆盖。正常用例单列在 normal_cas
   **字节级前缀复用不是产品保证**,`resume-completeness` 为收敛式校验(无残留 + round2 无错误),
   不做字节数断言。
 - 形态声明:已验证为本地目录源(D3)→ 本地目标的 QUIC 分区(lo 机制,任何 root+tc 机器可跑);
-  `nfs3->local` 为目标部署形态,源切换为 NFS 挂载(`10.10.1.12:/srv/nfs/v3`)是 runner 挂接步骤;
+  `nfs3->local` 为目标部署形态,源切换为 NFS 挂载(`<nfs-host>:/srv/nfs/v3`)是 runner 挂接步骤;
   跨主机分区、静默丢包未覆盖(manifest `uncovered` 已声明)。
 
 ### FI_RPC-ISYNC_NFS3_NFS40-0001|nfs3→nfs40 增量迁移,源端 RPC 故障的身份与计数(manifest: migrate-fault)
@@ -382,7 +382,7 @@ coverage.py 从同一清单统计设计覆盖。正常用例单列在 normal_cas
 > 历史调研快照,为 §1/§6/§7 用例选型的证据基线。不随仓库演进更新;行号与结论失效时,以仓库现状重新调研为准。
 
 
-- 分析对象:`/home/github/deepsync-rs`(分支 `test/fork-nightly-lab`,HEAD `468da03`)
+- 分析对象:`deepsync-rs`(分支 `test/fork-nightly-lab`,HEAD `468da03`)
 - 分析问题:
   1. 全量扫描、增量扫描、断点续扫、全量迁移、增量迁移、断点续迁六个场景是否有断网/断电故障注入测试;
   2. 测试是否校验 callback 中的错误信息是否准确;
