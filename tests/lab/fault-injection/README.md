@@ -112,3 +112,14 @@ LISA_FI_DRIVER="$PWD/nfs_scan_driver.py" python3 run-fault-case.py --run --case 
 ### LiSA 执行节点兼容性
 
 在 x86_64 隔离 runner 上构建上述两个测试入口后，运行 `./pack-executor.sh > "$RUNNER_TEMP/executor.tar"`。包中仅有两个测试入口、动态加载器和所需的三个运行库。只在受信任的专用测试节点临时目录内使用。以非特权账号执行 `./ld-linux-x86-64.so.2 --library-path . ./scan --ignored --exact scan_generation_callback_entrypoint --list`，迁移入口用 copy 和 copy_generation_callback_entrypoint。此步骤仅验证可加载性。实际断电需另行采集任务位置、进度、故障窗口、降级写入、重跑和副本恢复证据。禁止对共享集群执行。
+
+### LiSA 分步驱动
+
+针对 protocol-lisa 的 159 条故障计划，LISA_FI_DRIVER 可在 prepare 返回 `protocol=lisa-steps-v1`、`isolated=true` 和 `watchdog_armed=true`。旧驱动仍按 prepare、run、restore 执行。分步驱动的每个动作都使用原来的工作目录和标准输入，每次响应必须带 case_id 和 action。各步骤共用一次运行预算。控制端独立保存窗口凭证，禁止将口令、窗口凭证或原始连接串放入响应。
+
+1. placement 返回实际执行节点。网络用例另由 network-baseline 确认两网连通、实际依赖与承载链路。增量任务先 baseline、delta，断点任务先 checkpoint。
+2. 启动前断电先 inject 再 start，其他场景先 start、progress，再 inject。单节点必须 degraded-write，启动前断电还必须 degraded-finish。网络用例要求 detect 同时给出另一路可用证据。
+3. 执行节点或整集群下电后先确认 exit。recover 结束窗口。电源用例在 replicas 证实三节点健康后才允许取 snapshot 和 restart。collect 返回 result，调度器将其与步骤中的作业、执行、时间和故障证据交叉核对，随后执行原有数据集、HTTP、ClickHouse 和目标内容断言。
+4. restore 独立于 recover，在准备响应成功后即使步骤异常也必须执行。恢复失败会停止套件。prepare 未能返回时，驱动自行回滚并依赖带外定时器兜底。
+
+字段和调用顺序见 [fault_steps.py](fault_steps.py)。[离线测试](test_fault_steps.py) 使用模拟响应，不计入真实环境的通过数。只有实现这些动作的环境驱动才可声明分步协议。

@@ -1,6 +1,7 @@
 """Nightly inventory and independent assertions for isolated lab observations."""
 import argparse
 import lab_session
+import fault_steps
 import importlib
 import shutil
 from fixtures.smb_tree import prepare
@@ -40,15 +41,7 @@ def verify_interruption(data, scan):
             and before["exit_ms"] <= before["snapshot_ms"] < data["resume_ms"],
             "interruption evidence")
     if scan:
-        generation = before["generation_before"]
-        # A fresh scan may have no published generation. Require explicit read evidence.
-        require((type(generation) is int and generation >= 0) or valid_id(generation)
-                or (generation is None and before.get("confirmed_absent_before") is True
-                    and before.get("confirmed_absent_at_snapshot") is True), "generation evidence")
-        require(before["delete_detection_started"] is False
-                and type(generation) is type(before["generation_at_snapshot"])
-                and before["generation_before"] == before["generation_at_snapshot"]
-                and 0 <= before["checkpoint"] <= before["durable_rows"], "scan snapshot")
+        fault_steps.verify_scan_snapshot(before)
 
 
 def verify_timing(data, detect_ms, recovery_ms):
@@ -244,10 +237,14 @@ def isolated(driver, case, evidence=None):
             return result
 
         ready = call("prepare", 60)
-        require(ready["isolated"] is True and ready["watchdog_armed"] is True, "isolation")
         try:
+            require(ready["isolated"] is True and ready["watchdog_armed"] is True, "isolation")
             total = engine.parse_duration(spec.get("budget", {}).get("total"), 1800)
-            result = call("run", total)
+            if ready.get("protocol") == "lisa-steps-v1":
+                result = fault_steps.execute(spec, call, total)
+                (evidence / "run.json").write_text(json.dumps(result))
+            else:
+                result = call("run", total)
             fixture = None
             if "dataset_sha256" in case:
                 require(result["dataset_sha256"] == case["dataset_sha256"], "dataset identity")
