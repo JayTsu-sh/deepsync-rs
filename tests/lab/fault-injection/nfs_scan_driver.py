@@ -199,8 +199,16 @@ def failed_terminal(out, sql, db, job):
 def diagnostic_markers(output):
     # Object URLs and configuration can occur anywhere in a Rust error chain.
     # Export only fixed diagnostic labels, never the raw chain.
-    markers = ("PublishedDataMetadata", "OwnerAndGroupDropped", "OwnerAndGroupUnmapped",
-               "OwnerAndGroupNotPermitted", "RequireExact", "PermissionDenied", "AccessDenied",
+    markers = ("MetadataVerification", "TargetPublicationChanged", "TargetPersistenceUnconfirmed",
+               "SourceMetadataAcquisitionFailed", "TransferAndMetadata", "TargetVersionUnconfirmed",
+               "InvalidPath", "FileNotFound", "DirectoryNotFound", "IntegrityMissing",
+               "IntegrityComparison", "MismatchData", "MismatchMeta", "IntegrityMetadataUnverified",
+               "MetadataApplication", "CreateDirectory", "IoError", "OperationError", "SharingViolation",
+               "STATUS_ACCESS_DENIED", "OBJECT_NAME_COLLISION", "AccessDenied", "FileClosed",
+               "FileNotAvailable", "NameCollision", "InvalidParameter", "AlreadyExists", "NotFound",
+               "ArtifactConflict", "ConnectionReset", "Stale", "Timeout", "ChannelClosed",
+               "PublishedDataMetadata", "OwnerAndGroupDropped", "OwnerAndGroupUnmapped",
+               "OwnerAndGroupNotPermitted", "RequireExact", "PermissionDenied",
                "InvalidArgument", "NotSupported", "ConnectionRefused", "TimedOut", "NoSuchKey",
                "MetadataPlanError", "SourceMetadataChanged", "ReadBackMismatch", "CopyEntryFailed",
                "ChecksumMismatch", "NoSuchUpload", "InvalidPart", "NFS4ERR", "StaleFileHandle")
@@ -302,6 +310,8 @@ def run(action, work, request, *, guest=None):
     require(degraded or power_scan or power_copy or peer or network_scan or (case["fault"] == "normal" and (case["phase"] in ("scan.full", "scan.incremental", "scan.resume") or
             (migration and case["path"] in ("nfs3->nfs41", "nfs40->s3_standard",
                                            "nfs41->s3_dxn", "s3_dxn->nfs3", "hdfs->nfs40", "s3_standard->hdfs")))), "unsupported scenario")
+    if guest is not None and getattr(guest, "mode", "") == "control":
+        degraded = peer = network_scan = power_scan = power_copy = False
     profile, destination_profile = case["path"].split("->")
     binary = "LAB_COPY_RESULT_CALLBACK_DRIVER" if migration else "LAB_SCAN_CALLBACK_DRIVER"
     job_id = "mig_result" if migration else "scan_result"
@@ -364,6 +374,9 @@ def run(action, work, request, *, guest=None):
             for path in roots:
                 path.mkdir(mode=0o755)
                 created.append(path)
+                if destination_profile == "smb-rs" and path == target:
+                    # Samba writes as its signed service user with the observer's group.
+                    path.chmod(0o770)
             marker.write_text(ownership)
             if hdfs:
                 hdfs.run("init")

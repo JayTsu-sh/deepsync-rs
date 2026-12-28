@@ -41,6 +41,21 @@ class Guest:
         require(sys.stdin.readline().strip() == "start", "start barrier")
 
 
+def attempt_diagnostics(deliveries, attempt):
+    events, batches = {}, {}
+    for row in deliveries:
+        if row["callback_identity"]["attempt_id"] != attempt:
+            continue
+        batch = row.get("diagnostics")
+        if not batch:
+            continue
+        require(batches.setdefault(batch["batch_id"], batch) == batch, "conflicting diagnostic batch")
+        for event in batch["events"]:
+            require(event["attempt_id"] == attempt, "foreign diagnostic event")
+            require(events.setdefault(event["event_id"], event) == event, "conflicting diagnostic event")
+    return events, sum(b["omitted_count"] for b in batches.values())
+
+
 def main():
     info = json.loads(sys.stdin.readline())
     db = info["db"]
@@ -86,8 +101,8 @@ def main():
         # Preserve the failure across SSH without copying paths, messages, config or credentials.
         stage = "restarted" if restarting else ("after" if (work/"after").exists() else "baseline")
         path = work / stage / "callback.jsonl"
-        rows = [row for row in map(json.loads, path.read_text().splitlines())
-                if row["is_final"]] if path.exists() else []
+        deliveries = list(map(json.loads, path.read_text().splitlines())) if path.exists() else []
+        rows = [row for row in deliveries if row["is_final"]]
         failure = {"error": type(error).__name__, "terminal_count": len(rows)}
         if isinstance(error, urllib.error.HTTPError):
             failure["http_status"] = error.code
@@ -104,14 +119,11 @@ def main():
             failure["reason"] = str(error)
         if rows:
             last = rows[-1]
-            events = {}
-            for row in rows:
-                for event in (row.get("diagnostics") or {}).get("events", []):
-                    events[event["event_id"]] = event
+            events, omitted = attempt_diagnostics(deliveries, last["callback_identity"]["attempt_id"])
+            failure["omitted_count"] = omitted
             known = {"Scan", "journal_unavailable"}
-            failure["markers"] = diagnostic_markers(json.dumps(rows).encode() + str(error).encode())
+            failure["markers"] = diagnostic_markers(json.dumps(events).encode() + str(error).encode())
             failure["event_count"] = len(events)
-            failure["diagnostic_count_matches"] = len(events) == last["task_error_count"] + last["detail"]["error_count"]
             failure.update(task_errors=last["task_error_count"], entry_errors=last["detail"]["error_count"],
                            committed=last.get("generation_commit_result") == "committed",
                            diagnostics=sorted({e["code"] if e["code"] in known else "other" for e in events.values()}),

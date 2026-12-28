@@ -26,3 +26,13 @@ class GuestTest(unittest.TestCase):
         case["role"] = "before-start"
         with self.assertRaisesRegex(ValueError, "unsupported scenario"):
             nfs_scan_driver.run("prepare", None, dict(manifest=dict(scenario=case)))
+
+    def test_diagnostics_span_progress_and_final_with_deduplicated_omissions(self):
+        from guest_scan import attempt_diagnostics
+        event = dict(event_id="e", attempt_id="a")
+        batch = dict(batch_id="b", omitted_count=4, events=[event])
+        row = dict(callback_identity={"attempt_id":"a"}, diagnostics=batch)
+        self.assertEqual(attempt_diagnostics([row, row, dict(row, is_final=True)], "a"), ({"e": event}, 4))
+        self.assertEqual(attempt_diagnostics([row], "other"), ({}, 0))
+        with self.assertRaisesRegex(ValueError, "conflicting"):
+            attempt_diagnostics([row, dict(row, diagnostics=dict(batch, omitted_count=3))], "a")
