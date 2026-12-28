@@ -10,6 +10,7 @@ import uuid
 
 from copy_generation_result import Fault, Relay, Scenario, contents
 from copy_takeover import archive, generations, request_body, rows, sql
+from rust_cases import binary_case
 
 
 # 每个场景独占新建的临时目标，故障轮和恢复轮都必须允许清理。
@@ -59,13 +60,16 @@ class FailureRelay(Relay):
 
 
 def interrupted_command(case):
-    # 单条批次只用于触发故障轮的并发屏障，避免把注入配置留给正常重跑。
-    config = case.write_config("interrupted", retain=True, batch_size=1)
+    config = case.configs[True]
+    if case.relay.exercise == "compare":
+        # 仅并发比较需要两个 worker 同时到达屏障，正常重跑沿用原配置。
+        config = case.write_config("interrupted", retain=True, batch_size=1)
     environment = dict(os.environ, CARGO_MANIFEST_DIR=str(case.work / "interrupted" / "fixture"))
     command = [str(case.binary), "-c", str(config), "sync", "--id", "mig_result",
                *MIRROR_OPTIONS, case.source_uri, str(case.target)]
     if case.callback_driver:
-        command = [str(case.callback_driver), "--ignored", "--exact", "copy_independent_failures_callback_entrypoint", "--nocapture"]
+        entrypoint = binary_case(case.callback_driver, "copy_independent_failures_callback_entrypoint")
+        command = [str(case.callback_driver), "--ignored", "--exact", entrypoint, "--nocapture"]
         environment.update(LAB_COPY_RESULT_CONFIG=str(config),
                            LAB_COPY_RESULT_JOB_DIR=str(case.work / "jobs" / "replicate_mig_result"),
                            LAB_COPY_RESULT_SOURCE=case.source_uri, LAB_COPY_RESULT_TARGET=str(case.target),

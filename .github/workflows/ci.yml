@@ -73,6 +73,8 @@ jobs:
         run: python3 -m unittest discover -s tests -p "test_hdfs*.py"
       - name: TS-SINGLE matrix contract
         run: python3 -m unittest tests/test_single_process_matrix.py
+      - name: Independent copy failure commands
+        run: python3 -m unittest discover -s tests/lab -p "test_copy_independent_failures.py"
 
   mcp:
     runs-on: ubuntu-latest
