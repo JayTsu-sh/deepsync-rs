@@ -10,6 +10,7 @@ import shutil
 import subprocess as sp
 import sys
 import time
+import tempfile
 import urllib.request
 
 from remote_callback import capture
@@ -164,6 +165,18 @@ def prefix_at(pointer):
     return int.from_bytes(data[76:84], "little")
 
 
+def task_failure(output, code):
+    # Object URLs and configuration can occur anywhere in a Rust error chain.
+    # Export only fixed diagnostic labels, never the raw chain.
+    markers = ("PublishedDataMetadata", "OwnerAndGroupDropped", "OwnerAndGroupUnmapped",
+               "OwnerAndGroupNotPermitted", "RequireExact", "PermissionDenied", "AccessDenied",
+               "InvalidArgument", "NotSupported", "ConnectionRefused", "TimedOut", "NoSuchKey",
+               "MetadataPlanError", "SourceMetadataChanged", "ReadBackMismatch", "CopyEntryFailed",
+               "ChecksumMismatch", "NoSuchUpload", "InvalidPart", "NFS4ERR", "StaleFileHandle")
+    found = [name for name in markers if name.encode() in output]
+    return ValueError(f"task exit={code}, markers={','.join(found) or 'unknown'}")
+
+
 def interrupt_copy(command, env, work, target, source, objects=None):
     name = b"large.bin"
     digest = b3(b"data-mover/artifact-name/v1\0" + len(name).to_bytes(8, "little") + name)[:32]
@@ -171,8 +184,9 @@ def interrupt_copy(command, env, work, target, source, objects=None):
     pointer = stem.with_suffix(".pointer")
     stage = stem.with_suffix(".stage")
     deadline = time.monotonic() + 180
-    with sp.Popen(command, cwd=work, env=dict(env, LAB_COPY_RESULT_QOS="4MiB/s"),
-                  stdout=sp.DEVNULL, stderr=sp.DEVNULL) as child:
+    with tempfile.TemporaryFile() as trace, sp.Popen(
+            command, cwd=work, env=dict(env, LAB_COPY_RESULT_QOS="4MiB/s"),
+            stdout=trace, stderr=sp.STDOUT) as child:
         try:
             while child.poll() is None and time.monotonic() < deadline:
                 if isinstance(objects, HdfsTree):
@@ -189,6 +203,9 @@ def interrupt_copy(command, env, work, target, source, objects=None):
                     break
                 time.sleep(0.1)
             else:
+                if child.poll() not in (None, 0):
+                    trace.seek(0)
+                    raise task_failure(trace.read(), child.returncode)
                 raise ValueError("missing durable migration prefix")
         finally:
             if child.poll() is None:
@@ -376,9 +393,7 @@ read_timeout = 30
                                              len(expected["dirs"]) + len(expected["files"]))
             result = sp.run(command, env=env, cwd=work, stdout=sp.PIPE, stderr=sp.STDOUT, timeout=900)
             if result.returncode:
-                log = "" if objects else result.stdout.decode(errors="replace").replace(password, "***")
-                print(next((line[:450] for line in log.splitlines() if line.startswith("Error:")), "task error"), file=sys.stderr)
-                raise ValueError("task failed")
+                raise task_failure(result.stdout, result.returncode)
         finals = [r for r in map(json.loads, (out/"callback.jsonl").read_text().splitlines()) if r["is_final"]]
         final, archived = match_reports(sql, db, job_id, finals)
         attempt = final["callback_identity"]["attempt_id"]

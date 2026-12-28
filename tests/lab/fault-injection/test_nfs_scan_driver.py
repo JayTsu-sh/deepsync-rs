@@ -112,3 +112,11 @@ class ScanAdapter(unittest.TestCase):
             pointer.write_bytes(encoded[:-1] + b"x")
             with self.assertRaisesRegex(ValueError, "checksum"):
                 driver.prefix_at(pointer)
+
+
+class TaskDiagnosticTests(unittest.TestCase):
+    def test_allowlisted_failure_markers_only(self):
+        output = b"private-url secret PublishedDataMetadata OwnerAndGroupDropped private-path"
+        self.assertEqual(str(driver.task_failure(output, 101)),
+                         "task exit=101, markers=PublishedDataMetadata,OwnerAndGroupDropped")
+        self.assertEqual(str(driver.task_failure(b"private-path", 1)), "task exit=1, markers=unknown")

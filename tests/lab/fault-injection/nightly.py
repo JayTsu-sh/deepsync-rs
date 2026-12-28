@@ -369,6 +369,16 @@ def preflight(cases):
     return 0
 
 
+def select_ids(cases, suite, raw):
+    if not raw:
+        return cases
+    require(suite in ("nfs-lisa", "object-lisa", "hdfs-lisa"), "case selection requires a normal suite")
+    ids = [part.strip() for part in raw.split(",")]
+    require(len(set(ids)) == len(ids) and set(ids) <= {case.id for case in cases},
+            "unknown or duplicated case ID")
+    return [case for case in cases if case.id in ids]
+
+
 def partition(cases, shard):
     index, count = map(int, shard.split("/"))
     require(0 <= index < count <= len(cases), "shard range")
@@ -389,6 +399,7 @@ def main():
         require(LOCAL <= {c.id for c in cases}, "missing local cases")
     if suite.endswith("-preflight"):
         return preflight(cases)
+    cases = select_ids(cases, suite, os.getenv("FI_CASE_IDS", ""))
     if args.shard:
         cases = partition(cases, args.shard)
     return run_selected(cases, {})

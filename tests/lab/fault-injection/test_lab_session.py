@@ -34,3 +34,13 @@ class Sessions(unittest.TestCase):
         merged = nightly.nfs_inventory() + nightly.object_inventory() + nightly.hdfs_inventory()
         self.assertCountEqual(normal, [c.id for c in merged])
         self.assertEqual(len(normal), 36)
+
+    def test_retry_ids_must_belong_to_selected_suite(self):
+        cases = nightly.object_inventory()
+        first = cases[0].id
+        self.assertEqual(nightly.select_ids(cases, "object-lisa", first), cases[:1])
+        for bad in (first + ",", first + "," + first, nightly.hdfs_inventory()[0].id):
+            with self.assertRaises(ValueError):
+                nightly.select_ids(cases, "object-lisa", bad)
+        with self.assertRaises(ValueError):
+            nightly.select_ids(cases, "all", first)

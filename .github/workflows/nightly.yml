@@ -10,6 +10,10 @@ on:
         type: choice
         options: [all, nfs-lisa, object-lisa, hdfs-lisa, smb-lisa, smb-lisa-preflight, protocol-lisa, protocol-lisa-preflight]
         default: all
+      case_ids:
+        description: Optional comma-separated IDs within nfs-lisa, object-lisa or hdfs-lisa
+        type: string
+        default: ""
       certify_hdfs_kdcs:
         description: Verify both HDFS KDCs independently on a dual-KDC runner
         type: boolean
@@ -19,7 +23,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: ${{ endsWith(inputs.suite, '-preflight') && 'smb-lisa-preflight' || 'deepsync-lab' }}
+  group: ${{ endsWith(inputs.suite, '-preflight') && 'smb-lisa-preflight' || (inputs.suite == 'nfs-lisa' || inputs.suite == 'object-lisa' || inputs.suite == 'hdfs-lisa') && 'deepsync-isolated-normal' || 'deepsync-lab' }}
   cancel-in-progress: false
 
 jobs:
@@ -317,6 +321,7 @@ jobs:
           LAB_DXN_S3_BUCKET: ${{ vars.LAB_DXN_NIGHTLY_BUCKET }}
           LAB_DXN_S3_ACCESS_KEY: ${{ secrets.LAB_DXN_NIGHTLY_ACCESS_KEY }}
           LAB_DXN_S3_SECRET_KEY: ${{ secrets.LAB_DXN_NIGHTLY_SECRET_KEY }}
+          FI_CASE_IDS: ${{ inputs.case_ids }}
           FI_SHARD: ${{ matrix.shard }}
           FI_SUITE_REPORT: ${{ runner.temp }}/fault-${{ github.run_id }}-${{ github.run_attempt }}-${{ strategy.job-index }}.json
           FI_SUITE: ${{ inputs.suite || 'all' }}
