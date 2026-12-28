@@ -12,6 +12,10 @@ from copy_generation_result import Fault, Relay, Scenario, contents
 from copy_takeover import archive, generations, request_body, rows, sql
 
 
+# 每个场景独占新建的临时目标，故障轮和恢复轮都必须允许清理。
+MIRROR_OPTIONS = ("--delete-target", "--exclusive-target")
+
+
 class FailureRelay(Relay):
     def do_POST(self):
         if self.path == "/callback" and self.server.exercise:
@@ -56,12 +60,14 @@ class FailureRelay(Relay):
 
 def interrupted(case):
     case.relay.fault = Fault()
-    config = case.configs[True]
-    config.write_text(config.read_text().replace("batch_size = 20", "batch_size = 1"))
+    # 单条批次只用于触发故障轮的并发屏障，避免把注入配置留给正常重跑。
+    config = case.work / "interrupted.toml"
+    config.write_text(case.configs[True].read_text().replace("batch_size = 20", "batch_size = 1"))
     environment = dict(os.environ, CARGO_MANIFEST_DIR=str(case.work / "interrupted" / "fixture"))
-    command = [str(case.binary), "-c", str(config), "sync", "--id", "mig_result", case.source_uri, str(case.target)]
+    command = [str(case.binary), "-c", str(config), "sync", "--id", "mig_result",
+               *MIRROR_OPTIONS, case.source_uri, str(case.target)]
     if case.callback_driver:
-        command = [str(case.callback_driver), "--ignored", "--exact", "copy_generation_callback_entrypoint", "--nocapture"]
+        command = [str(case.callback_driver), "--ignored", "--exact", "copy_independent_failures_callback_entrypoint", "--nocapture"]
         environment.update(LAB_COPY_RESULT_CONFIG=str(config),
                            LAB_COPY_RESULT_JOB_DIR=str(case.work / "jobs" / "replicate_mig_result"),
                            LAB_COPY_RESULT_SOURCE=case.source_uri, LAB_COPY_RESULT_TARGET=str(case.target),
@@ -73,6 +79,7 @@ def interrupted(case):
     assert case.relay.fault.writes == 0, vars(case.relay.fault)
     committed, failed = generations(case.database, "mig_result")
     assert committed["phase"] == "completed" and failed["phase"] == "failed"
+    assert failed["request"]["delete_target"] is True, failed
     attempt = failed["request"]["execution_id"]
     state, = rows(f"SELECT baseline_committed,copy_execution_id,state_version FROM {case.database}.state_mig_result FINAL")
     assert state["copy_execution_id"] == attempt and not state["baseline_committed"]
@@ -89,6 +96,7 @@ def interrupted(case):
     events = [json.loads(detail["payload_json"]) for detail in details]
     result = {"report": report, "events": events, "state": state, "callbacks": case.relay.callbacks}
     (case.work / "evidence.json").write_text(json.dumps(result, ensure_ascii=False, indent=2) + "\n")
+    assert report["detail"]["deleted_count"] == 0, report
     assert report["generation_commit_result"] == "not_committed" and report["migration"]["phase"] == "failed", report
     return result
 
@@ -128,8 +136,13 @@ def verify(case):
     case.relay.exercise = False
     case.sequence += 1
     case.attempts.add(report["migration"]["execution_id"])
-    retry = case.sync("retry")
-    assert retry["report"]["detail"]["deleted_count"] == 1 and not (case.target / "missing").exists()
+    retry = case.sync("retry", options=MIRROR_OPTIONS)
+    assert retry["generation"]["request"]["delete_target"] is True, retry["generation"]
+    assert retry["report"]["detail"]["deleted_count"] == 1, retry["report"]
+    deleted = [(event["relative_path"], event["source_presence"]) for event in retry["events"]
+               if event["target_outcome"] == "deleted"]
+    assert deleted == [("missing", "absent")], deleted
+    assert contents(case.target) == source
     print(f"cluster={case.cluster} independent task errors=2, staging drained, eligible target deletion blocked, baseline not submitted", flush=True)
 
 

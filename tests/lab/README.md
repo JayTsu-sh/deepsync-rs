@@ -157,7 +157,8 @@ python3 tests/lab/run-notification-archive-local.py --copy-generation-result
 
 同一 runner 的 `--copy-independent-failures --multi-shard` 覆盖增量比较阶段并发失败。
 代理等两个 worker 都发出比较请求，再让真实 ClickHouse 返回不同的查询错误。
-验证两个根因各计一次、目标保留、基线未发布；设置回调驱动时再验证 HTTP 重放沿用同一事件身份及累计值。
+每个场景独占新建的目标目录。CLI 和回调驱动的故障轮都显式启用目标清理，验证两个根因各计一次、目标保留、基线未发布。
+无故障重跑沿用相同清理策略，验证删除一项且目标内容与源端一致。设置回调驱动时还验证 HTTP 重放沿用同一事件身份及累计值。
 
 ## Direct 取消回归
 

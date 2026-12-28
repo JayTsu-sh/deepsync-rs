@@ -10,7 +10,7 @@ use utils::app_config::{AppConfig, ConfigScope};
 
 type TestResult<T> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
-fn request(scope: ConfigScope) -> TestResult<SyncJobConfig> {
+fn request(scope: ConfigScope, delete_target: bool) -> TestResult<SyncJobConfig> {
     let config = env::var("LAB_COPY_RESULT_CONFIG")?;
     AppConfig::init(
         Some(include_str!("../../cli/src/resources/default_config.toml")),
@@ -40,7 +40,7 @@ fn request(scope: ConfigScope) -> TestResult<SyncJobConfig> {
         raw_command_line: "copy generation callback lab".into(),
         progress_callback_url: Some(CallbackEndpoint::parse(&env::var("LAB_COPY_RESULT_CALLBACK")?)?),
         transfer_mode: TransferMode::Direct,
-        delete_target: false,
+        delete_target,
         concurrency: None,
     })
 }
@@ -48,8 +48,18 @@ fn request(scope: ConfigScope) -> TestResult<SyncJobConfig> {
 #[tokio::test]
 #[ignore = "requires the isolated copy generation lab"]
 async fn copy_generation_callback_entrypoint() -> TestResult<()> {
-    let job = request(ConfigScope::All)?;
-    sync(job, CancellationToken::new(), &AppConfig::fetch()?, None).await?;
+    run_local(false).await
+}
+
+#[tokio::test]
+#[ignore = "requires the isolated independent failure lab with an exclusive target"]
+async fn copy_independent_failures_callback_entrypoint() -> TestResult<()> {
+    run_local(true).await
+}
+
+async fn run_local(delete_target: bool) -> TestResult<()> {
+    let job = request(ConfigScope::All, delete_target)?;
+    Box::pin(sync(job, CancellationToken::new(), &AppConfig::fetch()?, None)).await?;
     Ok(())
 }
 
@@ -61,8 +71,7 @@ async fn remote_interruption_callback_entrypoint() -> TestResult<()> {
     use tokio::signal::ctrl_c;
 
     let _ = default_provider().install_default();
-    let mut job = request(ConfigScope::WithoutDatabase)?;
-    job.delete_target = true;
+    let job = request(ConfigScope::WithoutDatabase, true)?;
     let addr = env::var("LAB_REMOTE_ADDR")?;
     let cert = std::fs::read(env::var("LAB_REMOTE_CERT")?)?;
     let cancel = CancellationToken::new();
