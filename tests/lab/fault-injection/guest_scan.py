@@ -1,0 +1,85 @@
+"""Unprivileged guest side of the trusted before-start scan harness."""
+import ipaddress
+import json
+import os
+from pathlib import Path
+import re
+import socket
+import subprocess
+import sys
+import urllib.request
+
+from fixtures.smb_tree import prepare
+from nfs_scan_driver import require, run
+
+
+class Guest:
+    def __init__(self, db, mode, pod):
+        require(ipaddress.ip_address(pod) in ipaddress.ip_network("10.42.0.0/16"), "probe host")
+        self.url = f"http://{pod}:8123"
+        self.db = db
+        self.mode = mode
+
+    def watchdog(self):
+        return subprocess.run(["systemctl", "is-active", "--quiet", f"cleanup-{self.db}.timer"]).returncode == 0
+
+    def before_start(self, sql, db):
+        print(json.dumps(dict(ready=db, hostname=socket.gethostname())), flush=True)
+        require(sys.stdin.readline().strip() == self.mode, "controller did not authorize start")
+        password = Path(os.environ["FI_CH_SESSION"]).read_text().splitlines()[1]
+        req = urllib.request.Request(self.url,
+            data=f"INSERT INTO {db}.fi_probe VALUES (1)".encode(),
+            headers={"X-ClickHouse-User": db, "X-ClickHouse-Key": password})
+        with urllib.request.urlopen(req, timeout=12) as response:
+            require(response.status == 200, "probe write")
+        req.data = f"SELECT count() FROM {db}.fi_probe".encode()
+        with urllib.request.urlopen(req, timeout=12) as response:
+            require(response.read().strip() == b"1", "probe read")
+        print(json.dumps(dict(probe=True)), flush=True)
+        require(sys.stdin.readline().strip() == "start", "start barrier")
+
+
+def main():
+    info = json.loads(sys.stdin.readline())
+    db = info["db"]
+    require(re.fullmatch("fi8_[0-9a-f]{12}", db) and os.getuid() != 0, "guest identity")
+    work = Path.cwd()
+    require(work == Path("/var/tmp") / db / "work", "guest directory")
+    session = work / "session"
+    session.touch(mode=0o600, exist_ok=False)
+    session.write_text(db + "\n" + info["password"] + "\n")
+    os.environ.update(FI_CH_SESSION=str(session), LAB_SCAN_CALLBACK_DRIVER=str(work.parent/"scan.sh"),
+                      FI_NFS_ROOT="/mnt/fi8-nfs41", NO_PROXY="*", no_proxy="*")
+    spec = info["manifest"]
+    require(prepare(work/"dataset", spec["keywords"]["dataset"]) == info["dataset_sha256"], "fixture")
+    guest = Guest(db, info["mode"], info["pod"])
+    run("prepare", work, info, guest=guest)
+    try:
+        result = run("run", work, info, guest=guest)
+        print(json.dumps(dict(result=result)), flush=True)
+    except (ValueError, OSError, subprocess.SubprocessError) as error:
+        # Preserve the failure across SSH without copying paths, messages, config or credentials.
+        path = work / "baseline" / "callback.jsonl"
+        rows = [row for row in map(json.loads, path.read_text().splitlines())
+                if row["is_final"]] if path.exists() else []
+        failure = {"error": type(error).__name__, "terminal_count": len(rows)}
+        if rows:
+            last = rows[-1]
+            events = {}
+            for row in rows:
+                for event in (row.get("diagnostics") or {}).get("events", []):
+                    events[event["event_id"]] = event
+            known = {"Scan", "journal_unavailable"}
+            failure.update(task_errors=last["task_error_count"], entry_errors=last["detail"]["error_count"],
+                           committed=last.get("generation_commit_result") == "committed",
+                           diagnostics=[e["code"] if e["code"] in known else "other" for e in events.values()],
+                           drain_timeout=any("Timed out checking previous scan database operations" in e["message"]
+                                             for e in events.values()))
+        print(json.dumps(dict(failure=failure)), flush=True)
+        sys.exit(1)
+    finally:
+        session.unlink(missing_ok=True)
+
+
+if __name__ == "__main__":
+    main()

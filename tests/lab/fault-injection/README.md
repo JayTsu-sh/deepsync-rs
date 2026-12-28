@@ -123,3 +123,11 @@ LISA_FI_DRIVER="$PWD/nfs_scan_driver.py" python3 run-fault-case.py --run --case 
 4. restore 独立于 recover，在准备响应成功后即使步骤异常也必须执行。恢复失败会停止套件。prepare 未能返回时，驱动自行回滚并依赖带外定时器兜底。
 
 字段和调用顺序见 [fault_steps.py](fault_steps.py)。[离线测试](test_fault_steps.py) 使用模拟响应，不计入真实环境的通过数。只有实现这些动作的环境驱动才可声明分步协议。
+
+### 按编号复跑
+
+手动触发 Nightly 时，nfs-lisa、object-lisa、hdfs-lisa 可通过 case_ids 指定逗号分隔的完整编号。例如在 object-lisa 选择 FT_STD-CSYNC_S3DXN_NFS3-0101。空值执行整个分组，重复或跨分组编号直接失败。定时任务仍执行完整清单。三组共享隔离 runner 的串行队列和实验室锁。观察 NFS 目标的断点文件时，使用 lookupcache=none,actimeo=0 避免缓存先前查无文件的结果。早退日志只输出固定错误类型、计数和归档比对结果。
+
+### 来宾机降级启动
+
+guest_scan.py 由可信控制端启动，只允许非 root 账号和本轮隔离目录。当前支持 FI_PWR-FSCAN_LOC-0101 和 FI_PWR-FSCAN_NFS41-0101。控制端通过标准输入传送短期会话、测试计划和清单摘要。来宾机先验证清理定时器和数据集，再等待控制端提供启动许可。探针在存活的指定副本执行独立写入和读回，随后才放行扫描。预演不计为断电通过。正常用例驱动不能自行声明已执行断电。控制端工具位于 labenv 的 cicd_local/deepsync-fi。

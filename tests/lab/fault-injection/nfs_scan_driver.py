@@ -165,6 +165,35 @@ def prefix_at(pointer):
     return int.from_bytes(data[76:84], "little")
 
 
+def failed_terminal(out, sql, db, job):
+    """Report only counts and archive equality. Never return callback payloads to logs."""
+    path = out / "callback.jsonl"
+    finals = [row for row in map(json.loads, path.read_text().splitlines()) if row["is_final"]] if path.exists() else []
+    if not finals:
+        return "HTTP final absent"
+    last = finals[-1]
+    identity = last["callback_identity"]
+    attempt = identity["attempt_id"]
+    require(re.fullmatch(r"[a-zA-Z0-9_-]+", attempt), "failure attempt")
+    tasks = last["task_error_count"]
+    entries = last["detail"]["error_count"]
+    require(type(tasks) is int and type(entries) is int, "failure counters")
+    events = {}
+    for row in finals:
+        if row["callback_identity"]["attempt_id"] != attempt:
+            continue
+        batch = row.get("diagnostics") or {}
+        for event in batch.get("events", []):
+            require(events.setdefault(event["event_id"], event) == event, "conflicting failure event")
+    summary = f"task_errors={tasks} entry_errors={entries} diagnostic_events={len(events)}"
+    try:
+        saved = sql(f"SELECT payload_json FROM {db}.notifications_{job} FINAL WHERE kind=2 AND attempt_id='{attempt}'")
+        matches = any(json.loads(json.loads(r["payload_json"])["payload_json"]) == last for r in saved)
+    except (OSError, KeyError, ValueError):
+        return summary + " CH unavailable"
+    return summary + f" CH_final_equal={matches}"
+
+
 def task_failure(output, code):
     # Object URLs and configuration can occur anywhere in a Rust error chain.
     # Export only fixed diagnostic labels, never the raw chain.
@@ -229,13 +258,16 @@ def interrupt_copy(command, env, work, target, source, objects=None):
     return before
 
 
-def run(action, work, request):
+def run(action, work, request, *, guest=None):
     manifest = request["manifest"]
     case = manifest["scenario"]
     migration = case["phase"] in ("migrate.full", "migrate.incremental", "migrate.resume")
-    require(case["fault"] == "normal" and (case["phase"] in ("scan.full", "scan.incremental", "scan.resume") or
+    degraded = (guest is not None and case["fault"] == "node-power"
+                and case.get("role") == "before-start" and case["phase"] == "scan.full"
+                and case["path"] in ("local->local", "nfs41->local"))
+    require(degraded or (case["fault"] == "normal" and (case["phase"] in ("scan.full", "scan.incremental", "scan.resume") or
             (migration and case["path"] in ("nfs3->nfs41", "nfs40->s3_standard",
-                                           "nfs41->s3_dxn", "s3_dxn->nfs3", "hdfs->nfs40", "s3_standard->hdfs"))), "unsupported scenario")
+                                           "nfs41->s3_dxn", "s3_dxn->nfs3", "hdfs->nfs40", "s3_standard->hdfs")))), "unsupported scenario")
     profile, destination_profile = case["path"].split("->")
     binary = "LAB_COPY_RESULT_CALLBACK_DRIVER" if migration else "LAB_SCAN_CALLBACK_DRIVER"
     job_id = "mig_result" if migration else "scan_result"
@@ -244,7 +276,7 @@ def run(action, work, request):
             "private session file")
     db, password = session.read_text().splitlines()
     require(re.fullmatch("fi8_[0-9a-f]{12}", db) and re.fullmatch("[0-9a-f]{48}", password), "session")
-    url = "http://127.0.0.1:29123"
+    url = "http://10.43.168.195:8123" if guest else "http://127.0.0.1:29123"
     def sql(statement):
         req = urllib.request.Request(url, data=(statement + " FORMAT JSONEachRow").encode(),
                                      headers={"X-ClickHouse-User": db, "X-ClickHouse-Key": password})
@@ -257,9 +289,12 @@ def run(action, work, request):
         hdfs = src = HdfsTree(db, work, "src")
     if destination_profile == "hdfs":
         hdfs = dst = HdfsTree(db, work, "dst")
-    mount = work if src else Path(os.environ["FI_NFS_ROOT"])
-    source = src.url if src else nfs_endpoint(profile, mount).format(name=db)
+    mount = work if src or profile == "local" else Path(os.environ["FI_NFS_ROOT"])
     root = mount / db
+    if profile == "local":
+        source = str(root)
+    else:
+        source = src.url if src else nfs_endpoint(profile, mount).format(name=db)
     roots = [root]
     objects = [o for o in (src, dst) if isinstance(o, Objects)]
     observed = {"source": profile}
@@ -274,7 +309,9 @@ def run(action, work, request):
     timer = "cleanup-" + db
     if action == "prepare":
         require(os.access(os.environ[binary], os.X_OK), "callback binary")
-        require(not any(p.exists() for p in roots) and not sql(f"SHOW TABLES FROM {db}"), "dirty session")
+        expected_tables = [{"name": "fi_probe"}] if guest else []
+        require(not any(p.exists() for p in roots) and sql(f"SHOW TABLES FROM {db}") == expected_tables,
+                "dirty session")
         for obj in objects:
             require(not obj.objects() and not obj.uploads(), "dirty object prefix")
         created = []
@@ -285,6 +322,9 @@ def run(action, work, request):
             if hdfs:
                 hdfs.run("init")
             marker.write_text(ownership)
+            if guest:
+                require(guest.watchdog(), "guest watchdog")
+                return dict(isolated=True, watchdog_armed=True)
             sp.run(["systemd-run", "--user", "--quiet", "--unit", timer, "--on-active=45min",
                     "/usr/bin/rm", "-rf", "--", *roots], check=True)
             armed = sp.run(["systemctl", "--user", "is-active", "--quiet", timer + ".timer"]).returncode == 0
@@ -306,7 +346,8 @@ def run(action, work, request):
             with ThreadPoolExecutor(16) as pool:
                 list(pool.map(Path.unlink, [p for p in root.rglob("*") if p.is_file()]))
             shutil.rmtree(root)
-        sp.run(["systemctl", "--user", "stop", timer + ".timer"], check=True)
+        if not guest:
+            sp.run(["systemctl", "--user", "stop", timer + ".timer"], check=True)
         return dict(healthy=not any(p.exists() for p in roots) and sql("SELECT 1 AS alive") == [{"alive": 1}])
     require(action == "run", "action")
     data = work / "dataset"
@@ -391,8 +432,12 @@ read_timeout = 30
                 env["LAB_SCAN_CALLBACK_RESUME"] = "1"
                 interrupted = interrupt_scan(command, env, work, db, sql,
                                              len(expected["dirs"]) + len(expected["files"]))
-            result = sp.run(command, env=env, cwd=work, stdout=sp.PIPE, stderr=sp.STDOUT, timeout=900)
+            if degraded:
+                guest.before_start(sql, db)
+            result = sp.run(command, env=env, cwd=work, stdout=sp.PIPE, stderr=sp.STDOUT,
+                            timeout=100 if degraded else 900)
             if result.returncode:
+                print(failed_terminal(out, sql, db, job_id), file=sys.stderr)
                 raise task_failure(result.stdout, result.returncode)
         finals = [r for r in map(json.loads, (out/"callback.jsonl").read_text().splitlines()) if r["is_final"]]
         final, archived = match_reports(sql, db, job_id, finals)

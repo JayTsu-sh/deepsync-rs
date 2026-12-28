@@ -120,3 +120,19 @@ class TaskDiagnosticTests(unittest.TestCase):
         self.assertEqual(str(driver.task_failure(output, 101)),
                          "task exit=101, markers=PublishedDataMetadata,OwnerAndGroupDropped")
         self.assertEqual(str(driver.task_failure(b"private-path", 1)), "task exit=1, markers=unknown")
+
+    def test_failed_terminal_redacts_payload_and_deduplicates_events(self):
+        import json
+        import tempfile
+        from pathlib import Path
+        with tempfile.TemporaryDirectory() as d:
+            out = Path(d)
+            self.assertEqual(driver.failed_terminal(out, None, "db", "job"), "HTTP final absent")
+            row = dict(is_final=True, callback_identity=dict(attempt_id="a"),
+                       task_error_count=1, detail=dict(error_count=2),
+                       diagnostics=dict(events=[dict(event_id="e", message="private")]))
+            (out/"callback.jsonl").write_text((json.dumps(row)+"\n")*2)
+            saved = dict(payload_json=json.dumps(dict(payload_json=json.dumps(row))))
+            self.assertEqual(driver.failed_terminal(out, lambda _: [saved], "db", "job"),
+                             "task_errors=1 entry_errors=2 diagnostic_events=1 CH_final_equal=True")
+            self.assertIn("CH_final_equal=False", driver.failed_terminal(out, lambda _: [], "db", "job"))
