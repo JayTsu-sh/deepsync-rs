@@ -196,7 +196,7 @@ def failed_terminal(out, sql, db, job):
     return summary + f" CH_final_equal={matches}"
 
 
-def task_failure(output, code):
+def diagnostic_markers(output):
     # Object URLs and configuration can occur anywhere in a Rust error chain.
     # Export only fixed diagnostic labels, never the raw chain.
     markers = ("PublishedDataMetadata", "OwnerAndGroupDropped", "OwnerAndGroupUnmapped",
@@ -204,7 +204,11 @@ def task_failure(output, code):
                "InvalidArgument", "NotSupported", "ConnectionRefused", "TimedOut", "NoSuchKey",
                "MetadataPlanError", "SourceMetadataChanged", "ReadBackMismatch", "CopyEntryFailed",
                "ChecksumMismatch", "NoSuchUpload", "InvalidPart", "NFS4ERR", "StaleFileHandle")
-    found = [name for name in markers if name.encode() in output]
+    return [name for name in markers if name.encode() in output]
+
+
+def task_failure(output, code):
+    found = diagnostic_markers(output)
     return ValueError(f"task exit={code}, markers={','.join(found) or 'unknown'}")
 
 

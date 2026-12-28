@@ -6,6 +6,7 @@ import signal
 import subprocess as sp
 import sys
 import time
+import tempfile
 
 from guest_checkpoint import require
 from guest_network import migration_progress
@@ -21,13 +22,18 @@ def prepared(sql, db, sequence):
 def power(command, env, work, sql, db, total, out, rounds, peer):
     sequence = len(rounds) + 1
     deadline = time.monotonic() + 220
-    with sp.Popen(command, cwd=work, env=env, stdout=sp.DEVNULL, stderr=sp.DEVNULL) as task:
+    with tempfile.TemporaryFile() as trace, sp.Popen(
+            command, cwd=work, env=env, stdout=trace, stderr=sp.STDOUT) as task:
         try:
             while task.poll() is None and time.monotonic() < deadline:
                 if migration_progress(sql, db, total, sequence):
                     break
                 time.sleep(0.1)
             else:
+                if task.poll() not in (None, 0):
+                    from nfs_scan_driver import task_failure
+                    trace.seek(0)
+                    raise task_failure(trace.read(), task.returncode)
                 raise ValueError("missing migration progress")
             task.send_signal(signal.SIGSTOP)
             status = os.waitpid(task.pid, os.WUNTRACED)[1]

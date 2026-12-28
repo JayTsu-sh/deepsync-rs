@@ -12,7 +12,7 @@ import urllib.error
 
 from fixtures.smb_tree import prepare
 import guest_storage
-from nfs_scan_driver import require, run
+from nfs_scan_driver import diagnostic_markers, require, run
 
 
 class Guest:
@@ -109,9 +109,12 @@ def main():
                 for event in (row.get("diagnostics") or {}).get("events", []):
                     events[event["event_id"]] = event
             known = {"Scan", "journal_unavailable"}
+            failure["markers"] = diagnostic_markers(json.dumps(rows).encode() + str(error).encode())
+            failure["event_count"] = len(events)
+            failure["diagnostic_count_matches"] = len(events) == last["task_error_count"] + last["detail"]["error_count"]
             failure.update(task_errors=last["task_error_count"], entry_errors=last["detail"]["error_count"],
                            committed=last.get("generation_commit_result") == "committed",
-                           diagnostics=[e["code"] if e["code"] in known else "other" for e in events.values()],
+                           diagnostics=sorted({e["code"] if e["code"] in known else "other" for e in events.values()}),
                            drain_timeout=any("Timed out checking previous scan database operations" in e["message"]
                                              for e in events.values()))
         print(json.dumps(dict(failure=failure)), flush=True)
