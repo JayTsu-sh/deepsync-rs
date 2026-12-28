@@ -28,7 +28,16 @@ class ObjectFixtureTests(unittest.TestCase):
         self.o.objects.return_value = ["other/key"]
         with self.assertRaises(ValueError):
             self.o.cleanup()
-        self.o.client.delete_objects.assert_not_called()
+        self.o.client.delete_object.assert_not_called()
+
+    def test_cleanup_verifies_empty_prefix_after_individual_deletes(self):
+        key = self.o.prefix + "dir/key"
+        self.o.objects.side_effect = [[key], []]
+        self.o.cleanup()
+        self.o.client.delete_object.assert_called_once_with(Bucket="lab", Key=key)
+        self.o.objects.side_effect = [[key], [key]]
+        with self.assertRaisesRegex(RuntimeError, "not empty"):
+            self.o.cleanup()
 
     def test_partition(self):
         cases = nightly.object_inventory()

@@ -85,11 +85,11 @@ class Objects:
         keys = self.objects()
         if any(not k.startswith(self.prefix) for k in keys):
             raise ValueError("wrong cleanup prefix")
-        for offset in range(0, len(keys), 500):
-            result = self.client.delete_objects(Bucket=self.bucket,
-                Delete={"Objects": [{"Key": key} for key in keys[offset:offset+500]]})
-            if result.get("Errors"):
-                raise RuntimeError("incomplete object cleanup")
+        # RustFS returned partial errors on 500-key batches. Verify every individual DELETE.
+        def remove(key):
+            self.client.delete_object(Bucket=self.bucket, Key=key)
+        with ThreadPoolExecutor(12) as pool:
+            list(pool.map(remove, keys))
         if self.objects() or self.uploads():
             raise RuntimeError("object prefix not empty")
 
