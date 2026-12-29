@@ -65,10 +65,10 @@ class SingleProcessMatrixTest(unittest.TestCase):
                     "expected_sha256": "d" * 64,
                     "readback_sha256": "d" * 64,
                 })
-                for phase, endpoints in (
-                    ("preload", ["local:source", f"{source}:source"]),
-                    ("copy", [f"{source}:source", f"{destination}:destination"]),
-                    ("readback", [f"{destination}:destination", "local:destination"]),
+                for phase, offset, endpoints in (
+                    ("preload", "000", ["local:source", f"{source}:source"]),
+                    ("copy", "300", [f"{source}:source", f"{destination}:destination"]),
+                    ("readback", "600", [f"{destination}:destination", "local:destination"]),
                 ):
                     diagnostics = [
                         namespace_event("create_cell", role, server)
@@ -79,7 +79,7 @@ class SingleProcessMatrixTest(unittest.TestCase):
                         "diagnostics": diagnostics,
                         "operation": f"{source}__{destination}.{phase}",
                         "endpoints": endpoints,
-                        "started_at": "2026-08-31T00:00:00+00:00",
+                        "started_at": f"2026-08-31T00:00:00.{offset}+00:00",
                         "duration_ms": 100,
                         **({"nfs40": dict(nfs40)} if any(e.startswith("nfs40:") for e in endpoints) else {}),
                         "status": "passed",
@@ -583,6 +583,20 @@ class SingleProcessMatrixTest(unittest.TestCase):
                 attempts.insert(0, prior)
                 with self.assertRaisesRegex(ValueError, "nfs40"):
                     self.validator.validate_report(report)
+
+    def test_ordered_cell_phases_must_not_overlap(self):
+        for cell in ("nfs40__nfs40", "local__nfs40", "nfs40__local", "local__local"):
+            for phase, change in (
+                ("copy", {"started_at": "2026-08-31T00:00:00.050Z"}),
+                ("copy", {"duration_ms": 301}),
+                ("readback", {"started_at": "2026-08-31T08:00:00.100+08:00"}),
+            ):
+                with self.subTest(cell=cell, phase=phase, change=change):
+                    report = self.report()
+                    op = next(op for op in report["operations"] if op["operation"] == f"{cell}.{phase}")
+                    op.update(change)
+                    with self.assertRaisesRegex(ValueError, cell):
+                        self.validator.validate_report(report)
 
     def test_nfs40_only_bounds_phases_that_use_the_export(self):
         report = self.report()

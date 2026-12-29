@@ -51,24 +51,22 @@ CELL_FIELDS = (
 )
 
 
-def nfs40_start(attempt):
+def operation_window(attempt, *, interrupted=False):
+    # 调用方已按预期操作名筛选记录。只在中断后允许缺失耗时。
+    name = attempt["operation"]
     try:
         start = datetime.fromisoformat(attempt.get("started_at"))
     except (TypeError, ValueError) as exc:
-        raise ValueError("nfs40 operation requires a valid start time") from exc
+        raise ValueError(f"{name} requires a valid start time") from exc
     if start.tzinfo is None:
-        raise ValueError("nfs40 operation requires a timezone")
-    return start
-
-
-def nfs40_end(attempt):
-    duration = attempt.get("duration_ms")
+        raise ValueError(f"{name} requires a timezone")
+    duration = attempt.get("duration_ms", 0 if interrupted else None)
     if type(duration) is not int or duration < 0:
-        raise ValueError("nfs40 operation requires a non-negative duration")
+        raise ValueError(f"{name} requires a non-negative duration")
     try:
-        return nfs40_start(attempt) + timedelta(milliseconds=duration)
+        return start, start + timedelta(milliseconds=duration)
     except OverflowError as exc:
-        raise ValueError("invalid nfs40 duration") from exc
+        raise ValueError(f"invalid duration for {name}") from exc
 
 
 def failure_summary(operation, code, diagnostics, initial_outcome):
@@ -172,19 +170,17 @@ def first_nfs40_delete(operations):
     for attempt in operations:
         if attempt["operation"] != "nfs40.delete":
             continue
-        start = nfs40_start(attempt)
+        status, code = attempt.get("status"), attempt.get("exit_code")
+        interrupted = status == "interrupted" and code is None
+        finished = status in ("failed", "passed") and type(code) is int and (code == 0) == (status == "passed")
+        if not (interrupted or finished):
+            raise ValueError("nfs40.delete attempt has inconsistent status or exit code")
+        start, end = operation_window(attempt, interrupted=interrupted)
         if previous_end is not None and start <= previous_end:
             raise ValueError("nfs40.delete attempts must be chronological and non-overlapping")
         if first is None:
             first = start
-        status, code = attempt.get("status"), attempt.get("exit_code")
-        if status == "interrupted" and code is None:
-            # 监督进程退出后只能确认开始时间，恢复不会为中断尝试补写耗时。
-            previous_end = nfs40_end(attempt) if "duration_ms" in attempt else start
-        elif status in ("failed", "passed") and type(code) is int and (code == 0) == (status == "passed"):
-            previous_end = nfs40_end(attempt)
-        else:
-            raise ValueError("nfs40.delete attempt has inconsistent status or exit code")
+        previous_end = end
         if status != "passed":
             validate_nfs40_delete_failure(attempt)
     if first is None:
@@ -225,7 +221,7 @@ def validate_nfs40(operations, identity, claim, transfers):
         raise ValueError("nfs40 requires the run server, export and numeric identity")
 
     # 文件名只能确定同名重试的顺序。按实际端点核对每次传输与最早的删除尝试。
-    claimed = nfs40_end(claim)
+    _, claimed = operation_window(claim)
     first_delete = first_nfs40_delete(operations)
     seen = set()
     for attempt in operations:
@@ -253,8 +249,10 @@ def validate_nfs40(operations, identity, claim, transfers):
         endpoint = attempt.get("nfs40")
         if endpoint != identity or any(type(endpoint[k]) is not int for k in ("uid", "gid")):
             raise ValueError(f"{name} must match the nfs40 run identity")
-        if name in transfers and (nfs40_start(attempt) <= claimed or nfs40_end(attempt) >= first_delete):
-            raise ValueError(f"{name} must run after nfs40.claim and before nfs40.delete")
+        if name in transfers:
+            start, end = operation_window(attempt)
+            if start <= claimed or end >= first_delete:
+                raise ValueError(f"{name} must run after nfs40.claim and before nfs40.delete")
 
 
 def cifs_cleanup_blocked(attempt):
@@ -337,9 +335,15 @@ def validate_operation_evidence(report, profiles, deferred):
                 "copy": [f"{source}:source", f"{destination}:destination"],
                 "readback": [f"{destination}:destination", "local:destination"],
             }
+            previous_end = None
             for phase, endpoints in phases.items():
                 name = f"{cell}.{phase}"
                 confirm(name, {"acknowledged"}, endpoints)
+                if version == 4:
+                    start, end = operation_window(latest[name])
+                    if previous_end is not None and start < previous_end:
+                        raise ValueError(f"{cell} requires preload, copy and readback in order without overlap")
+                    previous_end = end
                 if any(endpoint.startswith("nfs40:") for endpoint in endpoints):
                     nfs40_transfers[name] = endpoints
     if version == 4:

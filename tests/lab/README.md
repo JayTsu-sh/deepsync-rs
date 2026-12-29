@@ -656,7 +656,9 @@ standard S3, DXN S3, and HDFS. Each cell preloads its source, uses the
 protocol-neutral `Storage + run_local_transfer` path, verifies the copy with
 BLAKE3 and compares the fixture and destination readback SHA-256 digests.
 Nightly and Release require all 64 cells. The latest preload, copy and readback
-attempts must succeed for each cell with the expected endpoints. The latest
+attempts must succeed for each cell with the expected endpoints. In v4,
+each cell must finish preload before copy starts and finish copy before
+readback starts, including phases that do not use NFSv4.0. The latest
 attempts must also confirm CIFS setup and NFSv4.0, HDFS, CIFS and DXN cleanup.
 Matrix report v4 requires exactly one acknowledged NFSv4.0 claim, even when
 CIFS is deferred. Only deletion may be retried for NFSv4.0.
