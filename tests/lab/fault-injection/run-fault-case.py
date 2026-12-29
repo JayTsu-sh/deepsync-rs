@@ -34,7 +34,7 @@ trigger 条件原样传给 hook,由 hook 自行评估(必须事件触发,禁止 
 from __future__ import annotations
 
 from lab_session import RestoreFailed
-from local_scope import interrupt
+from local_scope import interrupt, live_group, terminate_group
 import argparse
 import fcntl
 import json
@@ -394,20 +394,11 @@ def budget_left(deadline, limit=None):
     return min(seconds, limit) if limit is not None else seconds
 
 
-def reap(process):
-    try:
-        try:
-            os.killpg(process.pid, signal.SIGKILL)
-        except ProcessLookupError:
-            pass
-        process.wait(timeout=10)
-        return "SIGKILL"
-    except (OSError, subprocess.TimeoutExpired) as exc:
-        return f"reap failed pid={process.pid}: {exc}"
-
-
-def execute_steps(case: Case, variables: Dict[str, str], evidence_dir: Path, deadline: float) -> List[Dict[str, Any]]:
-    results: List[Dict[str, Any]] = []
+def execute_steps(case: Case, variables: Dict[str, str], evidence_dir: Path, deadline: float,
+                  results=None) -> List[Dict[str, Any]]:
+    # Retain cleanup results even if cancellation interrupts the caller.
+    if results is None:
+        results = []
     spawned: Dict[str, Dict[str, Any]] = {}
     try:
         for position, step in enumerate(case.steps):
@@ -454,7 +445,8 @@ def execute_steps(case: Case, variables: Dict[str, str], evidence_dir: Path, dea
                             elif expect.get("nonzero") and code == 0:
                                 record.update(status="failed", detail="期望非零退出码,实际 0")
                         except subprocess.TimeoutExpired:
-                            record.update(status="failed", detail=f"timeout {within}s: {reap(process)}")
+                            record.update(status="failed", detail=f"timeout {within}s")
+                            target["timeout"] = record
                 elif kind == "interrupt":
                     targets = [spawned[key]["process"] for key in step["targets"]]
                     reason = interrupt(targets, deep_resolve(step["args"], variables), evidence_dir, deadline)
@@ -488,8 +480,22 @@ def execute_steps(case: Case, variables: Dict[str, str], evidence_dir: Path, dea
     finally:
         for target in spawned.values():
             process = target["process"]
-            if process.poll() is None:
-                results.append(dict(name="reap", status="failed", detail=reap(process)))
+            record = target.get("timeout")
+            try:
+                if process.poll() is not None and not live_group(process.pid):
+                    continue
+                terminate_group(process)
+                detail = "SIGKILL"
+            except (OSError, RestoreFailed) as exc:
+                detail = str(exc)
+                if record is None:
+                    record = dict(name="reap", status="failed")
+                    results.append(record)
+                record["restore_unconfirmed"] = True
+            if record is None:
+                results.append(dict(name="reap", status="failed", detail=detail))
+            else:
+                record["detail"] = (record.get("detail", "") + " " + detail).strip()
     return results
 
 
@@ -648,10 +654,11 @@ def run_case(case: Case, overrides: Dict[str, str]) -> int:
                 from remote_callback import capture
                 with capture(evidence_dir) as port:
                     variables["LAB_REMOTE_CALLBACK_PORT"] = port
-                    step_results = execute_steps(case, variables, evidence_dir, deadline)
+                    step_results = execute_steps(case, variables, evidence_dir, deadline, step_results)
             else:
-                step_results = execute_steps(case, variables, evidence_dir, deadline)
-            check_results = execute_checks(case, variables, evidence_dir, deadline)
+                step_results = execute_steps(case, variables, evidence_dir, deadline, step_results)
+            if not any(row.get("restore_unconfirmed") for row in step_results):
+                check_results = execute_checks(case, variables, evidence_dir, deadline)
             measurements_path = evidence_dir / "measurements.json"
             if measurements_path.is_file():
                 try:
@@ -665,6 +672,8 @@ def run_case(case: Case, overrides: Dict[str, str]) -> int:
         finally:
             try:
                 verdict["cleanup"] = run_cleanup(case, variables, evidence_dir, time.monotonic() + 1200)
+                if any(row.get("restore_unconfirmed") for row in step_results):
+                    raise RestoreFailed("child group exit unconfirmed")
                 expected = [entry["hook"] for entry in case.cleanup
                             if isinstance(entry, dict) and entry.get("kind") == "hook"]
                 actual = [row["hook"] for row in verdict["cleanup"] if "hook" in row]

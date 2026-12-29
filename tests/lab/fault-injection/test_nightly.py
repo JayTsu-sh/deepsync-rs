@@ -286,7 +286,7 @@ class Contracts(unittest.TestCase):
         with n.tempfile.TemporaryDirectory() as work, patch("os.killpg") as kill, \
              patch("subprocess.Popen", side_effect=processes):
             results = n.engine.execute_steps(case, {"WORK_DIR":work}, n.Path(work), time.monotonic()+5)
-        self.assertEqual(kill.call_count, 2)
+        self.assertEqual([args[0][0] for args in kill.call_args_list if args[0][1]], [123, 124])
         self.assertIn("reap failed", results[-2]["detail"])
         processes[1].wait.assert_called_once()
 

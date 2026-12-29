@@ -415,43 +415,13 @@ def run_driver(command, *, input, timeout):
         try:
             stdout, _ = process.communicate(input, timeout=timeout)
         finally:
-            try:
-                os.killpg(process.pid, signal.SIGKILL)
-            except ProcessLookupError:
-                pass
-            except OSError as exc:
-                raise RestoreFailed("driver group termination failed") from exc
-            try:
-                process.wait(timeout=10)
-            except subprocess.TimeoutExpired as exc:
-                raise RestoreFailed("driver exit unconfirmed") from exc
-            # 孤儿进程由系统回收。已退出但尚未回收的僵尸不会继续写入。
-            deadline = time.monotonic() + 10
-            while live_group(process.pid):
-                if time.monotonic() >= deadline:
-                    raise RestoreFailed("driver group exit unconfirmed")
-                time.sleep(.05)
+            local_scope.terminate_group(process)
         if process.returncode:
             raise subprocess.CalledProcessError(process.returncode, command)
         return subprocess.CompletedProcess(command, process.returncode, stdout)
     finally:
         process.stdin.close()
         process.stdout.close()
-
-
-def live_group(pgid):
-    try:
-        os.killpg(pgid, 0)
-    except ProcessLookupError:
-        return False
-    for stat in Path("/proc").glob("[0-9]*/stat"):
-        try:
-            state, _, group, *_ = stat.read_bytes().rsplit(b") ", 1)[1].split()
-        except (ProcessLookupError, FileNotFoundError):
-            continue
-        if int(group) == pgid and state not in (b"Z", b"X"):
-            return True
-    return False
 
 
 def isolated(driver, case, evidence=None):

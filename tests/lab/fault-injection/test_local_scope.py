@@ -82,3 +82,31 @@ class LocalScope(unittest.TestCase):
                 result = engine.run_hook("verify-partial-kill", dict(total_bytes=4, final_name="final",
                                          budget_detect_s=30), root, {}, 5, "out.log")
                 self.assertEqual(result["status"], expected)
+
+    def test_unconfirmed_child_stops_suite_after_cleanup(self):
+        import contextlib
+        import io
+        from unittest.mock import Mock
+        cases = [next(c for c in engine.load_cases() if c.id == name)
+                 for name in ("FI_PRC-CSYNC_LOC_LOC-0001", "MT_DSET-ANY-0001")]
+        for error in (PermissionError(), subprocess.TimeoutExpired("child", 10)):
+            child = Mock(pid=12345)
+            child.wait.side_effect = subprocess.TimeoutExpired("child", 10)
+            child.poll.return_value = None
+            with self.subTest(error=error), tempfile.TemporaryDirectory() as d, \
+                    patch.dict(os.environ, FI_LOCK_FILE=d+"/lock", FI_SUITE_REPORT=d+"/report",
+                               FI_PROC_005_PORT_R1="49321", FI_PROC_005_PORT_R2="49322"), \
+                    patch.object(engine, "EVIDENCE_ROOT", Path(d)), patch.object(engine, "preflight", return_value=([], [])), \
+                    patch.object(engine, "execute_checks", return_value=[]), \
+                    patch.object(engine, "run_cleanup", wraps=engine.run_cleanup) as cleanup, \
+                    patch.object(subprocess, "Popen", return_value=child), \
+                    patch.object(os, "killpg", side_effect=error if isinstance(error, PermissionError) else None), \
+                    contextlib.redirect_stdout(io.StringIO()):
+                with self.assertRaises(nightly.RestoreFailed):
+                    nightly.run_selected(cases, {})
+                cleanup.assert_called_once()
+                rows = json.loads(Path(d, "report").read_text())
+                self.assertEqual(rows[cases[0].id]["reason"], "restore_unconfirmed")
+                self.assertEqual(rows[cases[1].id]["status"], "not_run")
+                verdict = json.loads(next(Path(d).rglob("verdict.json")).read_text())
+                self.assertEqual(verdict["reason"], "restore_unconfirmed")

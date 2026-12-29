@@ -10,6 +10,38 @@ import time
 from lab_session import RestoreFailed
 
 
+def live_group(pgid):
+    try:
+        os.killpg(pgid, 0)
+    except ProcessLookupError:
+        return False
+    for stat in Path("/proc").glob("[0-9]*/stat"):
+        try:
+            state, _, group, *_ = stat.read_bytes().rsplit(b") ", 1)[1].split()
+        except (ProcessLookupError, FileNotFoundError):
+            continue
+        if int(group) == pgid and state not in (b"Z", b"X"):
+            return True
+    return False
+
+
+def terminate_group(process):
+    """A reaped leader can still have running children in its session."""
+    try:
+        try:
+            os.killpg(process.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        process.wait(timeout=10)
+        deadline = time.monotonic() + 10
+        while live_group(process.pid):
+            if time.monotonic() >= deadline:
+                raise RestoreFailed("group exit unconfirmed")
+            time.sleep(.05)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise RestoreFailed(f"reap failed pid={process.pid}: {exc}") from exc
+
+
 def interrupt(processes, args, evidence, deadline):
     started = time.monotonic()
     stop = min(deadline, started + args["timeout_s"])
