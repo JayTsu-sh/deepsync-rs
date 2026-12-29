@@ -448,6 +448,13 @@ def main(args):
     evidence = Path(root)
     if command == "init":
         init(evidence, *values)
+    elif command == "recovery-version":
+        run = read(evidence.parent / "run.json")
+        version = run.get("schema_version")
+        if (type(version) is not int or version not in (3, 4) or run.get("run_id") != values[0]
+                or run.get("repository") != "JayTsu-sh/deepsync-rs" or run.get("mode") != "deepsync_single_process"):
+            raise SystemExit("matrix recovery requires a matching run and known schema")
+        print(version)
     elif command == "phase":
         record_phase(evidence, *values)
     elif command == "mark":

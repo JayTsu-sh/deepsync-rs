@@ -727,6 +727,61 @@ class SingleProcessMatrixTest(unittest.TestCase):
                     cwd=ROOT, capture_output=True, text=True, check=False,
                 )
                 self.assertEqual(result.returncode, expected, result.stderr)
+                report = self.report()
+                report["run_id"] = report["cifs"]["run_id"] = run
+                if expected:
+                    with self.assertRaisesRegex(ValueError, "run_id"):
+                        self.validator.validate_report(report)
+                else:
+                    self.validator.validate_report(report)
+
+    def test_reconcile_existing_run_checks_identity_before_publication(self):
+        with tempfile.TemporaryDirectory() as directory:
+            state = self.write_run_fixture(directory, "running")
+            run_path = state / "run.json"
+            run = json.loads(run_path.read_text())
+            for change in ({"run_id": "nightly-other"}, {"schema_version": 99}):
+                with self.subTest(change=change):
+                    run_path.write_text(json.dumps({**run, **change}))
+                    before = run_path.read_bytes()
+                    result = subprocess.run(
+                        [str(ROOT / "tests/lab/reconcile-single-process-matrix.sh"), state.name,
+                         "--report-only", "cancelled"],
+                        env={**os.environ, "TS_SINGLE_STATE_ROOT": directory}, capture_output=True, timeout=15,
+                    )
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertEqual(run_path.read_bytes(), before)
+                    self.assertFalse((state / "evidence/matrix.json").exists())
+
+    def test_reconcile_existing_dotted_run_without_authorizing_nfs(self):
+        with tempfile.TemporaryDirectory() as directory:
+            run_id = "nightly-a..b"
+            state = pathlib.Path(directory) / run_id
+            evidence = state / "evidence"
+            evidence.mkdir(parents=True)
+            run = {"schema_version": 3, "repository": "JayTsu-sh/deepsync-rs", "mode": "deepsync_single_process",
+                   "run_id": run_id, "producer": "running", "profiles": self.profiles, "deferred_profiles": [],
+                   "phases": {"execution": None, "cleanup": None}, "touched": []}
+            (state / "run.json").write_text(json.dumps(run))
+            driver = state / "driver"
+            driver.write_text('#!/bin/sh\necho "$1" >> "$(dirname "$0")/calls"\n')
+            driver.chmod(0o700)
+            (state / "cifs-receipt.json").write_text(json.dumps({"run_id": run_id, "scope": "fixture"}))
+            command = [str(ROOT / "tests/lab/reconcile-single-process-matrix.sh"), run_id]
+            env = {**os.environ, "TS_SINGLE_STATE_ROOT": directory}
+            result = subprocess.run([*command, "--report-only"], env=env, capture_output=True, timeout=15)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            report = json.loads((evidence / "matrix.json").read_text())
+            self.assertEqual((report["schema_version"], report["run_id"], report["status"]), (3, run_id, "incomplete"))
+            self.assertFalse((state / "calls").exists())
+            self.assertEqual(json.loads((state / "run.json").read_text()), run)
+
+            (state / "nfs40-receipt.json").write_text("{}")
+            (evidence / "nfs40.claim.0001.json").write_text(json.dumps({"operation": "nfs40.claim", "status": "passed"}))
+            result = subprocess.run([*command, "--direct"], env=env, capture_output=True, timeout=15)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertEqual((state / "calls").read_text().splitlines(), ["--delete-cifs-run"] * 2)
+            self.assertTrue((state / "nfs40-receipt.json").exists())
 
     def test_nfs40_uses_fixture_owner_and_run_scoped_path(self):
         runner = (ROOT / "tests/lab/run-single-process-matrix.sh").read_text()

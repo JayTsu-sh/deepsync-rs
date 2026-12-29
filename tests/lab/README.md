@@ -812,6 +812,13 @@ flock --no-fork --wait 60 /tmp/terrasync-lab-tests.lock \
   tests/lab/reconcile-single-process-matrix.sh "$RUN_ID" --direct "" failure ""
 ```
 
+New matrix run IDs and v4 acceptance reports reject consecutive dots.
+Reconciliation can still locate an existing run such as `nightly-a..b`.
+It checks the saved repository, mode, run ID and schema (v3 or v4) under the
+run lock before updating evidence. Use `--report-only` to export diagnostics
+without contacting storage. Other backends retain their own cleanup checks.
+NFSv4.0 deletion requires v4 state, a valid new run ID and verified ownership.
+
 These commands apply to Nightly and Release. Keep the private run state
 across retries and until the cleanup result has been verified.
 

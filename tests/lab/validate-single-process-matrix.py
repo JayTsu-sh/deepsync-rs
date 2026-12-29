@@ -109,7 +109,7 @@ def validate_report(report):
     if not SHA.fullmatch(str(dependency)):
         raise ValueError("data-mover-rs exact commit is required")
     run_id = report.get("run_id")
-    if not isinstance(run_id, str) or not RUN_ID.fullmatch(run_id):
+    if not isinstance(run_id, str) or not RUN_ID.fullmatch(run_id) or ".." in run_id:
         raise ValueError("valid run_id is required")
     if report.get("status") != "completed":
         raise ValueError("matrix run must be completed")

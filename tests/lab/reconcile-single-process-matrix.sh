@@ -2,7 +2,7 @@
 set -euo pipefail
 umask 077
 source "$(dirname "$0")/single-process-matrix-common.sh"
-matrix_paths "${1:?run id required}"
+matrix_paths "${1:?run id required}" existing
 mode="${2:---direct}"
 producer_outcome="${3:-}"
 lifecycle_outcome="${4:-}"
@@ -38,6 +38,7 @@ lock_wait=130
 if [[ "$mode" == --report-only ]]; then lock_wait=20; fi
 flock --exclusive --wait "$lock_wait" 9
 [[ -f "$state_root/run.json" ]] || exit 0
+schema_version="$(evidence recovery-version "$run_id")"
 
 cleanup_runtime=""
 finish() {
@@ -78,7 +79,8 @@ if [[ -e "$state_root/nfs40.mount" ]]; then
   echo "Legacy NFSv4.0 mount record cannot establish ownership for $run_id" >&2
   status=1
 elif [[ "$nfs40_delete" != passed && ( "$nfs40_claim" != not_attempted || -e "$TS_SINGLE_NFS40_RECEIPT" ) ]]; then
-  if [[ ! -s "$TS_SINGLE_NFS40_RECEIPT" || "$nfs40_claim" == not_attempted ]]; then
+  if [[ "$schema_version" != 4 || ! -s "$TS_SINGLE_NFS40_RECEIPT" || "$nfs40_claim" == not_attempted ]] ||
+     ! validate_run_id "$run_id"; then
     echo "NFSv4.0 ownership unconfirmed for $run_id. Retaining state for inspection." >&2
     status=1
   elif record_operation nfs40.delete true 120s nfs40 -- \

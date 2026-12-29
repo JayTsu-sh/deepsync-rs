@@ -3,7 +3,7 @@ source "$(dirname "${BASH_SOURCE[0]}")/common.sh"
 
 matrix_paths() {
   run_id="$1"
-  validate_run_id "$run_id"
+  validate_run_id "$run_id" "${2:-new}" || return
   repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
   lab_root="/tmp/deepsync-lab/$run_id/single-process-matrix"
   state_home="${TS_SINGLE_STATE_ROOT:-$HOME/.local/state/deepsync-single-matrix}"
