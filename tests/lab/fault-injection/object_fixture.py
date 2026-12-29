@@ -105,6 +105,7 @@ class Objects:
             list(pool.map(remove, keys))
         if self.objects() or self.uploads():
             raise RuntimeError("object prefix not empty")
+        self.check_versioning()
 
     def checkpoint(self):
         key = self.prefix + "transfer/large.bin"

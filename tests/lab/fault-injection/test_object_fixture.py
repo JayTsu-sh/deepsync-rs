@@ -74,3 +74,11 @@ class ObjectFixtureTests(unittest.TestCase):
         self.assertIsNone(self.o.checkpoint())
         part["PartNumber"] = 1
         self.assertEqual(self.o.checkpoint(), ("id", 8388608))
+
+    def test_cleanup_rechecks_versioning_after_last_delete(self):
+        never = {"ResponseMetadata":{"HTTPStatusCode":200}}
+        self.o.client.get_bucket_versioning.side_effect = [never, dict(never, Status="Enabled")]
+        self.o.objects.side_effect = [[self.o.prefix+"dir/key"], []]
+        with self.assertRaisesRegex(RuntimeError, "unversioned"):
+            self.o.cleanup()
+        self.o.client.delete_object.assert_called_once()
