@@ -229,6 +229,15 @@ class SingleProcessMatrixTest(unittest.TestCase):
             self.assertNotIn("BP-test", (root / "matrix.json").read_text())
             evidence("match-hdfs", *target, "d" * 64)
             self.assertNotEqual(evidence("match-hdfs", *target, "e" * 64, check=False).returncode, 0)
+            # 其他后端的记录损坏不能抹掉已核验的 HDFS 恢复意图。
+            local = root / "local__local.copy.0001.json"
+            local.write_text(json.dumps({"operation": None, "status": "passed",
+                                         "endpoints": ["local:source", "local:destination"]}))
+            self.assertEqual(evidence("hdfs-recovery", run_id).stdout.strip(), "10.128.135.164")
+            damaged = root / "hdfs__local.copy.0001.json"
+            damaged.write_text(local.read_text())
+            self.assertEqual(evidence("hdfs-recovery", run_id).stdout.strip(), "blocked")
+            damaged.unlink()
             evidence("begin", "hdfs__local.copy", "true", "hdfs:source", "local:destination")
             evidence("interrupt")
             self.assertEqual(evidence("hdfs-recovery", run_id).stdout.strip(), "blocked")
@@ -474,7 +483,7 @@ class SingleProcessMatrixTest(unittest.TestCase):
         attempts = report["operations"]
         delete = next(op for op in attempts if op["operation"] == "nfs40.delete")
         previous = {**delete, "status": "failed", "exit_code": 124, "write_outcome": "unknown", "cause": "Timeout",
-                    "started_at": "2026-08-31T08:00:01+08:00"}
+                    "started_at": "2026-08-31T08:00:01+08:00", "diagnostics": []}
         attempts.insert(0, previous)
         self.validator.validate_report(report)
         for change in ({"started_at": "2026-08-31T00:00:05Z"}, {"duration_ms": 1001},
@@ -571,6 +580,8 @@ class SingleProcessMatrixTest(unittest.TestCase):
                     self.assertEqual((failed["write_outcome"], failed["cause"]), (outcome, cause))
                     self.assertEqual(failed["diagnostics"], events)
                     attempts[0] = failed
+                    # 卸载或复查失败时目录已删，下一次只确认缺失。
+                    delete["diagnostics"] = [] if removed in events else [removed] if ack in events else [ack, removed]
                     self.validator.validate_report(report)
                     for wrong in ("unknown", "acknowledged", "not_indicated", "invalid", None):
                         if wrong != outcome:
@@ -638,6 +649,7 @@ class SingleProcessMatrixTest(unittest.TestCase):
         ):
             failed = dict(delete, started_at="2026-08-31T00:00:01Z", status="failed", exit_code=1,
                           diagnostics=events, cause=cause, write_outcome=outcome)
+            delete["diagnostics"] = [namespace_event("delete_scope")]
             candidate = dict(report, operations=[failed, *report["operations"]])
             with self.subTest(events=events):
                 if valid:
@@ -744,6 +756,53 @@ class SingleProcessMatrixTest(unittest.TestCase):
         del report["nfs40"]
         with self.assertRaisesRegex(ValueError, "nfs40"):
             self.validator.validate_report(report)
+
+    def test_nfs40_retries_preserve_confirmed_removals_across_failures(self):
+        report = self.report()
+        operations = report["operations"]
+        success = next(op for op in operations if op["operation"] == "nfs40.delete")
+        operations.remove(success)
+        data, scope = success["diagnostics"]
+        disconnect = dict(scope, phase="disconnect", operation=None, provenance="classified",
+                          write_outcome="not_indicated", **{"class": "Connectivity"})
+        failed = dict(success, status="failed", exit_code=1, cause="Connectivity",
+                      diagnostics=[data, scope, disconnect])
+        timeout = dict(success, status="failed", exit_code=124, write_outcome="unknown", cause="Timeout",
+                       diagnostics=[], started_at="2026-08-31T00:00:03Z")
+        retry = dict(success, started_at="2026-08-31T00:00:04Z")
+        for prefix, allowed in (
+            ([failed], [[]]),
+            ([failed, timeout], [[]]),
+            ([dict(failed, diagnostics=[scope, disconnect])], [[]]),
+            ([dict(failed, diagnostics=[data], cause="unclassified"), timeout], [[], [scope]]),
+            ([dict(timeout, diagnostics=[data, scope])], [[]]),
+        ):
+            for trace in ([], [scope], [data, scope]):
+                candidate = dict(report, operations=operations + prefix + [dict(retry, diagnostics=trace)])
+                with self.subTest(prefix=prefix, trace=trace):
+                    if trace in allowed:
+                        self.validator.validate_report(candidate)
+                    else:
+                        with self.assertRaisesRegex(ValueError, "nfs40.delete"):
+                            self.validator.validate_report(candidate)
+
+        # 中间失败也不能再次发起删除。连接和只读复查失败仍允许重试。
+        for phase in ("connect", "observe_scope", "observe_data", "delete_data", "delete_scope"):
+            event = dict(disconnect, phase=phase, provenance="typed", operation="Namespace")
+            if phase == "connect":
+                event["operation"] = "Connect"
+            if phase == "delete_scope":
+                event.update(operation=None, provenance="classified")
+            if phase == "delete_data":
+                event["write_outcome"] = "unknown"
+            middle = dict(timeout, diagnostics=[event])
+            candidate = dict(report, operations=operations + [failed, middle, dict(retry, diagnostics=[])])
+            with self.subTest(phase=phase):
+                if phase in ("connect", "observe_scope"):
+                    self.validator.validate_report(candidate)
+                else:
+                    with self.assertRaisesRegex(ValueError, "nfs40.delete"):
+                        self.validator.validate_report(candidate)
 
     def test_nfs40_confirmed_delete_is_terminal(self):
         report = self.report()
@@ -1000,12 +1059,13 @@ class SingleProcessMatrixTest(unittest.TestCase):
             scripts = ("run-single-process-matrix.sh", "reconcile-single-process-matrix.sh",
                        "single-matrix-evidence.py", VALIDATOR_PATH.name)
             marker = "# TS-SINGLE matrix report v4"
-            legacy_markers = (marker, marker + ", checks v2", marker + ", checks v3", marker + ", checks v4")
+            legacy_markers = [marker, *(f"{marker}, checks v{n}" for n in range(2, 6))]
             for name, legacy in itertools.product(scripts, legacy_markers):
                 with self.subTest(script=name, legacy=legacy):
                     script = lab / name
                     current = (ROOT / "tests/lab" / name).read_text()
-                    script.write_text(current.replace(marker + ", checks v5", legacy))
+                    contract = next(line for line in current.splitlines() if line.startswith(marker))
+                    script.write_text(current.replace(contract, legacy))
                     result = subprocess.run(["bash", "-ec", command], cwd=directory, capture_output=True)
                     script.write_text(current)
                     self.assertEqual(result.returncode, 2)
@@ -1073,11 +1133,16 @@ class SingleProcessMatrixTest(unittest.TestCase):
                     expected.append("reconciled=true")
                 self.assertEqual(output.read_text().splitlines()[-len(expected):], expected)
 
-    def write_run_fixture(self, directory, producer):
+    def write_run_fixture(self, directory, producer, *, local_identity=False):
         state = pathlib.Path(directory) / "nightly-fixture"
         evidence = state / "evidence"
         evidence.mkdir(parents=True)
         report = self.report()
+        if local_identity:
+            # 恢复时 begin 记录当前进程身份。合法对照不能因 UID/GID 不符而失败。
+            for record in (report, *report["operations"]):
+                if "nfs40" in record:
+                    record["nfs40"].update(uid=os.geteuid(), gid=os.getegid())
         run = {key: report[key] for key in ("schema_version", "nfs40", "phases", "repository", "exact_commit", "dependency_commits", "source_state", "run_id", "mode")}
         run.update(run_id="nightly-fixture", profiles=self.profiles, deferred_profiles=[], producer=producer, touched=["hdfs", "dxn"])
         (state / "run.json").write_text(json.dumps(run))
@@ -1166,7 +1231,9 @@ class SingleProcessMatrixTest(unittest.TestCase):
                             capture_output=True, text=True, timeout=15,
                         )
                         self.assertNotEqual(initial.returncode, 0, initial.stderr)
-                        self.assertIn("JSONDecodeError", initial.stderr)
+                        self.assertNotIn("Traceback", initial.stderr)
+                        self.assertIn("CIFS cleanup blocked", initial.stderr)
+                        self.assertEqual(json.loads((evidence / "matrix.json").read_text())["cleanup"]["cifs"], "failed")
                         self.assertEqual(json.loads((state / "run.json").read_text())["lifecycle_outcome"], "failure")
                         unreadable_attempt.unlink()
                     result = subprocess.run(
@@ -1330,6 +1397,68 @@ class SingleProcessMatrixTest(unittest.TestCase):
             self.assertNotEqual(result.returncode, 0)
             self.assertEqual(json.loads((evidence / "matrix.json").read_text())["status"], "failed")
 
+    def test_invalid_transfer_cannot_block_or_authorize_cleanup(self):
+        with tempfile.TemporaryDirectory() as directory:
+            state = self.write_run_fixture(directory, "finished", local_identity=True)
+            evidence = state / "evidence"
+            transfer = evidence / "local__local.copy.0001.json"
+            original = json.loads(transfer.read_text())
+            (evidence / "nfs40.delete.0001.json").unlink()
+            (state / "nfs40-receipt.json").write_text("{}")
+            driver = state / "driver"
+            driver.write_text('#!/bin/sh\necho "$1" >> "$0.calls"\ntest "$1" = --delete-nfs40-run\n')
+            driver.chmod(0o700)
+            script = ROOT / "tests/lab/reconcile-single-process-matrix.sh"
+            env = {**os.environ, "TS_SINGLE_STATE_ROOT": directory, "LAB_NFS40_DATA": "10.128.135.141",
+                   "LAB_NFS40_EXPORT": "/labenv-nfs"}
+            for index, invalid in enumerate((
+                dict(original, operation=None), dict(original, operation=[]), dict(original, status={}),
+                dict(original, operation="nfs40.delete"), {}, None, "broken",
+            )):
+                with self.subTest(invalid=invalid):
+                    raw = json.dumps(invalid) if invalid != "broken" else "{"
+                    transfer.write_text(raw)
+                    mode = "--direct" if index == 0 else "--report-only"
+                    result = subprocess.run([script, state.name, mode, "success"], env=env,
+                                            capture_output=True, text=True, timeout=20)
+                    self.assertNotIn("Traceback", result.stderr)
+                    self.assertEqual(result.returncode, 1 if mode == "--direct" else 0)
+                    self.assertEqual(transfer.read_text(), raw)
+                    self.assertEqual((state / "driver.calls").read_text().splitlines(), ["--delete-nfs40-run"])
+                    report = json.loads((evidence / "matrix.json").read_text())
+                    self.assertEqual(report["cleanup"]["nfs40"], "passed")
+                    self.assertEqual(report["status"], "failed")
+                    self.assertIn("validation_error", report)
+                    with self.assertRaisesRegex(TypeError, "identify its operation"):
+                        self.validator.validate_report(report)
+            transfer.write_text(json.dumps(original))
+            subprocess.run([script, state.name, "--report-only", "success"], env=env, check=True, timeout=15)
+            self.validator.validate(evidence / "matrix.json")
+
+    def test_invalid_nfs_claim_cannot_authorize_cleanup_or_block_other_backends(self):
+        with tempfile.TemporaryDirectory() as directory:
+            state = self.write_run_fixture(directory, "finished")
+            evidence = state / "evidence"
+            (evidence / "nfs40.claim.0001.json").write_text('{"operation":"other","status":"passed"}')
+            (evidence / "nfs40.delete.0001.json").unlink()
+            (evidence / "cifs.delete.source.0001.json").unlink()
+            receipt = state / "nfs40-receipt.json"
+            receipt.write_text("{}")
+            driver = state / "driver"
+            driver.write_text('#!/bin/sh\necho "$1" >> "$0.calls"\ntest "$1" = --delete-cifs-run\n')
+            driver.chmod(0o700)
+            result = subprocess.run(
+                [ROOT / "tests/lab/reconcile-single-process-matrix.sh", state.name, "--direct", "success"],
+                env={**os.environ, "TS_SINGLE_STATE_ROOT": directory}, capture_output=True, text=True, timeout=20,
+            )
+            self.assertEqual(result.returncode, 1, result.stderr)
+            self.assertEqual((state / "driver.calls").read_text().splitlines(), ["--delete-cifs-run"])
+            self.assertTrue(receipt.exists() and driver.exists())
+            report = json.loads((evidence / "matrix.json").read_text())
+            self.assertEqual(report["status"], "failed")
+            self.assertEqual(report["cleanup"]["nfs40"], "unknown")
+            self.assertEqual(report["cleanup"]["cifs"], "passed")
+
     def test_invalid_dependency_metadata_does_not_prevent_cleanup(self):
         with tempfile.TemporaryDirectory() as directory:
             state = self.write_run_fixture(directory, "finished")
@@ -1425,8 +1554,11 @@ class SingleProcessMatrixTest(unittest.TestCase):
             del missing["diagnostics"]
             smb = dict(failed["diagnostics"][0], operation="Read", provenance="adapter_diagnostic",
                        cause="smb_session_lost", write_outcome="not_indicated")
+            disconnected = dict(failed["diagnostics"][0], phase="disconnect", cause=None, write_outcome="not_indicated")
+            removed = [namespace_event("delete_data"), namespace_event("delete_scope"), disconnected]
             for case, attempt in (
                 ("valid", failed), ("wrong_outcome", dict(failed, write_outcome="acknowledged")),
+                ("repeated_removal", dict(failed, diagnostics=removed, write_outcome="acknowledged")),
                 ("missing", missing), ("wrong_protocol", dict(failed, diagnostics=[smb], write_outcome="not_indicated")),
             ):
                 first.write_text(json.dumps(attempt))
@@ -1452,14 +1584,8 @@ class SingleProcessMatrixTest(unittest.TestCase):
     @unittest.skipUnless(sys.platform.startswith("linux"), "lab recovery uses Linux flock")
     def test_concurrent_nfs40_retry_preserves_timeout_evidence(self):
         with tempfile.TemporaryDirectory() as directory:
-            state = self.write_run_fixture(directory, "finished")
+            state = self.write_run_fixture(directory, "finished", local_identity=True)
             evidence = state / "evidence"
-            # 让实际 begin 写入的身份和模拟运行匹配。重试时目录已不存在，不再写入。
-            for path in [state / "run.json", *evidence.glob("*.0001.json")]:
-                data = json.loads(path.read_text())
-                if "nfs40" in data:
-                    data["nfs40"].update(uid=os.geteuid(), gid=os.getegid())
-                    path.write_text(json.dumps(data))
             first = evidence / "nfs40.delete.0001.json"
             failed = json.loads(first.read_text())
             denied = {**namespace_event("delete_data"), "class": "PermissionDenied", "write_outcome": "unknown"}
@@ -1489,18 +1615,21 @@ class SingleProcessMatrixTest(unittest.TestCase):
             self.assertEqual([op["diagnostics"] for op in deletes], [[denied], []])
 
     def test_report_only_never_certifies_contradictory_evidence(self):
-        for change in ("duplicate_claim", "mixed_share", "duplicate_copy", "late_timeout", "interrupted_ack",
+        for change in ("duplicate_claim", "mixed_share", "duplicate_copy", "late_timeout", "interrupted_ack", "incomplete_begin",
                        "claim_denied", "wrong_peer"):
             with self.subTest(change=change), tempfile.TemporaryDirectory() as directory:
                 state = self.write_run_fixture(directory, "finished")
                 evidence = state / "evidence"
-                if change in ("late_timeout", "interrupted_ack"):
+                if change in ("late_timeout", "interrupted_ack", "incomplete_begin"):
                     delete = evidence / "nfs40.delete.0001.json"
                     shutil.copy2(delete, evidence / "nfs40.delete.0002.json")
                     data = json.loads(delete.read_text())
                     if change == "late_timeout":
                         data.update(started_at="2026-08-31T00:00:05Z", status="failed", exit_code=124,
                                     write_outcome="unknown", cause="Timeout")
+                    elif change == "incomplete_begin":
+                        data.update(started_at="2026-08-31T00:00:01Z", status="running", write_outcome="unknown")
+                        del data["exit_code"], data["duration_ms"], data["diagnostics"]
                     else:
                         data.update(started_at="2026-08-31T00:00:01Z", status="interrupted", write_outcome="acknowledged")
                         del data["exit_code"], data["duration_ms"], data["diagnostics"]
@@ -1537,6 +1666,8 @@ class SingleProcessMatrixTest(unittest.TestCase):
                 )
                 report = json.loads((evidence / "matrix.json").read_text())
                 self.assertEqual(report["status"], "failed")
+                if change == "incomplete_begin":
+                    self.assertEqual(json.loads(delete.read_text()), data)
                 if change == "late_timeout":
                     self.assertIn("chronological", report["validation_error"])
                 if change == "interrupted_ack":

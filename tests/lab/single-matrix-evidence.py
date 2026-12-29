@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# TS-SINGLE matrix report v4, checks v5
+# TS-SINGLE matrix report v4, checks v6
 """Durable progress and redacted evidence for the single-process lab matrix."""
 
 import hashlib
@@ -154,7 +154,15 @@ def hdfs_recovery(evidence, run_id):
         return "blocked"
     deletes = []
     for path in attempt_paths(evidence):
-        attempt = read(path)
+        attempt = read_record(path)
+        if not valid_attempt_header(path, attempt):
+            # 只有文件名和端点都排除 HDFS 时，损坏的旁路证据才不影响恢复。
+            endpoints = attempt.get("endpoints")
+            if ("hdfs" in attempt_name(path) or "hdfs" in str(attempt.get("operation"))
+                    or not isinstance(endpoints, list) or not endpoints
+                    or any(not isinstance(ep, str) or ep.partition(":")[0] == "hdfs" for ep in endpoints)):
+                return "blocked"
+            continue
         if attempt["operation"] == "hdfs.delete":
             deletes.append(attempt)
         elif attempt["status"] != "passed" and any(
@@ -310,10 +318,37 @@ def cell(evidence, source, destination, outcome, started, completed, expected, a
     durable_write(evidence / name, entry)
 
 
+def attempt_name(path):
+    return path.name.rsplit(".", 2)[0]
+
+
+def read_record(path):
+    try:
+        record = read(path)
+    except ValueError:
+        return {}
+    return record if isinstance(record, dict) else {}
+
+
+def valid_attempt_header(path, attempt):
+    if attempt.get("operation") != attempt_name(path):
+        return False
+    if attempt.get("status") == "running":
+        # 只有完整的 begin 记录才能转为 interrupted，不能把坏记录修成可重试的中断。
+        return type(attempt.get("started_ns")) is int
+    return attempt.get("status") in ("interrupted", "passed", "failed")
+
+
+def read_attempt(path):
+    # 损坏的记录留在原处，报告保留空位使验收失败。
+    attempt = read_record(path)
+    return attempt if valid_attempt_header(path, attempt) else None
+
+
 def interrupt(evidence):
     for path in attempt_paths(evidence):
-        attempt = read(path)
-        if attempt["status"] == "running":
+        attempt = read_attempt(path)
+        if attempt is not None and attempt["status"] == "running":
             attempt.pop("started_ns")
             attempt["status"] = "interrupted"
             durable_write(path, attempt)
@@ -325,7 +360,7 @@ def attempt_paths(evidence):
 
 def cifs_cleanup_allowed(receipt, attempts):
     blocked = validator()["cifs_cleanup_blocked"]
-    return receipt.get("phase") != "Blocked" and not any(blocked(attempt) for attempt in attempts)
+    return receipt.get("phase") != "Blocked" and not any(attempt is None or blocked(attempt) for attempt in attempts)
 
 
 def record_phase(evidence, name, code):
@@ -381,11 +416,19 @@ def publish(evidence):
     touched = report.pop("touched")
     for field in ("producer", "workflow_outcome", "hdfs_target", "dxn_target", "hdfs_guard", "validation_error"):
         report.pop(field, None)
-    operations = [read(path) for path in attempt_paths(evidence)]
-    latest = {op["operation"]: op for op in operations}
+    operations = []
+    latest = {}
+    deletes = []
+    for path in attempt_paths(evidence):
+        name = attempt_name(path)
+        attempt = read_attempt(path)
+        operations.append(attempt)
+        latest[name] = attempt["status"] if attempt is not None else "failed"
+        if name.startswith("cifs.delete."):
+            deletes.append(attempt)
 
     def status(name):
-        return latest.get(name, {}).get("status", "not_attempted")
+        return latest.get(name, "not_attempted")
 
     def combined(names):
         statuses = {status(name) for name in names}
@@ -431,7 +474,6 @@ def publish(evidence):
         "cifs": combined(("cifs.delete.source", "cifs.delete.destination")),
     }
     if report["schema_version"] == 4:
-        deletes = (op for op in operations if op["operation"].startswith("cifs.delete."))
         if not cifs_cleanup_allowed(ownership, deletes):
             cleanup["cifs"] = "failed"
         cleanup["nfs40"] = status("nfs40.delete")
@@ -494,11 +536,16 @@ def main(args):
         interrupt(evidence)
     elif command == "cifs-cleanup-allowed":
         receipt = read(evidence.parent / "cifs-receipt.json")
-        deletes = (read(path) for path in evidence.glob("cifs.delete.*.json"))
+        deletes = (read_attempt(path) for path in evidence.glob("cifs.delete.*.json"))
         sys.exit(not cifs_cleanup_allowed(receipt, deletes))
     elif command in {"status", "retryable"}:
         latest = sorted(evidence.glob(f"{values[0]}.*.json"))
-        attempt = read(latest[-1]) if latest else {}
+        attempt = read_attempt(latest[-1]) if latest else {}
+        if attempt is None:
+            if command == "retryable":
+                sys.exit(1)
+            print("invalid")
+            return
         if command == "status":
             print(attempt.get("status", "not_attempted"))
         else:

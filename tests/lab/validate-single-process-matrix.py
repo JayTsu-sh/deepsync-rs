@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# TS-SINGLE matrix report v4, checks v5
+# TS-SINGLE matrix report v4, checks v6
 """Validate an independently produced deepsync single-process evidence report."""
 
 import json
@@ -172,12 +172,16 @@ def validate_nfs40_delete_failure(attempt):
         raise ValueError("nfs40.delete failure contradicts its diagnostics or exit status")
 
 
-def first_nfs40_delete(operations):
+def validate_nfs40_deletes(operations):
     # 同名操作按尝试编号发布，不能把时间较早的成功当成一次较晚失败的恢复。
     first = previous_end = None
+    removed = set()
+    completed = False
     for attempt in operations:
         if attempt["operation"] != "nfs40.delete":
             continue
+        if completed:
+            raise ValueError("nfs40.delete cannot retry after confirmed success")
         status, code = attempt.get("status"), attempt.get("exit_code")
         interrupted = status == "interrupted" and code is None
         finished = status in ("failed", "passed") and type(code) is int and (code == 0) == (status == "passed")
@@ -189,8 +193,21 @@ def first_nfs40_delete(operations):
         if first is None:
             first = start
         previous_end = end
-        if status != "passed":
+        completed = status == "passed"
+        if completed:
+            validate_nfs40_success(attempt)
+        else:
             validate_nfs40_delete_failure(attempt)
+
+        # 同一次尝试在删除后还会卸载、复查。跨次重试只能从已确认的进度继续，
+        # 超时、取消或后续失败不能撤销诊断中已经收到的删除确认。
+        events = attempt.get("diagnostics", [])
+        if "delete_scope" in removed:
+            if any(item["phase"] not in ("load_receipt", "connect", "observe_scope") for item in events):
+                raise ValueError("nfs40.delete may only recheck absence after scope removal")
+        elif "delete_data" in removed and any(item["phase"] == "delete_data" for item in events):
+            raise ValueError("nfs40.delete cannot delete confirmed data twice")
+        removed.update(item["phase"] for item in events if item["write_outcome"] == "acknowledged")
     if first is None:
         raise ValueError("missing nfs40.delete")
     return first
@@ -230,7 +247,7 @@ def validate_nfs40(operations, identity, claim, transfers):
 
     # 文件名只能确定同名重试的顺序。按实际端点核对每次传输与最早的删除尝试。
     _, claimed = operation_window(claim)
-    first_delete = first_nfs40_delete(operations)
+    first_delete = validate_nfs40_deletes(operations)
     seen = set()
     for attempt in operations:
         name = attempt["operation"]
@@ -252,7 +269,7 @@ def validate_nfs40(operations, identity, claim, transfers):
             continue
         if endpoints != expected:
             raise ValueError(f"{name} must match the nfs40 operation endpoints")
-        if attempt.get("status") == "passed":
+        if name != "nfs40.delete" and attempt.get("status") == "passed":
             validate_nfs40_success(attempt)
         endpoint = attempt.get("nfs40")
         if endpoint != identity or any(type(endpoint[k]) is not int for k in ("uid", "gid")):
@@ -341,8 +358,6 @@ def validate_operation_evidence(report, profiles, deferred):
             raise ValueError("deferred CIFS must have no operation attempts")
         if name == "nfs40.claim" and name in latest:
             raise ValueError("nfs40.claim must occur exactly once")
-        if version == 4 and name == "nfs40.delete" and latest.get(name, {}).get("status") == "passed":
-            raise ValueError("nfs40.delete cannot retry after confirmed success")
         if version == 4 and name.startswith("cifs."):
             validate_cifs_attempt(attempt, latest.get(name))
         latest[name] = attempt

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# TS-SINGLE matrix report v4, checks v5
+# TS-SINGLE matrix report v4, checks v6
 set -euo pipefail
 umask 077
 source "$(dirname "$0")/single-process-matrix-common.sh"
@@ -78,6 +78,9 @@ nfs40_claim="$(evidence status nfs40.claim)"
 nfs40_delete="$(evidence status nfs40.delete)"
 if [[ -e "$state_root/nfs40.mount" ]]; then
   echo "Legacy NFSv4.0 mount record cannot establish ownership for $run_id" >&2
+  status=1
+elif [[ "$nfs40_claim" == invalid || "$nfs40_delete" == invalid ]]; then
+  echo "Invalid NFSv4.0 evidence for $run_id. Retaining state for inspection." >&2
   status=1
 elif [[ "$nfs40_delete" != passed && ( "$nfs40_claim" != not_attempted || -e "$TS_SINGLE_NFS40_RECEIPT" ) ]]; then
   if [[ "$schema_version" != 4 || ! -s "$TS_SINGLE_NFS40_RECEIPT" || "$nfs40_claim" == not_attempted ]] ||

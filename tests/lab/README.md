@@ -675,6 +675,10 @@ the publisher and validator derive the cause and write outcome from that
 attempt's exit status and diagnostics. An uncertain write takes precedence
 over an earlier acknowledgement, even after a successful retry. A confirmed
 partial deletion can retain its acknowledgement if no write is uncertain.
+A later failure, including a timeout during unmount, cannot undo a recorded
+directory removal. Once the data directory has been removed, a retry can
+remove the empty run directory. Once the run directory has been removed,
+a retry can only check for absence. It cannot repeat either removal.
 The driver records the first recursive delete error as it arrives, then
 the first higher-priority denial and any separate session failure. A timeout
 or cancellation retains the diagnostics already emitted. Each finished
@@ -703,14 +707,15 @@ reconciliation; unknown outcomes are omitted and unconfirmed exit codes remain n
 Dispatch Release validation from `main`. It defaults to the dispatch commit.
 A supplied branch, commit or tag must resolve to a commit reachable from
 `main` and include `TS-SINGLE lifecycle contract v7`,
-`TS-SINGLE matrix report v4, checks v5`,
+`TS-SINGLE matrix report v4, checks v6`,
 `tests/lab/run-s3-complete.sh`
 and `tests/lab/s3_complete.py`. The job checks the
 selected checkout before starting lab checks or fixture setup. The producer,
 reconciler, publisher and validator must all carry the checks revision.
 This excludes earlier v4 refs that could certify inconsistent ownership,
-retry timing, reversed transfers, blocked cleanup or mismatched endpoints. The JSON schema
-remains v4. Version 7
+retry timing, repeated removals, reversed transfers, blocked cleanup or
+mismatched endpoints. Advance the checks revision together with the final
+implementation and its preflight tests. The JSON schema remains v4. Version 7
 requires `target/release/deepsync` and the `deepsync-single-matrix` evidence
 root. A v6 checkout can still produce the old binary and evidence paths.
 Release runs the slow Complete test with the default-feature CLI, then builds
@@ -863,7 +868,10 @@ It checks the saved repository, mode, run ID and schema (v3 or v4) under the
 run lock before updating evidence. Use `--report-only` to export diagnostics
 without contacting storage. Publication checks a potential success with the
 same rules as independent validation. Invalid dependency metadata fails
-certification without blocking receipt-verified cleanup. A failed evidence
+certification without blocking receipt-verified cleanup. A malformed operation
+record stays on disk and appears as a null entry in the report. It cannot
+authorize cleanup or certify success. Independent backends still apply
+their own ownership and recovery checks. A failed evidence
 check records a redacted `validation_error`. Independent validation recomputes
 the reason from the evidence. Recovery uses the recorded schema so a
 completed v3 run needs no v4 claim or share evidence. Only v4 can pass the
