@@ -19,6 +19,8 @@ PROFILES = (
     "hdfs",
 )
 DEFERRED_PROFILES = ("cifs_fas2750",)
+OUTCOME_ORDER = ("not_indicated", "acknowledged", "published", "changed_or_unknown", "unknown")
+SUPERVISOR_CAUSES = {124: "Timeout", 137: "Killed", 130: "Cancelled", 143: "Cancelled"}
 CIFS_SERVERS = {"source": "10.128.61.102", "destination": "10.128.61.103"}
 SHA = re.compile(r"^[0-9a-f]{40}$")
 DIGEST = re.compile(r"[0-9a-f]{64}")
@@ -56,6 +58,58 @@ def nfs40_end(attempt):
         raise ValueError("invalid nfs40 duration") from exc
 
 
+def failure_summary(operation, code, diagnostics, initial_outcome):
+    """发布失败记录和独立验收时，从同一批诊断重新计算原因与写入结果。"""
+    if code is None or code in SUPERVISOR_CAUSES:
+        return SUPERVISOR_CAUSES.get(code), initial_outcome
+    cause = None
+    if operation == "nfs40.delete":
+        # 条目失败后会话仍可能以鉴权失败结束，摘要优先报告拒绝。
+        cause = next((item["class"] for item in diagnostics
+                      if item["class"] in {"Authentication", "PermissionDenied"}), None)
+    cause = cause or next((item["class"] for item in diagnostics if item["class"]), "unclassified")
+    outcome = max((item.get("write_outcome", initial_outcome) for item in diagnostics),
+                  default=initial_outcome, key=OUTCOME_ORDER.index)
+    return cause, outcome
+
+
+def namespace_ack(phase, role="destination", endpoint=None):
+    return {"phase": phase, "role": role, "endpoint": endpoint, "operation": "Namespace", "provenance": "typed",
+            "class": None, "cause": None, "write_outcome": "acknowledged"}
+
+
+def validate_nfs40_delete_failure(attempt):
+    code = attempt.get("exit_code")
+    outcome = attempt.get("write_outcome")
+    allowed = ("not_indicated", "acknowledged", "unknown")
+    if outcome not in allowed:
+        raise ValueError("nfs40.delete requires a valid write outcome")
+    diagnostics = attempt.get("diagnostics", [])
+    if not isinstance(diagnostics, list):
+        raise ValueError("nfs40.delete diagnostics must be an array")
+    phases = ("load_receipt", "connect", "observe_scope", "observe_data", "delete_data",
+              "delete_scope", "disconnect", "confirm_absence")
+    for item in diagnostics:
+        if (not isinstance(item, dict) or item.get("phase") not in phases
+                or item.get("role") != "destination" or "endpoint" not in item or item["endpoint"] is not None
+                or "class" not in item or not isinstance(item["class"], (str, type(None)))
+                or item.get("write_outcome") not in allowed):
+            raise ValueError("nfs40.delete has invalid failure diagnostics")
+        if item["write_outcome"] == "acknowledged":
+            if item not in (namespace_ack("delete_data"), namespace_ack("delete_scope")):
+                raise ValueError("nfs40.delete has invalid acknowledgement")
+        elif item.get("cause") == "OutcomeUnknown" or item["phase"] == "delete_data":
+            if item["write_outcome"] != "unknown":
+                raise ValueError("nfs40.delete must preserve an uncertain mutation")
+    # 旧记录可能省略明细和原因。显式空数组表示驱动没有提供确认。
+    legacy = "diagnostics" not in attempt
+    if legacy and code is not None and code not in SUPERVISOR_CAUSES:
+        return
+    cause, expected = failure_summary("nfs40.delete", code, diagnostics, "unknown")
+    if outcome != expected or attempt.get("cause", cause if legacy else None) != cause:
+        raise ValueError("nfs40.delete failure contradicts its diagnostics or exit status")
+
+
 def first_nfs40_delete(operations):
     # 同名操作按尝试编号发布，不能把时间较早的成功当成一次较晚失败的恢复。
     first = previous_end = None
@@ -75,9 +129,8 @@ def first_nfs40_delete(operations):
             previous_end = nfs40_end(attempt)
         else:
             raise ValueError("nfs40.delete attempt has inconsistent status or exit code")
-        # 与发布端一致。监督进程超时或被信号终止时，后一次成功也无法确认本次写入。
-        if (status == "interrupted" or code in (124, 130, 137, 143)) and attempt.get("write_outcome") != "unknown":
-            raise ValueError("interrupted or timed-out nfs40.delete must retain an unknown write outcome")
+        if status != "passed":
+            validate_nfs40_delete_failure(attempt)
     if first is None:
         raise ValueError("missing nfs40.delete")
     return first
@@ -106,9 +159,7 @@ def validate_nfs40_success(attempt):
         endpoint = CIFS_SERVERS[role]
         sequences = (["create_cell"],)
 
-    expected = {"role": role, "endpoint": endpoint, "operation": "Namespace", "provenance": "typed",
-                "class": None, "cause": None, "write_outcome": "acknowledged"}
-    if not any(diagnostics == [{**expected, "phase": phase} for phase in phases] for phases in sequences):
+    if not any(diagnostics == [namespace_ack(phase, role, endpoint) for phase in phases] for phases in sequences):
         raise ValueError(f"{name} success contradicts nfs40 diagnostics")
 
 

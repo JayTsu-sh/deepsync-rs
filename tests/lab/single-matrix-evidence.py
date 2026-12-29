@@ -11,6 +11,7 @@ import sys
 import tempfile
 import time
 from datetime import UTC, datetime
+from functools import cache
 from pathlib import Path
 
 CIFS_SERVERS = ("10.128.61.102", "10.128.61.103")
@@ -36,7 +37,6 @@ CAUSES = {
     "smb_access_denied", "smb_io_timeout", "smb_session_lost", "smb_status", "smb_deadline",
     "smb_transport",
 }
-OUTCOME_ORDER = ("not_indicated", "acknowledged", "published", "changed_or_unknown", "unknown")
 HDFS_GATEWAYS = {"10.128.135.164", "10.128.135.161"}
 HDFS_RETRYABLE = {"Connectivity", "Timeout", "Killed", "Cancelled"}
 HDFS_DELETE_ATTEMPTS = 3
@@ -208,8 +208,14 @@ def begin(evidence, operation, mutates, *endpoints):
     print(path)
 
 
-def redacted_diagnostics(log):
-    rules = {
+@cache
+def validator():
+    return runpy.run_path(str(Path(__file__).with_name("validate-single-process-matrix.py")))
+
+
+@cache
+def diagnostic_rules():
+    return {
         "phase": PHASES,
         "role": {"source", "destination", "orchestration"},
         "endpoint": {None, *CIFS_SERVERS},
@@ -217,11 +223,15 @@ def redacted_diagnostics(log):
         "operation": OPERATIONS | {None},
         "provenance": {"typed", "classified", "adapter_diagnostic", "unclassified"},
         "cause": CAUSES | {None},
-        "write_outcome": OUTCOME_ORDER,
+        "write_outcome": validator()["OUTCOME_ORDER"],
     }
+
+
+def redacted_diagnostics(log):
     with open(log, encoding="utf-8", errors="replace") as handle:
         for line in handle:
             if line.startswith("MATRIX_DIAGNOSTIC="):
+                rules = diagnostic_rules()
                 try:
                     item = json.loads(line.partition("=")[2])
                 except ValueError:
@@ -251,18 +261,10 @@ def finish(path, exit_code, log):
         if status["write_outcome"] == "unknown":
             status["write_outcome"] = "acknowledged"
     else:
-        cause = {124: "Timeout", 137: "Killed", 130: "Cancelled", 143: "Cancelled"}.get(exit_code)
-        if cause is None and status["operation"] == "nfs40.delete":
-            # 条目失败后会话仍可能以鉴权失败结束。保留原始顺序，摘要优先报告拒绝。
-            cause = next((item["class"] for item in diagnostics
-                          if item["class"] in {"Authentication", "PermissionDenied"}), None)
-        cause = cause or next((item["class"] for item in diagnostics if item["class"]), "unclassified")
-        status.update(status="failed", cause=cause)
-        if diagnostics and exit_code not in (124, 130, 137, 143):
-            status["write_outcome"] = max(
-                (item.get("write_outcome", status["write_outcome"]) for item in diagnostics),
-                key=OUTCOME_ORDER.index,
-            )
+        cause, outcome = validator()["failure_summary"](
+            status["operation"], exit_code, diagnostics, status["write_outcome"]
+        )
+        status.update(status="failed", cause=cause, write_outcome=outcome)
         print(f"{status['operation']} failed: {cause} (exit {exit_code})", file=sys.stderr)
     durable_write(path, status)
 
@@ -454,8 +456,7 @@ def publish(evidence):
     report.update(status=overall or "completed", cleanup=cleanup, cells=cells, operations=operations)
     # 初次验收失败后，包装脚本还会发布一次收尾结果。保留具体的证据错误。
     if overall is None or (overall == "failed" and report["phases"] == {"execution": 0, "cleanup": 0}):
-        validator = runpy.run_path(str(Path(__file__).with_name("validate-single-process-matrix.py")))
-        check = validator["validate_report" if overall is None else "validate_evidence"]
+        check = validator()["validate_report" if overall is None else "validate_evidence"]
         try:
             check(report, version=report["schema_version"])
         except (ValueError, TypeError) as error:

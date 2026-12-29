@@ -667,8 +667,15 @@ remain private. Validation uses each operation's timezone-aware `started_at`
 and elapsed `duration_ms` to require that the claim finished before the first
 NFSv4.0 transfer and that every such transfer finished before the first delete
 attempt. Delete retries must follow the recorded attempt order without
-overlap. An interrupted attempt can lack a duration. Successful operations
-must agree with their diagnostic records, including acknowledged mutations.
+overlap. An interrupted attempt can lack a duration. For each failed delete,
+the publisher and validator derive the cause and write outcome from that
+attempt's exit status and diagnostics. An uncertain write takes precedence
+over an earlier acknowledgement, even after a successful retry. A confirmed
+partial deletion can retain its acknowledgement if no write is uncertain.
+For older records without a diagnostics field, ordinary failures retain the
+recorded outcome. An explicit empty list provides no evidence of a write,
+so a failed delete retains its initial unknown outcome.
+Successful operations must agree with their diagnostic records.
 A local preload for an NFSv4.0 destination can precede the claim.
 `TS_SINGLE_DEFER_CIFS=true` runs the 49 non-CIFS pairs as a diagnostic.
 

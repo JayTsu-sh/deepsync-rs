@@ -1,5 +1,6 @@
 import hashlib
 import importlib.util
+import itertools
 import json
 import os
 import pathlib
@@ -358,6 +359,80 @@ class SingleProcessMatrixTest(unittest.TestCase):
         # 正常退出时可以在部分删除已确认后遇到其他错误。
         attempts[0] = {**previous, "status": "failed", "exit_code": 1, "duration_ms": 100, "write_outcome": "acknowledged"}
         self.validator.validate_report(report)
+
+    def test_nfs40_failed_delete_summary_matches_driver_evidence_across_retries(self):
+        def event(phase, failure, outcome, cause=None):
+            return {"phase": phase, "role": "destination", "endpoint": None, "operation": "Namespace",
+                    "provenance": "typed", "class": failure, "cause": cause, "write_outcome": outcome}
+
+        ack = event("delete_data", None, "acknowledged")
+        conflict = event("delete_scope", "Conflict", "not_indicated")
+        lost = event("delete_scope", "Connectivity", "unknown", "OutcomeUnknown")
+        denied = event("delete_data", "PermissionDenied", "unknown")
+        disconnected = event("disconnect", "Connectivity", "not_indicated")
+        report = self.report()
+        attempts = report["operations"]
+        delete = next(op for op in attempts if op["operation"] == "nfs40.delete")
+        initial = dict(delete, status="running", write_outcome="unknown")
+        attempts.insert(0, None)
+        delete["started_at"] = "2026-08-31T00:03:00Z"
+        with tempfile.TemporaryDirectory() as directory:
+            root = pathlib.Path(directory)
+            path, log = root / "nfs40.delete.0001.json", root / "private.log"
+            exits = ((1, None), (2, None), (124, "Timeout"), (130, "Cancelled"), (137, "Killed"), (143, "Cancelled"))
+            traces = (
+                ([], "unknown", "unclassified"),
+                ([conflict], "not_indicated", "Conflict"),
+                ([ack], "acknowledged", "unclassified"),
+                ([ack, conflict], "acknowledged", "Conflict"),
+                ([ack, event("delete_scope", None, "acknowledged"), disconnected], "acknowledged", "Connectivity"),
+                ([ack, lost], "unknown", "Connectivity"),
+                ([lost, disconnected], "unknown", "Connectivity"),
+                ([denied, disconnected], "unknown", "PermissionDenied"),
+                ([disconnected, denied], "unknown", "PermissionDenied"),
+                ([disconnected, event("observe_data", "Authentication", "not_indicated")], "not_indicated", "Authentication"),
+            )
+            for (code, forced), (events, normal, reason) in itertools.product(exits, traces):
+                outcome, cause = ("unknown", forced) if forced else (normal, reason)
+                with self.subTest(code=code, events=events):
+                    path.write_text(json.dumps(dict(initial, started_ns=time.monotonic_ns())))
+                    log.write_text("".join("MATRIX_DIAGNOSTIC=" + json.dumps(item) + "\n" for item in events))
+                    subprocess.run([sys.executable, ROOT / "tests/lab/single-matrix-evidence.py", "finish",
+                                    root, path, str(code), log], check=True, capture_output=True)
+                    failed = json.loads(path.read_text())
+                    self.assertEqual((failed["write_outcome"], failed["cause"]), (outcome, cause))
+                    self.assertEqual(failed["diagnostics"], events)
+                    attempts[0] = failed
+                    self.validator.validate_report(report)
+                    for wrong in ("unknown", "acknowledged", "not_indicated", "invalid", None):
+                        if wrong != outcome:
+                            attempts[0] = dict(failed, write_outcome=wrong)
+                            with self.assertRaisesRegex(ValueError, "nfs40.delete"):
+                                self.validator.validate_report(report)
+                    for missing in ("cause", "write_outcome"):
+                        attempts[0] = failed.copy()
+                        del attempts[0][missing]
+                        with self.assertRaisesRegex(ValueError, "nfs40.delete"):
+                            self.validator.validate_report(report)
+                    attempts[0] = dict(failed, cause="Internal")
+                    with self.assertRaisesRegex(ValueError, "nfs40.delete"):
+                        self.validator.validate_report(report)
+
+        for diagnostics, outcome, cause in (
+            (None, "unknown", "unclassified"), ([None], "unknown", "unclassified"), ([{}], "unknown", "unclassified"),
+            ([{**lost, "class": []}], "unknown", "unclassified"),
+            ([dict(lost, write_outcome="acknowledged")], "acknowledged", "Connectivity"),
+            ([dict(denied, write_outcome="not_indicated")], "not_indicated", "PermissionDenied"),
+            ([dict(ack, endpoint="10.128.61.103"), conflict], "acknowledged", "Conflict"),
+            ([dict(lost, role="source")], "unknown", "Connectivity"),
+            ([dict(lost, phase="create_scope")], "unknown", "Connectivity"),
+            ([dict(lost, endpoint="10.128.61.103")], "unknown", "Connectivity"),
+        ):
+            with self.subTest(diagnostics=diagnostics):
+                attempts[0] = dict(initial, status="failed", exit_code=1, cause=cause,
+                                   diagnostics=diagnostics, write_outcome=outcome)
+                with self.assertRaisesRegex(ValueError, "nfs40.delete"):
+                    self.validator.validate_report(report)
 
     def test_nfs40_success_cannot_contradict_diagnostics(self):
         for name, phases, role, endpoint in (
@@ -1058,6 +1133,40 @@ class SingleProcessMatrixTest(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, expected):
                 self.validator.validate_report(report)
 
+    def test_recovery_revalidates_failed_nfs40_delete_without_rewriting_history(self):
+        with tempfile.TemporaryDirectory() as directory:
+            state = self.write_run_fixture(directory, "finished")
+            evidence = state / "evidence"
+            first = evidence / "nfs40.delete.0001.json"
+            shutil.copy2(first, evidence / "nfs40.delete.0002.json")
+            failed = json.loads(first.read_text())
+            failed.update(started_at="2026-08-31T00:00:01Z", status="failed", exit_code=1,
+                          cause="Connectivity", diagnostics=[{
+                              "phase": "delete_scope", "role": "destination", "endpoint": None,
+                              "operation": None, "provenance": "classified", "class": "Connectivity",
+                              "cause": "OutcomeUnknown", "write_outcome": "unknown",
+                          }])
+            for outcome in ("unknown", "acknowledged"):
+                first.write_text(json.dumps(dict(failed, write_outcome=outcome)))
+                saved = first.read_bytes()
+                for mode in ("--report-only", "--direct"):
+                    with self.subTest(mode=mode, outcome=outcome):
+                        result = subprocess.run(
+                            [str(ROOT / "tests/lab/reconcile-single-process-matrix.sh"), state.name, mode, "success"],
+                            env={**os.environ, "TS_SINGLE_STATE_ROOT": directory}, capture_output=True, timeout=20,
+                        )
+                        self.assertEqual(first.read_bytes(), saved)
+                        report = json.loads((evidence / "matrix.json").read_text())
+                        if outcome == "unknown":
+                            self.assertEqual(result.returncode, 0, result.stderr)
+                            self.validator.validate_report(report)
+                        else:
+                            self.assertEqual(report["status"], "failed")
+                            self.assertIn("nfs40.delete", report["validation_error"])
+                            self.assertEqual(result.returncode, 0 if mode == "--report-only" else 1)
+                            with self.assertRaisesRegex(ValueError, "nfs40.delete"):
+                                self.validator.validate_report(report)
+
     def test_report_only_never_certifies_contradictory_evidence(self):
         for change in ("duplicate_claim", "mixed_share", "duplicate_copy", "late_timeout", "interrupted_ack",
                        "claim_denied", "wrong_peer"):
@@ -1245,7 +1354,10 @@ def record(event):
 
 def emit(phase, role, cause_class, write_outcome, cause=None):
     print("MATRIX_DIAGNOSTIC=" + json.dumps({
-        "phase": phase, "role": role, "endpoint": "10.128.61.102" if role == "source" else "10.128.61.103",
+        "phase": phase, "role": role,
+        "endpoint": None if args[0] in ("--claim-nfs40-run", "--delete-nfs40-run") else (
+            "10.128.61.102" if role == "source" else "10.128.61.103"
+        ),
         "class": cause_class, "operation": "Namespace", "provenance": "adapter_diagnostic" if cause else "typed",
         "cause": cause, "write_outcome": write_outcome,
     }), file=sys.stderr)
