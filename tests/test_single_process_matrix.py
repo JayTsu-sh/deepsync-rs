@@ -285,6 +285,23 @@ class SingleProcessMatrixTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "nfs40"):
             self.validator.validate_report(report)
 
+    def test_nfs40_rejects_replayed_transfers_and_hidden_endpoints(self):
+        for operation in ("local__nfs40.copy", "nfs40__local.preload", "local__nfs40.readback",
+                          "local__local.copy", "local__nfs40.preload", "nfs40.delete"):
+            with self.subTest(operation=operation):
+                report = self.report()
+                attempts = report["operations"]
+                success = next(op for op in attempts if op["operation"] == operation)
+                prior = {**success, "status": "failed", "exit_code": 124, "write_outcome": "unknown"}
+                if "nfs40" not in prior:
+                    prior.update(endpoints=["local:source", "nfs40:destination"],
+                                 started_at="2026-08-31T00:00:05Z")
+                elif operation == "nfs40.delete":
+                    prior["endpoints"] = ["local"]
+                attempts.insert(0, prior)
+                with self.assertRaisesRegex(ValueError, "nfs40"):
+                    self.validator.validate_report(report)
+
     def test_nfs40_only_bounds_phases_that_use_the_export(self):
         report = self.report()
         preload = next(op for op in report["operations"] if op["operation"] == "local__nfs40.preload")
@@ -857,11 +874,14 @@ class SingleProcessMatrixTest(unittest.TestCase):
             self.assertEqual(json.loads((evidence / "matrix.json").read_text())["status"], "failed")
 
     def test_report_only_never_certifies_contradictory_evidence(self):
-        for change in ("duplicate_claim", "mixed_share"):
+        for change in ("duplicate_claim", "mixed_share", "duplicate_copy"):
             with self.subTest(change=change), tempfile.TemporaryDirectory() as directory:
                 state = self.write_run_fixture(directory, "finished")
                 evidence = state / "evidence"
-                if change == "duplicate_claim":
+                if change == "duplicate_copy":
+                    copy = evidence / "local__nfs40.copy.0001.json"
+                    shutil.copy2(copy, evidence / "local__nfs40.copy.0002.json")
+                elif change == "duplicate_claim":
                     claim = evidence / "nfs40.claim.0001.json"
                     shutil.copy2(claim, evidence / "nfs40.claim.0002.json")
                     data = json.loads(claim.read_text())

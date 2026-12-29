@@ -67,10 +67,27 @@ def validate_nfs40(operations, identity, claim, transfers):
     # 文件名只能确定同名重试的顺序。按实际端点核对每次传输与最早的删除尝试。
     claimed = nfs40_end(claim)
     first_delete = min(nfs40_start(op) for op in operations if op["operation"] == "nfs40.delete")
+    seen = set()
     for attempt in operations:
         name = attempt["operation"]
-        if name not in transfers and name not in ("nfs40.claim", "nfs40.delete"):
+        endpoints = attempt.get("endpoints", [])
+        if not isinstance(endpoints, list) or not all(isinstance(item, str) for item in endpoints):
+            raise ValueError("invalid operation endpoints")
+        if name in transfers:
+            if name in seen:
+                raise ValueError(f"{name} may not retry an nfs40 transfer")
+            seen.add(name)
+            expected = transfers[name]
+        elif name in ("nfs40.claim", "nfs40.delete"):
+            expected = ["nfs40"]
+        else:
+            if "nfs40" in attempt or name.startswith("nfs40.") or any(
+                item.partition(":")[0] == "nfs40" for item in endpoints
+            ):
+                raise ValueError("unexpected nfs40 operation or endpoint")
             continue
+        if endpoints != expected:
+            raise ValueError(f"{name} must match the nfs40 operation endpoints")
         endpoint = attempt.get("nfs40")
         if endpoint != identity or any(type(endpoint[k]) is not int for k in ("uid", "gid")):
             raise ValueError(f"{name} must match the nfs40 run identity")
@@ -129,7 +146,7 @@ def validate_operation_evidence(report, profiles, deferred):
             confirm(name, {"acknowledged"}, ["nfs40"])
     for name, outcomes in required.items():
         confirm(name, outcomes)
-    nfs40_transfers = set()
+    nfs40_transfers = {}
     for source in profiles:
         for destination in profiles:
             cell = f"{source}__{destination}"
@@ -142,7 +159,7 @@ def validate_operation_evidence(report, profiles, deferred):
                 name = f"{cell}.{phase}"
                 confirm(name, {"acknowledged"}, endpoints)
                 if any(endpoint.startswith("nfs40:") for endpoint in endpoints):
-                    nfs40_transfers.add(name)
+                    nfs40_transfers[name] = endpoints
     if version == 4:
         validate_nfs40(operations, report.get("nfs40"), latest["nfs40.claim"], nfs40_transfers)
 
