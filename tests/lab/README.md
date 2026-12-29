@@ -717,7 +717,8 @@ Before the first CIFS mutation, the driver durably records a receipt with the
 run ID, share, a random share-relative scope and a private marker token.
 The public report takes `cifs.share` from this receipt. Each CIFS endpoint's
 `source_cifs_share` or `destination_cifs_share` and its environment fingerprint
-must match that share. Deferred runs omit these fields. The driver records
+must match that share. Non-CIFS endpoints must omit CIFS share fields and
+fingerprints, including every endpoint in deferred runs. The driver records
 the create intent before sending the request and the acknowledged exclusive
 scope create before creating the marker. Cell writes require a record of the
 destination's marker verification.
@@ -816,7 +817,10 @@ New matrix run IDs and v4 acceptance reports reject consecutive dots.
 Reconciliation can still locate an existing run such as `nightly-a..b`.
 It checks the saved repository, mode, run ID and schema (v3 or v4) under the
 run lock before updating evidence. Use `--report-only` to export diagnostics
-without contacting storage. Other backends retain their own cleanup checks.
+without contacting storage. Publication checks a potential success with the
+same rules as independent validation. Recovery uses the recorded schema so a
+completed v3 run needs no v4 claim or share evidence. Only v4 can pass the
+current certification gate. Other backends retain their own cleanup checks.
 NFSv4.0 deletion requires v4 state, a valid new run ID and verified ownership.
 
 These commands apply to Nightly and Release. Keep the private run state

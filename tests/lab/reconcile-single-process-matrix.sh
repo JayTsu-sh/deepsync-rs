@@ -169,6 +169,6 @@ if ! evidence touched hdfs || [[ "$(evidence status hdfs.delete)" == passed ]]; 
 fi
 # 失败或取消继续保留证据，验收必须满足矩阵验证器。
 validation="$(evidence validation)"
-if [[ "$validation" == required ]]; then
+if [[ "$schema_version" == 4 && "$validation" == required ]]; then
   python3 "$repo_root/tests/lab/validate-single-process-matrix.py" "$aggregate"
 fi

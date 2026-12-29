@@ -6,6 +6,7 @@ import hashlib
 import json
 import os
 import re
+import runpy
 import sys
 import tempfile
 import time
@@ -408,7 +409,7 @@ def publish(evidence):
         "cleanup": cifs_roles,
     }
 
-    if ownership.get("share") in CIFS_SHARES:
+    if report["schema_version"] == 4 and ownership.get("share") in CIFS_SHARES:
         report["cifs"]["share"] = ownership["share"]
 
     def cleanup_result(backend, *operations):
@@ -417,29 +418,24 @@ def publish(evidence):
         result = combined(operations)
         return "unknown" if result == "not_attempted" else result
 
-    nfs40 = status("nfs40.delete")
-    if nfs40 == "not_attempted" and status("nfs40.claim") != "not_attempted":
-        nfs40 = "unknown"
     cleanup = {
-        "nfs40": nfs40,
         "hdfs": cleanup_result("hdfs", "hdfs.delete"),
         "s3_dxn": cleanup_result("dxn", "dxn.recheck", "dxn.abort", "dxn.delete", "dxn.verify"),
         "cifs": combined(("cifs.delete.source", "cifs.delete.destination")),
     }
+    if report["schema_version"] == 4:
+        cleanup["nfs40"] = status("nfs40.delete")
+        if cleanup["nfs40"] == "not_attempted" and status("nfs40.claim") != "not_attempted":
+            cleanup["nfs40"] = "unknown"
     cells = [read(path) for path in sorted(path for path in evidence.glob("*__*.json") if path.name.count(".") == 1)]
-    required_cleanup = ("nfs40", "hdfs", "s3_dxn") + (() if report["deferred_profiles"] else ("cifs",))
+    report.update(status=overall or "completed", cleanup=cleanup, cells=cells, operations=operations)
     if overall is None:
-        cifs_ready = report["deferred_profiles"] or ("share" in report["cifs"] and report["cifs"]["setup"] == "passed")
-        overall = "completed" if (
-            report["source_state"] == "clean"
-            and report["phases"] == {"execution": 0, "cleanup": 0}
-            and status("nfs40.claim") == "passed"
-            and cifs_ready
-            and all(cleanup[name] == "passed" for name in required_cleanup)
-            and len(cells) == len(report["profiles"]) ** 2
-            and all(item["outcome"] == "passed" for item in cells)
-        ) else "failed"
-    report.update(status=overall, cleanup=cleanup, cells=cells, operations=operations)
+        # 独立验收脚本也用于发布前校验。保留失败报告和全部尝试，避免误报成功。
+        validator = runpy.run_path(str(Path(__file__).with_name("validate-single-process-matrix.py")))
+        try:
+            validator["validate_report"](report, version=report["schema_version"])
+        except (ValueError, TypeError):
+            report["status"] = "failed"
     durable_write(evidence / "matrix.json", report)
 
 

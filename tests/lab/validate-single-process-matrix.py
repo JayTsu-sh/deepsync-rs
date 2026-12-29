@@ -34,7 +34,7 @@ CELL_FIELDS = (
 )
 
 
-def validate_operation_evidence(operations, profiles, deferred):
+def validate_operation_evidence(operations, profiles, deferred, version):
     if not isinstance(operations, list):
         raise TypeError("operation evidence must be an array")
     latest = {}
@@ -78,8 +78,9 @@ def validate_operation_evidence(operations, profiles, deferred):
         ):
             raise ValueError(f"latest operation attempt for {name} must confirm success")
 
-    for name in ("nfs40.claim", "nfs40.delete"):
-        confirm(name, {"acknowledged"}, ["nfs40"])
+    if version == 4:
+        for name in ("nfs40.claim", "nfs40.delete"):
+            confirm(name, {"acknowledged"}, ["nfs40"])
     for name, outcomes in required.items():
         confirm(name, outcomes)
     for source in profiles:
@@ -94,9 +95,24 @@ def validate_operation_evidence(operations, profiles, deferred):
                 confirm(f"{cell}.{phase}", {"acknowledged"}, endpoints)
 
 
-def validate_report(report):
-    if report.get("schema_version") != 4:
-        raise ValueError("schema_version must be 4")
+def validate_endpoints(cell, cifs):
+    fingerprints = cell["environment_fingerprint"]
+    if not isinstance(fingerprints, str) or len(parts := fingerprints.split(" -> ")) != 2:
+        raise ValueError(f"{cell['gate_id']} requires two endpoint fingerprints")
+    for role, fingerprint in zip(("source", "destination"), parts, strict=True):
+        field = f"{role}_cifs_share"
+        if cell[f"{role}_profile"] == "cifs_fas2750":
+            expected = f"fas2750/10.128.61.102+10.128.61.103/{cifs['share']}"
+            if cell.get(field) != cifs["share"] or fingerprint != expected:
+                raise ValueError(f"{cell['gate_id']} {role} CIFS share must match the run receipt")
+        elif field in cell or fingerprint.startswith("fas2750/"):
+            raise ValueError(f"{cell['gate_id']} {role} must omit CIFS evidence")
+
+
+def validate_report(report, *, version=4):
+    # 仅恢复既有状态时由发布端指定 v3。独立验收始终要求 v4。
+    if version not in (3, 4) or type(report.get("schema_version")) is not int or report["schema_version"] != version:
+        raise ValueError(f"schema_version must be {version}")
     if report.get("repository") != "JayTsu-sh/deepsync-rs":
         raise ValueError("repository must identify deepsync-rs")
     if report.get("mode") != "deepsync_single_process":
@@ -109,7 +125,7 @@ def validate_report(report):
     if not SHA.fullmatch(str(dependency)):
         raise ValueError("data-mover-rs exact commit is required")
     run_id = report.get("run_id")
-    if not isinstance(run_id, str) or not RUN_ID.fullmatch(run_id) or ".." in run_id:
+    if not isinstance(run_id, str) or not RUN_ID.fullmatch(run_id) or (version == 4 and ".." in run_id):
         raise ValueError("valid run_id is required")
     if report.get("status") != "completed":
         raise ValueError("matrix run must be completed")
@@ -135,8 +151,11 @@ def validate_report(report):
     elif profiles != PROFILES:
         raise ValueError("non-default profile set requires an explicit deferred profile")
 
-    if report.get("cleanup") != {"nfs40": "passed", "hdfs": "passed", "s3_dxn": "passed", "cifs": "not_attempted" if deferred else "passed"}:
-        raise ValueError("NFSv4.0, HDFS, DXN and active CIFS cleanup must pass")
+    cleanup = {"hdfs": "passed", "s3_dxn": "passed", "cifs": "not_attempted" if deferred else "passed"}
+    if version == 4:
+        cleanup["nfs40"] = "passed"
+    if report.get("cleanup") != cleanup:
+        raise ValueError("all active backend cleanup must pass")
 
     cifs = report.get("cifs", {})
     if not isinstance(cifs, dict):
@@ -150,7 +169,7 @@ def validate_report(report):
         }:
             raise ValueError("deferred CIFS must have no setup or cleanup activity")
     else:
-        if cifs.get("share") not in ("deepsync_nightly", "ds_fork_ci"):
+        if version == 4 and cifs.get("share") not in ("deepsync_nightly", "ds_fork_ci"):
             raise ValueError("CIFS share must identify an allowed share for this run")
         scope = cifs.get("scope")
         # Scope is opaque to the report reader. The CIFS driver associates it with the run.
@@ -159,7 +178,7 @@ def validate_report(report):
         if cifs.get("setup") != "passed" or cifs.get("cleanup") != {"source": "passed", "destination": "passed"}:
             raise ValueError("CIFS ownership verification and cleanup on both endpoints must pass")
 
-    validate_operation_evidence(report.get("operations"), profiles, deferred)
+    validate_operation_evidence(report.get("operations"), profiles, deferred, version)
 
     cells = report.get("cells")
     expected_count = len(profiles) ** 2
@@ -186,15 +205,8 @@ def validate_report(report):
             raise ValueError(f"{expected_gate} requires matching fixture and readback checksums")
         if not all(str(cell[field]).strip() for field in CELL_FIELDS[4:8]):
             raise ValueError(f"{expected_gate} has blank evidence fields")
-        if "cifs_fas2750" in pair:
-            fingerprints = str(cell["environment_fingerprint"]).split(" -> ")
-            for side, role in enumerate(("source", "destination")):
-                if pair[side] == "cifs_fas2750" and (
-                    cell.get(f"{role}_cifs_share") != cifs["share"]
-                    or len(fingerprints) != 2
-                    or fingerprints[side] != f"fas2750/10.128.61.102+10.128.61.103/{cifs['share']}"
-                ):
-                    raise ValueError(f"{expected_gate} {role} CIFS share must match the run receipt")
+        if version == 4:
+            validate_endpoints(cell, cifs)
         links = cell["artifact_links"]
         if not isinstance(links, list) or not links or not all(str(link).strip() for link in links):
             raise ValueError(f"{expected_gate} requires artifact links")

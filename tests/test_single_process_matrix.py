@@ -352,6 +352,11 @@ class SingleProcessMatrixTest(unittest.TestCase):
             if cell["source_profile"] in active_profiles and cell["destination_profile"] in active_profiles
         ]
         self.validator.validate_report(report)
+        cell = report["cells"][0]
+        for field, value in (("source_cifs_share", "ds_fork_ci"), ("destination_cifs_share", None),
+                             ("environment_fingerprint", "lab/local -> fas2750/10.128.61.102+10.128.61.103/ds_fork_ci")):
+            with self.subTest(field=field), self.assertRaisesRegex(ValueError, "CIFS"):
+                self.validator.validate_report({**report, "cells": [{**cell, field: value}, *report["cells"][1:]]})
         report["operations"].append(cifs_operations[0])
         with self.assertRaisesRegex(ValueError, "deferred CIFS"):
             self.validator.validate_report(report)
@@ -743,6 +748,59 @@ class SingleProcessMatrixTest(unittest.TestCase):
         for run_id, expected in (("nightly-a..b", 0), ("release-../peer", 2)):
             result = subprocess.run(["bash", "-c", admission, str(script), run_id], capture_output=True)
             self.assertEqual(result.returncode, expected, result.stderr)
+
+    def test_completed_v3_recovery_preserves_original_verdict(self):
+        with tempfile.TemporaryDirectory() as directory:
+            state = self.write_run_fixture(directory, "finished")
+            evidence = state / "evidence"
+            run = json.loads((state / "run.json").read_text())
+            run.update(schema_version=3, producer_outcome="success")
+            run.pop("nfs40", None)
+            (state / "run.json").write_text(json.dumps(run))
+            (state / "cifs-receipt.json").write_text(json.dumps({"run_id": state.name, "scope": "fixture"}))
+            for path in evidence.glob("*.json"):
+                if path.name.startswith("nfs40."):
+                    path.unlink()
+                    continue
+                entry = json.loads(path.read_text())
+                for field in ("source_cifs_share", "destination_cifs_share", "nfs40"):
+                    entry.pop(field, None)
+                path.write_text(json.dumps(entry))
+            for mode in ("--report-only", "--direct"):
+                with self.subTest(mode=mode):
+                    result = subprocess.run(
+                        [str(ROOT / "tests/lab/reconcile-single-process-matrix.sh"), state.name, mode],
+                        env={**os.environ, "TS_SINGLE_STATE_ROOT": directory}, capture_output=True, timeout=15,
+                    )
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    report = json.loads((evidence / "matrix.json").read_text())
+                    self.assertEqual((report["schema_version"], report["status"]), (3, "completed"))
+                    self.assertNotIn("nfs40", report["cleanup"])
+                    self.assertNotIn("share", report["cifs"])
+                    with self.assertRaisesRegex(ValueError, "schema_version"):
+                        self.validator.validate_report(report)
+
+    def test_report_only_never_certifies_contradictory_evidence(self):
+        for change in ("duplicate_claim", "mixed_share"):
+            with self.subTest(change=change), tempfile.TemporaryDirectory() as directory:
+                state = self.write_run_fixture(directory, "finished")
+                evidence = state / "evidence"
+                if change == "duplicate_claim":
+                    claim = evidence / "nfs40.claim.0001.json"
+                    shutil.copy2(claim, evidence / "nfs40.claim.0002.json")
+                    data = json.loads(claim.read_text())
+                    data.update(status="interrupted", write_outcome="unknown", exit_code=None)
+                    claim.write_text(json.dumps(data))
+                else:
+                    cell = evidence / "local__cifs_fas2750.json"
+                    cell.write_text(cell.read_text().replace("deepsync_nightly", "ds_fork_ci"))
+                subprocess.run(
+                    [str(ROOT / "tests/lab/reconcile-single-process-matrix.sh"), state.name, "--report-only", "success"],
+                    env={**os.environ, "TS_SINGLE_STATE_ROOT": directory}, check=True, capture_output=True, timeout=15,
+                )
+                report = json.loads((evidence / "matrix.json").read_text())
+                self.assertEqual(report["status"], "failed")
+                self.assertEqual(len(report["cells"]), 64)
 
     def test_reconcile_existing_run_checks_identity_before_publication(self):
         with tempfile.TemporaryDirectory() as directory:
