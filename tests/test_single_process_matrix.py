@@ -581,6 +581,31 @@ class SingleProcessMatrixTest(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "nfs40.delete"):
                     self.validator.validate_report(report)
 
+    def test_nfs40_retry_cannot_hide_impossible_terminal_events(self):
+        report = self.report()
+        delete = next(op for op in report["operations"] if op["operation"] == "nfs40.delete")
+        cancelled = {"phase": "delete_data", "operation": None, "provenance": "classified", "class": "Cancelled",
+                     "role": "destination", "endpoint": None, "cause": None, "write_outcome": "unknown"}
+        entry = dict(cancelled, operation="Namespace", provenance="typed", **{"class": "Connectivity"})
+        connect = dict(entry, phase="connect", operation="Connect", write_outcome="not_indicated")
+        ack = namespace_event("delete_data")
+        for events, cause, outcome, valid in (
+            ([entry, cancelled], "Connectivity", "unknown", True),
+            ([cancelled, cancelled], "Cancelled", "unknown", False),
+            ([cancelled, entry], "Cancelled", "unknown", False),
+            ([ack, dict(connect, operation=None, provenance="classified")], "Connectivity", "acknowledged", True),
+            ([ack, connect], "Connectivity", "acknowledged", False),
+        ):
+            failed = dict(delete, started_at="2026-08-31T00:00:01Z", status="failed", exit_code=1,
+                          diagnostics=events, cause=cause, write_outcome=outcome)
+            candidate = dict(report, operations=[failed, *report["operations"]])
+            with self.subTest(events=events):
+                if valid:
+                    self.validator.validate_report(candidate)
+                else:
+                    with self.assertRaisesRegex(ValueError, "nfs40.delete"):
+                        self.validator.validate_report(candidate)
+
     def test_nfs40_success_cannot_contradict_diagnostics(self):
         for name, phases, role, endpoint in (
             ("nfs40.claim", ["create_scope", "create_data"], "destination", None),

@@ -137,6 +137,9 @@ def valid_delete_trace(events):
         if events[0]["write_outcome"] != "acknowledged":
             if any(item["phase"] != "delete_data" or item["write_outcome"] != "unknown" for item in events):
                 return False
+            # 无底层操作名的取消或内部错误只会由会话收尾发出。
+            if any(item["operation"] is None for item in events[:-1]):
+                return False
             # 两项也可能是同类的条目和会话错误。三项必须含有后到的首个拒绝。
             return len(events) <= 2 or (
                 len(events) == 3 and events[0]["class"] not in DENIALS and events[1]["class"] in DENIALS
@@ -144,8 +147,13 @@ def valid_delete_trace(events):
         events = events[1:]
         if events and events[0]["phase"] in ("load_receipt", "observe_data"):
             return False
+        # 递归删除确认后，重新挂载和核对空目录使用原生客户端。
+        if events and events[0]["phase"] in ("connect", "observe_scope") and events[0]["operation"] is not None:
+            return False
     # 卸载可能在查找或删除失败后再次失败。只有空目录删除已确认才会复查。
     phases = [item["phase"] for item in events]
+    if phases == ["observe_scope", "disconnect"] and events[0]["operation"] is not None:
+        return False
     if phases == ["delete_scope", "confirm_absence"]:
         return events[0]["write_outcome"] == "acknowledged"
     return phases in ([], ["load_receipt"], ["connect"], ["observe_data"], ["observe_scope"],
