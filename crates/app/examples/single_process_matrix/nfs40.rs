@@ -52,12 +52,23 @@ impl Receipt {
 }
 
 fn native_cause(error: &NfsError) -> Cause {
+    let transport = error.transport_error_kind();
+    let unreachable = matches!(
+        transport,
+        Some(
+            ErrorKind::NetworkUnreachable
+                | ErrorKind::HostUnreachable
+                | ErrorKind::NetworkDown
+                | ErrorKind::AddrNotAvailable
+        )
+    );
     let class = match error {
+        error if error.is_server_busy() => FailureClass::Throttled,
         error if error.is_exist() => FailureClass::Conflict,
         NfsError::Nfs4(Nfs4ErrorCode::NFS4ERR_NOTEMPTY) => FailureClass::Conflict,
         error if error.is_not_found() => FailureClass::NotFound,
-        error if error.transport_error_kind() == Some(ErrorKind::TimedOut) => FailureClass::Timeout,
-        error if error.is_connection_lost() => FailureClass::Connectivity,
+        _ if transport == Some(ErrorKind::TimedOut) => FailureClass::Timeout,
+        _ if unreachable || error.is_connection_lost() => FailureClass::Connectivity,
         NfsError::Nfs4(Nfs4ErrorCode::NFS4ERR_ACCESS | Nfs4ErrorCode::NFS4ERR_PERM | Nfs4ErrorCode::NFS4ERR_ROFS) => {
             FailureClass::PermissionDenied
         }
@@ -241,15 +252,53 @@ mod tests {
     use std::fs;
     use std::path::PathBuf;
     use std::sync::Arc;
+    use std::time::Duration;
 
     use async_trait::async_trait;
     use data_mover::storage::{ListRequest, ListingStream, SourceDescriptor};
+    use nfs_rs::{NFSVersion, RequestContext, RetryExhaustion, ServerBusyError};
     use tempfile::{TempDir, tempdir};
 
     use super::*;
     use crate::connect;
 
     type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
+
+    #[test]
+    fn native_transport_errors_keep_their_class() {
+        for kind in [
+            ErrorKind::NetworkUnreachable,
+            ErrorKind::HostUnreachable,
+            ErrorKind::NetworkDown,
+            ErrorKind::AddrNotAvailable,
+            ErrorKind::ConnectionRefused,
+        ] {
+            let cause = native_cause(&NfsError::Io(kind.into()));
+            assert_eq!(cause.failure_class(), Some(FailureClass::Connectivity), "{kind:?}");
+        }
+        let timeout = native_cause(&NfsError::Io(ErrorKind::TimedOut.into()));
+        assert_eq!(timeout.failure_class(), Some(FailureClass::Timeout));
+    }
+
+    #[test]
+    fn native_server_backpressure_is_throttling() {
+        for code in [Nfs4ErrorCode::NFS4ERR_DELAY, Nfs4ErrorCode::NFS4ERR_GRACE] {
+            let error = NfsError::Nfs4(code);
+            assert_eq!(native_cause(&error).failure_class(), Some(FailureClass::Throttled));
+            let exhausted = NfsError::ServerBusy(Box::new(ServerBusyError {
+                context: RequestContext {
+                    operation: "lookup".into(),
+                    protocol: NFSVersion::NFSv4p0,
+                    request_id: None,
+                },
+                retries: 1,
+                elapsed: Duration::from_secs(1),
+                reason: RetryExhaustion::RetryLimit,
+                source: Box::new(error),
+            }));
+            assert_eq!(native_cause(&exhausted).failure_class(), Some(FailureClass::Throttled));
+        }
+    }
 
     struct Fixture {
         temp: TempDir,
