@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# TS-SINGLE matrix report v4, checks v6
+# TS-SINGLE matrix report v4, checks v7
 """Durable progress and redacted evidence for the single-process lab matrix."""
 
 import hashlib
@@ -43,7 +43,7 @@ def read(path):
         return json.load(handle)
 
 
-def durable_write(path, contents):
+def durable_write(path, contents, *, create=False):
     with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent, delete=False) as handle:
         tmp = Path(handle.name)
         try:
@@ -51,7 +51,11 @@ def durable_write(path, contents):
             handle.write("\n")
             handle.flush()
             os.fsync(handle.fileno())
-            os.replace(tmp, path)
+            if create:
+                # 同目录硬链接只发布完整的新记录，目标已存在时绝不覆盖。
+                os.link(tmp, path)
+            else:
+                os.replace(tmp, path)
             sync_directory(path.parent)
         finally:
             tmp.unlink(missing_ok=True)
@@ -195,8 +199,55 @@ def match_hdfs(evidence, scope, base, anchor, block_pool, driver_sha):
         raise SystemExit("HDFS recovery target or driver differs from the recorded run")
 
 
+def numbered_attempts(evidence, operation):
+    paths = sorted(evidence.glob(f"{operation}.*.json"))
+    for index, path in enumerate(paths, 1):
+        if index > 9999 or path.name != f"{operation}.{index:04d}.json":
+            raise ValueError(f"{operation} requires consecutive attempt numbers starting at 0001")
+    return paths
+
+
+def nfs40_history(evidence, run):
+    # 只读取归属和删除记录。格子、其他后端及依赖版本的错误不得阻塞有回执的清理。
+    def attempts(name):
+        records = [read_attempt(path) for path in numbered_attempts(evidence, name)]
+        if None in records:
+            raise ValueError(f"{name} has invalid attempt evidence")
+        return records
+
+    claims = attempts("nfs40.claim")
+    deletes = attempts("nfs40.delete")
+    if not claims and not deletes:
+        return None
+    if run["schema_version"] != 4:
+        raise ValueError("nfs40 cleanup requires matrix v4")
+    return validator()["nfs40_history"](run.get("nfs40"), claims, deletes)
+
+
+def nfs40_recovery(evidence):
+    run = read(evidence.parent / "run.json")
+    try:
+        history = nfs40_history(evidence, run)
+        if history is None:
+            return "none"
+        if history.action != "done":
+            if nfs40_identity(os.environ) != run["nfs40"]:
+                raise ValueError("nfs40 recovery identity differs from the recorded run")
+            if datetime.now(UTC) <= history.last_end:
+                raise ValueError("nfs40 recovery would overlap a recorded attempt")
+        return history.action
+    except ValueError as error:
+        print(error, file=sys.stderr)
+        return "blocked"
+
+
 def begin(evidence, operation, mutates, *endpoints):
-    files = sorted(evidence.glob(f"{operation}.*.json"))
+    try:
+        files = numbered_attempts(evidence, operation)
+    except ValueError as error:
+        raise SystemExit(str(error)) from None
+    if len(files) >= 9999:
+        raise SystemExit("matrix operation attempt limit reached")
     path = evidence / f"{operation}.{len(files) + 1:04d}.json"
     status = {
         "operation": operation,
@@ -208,7 +259,7 @@ def begin(evidence, operation, mutates, *endpoints):
     }
     if any(endpoint.partition(":")[0] == "nfs40" for endpoint in endpoints):
         status["nfs40"] = nfs40_identity(os.environ)
-    durable_write(path, status)
+    durable_write(path, status, create=True)
     print(path)
 
 
@@ -473,18 +524,24 @@ def publish(evidence):
         "s3_dxn": cleanup_result("dxn", "dxn.recheck", "dxn.abort", "dxn.delete", "dxn.verify"),
         "cifs": combined(("cifs.delete.source", "cifs.delete.destination")),
     }
+    nfs_error = None
     if report["schema_version"] == 4:
         if not cifs_cleanup_allowed(ownership, deletes):
             cleanup["cifs"] = "failed"
-        cleanup["nfs40"] = status("nfs40.delete")
-        if cleanup["nfs40"] == "not_attempted" and status("nfs40.claim") != "not_attempted":
-            cleanup["nfs40"] = "unknown"
+        try:
+            history = nfs40_history(evidence, report)
+            cleanup["nfs40"] = history.cleanup if history else "not_attempted"
+        except ValueError as error:
+            cleanup["nfs40"] = "unknown" if status("nfs40.delete") == "not_attempted" else "failed"
+            nfs_error = str(error)
     cells = [read(path) for path in sorted(path for path in evidence.glob("*__*.json") if path.name.count(".") == 1)]
     report.update(status=overall or "completed", cleanup=cleanup, cells=cells, operations=operations)
     # 初次验收失败后，包装脚本还会发布一次收尾结果。保留具体的证据错误。
     if overall is None or (overall == "failed" and report["phases"] == {"execution": 0, "cleanup": 0}):
         check = validator()["validate_report" if overall is None else "validate_evidence"]
         try:
+            if nfs_error:
+                raise ValueError(nfs_error)
             check(report, version=report["schema_version"])
         except (ValueError, TypeError) as error:
             report["status"] = "failed"
@@ -511,6 +568,8 @@ def main(args):
         mark(evidence, *values)
     elif command == "register-hdfs":
         register_hdfs(evidence, *values)
+    elif command == "nfs40-recovery":
+        print(nfs40_recovery(evidence))
     elif command == "hdfs-recovery":
         print(hdfs_recovery(evidence, *values))
     elif command == "match-hdfs":

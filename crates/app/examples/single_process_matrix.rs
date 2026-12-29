@@ -45,7 +45,7 @@ enum MatrixError {
     #[error("matrix profile is not one of the supported lab profiles")]
     UnknownProfile,
     #[error(
-        "usage: single_process_matrix SOURCE_PROFILE SOURCE_ROLE SOURCE_ROOT DESTINATION_PROFILE DESTINATION_ROLE DESTINATION_ROOT JOB_ID, --delete-hdfs-run or --delete-verified-hdfs-run with HDFS_BASE RUN_ID, a CIFS run command with RUN_ID ROLE, or --claim-nfs40-run / --delete-nfs40-run with MOUNT RUN_ID UID"
+        "usage: single_process_matrix SOURCE_PROFILE SOURCE_ROLE SOURCE_ROOT DESTINATION_PROFILE DESTINATION_ROLE DESTINATION_ROOT JOB_ID, --delete-hdfs-run or --delete-verified-hdfs-run with HDFS_BASE RUN_ID, a CIFS run command with RUN_ID ROLE, or --claim-nfs40-run / --delete-nfs40-run with MOUNT RUN_ID UID [--scope-only | --verify-absent] (flags for delete only)"
     )]
     Usage,
     #[error("unverified NFSv4.0 matrix ownership")]
@@ -401,12 +401,12 @@ fn cleanup_only_accepts_one_confined_nfs40_run() {
 #[tokio::main]
 async fn main() -> Result<(), MatrixError> {
     let args = env::args().skip(1).collect::<Vec<_>>();
-    if let [command, mount, run, uid] = args.as_slice()
+    if let [command, mount, run, uid, options @ ..] = args.as_slice()
         && matches!(command.as_str(), "--claim-nfs40-run" | "--delete-nfs40-run")
     {
         let uid = uid.parse().map_err(|_| MatrixError::Usage)?;
         let receipt = PathBuf::from(required("TS_SINGLE_NFS40_RECEIPT")?);
-        return nfs40::run(command, mount, run, uid, &receipt).await;
+        return nfs40::run(command, mount, run, uid, &receipt, options).await;
     }
     if let [command, run_id, role] = args.as_slice()
         && let Some(action) = cifs::Action::parse(command)

@@ -264,8 +264,16 @@ async fn remove_empty_run(owned: &Receipt) -> Result<(), MatrixError> {
     result.and(closed)
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CleanupMode {
+    Full,
+    ScopeOnly,
+    VerifyAbsent,
+}
+
 async fn cleanup(
-    storage: &Storage, root: &StoragePath, owned: &Receipt, remove_empty: impl Future<Output = Result<(), MatrixError>>,
+    storage: &Storage, root: &StoragePath, owned: &Receipt, mode: CleanupMode,
+    remove_empty: impl Future<Output = Result<(), MatrixError>>,
 ) -> Result<(), MatrixError> {
     let namespace = at("observe_scope", storage.namespace())?;
     let namespace = namespace.as_ref();
@@ -275,11 +283,18 @@ async fn cleanup(
     )? {
         return Ok(());
     }
+    // 已确认的删除不可重做。即使句柄仍匹配，目录重现也必须保留现场。
+    if mode == CleanupMode::VerifyAbsent {
+        return at("observe_scope", Err(MatrixError::NfsOwnership));
+    }
     let data = StoragePath::new(format!("{root}/{DATA}"))?;
     if at(
         "observe_data",
         owned_directory(namespace, &data, &owned.data_handle).await,
     )? {
+        if mode == CleanupMode::ScopeOnly {
+            return at("observe_data", Err(MatrixError::NfsOwnership));
+        }
         delete_data(storage, data).await?;
         acknowledged("delete_data");
     }
@@ -293,14 +308,22 @@ async fn cleanup(
     Ok(())
 }
 
-pub(super) async fn run(command: &str, mount: &str, run: &str, uid: u32, receipt: &Path) -> Result<(), MatrixError> {
+pub(super) async fn run(
+    command: &str, mount: &str, run: &str, uid: u32, receipt: &Path, options: &[String],
+) -> Result<(), MatrixError> {
     let root = nfs40_run_path(run, uid).ok_or(MatrixError::Usage)?;
-    if command == "--claim-nfs40-run" {
+    if command == "--claim-nfs40-run" && options.is_empty() {
         let client = at("connect", parse_url_and_mount(mount).await)?;
         let result = claim(client.as_ref(), mount, &root, receipt).await;
         let closed = at("disconnect", client.umount().await);
         return result.and(closed);
     }
+    let mode = match (command, options) {
+        ("--delete-nfs40-run", []) => CleanupMode::Full,
+        ("--delete-nfs40-run", [flag]) if flag == "--scope-only" => CleanupMode::ScopeOnly,
+        ("--delete-nfs40-run", [flag]) if flag == "--verify-absent" => CleanupMode::VerifyAbsent,
+        _ => return Err(MatrixError::Usage),
+    };
     let owned = at("load_receipt", Receipt::load(receipt, mount, &root))?;
     let storage = at(
         "connect",
@@ -312,7 +335,7 @@ pub(super) async fn run(command: &str, mount: &str, run: &str, uid: u32, receipt
         }))
         .await,
     )?;
-    cleanup(&storage, &root, &owned, remove_empty_run(&owned)).await
+    cleanup(&storage, &root, &owned, mode, remove_empty_run(&owned)).await
 }
 
 #[cfg(test)]
@@ -674,7 +697,7 @@ mod tests {
         }
 
         async fn cleanup(&self, owned: &Receipt) -> Result<(), MatrixError> {
-            cleanup(&self.storage, &self.root, owned, async {
+            cleanup(&self.storage, &self.root, owned, CleanupMode::Full, async {
                 fs::remove_dir(self.path())?;
                 Ok(())
             })
@@ -725,12 +748,43 @@ mod tests {
         fs::remove_dir(other)?;
         // 删除返回成功但同名目录仍在，复查必须拒绝。
         assert!(matches!(
-            cleanup(&f.storage, &f.root, &f.owned, async { Ok(()) }).await,
+            cleanup(&f.storage, &f.root, &f.owned, CleanupMode::Full, async { Ok(()) }).await,
             Err(MatrixError::NfsCleanup)
         ));
         f.cleanup(&f.owned).await?;
         assert!(!f.path().exists());
         f.cleanup(&f.owned).await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn recovery_cannot_remove_an_acknowledged_directory_again() -> TestResult {
+        let f = Fixture::new().await?;
+        let payload = f.path().join(DATA).join("payload");
+        fs::write(&payload, "keep")?;
+        for mode in [CleanupMode::ScopeOnly, CleanupMode::VerifyAbsent] {
+            let result = cleanup(&f.storage, &f.root, &f.owned, mode, async { Ok(()) }).await;
+            assert!(matches!(result, Err(MatrixError::NfsOwnership)));
+            assert_eq!(fs::read_to_string(&payload)?, "keep");
+        }
+        fs::remove_file(payload)?;
+        fs::remove_dir(f.path().join(DATA))?;
+        let result = cleanup(&f.storage, &f.root, &f.owned, CleanupMode::VerifyAbsent, async {
+            fs::remove_dir(f.path())?;
+            Ok(())
+        })
+        .await;
+        assert!(matches!(result, Err(MatrixError::NfsOwnership)));
+        assert!(f.path().exists());
+        cleanup(&f.storage, &f.root, &f.owned, CleanupMode::ScopeOnly, async {
+            fs::remove_dir(f.path())?;
+            Ok(())
+        })
+        .await?;
+        cleanup(&f.storage, &f.root, &f.owned, CleanupMode::VerifyAbsent, async {
+            Err(MatrixError::NfsCleanup)
+        })
+        .await?;
         Ok(())
     }
 

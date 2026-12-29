@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# TS-SINGLE matrix report v4, checks v6
+# TS-SINGLE matrix report v4, checks v7
 set -euo pipefail
 umask 077
 source "$(dirname "$0")/single-process-matrix-common.sh"
@@ -73,27 +73,42 @@ check_cancelled
 cleanup_runtime="$(mktemp -d "${RUNNER_TEMP:-/tmp}/deepsync-matrix-cleanup.XXXXXXXX")"
 raw_log="$cleanup_runtime/operation.log"
 
-status=0
-nfs40_claim="$(evidence status nfs40.claim)"
-nfs40_delete="$(evidence status nfs40.delete)"
-if [[ -e "$state_root/nfs40.mount" ]]; then
-  echo "Legacy NFSv4.0 mount record cannot establish ownership for $run_id" >&2
-  status=1
-elif [[ "$nfs40_claim" == invalid || "$nfs40_delete" == invalid ]]; then
-  echo "Invalid NFSv4.0 evidence for $run_id. Retaining state for inspection." >&2
-  status=1
-elif [[ "$nfs40_delete" != passed && ( "$nfs40_claim" != not_attempted || -e "$TS_SINGLE_NFS40_RECEIPT" ) ]]; then
-  if [[ "$schema_version" != 4 || ! -s "$TS_SINGLE_NFS40_RECEIPT" || "$nfs40_claim" == not_attempted ]] ||
-     ! validate_matrix_run_id "$run_id"; then
-    echo "NFSv4.0 ownership unconfirmed for $run_id. Retaining state for inspection." >&2
-    status=1
-  elif record_operation nfs40.delete true 120s nfs40 -- \
-      "$binary" --delete-nfs40-run "$nfs40_mount" "$run_id" "$nfs40_uid"; then
-    unlink "$TS_SINGLE_NFS40_RECEIPT"
-    echo "NFSv4.0 matrix run removed and absence verified"
-  else
-    status=1
+# 恢复和发布使用相同的历史判定。运行锁覆盖检查、执行、重新核验和回执移除。
+cleanup_nfs40() {
+  local action
+  local options=()
+  if [[ -e "$state_root/nfs40.mount" ]]; then
+    echo "Legacy NFSv4.0 mount record cannot establish ownership for $run_id" >&2
+    return 1
   fi
+  action="$(evidence nfs40-recovery)" || return 1
+  case "$action" in
+    none)
+      [[ ! -e "$TS_SINGLE_NFS40_RECEIPT" ]]
+      return
+      ;;
+    done)
+      # 上次可能在写入成功记录后、移除私有回执前退出。
+      rm -f -- "$TS_SINGLE_NFS40_RECEIPT"
+      return
+      ;;
+    full) ;;
+    scope-only|verify-absent) options=("--$action") ;;
+    *) return 1 ;;
+  esac
+  [[ -s "$TS_SINGLE_NFS40_RECEIPT" ]] && validate_matrix_run_id "$run_id" || return 1
+  check_cancelled
+  record_operation nfs40.delete true 120s nfs40 -- \
+    "$binary" --delete-nfs40-run "$nfs40_mount" "$run_id" "$nfs40_uid" "${options[@]}" || return 1
+  [[ "$(evidence nfs40-recovery)" == done ]] || return 1
+  unlink "$TS_SINGLE_NFS40_RECEIPT" || return 1
+  echo "NFSv4.0 matrix run removed and absence verified"
+}
+
+status=0
+if ! cleanup_nfs40; then
+  echo "NFSv4.0 cleanup unconfirmed for $run_id. Retaining state for inspection." >&2
+  status=1
 fi
 check_cancelled
 if [[ -f "$TS_SINGLE_CIFS_RECEIPT" ]]; then

@@ -491,13 +491,18 @@ and AUTH_SYS identity in the private `nfs40-receipt.json`. A collision or an
 unconfirmed create stops the run. Without a valid receipt, leave the directory
 for inspection. A legacy `nfs40.mount` alone grants no cleanup authority.
 
-Reconciliation verifies the receipt against the current mount and looks up each
+Under the run lock, reconciliation checks the claim and all delete attempts
+before invoking the driver. It matches the recorded server, export, UID and
+GID to the current run. The driver checks the receipt and looks up each
 directory from the export root. A changed binding blocks deletion. Only the
 verified matrix child is deleted recursively. The run directory must be empty
 before removal, and a fresh lookup must confirm its absence. Keep the shared
 lab lock and exclude other writers during the run. A lookup cannot prevent
 a subsequent external rename. Claim and cleanup each have a 120-second deadline.
-Retain the receipt and driver after cleanup failure or cancellation for retry.
+Reconciliation checks the updated history before discarding the receipt.
+Inconsistent evidence blocks NFSv4.0 cleanup and preserves the driver and
+receipt for inspection. Other backends still run their own cleanup checks.
+
 The full `TS-SINGLE` matrix reads the dedicated CIFS identity from
 `LAB_CIFS_NIGHTLY_USERNAME` and `LAB_CIFS_NIGHTLY_PASSWORD`. Nightly and Release
 validation bind these Actions secrets to the matrix and its recovery step. The DXN profile
@@ -678,7 +683,11 @@ partial deletion can retain its acknowledgement if no write is uncertain.
 A later failure, including a timeout during unmount, cannot undo a recorded
 directory removal. Once the data directory has been removed, a retry can
 remove the empty run directory. Once the run directory has been removed,
-a retry can only check for absence. It cannot repeat either removal.
+a retry can only check for absence. Reconciliation passes `--scope-only`
+or `--verify-absent` to the saved driver for these two cases. An older
+driver that rejects the option leaves the run pending for inspection.
+An absence check may fail when connecting to the backend. A native remount
+requires finding the run directory first and contradicts an absence-only retry.
 The driver records the first recursive delete error as it arrives, then
 the first higher-priority denial and any separate session failure. A timeout
 or cancellation retains the diagnostics already emitted. Each finished
@@ -707,7 +716,7 @@ reconciliation; unknown outcomes are omitted and unconfirmed exit codes remain n
 Dispatch Release validation from `main`. It defaults to the dispatch commit.
 A supplied branch, commit or tag must resolve to a commit reachable from
 `main` and include `TS-SINGLE lifecycle contract v7`,
-`TS-SINGLE matrix report v4, checks v6`,
+`TS-SINGLE matrix report v4, checks v7`,
 `tests/lab/run-s3-complete.sh`
 and `tests/lab/s3_complete.py`. The job checks the
 selected checkout before starting lab checks or fixture setup. The producer,
@@ -877,6 +886,9 @@ the reason from the evidence. Recovery uses the recorded schema so a
 completed v3 run needs no v4 claim or share evidence. Only v4 can pass the
 current certification gate. Other backends retain their own cleanup checks.
 NFSv4.0 deletion requires v4 state, a valid new run ID and verified ownership.
+Claim and delete attempts must each be numbered consecutively from `0001`.
+A gap blocks recovery and certification. New attempts never overwrite an
+existing record. The state filesystem must support hard links within a directory.
 
 These commands apply to Nightly and Release. Keep the private run state
 across retries and until the cleanup result has been verified.

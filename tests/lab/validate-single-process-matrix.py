@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# TS-SINGLE matrix report v4, checks v6
+# TS-SINGLE matrix report v4, checks v7
 """Validate an independently produced deepsync single-process evidence report."""
 
 import json
@@ -7,6 +7,7 @@ import re
 import sys
 from datetime import datetime, timedelta
 from pathlib import Path
+from typing import NamedTuple
 
 PROFILES = (
     "local",
@@ -172,45 +173,118 @@ def validate_nfs40_delete_failure(attempt):
         raise ValueError("nfs40.delete failure contradicts its diagnostics or exit status")
 
 
-def validate_nfs40_deletes(operations):
-    # 同名操作按尝试编号发布，不能把时间较早的成功当成一次较晚失败的恢复。
-    first = previous_end = None
-    removed = set()
-    completed = False
-    for attempt in operations:
-        if attempt["operation"] != "nfs40.delete":
-            continue
-        if completed:
+class Nfs40History(NamedTuple):
+    claimed: datetime
+    first_delete: datetime | None
+    last_end: datetime
+    cleanup: str
+    action: str
+
+
+def validate_nfs40_identity(identity):
+    if (
+        not isinstance(identity, dict) or set(identity) != {"server", "export", "uid", "gid"}
+        or not isinstance(identity["server"], str) or not re.fullmatch(r"[a-zA-Z0-9.-]+", identity["server"])
+        or not isinstance(identity["export"], str) or not re.fullmatch(r"/[a-zA-Z0-9._/-]*", identity["export"])
+        or any(type(identity[k]) is not int or not 0 <= identity[k] < 2**32 for k in ("uid", "gid"))
+    ):
+        raise ValueError("nfs40 requires the run server, export and numeric identity")
+
+
+def check_nfs40_endpoint(attempt, identity, endpoints):
+    name = attempt["operation"]
+    if attempt.get("endpoints") != endpoints:
+        raise ValueError(f"{name} must match the nfs40 operation endpoints")
+    endpoint = attempt.get("nfs40")
+    if endpoint != identity or any(type(endpoint[k]) is not int for k in ("uid", "gid")):
+        raise ValueError(f"{name} must match the nfs40 run identity")
+
+
+def nfs40_attempt_window(attempt, identity):
+    check_nfs40_endpoint(attempt, identity, ["nfs40"])
+    status, code = attempt.get("status"), attempt.get("exit_code")
+    interrupted = status == "interrupted" and code is None
+    finished = (status in ("failed", "passed") and type(code) is int and 0 <= code <= 255
+                and (code == 0) == (status == "passed"))
+    if not (interrupted or finished):
+        raise ValueError(f"{attempt['operation']} attempt has inconsistent status or exit code")
+    if status == "passed":
+        validate_nfs40_success(attempt)
+    elif attempt["operation"] == "nfs40.delete":
+        validate_nfs40_delete_failure(attempt)
+    else:
+        # 排他创建后可能在持久化回执或卸载时失败。可凭私有回执恢复，不能通过验收。
+        events = attempt.get("diagnostics", [] if interrupted else None)
+        if not isinstance(events, list) or not valid_claim_failure(events, code):
+            raise ValueError("nfs40.claim has invalid failure diagnostics")
+        cause, outcome = failure_summary("nfs40.claim", code, events, "unknown")
+        if attempt.get("cause") != cause or attempt.get("write_outcome") != outcome:
+            raise ValueError("nfs40.claim failure contradicts its diagnostics or exit status")
+    return operation_window(attempt, interrupted=interrupted)
+
+
+NFS40_CLAIM_PHASES = (["create_scope", "create_data"], ["create_parent", "create_scope", "create_data"])
+
+
+def valid_claim_failure(events, code):
+    # 中断可能丢失整个日志。其余可恢复的失败发生在排他创建成功后的回执持久化或卸载。
+    if not events:
+        return code is None or code in SUPERVISOR_CAUSES
+    if code is None or not all(isinstance(item, dict) for item in events):
+        return False
+    if events[-1].get("phase") == "disconnect":
+        if not valid_delete_event(events[-1]):
+            return False
+        events = events[:-1]
+    persist_error = dict(namespace_ack("persist_receipt"), operation=None, provenance="classified",
+                         write_outcome="not_indicated", **{"class": "Internal"})
+    if events and events[-1] == persist_error:
+        events = events[:-1]
+    return any(events == [namespace_ack(phase) for phase in phases] for phases in NFS40_CLAIM_PHASES)
+
+
+def absence_check_event(item):
+    # 首次连接由 data-mover 报告 Connect。无操作名的原生挂载只能在找到目录后发生。
+    if item["phase"] == "connect":
+        return item["operation"] == "Connect"
+    if item["phase"] == "observe_scope":
+        return item["operation"] is not None or (
+            item["class"] in ("Conflict", "Internal") and item["cause"] is None
+        )
+    return item["phase"] == "load_receipt"
+
+
+def nfs40_history(identity, claims, deletes):
+    """恢复、发布和独立验收共同使用。操作内按诊断顺序，尝试间按编号推进。"""
+    validate_nfs40_identity(identity)
+    if len(claims) != 1:
+        raise ValueError("nfs40.claim must occur exactly once")
+    _, claimed = nfs40_attempt_window(claims[0], identity)
+    first = None
+    previous_end = claimed
+    action, cleanup = "full", "unknown"
+    for attempt in deletes:
+        if action == "done":
             raise ValueError("nfs40.delete cannot retry after confirmed success")
-        status, code = attempt.get("status"), attempt.get("exit_code")
-        interrupted = status == "interrupted" and code is None
-        finished = status in ("failed", "passed") and type(code) is int and (code == 0) == (status == "passed")
-        if not (interrupted or finished):
-            raise ValueError("nfs40.delete attempt has inconsistent status or exit code")
-        start, end = operation_window(attempt, interrupted=interrupted)
-        if previous_end is not None and start <= previous_end:
+        start, end = nfs40_attempt_window(attempt, identity)
+        if start <= previous_end:
             raise ValueError("nfs40.delete attempts must be chronological and non-overlapping")
         if first is None:
             first = start
         previous_end = end
-        completed = status == "passed"
-        if completed:
-            validate_nfs40_success(attempt)
-        else:
-            validate_nfs40_delete_failure(attempt)
-
-        # 同一次尝试在删除后还会卸载、复查。跨次重试只能从已确认的进度继续，
-        # 超时、取消或后续失败不能撤销诊断中已经收到的删除确认。
         events = attempt.get("diagnostics", [])
-        if "delete_scope" in removed:
-            if any(item["phase"] not in ("load_receipt", "connect", "observe_scope") for item in events):
-                raise ValueError("nfs40.delete may only recheck absence after scope removal")
-        elif "delete_data" in removed and any(item["phase"] == "delete_data" for item in events):
+        if action == "verify-absent" and not all(absence_check_event(item) for item in events):
+            raise ValueError("nfs40.delete may only recheck absence after scope removal")
+        if action == "scope-only" and any(item["phase"] == "delete_data" for item in events):
             raise ValueError("nfs40.delete cannot delete confirmed data twice")
-        removed.update(item["phase"] for item in events if item["write_outcome"] == "acknowledged")
-    if first is None:
-        raise ValueError("missing nfs40.delete")
-    return first
+        # 超时或取消可使总结果未知，但不能撤销已经收到的目录删除确认。
+        for item in events:
+            if item["write_outcome"] == "acknowledged":
+                action = "verify-absent" if item["phase"] == "delete_scope" else "scope-only"
+        cleanup = attempt["status"]
+        if cleanup == "passed":
+            action = "done"
+    return Nfs40History(claimed, first, previous_end, cleanup, action)
 
 
 def validate_nfs40_success(attempt):
@@ -222,7 +296,7 @@ def validate_nfs40_success(attempt):
         raise ValueError(f"{name} diagnostics must be an array")
     role, endpoint = "destination", None
     if name == "nfs40.claim":
-        sequences = (["create_scope", "create_data"], ["create_parent", "create_scope", "create_data"])
+        sequences = NFS40_CLAIM_PHASES
     elif name == "nfs40.delete":
         # 重试时运行目录可能已经消失，fresh stat 确认缺失时不会再有目录写入。
         sequences = ([], ["delete_scope"], ["delete_data", "delete_scope"])
@@ -236,18 +310,14 @@ def validate_nfs40_success(attempt):
         raise ValueError(f"{name} success contradicts nfs40 diagnostics")
 
 
-def validate_nfs40(operations, identity, claim, transfers):
-    if (
-        not isinstance(identity, dict) or set(identity) != {"server", "export", "uid", "gid"}
-        or not isinstance(identity["server"], str) or not re.fullmatch(r"[a-zA-Z0-9.-]+", identity["server"])
-        or not isinstance(identity["export"], str) or not re.fullmatch(r"/[a-zA-Z0-9._/-]*", identity["export"])
-        or any(type(identity[k]) is not int or not 0 <= identity[k] < 2**32 for k in ("uid", "gid"))
-    ):
-        raise ValueError("nfs40 requires the run server, export and numeric identity")
-
-    # 文件名只能确定同名重试的顺序。按实际端点核对每次传输与最早的删除尝试。
-    _, claimed = operation_window(claim)
-    first_delete = validate_nfs40_deletes(operations)
+def validate_nfs40(operations, identity, transfers):
+    claims = [op for op in operations if op["operation"] == "nfs40.claim"]
+    deletes = [op for op in operations if op["operation"] == "nfs40.delete"]
+    history = nfs40_history(identity, claims, deletes)
+    if claims[0]["status"] != "passed":
+        raise ValueError("nfs40.claim must confirm success")
+    if history.cleanup != "passed":
+        raise ValueError("nfs40.delete must confirm success")
     seen = set()
     for attempt in operations:
         name = attempt["operation"]
@@ -258,26 +328,19 @@ def validate_nfs40(operations, identity, claim, transfers):
             if name in seen:
                 raise ValueError(f"{name} may not retry an nfs40 transfer")
             seen.add(name)
-            expected = transfers[name]
         elif name in ("nfs40.claim", "nfs40.delete"):
-            expected = ["nfs40"]
+            continue
         else:
             if "nfs40" in attempt or name.startswith("nfs40.") or any(
                 item.partition(":")[0] == "nfs40" for item in endpoints
             ):
                 raise ValueError("unexpected nfs40 operation or endpoint")
             continue
-        if endpoints != expected:
-            raise ValueError(f"{name} must match the nfs40 operation endpoints")
-        if name != "nfs40.delete" and attempt.get("status") == "passed":
-            validate_nfs40_success(attempt)
-        endpoint = attempt.get("nfs40")
-        if endpoint != identity or any(type(endpoint[k]) is not int for k in ("uid", "gid")):
-            raise ValueError(f"{name} must match the nfs40 run identity")
-        if name in transfers:
-            start, end = operation_window(attempt)
-            if start <= claimed or end >= first_delete:
-                raise ValueError(f"{name} must run after nfs40.claim and before nfs40.delete")
+        check_nfs40_endpoint(attempt, identity, transfers[name])
+        validate_nfs40_success(attempt)
+        start, end = operation_window(attempt)
+        if start <= history.claimed or end >= history.first_delete:
+            raise ValueError(f"{name} must run after nfs40.claim and before nfs40.delete")
 
 
 def cifs_cleanup_blocked(attempt):
@@ -356,8 +419,6 @@ def validate_operation_evidence(report, profiles, deferred):
         name = attempt["operation"]
         if deferred and (name.startswith("cifs.") or "cifs_fas2750" in name.rpartition(".")[0].split("__")):
             raise ValueError("deferred CIFS must have no operation attempts")
-        if name == "nfs40.claim" and name in latest:
-            raise ValueError("nfs40.claim must occur exactly once")
         if version == 4 and name.startswith("cifs."):
             validate_cifs_attempt(attempt, latest.get(name))
         latest[name] = attempt
@@ -384,9 +445,6 @@ def validate_operation_evidence(report, profiles, deferred):
         ):
             raise ValueError(f"latest operation attempt for {name} must confirm success")
 
-    if version == 4:
-        for name in ("nfs40.claim", "nfs40.delete"):
-            confirm(name, {"acknowledged"}, ["nfs40"])
     for name, outcomes in required.items():
         confirm(name, outcomes)
     cifs_window = cifs_transfer_window(operations, latest) if version == 4 and not deferred else None
@@ -414,7 +472,7 @@ def validate_operation_evidence(report, profiles, deferred):
                 if any(endpoint.startswith("nfs40:") for endpoint in endpoints):
                     nfs40_transfers[name] = endpoints
     if version == 4:
-        validate_nfs40(operations, report.get("nfs40"), latest["nfs40.claim"], nfs40_transfers)
+        validate_nfs40(operations, report.get("nfs40"), nfs40_transfers)
 
 
 def validate_endpoints(cell, cifs, nfs40):
@@ -492,9 +550,6 @@ def validate_evidence(report, *, version):
     cleanup = {"hdfs": "passed", "s3_dxn": "passed", "cifs": "not_attempted" if deferred else "passed"}
     if version == 4:
         cleanup["nfs40"] = "passed"
-    if report.get("cleanup") != cleanup:
-        raise ValueError("all active backend cleanup must pass")
-
     cifs = report.get("cifs", {})
     if not isinstance(cifs, dict):
         raise TypeError("CIFS evidence must be an object")
@@ -517,6 +572,8 @@ def validate_evidence(report, *, version):
             raise ValueError("CIFS ownership verification and cleanup on both endpoints must pass")
 
     validate_operation_evidence(report, profiles, deferred)
+    if report.get("cleanup") != cleanup:
+        raise ValueError("all active backend cleanup must pass")
 
     cells = report.get("cells")
     expected_count = len(profiles) ** 2

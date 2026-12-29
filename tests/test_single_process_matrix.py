@@ -804,6 +804,23 @@ class SingleProcessMatrixTest(unittest.TestCase):
                     with self.assertRaisesRegex(ValueError, "nfs40.delete"):
                         self.validator.validate_report(candidate)
 
+        # 只读复查可能在连接后端时失败。原生挂载发生在目录仍存在时。
+        for phase, error, allowed in (
+            ("connect", "Connectivity", False),
+            ("observe_scope", "Connectivity", False),
+            ("observe_scope", "Conflict", True),
+            ("load_receipt", "Internal", True),
+        ):
+            event = dict(disconnect, phase=phase, **{"class": error})
+            middle = dict(timeout, diagnostics=[event])
+            candidate = dict(report, operations=operations + [failed, middle, dict(retry, diagnostics=[])])
+            with self.subTest(native=phase, error=error):
+                if allowed:
+                    self.validator.validate_report(candidate)
+                else:
+                    with self.assertRaisesRegex(ValueError, "nfs40.delete"):
+                        self.validator.validate_report(candidate)
+
     def test_nfs40_confirmed_delete_is_terminal(self):
         report = self.report()
         attempts = report["operations"]
@@ -1059,7 +1076,7 @@ class SingleProcessMatrixTest(unittest.TestCase):
             scripts = ("run-single-process-matrix.sh", "reconcile-single-process-matrix.sh",
                        "single-matrix-evidence.py", VALIDATOR_PATH.name)
             marker = "# TS-SINGLE matrix report v4"
-            legacy_markers = [marker, *(f"{marker}, checks v{n}" for n in range(2, 6))]
+            legacy_markers = [marker, *(f"{marker}, checks v{n}" for n in range(2, 7))]
             for name, legacy in itertools.product(scripts, legacy_markers):
                 with self.subTest(script=name, legacy=legacy):
                     script = lab / name
@@ -1461,7 +1478,7 @@ class SingleProcessMatrixTest(unittest.TestCase):
 
     def test_invalid_dependency_metadata_does_not_prevent_cleanup(self):
         with tempfile.TemporaryDirectory() as directory:
-            state = self.write_run_fixture(directory, "finished")
+            state = self.write_run_fixture(directory, "finished", local_identity=True)
             evidence = state / "evidence"
             run = json.loads((state / "run.json").read_text())
             run.update(dependency_commits=None, phases={"execution": 0, "cleanup": None})
@@ -1473,7 +1490,8 @@ class SingleProcessMatrixTest(unittest.TestCase):
             driver.chmod(0o700)
             result = subprocess.run(
                 [str(ROOT / "tests/lab/reconcile-single-process-matrix.sh"), state.name, "--direct", "success"],
-                env={**os.environ, "TS_SINGLE_STATE_ROOT": directory, "TS_SINGLE_INITIAL_CLEANUP": "true"},
+                env={**os.environ, "TS_SINGLE_STATE_ROOT": directory, "TS_SINGLE_INITIAL_CLEANUP": "true",
+                     "LAB_NFS40_DATA": "10.128.135.141", "LAB_NFS40_EXPORT": "/labenv-nfs"},
                 capture_output=True, text=True, timeout=20,
             )
             self.assertNotEqual(result.returncode, 0)
@@ -1536,6 +1554,158 @@ class SingleProcessMatrixTest(unittest.TestCase):
                         self.assertEqual(report["cleanup"]["cifs"], "failed")
                         with self.assertRaises(ValueError):
                             self.validator.validate_report(report)
+
+    def test_nfs40_claim_recovery_requires_a_possible_receipt_history(self):
+        report = self.report()
+        claim = next(op for op in report["operations"] if op["operation"] == "nfs40.claim")
+        scope, data = claim["diagnostics"]
+        disconnect = dict(namespace_event("disconnect"), operation=None, provenance="classified",
+                          write_outcome="not_indicated", **{"class": "Connectivity"})
+        failed = dict(claim, status="failed", exit_code=1, cause="Connectivity")
+        for events in ([scope, data, disconnect], [namespace_event("create_parent"), scope, data, disconnect]):
+            attempt = dict(failed, diagnostics=events)
+            self.assertEqual(self.validator.nfs40_history(report["nfs40"], [attempt], []).action, "full")
+        for events in ([data, scope, disconnect], [disconnect], [scope, data, data, disconnect],
+                       [scope, data, disconnect, disconnect]):
+            with self.subTest(events=events), self.assertRaisesRegex(ValueError, "nfs40.claim"):
+                attempt = dict(failed, diagnostics=events, write_outcome="not_indicated" if len(events) == 1 else "acknowledged")
+                self.validator.nfs40_history(report["nfs40"], [attempt], [])
+        for status, code, cause in (("interrupted", None, None), ("failed", 124, "Timeout")):
+            attempt = dict(claim, status=status, exit_code=code, cause=cause, diagnostics=[], write_outcome="unknown")
+            self.assertEqual(self.validator.nfs40_history(report["nfs40"], [attempt], []).action, "full")
+
+    def test_nfs40_begin_does_not_fill_gaps_or_overwrite_evidence(self):
+        with tempfile.TemporaryDirectory() as directory:
+            evidence = pathlib.Path(directory)
+            old = evidence / "nfs40.delete.0002.json"
+            old.write_bytes(b"previous attempt")
+            result = subprocess.run(
+                [sys.executable, VALIDATOR_PATH.with_name("single-matrix-evidence.py"),
+                 "begin", evidence, "nfs40.delete", "true", "nfs40"],
+                env={**os.environ, "LAB_NFS40_DATA": "dxn", "LAB_NFS40_EXPORT": "/isolated"},
+                capture_output=True, text=True, timeout=10,
+            )
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("consecutive", result.stderr)
+            self.assertEqual(list(evidence.iterdir()), [old])
+            self.assertEqual(old.read_bytes(), b"previous attempt")
+
+    def test_nfs40_recovery_finishes_after_recording_success_without_redriving_delete(self):
+        with tempfile.TemporaryDirectory() as directory:
+            state = self.write_run_fixture(directory, "finished", local_identity=True)
+            receipt = state / "nfs40-receipt.json"
+            receipt.write_text("{}")
+            driver = state / "driver"
+            driver.write_text('#!/bin/sh\necho retry >> "$0.calls"\nexit 1\n')
+            driver.chmod(0o700)
+            evidence = state / "evidence"
+            saved = (evidence / "nfs40.delete.0001.json").read_bytes()
+            for mode in ("--report-only", "--direct", "--direct"):
+                result = subprocess.run([ROOT / "tests/lab/reconcile-single-process-matrix.sh",
+                                         state.name, mode, "success"],
+                                        env={**os.environ, "TS_SINGLE_STATE_ROOT": directory},
+                                        capture_output=True, text=True, timeout=30)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(receipt.exists(), mode == "--report-only")
+                self.assertEqual(driver.exists(), mode == "--report-only")
+                self.assertFalse((state / "driver.calls").exists())
+                self.assertEqual([p.read_bytes() for p in evidence.glob("nfs40.delete.*.json")], [saved])
+                self.validator.validate(evidence / "matrix.json")
+
+    def test_nfs40_recovery_drives_only_the_remaining_work(self):
+        for count, flag in ((1, "--scope-only"), (2, "--verify-absent")):
+            with self.subTest(flag=flag), tempfile.TemporaryDirectory() as directory:
+                state = self.write_run_fixture(directory, "finished", local_identity=True)
+                evidence = state / "evidence"
+                first = evidence / "nfs40.delete.0001.json"
+                failed = json.loads(first.read_text())
+                events = failed["diagnostics"]
+                failed.update(status="failed", exit_code=124, cause="Timeout", diagnostics=events[:count],
+                              write_outcome="unknown")
+                first.write_text(json.dumps(failed))
+                receipt = state / "nfs40-receipt.json"
+                receipt.write_text("{}")
+                driver = state / "driver"
+                driver.write_text('#!/bin/sh\n[ "$#" = 5 ] && [ "$5" = ' + flag + ' ] || exit 1\n' +
+                                  "".join("echo 'MATRIX_DIAGNOSTIC=" + json.dumps(e) + "'\n" for e in events[count:]))
+                driver.chmod(0o700)
+                env = {**os.environ, "TS_SINGLE_STATE_ROOT": directory, "LAB_NFS40_DATA": "10.128.135.141",
+                       "LAB_NFS40_EXPORT": "/labenv-nfs"}
+                result = subprocess.run([ROOT / "tests/lab/reconcile-single-process-matrix.sh",
+                                         state.name, "--direct", "success"], env=env,
+                                        capture_output=True, text=True, timeout=30)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertFalse(receipt.exists() or driver.exists())
+                report = self.validator.validate(evidence / "matrix.json")
+                deletes = [op for op in report["operations"] if op["operation"] == "nfs40.delete"]
+                self.assertEqual(deletes[0], failed)
+                self.assertEqual(deletes[1]["diagnostics"], events[count:])
+
+    def test_nfs40_recovery_checks_history_before_consuming_driver_or_receipt(self):
+        for case in ("bad_exit", "wrong_uid", "prior_success", "prior_invalid", "gap", "short_claim",
+                     "short_delete", "overlap", "future", "invalid_exit", "duplicate_claim", "wrong_route", "bad_retry_result"):
+            with self.subTest(case=case), tempfile.TemporaryDirectory() as directory:
+                state = self.write_run_fixture(directory, "finished", local_identity=True)
+                evidence = state / "evidence"
+                claim = evidence / "nfs40.claim.0001.json"
+                first = evidence / "nfs40.delete.0001.json"
+                second = evidence / "nfs40.delete.0002.json"
+                success = json.loads(first.read_text())
+                timeout = dict(success, status="failed", exit_code=124, cause="Timeout",
+                               write_outcome="unknown", started_at="2026-08-31T00:00:03Z")
+                if case == "bad_exit":
+                    first.write_text(json.dumps(dict(success, exit_code=1)))
+                elif case == "future":
+                    first.write_text(json.dumps(dict(timeout, started_at="2099-01-01T00:00:00Z", diagnostics=[])))
+                elif case == "invalid_exit":
+                    first.write_text(json.dumps(dict(timeout, exit_code=256, cause="unclassified", diagnostics=[])))
+                elif case == "wrong_uid":
+                    success["nfs40"]["uid"] += 1
+                    first.write_text(json.dumps(success))
+                elif case in ("prior_success", "prior_invalid", "overlap", "gap"):
+                    second.write_text(json.dumps(timeout))
+                    if case == "prior_invalid":
+                        first.write_text("{")
+                    elif case == "gap":
+                        first.unlink()
+                    elif case == "overlap":
+                        first.write_text(json.dumps(timeout))
+                elif case in ("short_claim", "short_delete"):
+                    path = claim if case == "short_claim" else first
+                    path.write_text(json.dumps({"operation": json.loads(path.read_text())["operation"], "status": "passed"}))
+                    if path == claim:
+                        first.unlink()
+                elif case == "duplicate_claim":
+                    shutil.copy2(claim, evidence / "nfs40.claim.0002.json")
+                    first.unlink()
+                elif case == "wrong_route":
+                    first.unlink()
+                else:
+                    first.write_text(json.dumps(timeout))
+                receipt = state / "nfs40-receipt.json"
+                receipt.write_text("{}")
+                driver = state / "driver"
+                driver.write_text('#!/bin/sh\necho "$*" >> "$0.calls"\n' +
+                                  "echo 'MATRIX_DIAGNOSTIC=" + json.dumps(namespace_event("delete_scope")) + "'\n")
+                driver.chmod(0o700)
+                before = {p: p.read_bytes() for p in evidence.glob("nfs40.*.json")}
+                env = {**os.environ, "TS_SINGLE_STATE_ROOT": directory, "LAB_NFS40_EXPORT": "/labenv-nfs",
+                       "LAB_NFS40_DATA": "other" if case == "wrong_route" else "10.128.135.141"}
+                outcome = "cancelled" if case in ("bad_exit", "bad_retry_result") else "success"
+                result = subprocess.run([ROOT / "tests/lab/reconcile-single-process-matrix.sh",
+                                         state.name, "--direct", outcome], env=env,
+                                        capture_output=True, text=True, timeout=30)
+                self.assertNotIn("Traceback", result.stderr)
+                self.assertEqual(result.returncode, 1, result.stderr)
+                self.assertTrue(driver.exists() and receipt.exists())
+                self.assertEqual((state / "driver.calls").exists(), case == "bad_retry_result")
+                for path, raw in before.items():
+                    self.assertEqual(path.read_bytes(), raw)
+                report = json.loads((evidence / "matrix.json").read_text())
+                self.assertNotEqual(report["cleanup"]["nfs40"], "passed")
+                self.assertEqual(report["status"], "cancelled" if outcome == "cancelled" else "failed")
+                with self.assertRaises((ValueError, TypeError)):
+                    self.validator.validate_report(report)
 
     def test_recovery_revalidates_failed_nfs40_delete_without_rewriting_history(self):
         with tempfile.TemporaryDirectory() as directory:
