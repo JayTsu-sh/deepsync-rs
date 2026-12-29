@@ -289,6 +289,8 @@ def validate_operation_evidence(report, profiles, deferred):
             raise ValueError("deferred CIFS must have no operation attempts")
         if name == "nfs40.claim" and name in latest:
             raise ValueError("nfs40.claim must occur exactly once")
+        if version == 4 and name == "nfs40.delete" and latest.get(name, {}).get("status") == "passed":
+            raise ValueError("nfs40.delete cannot retry after confirmed success")
         if version == 4 and name.startswith("cifs."):
             if name not in CIFS_OPERATIONS:
                 raise ValueError("unexpected CIFS operation")

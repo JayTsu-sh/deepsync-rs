@@ -626,15 +626,25 @@ class SingleProcessMatrixTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "nfs40"):
             self.validator.validate_report(report)
 
+    def test_nfs40_confirmed_delete_is_terminal(self):
+        report = self.report()
+        attempts = report["operations"]
+        success = next(op for op in attempts if op["operation"] == "nfs40.delete")
+        failed = dict(success, started_at="2026-08-31T00:00:03Z", status="failed", exit_code=124,
+                      cause="Timeout", write_outcome="unknown", diagnostics=[])
+        again = dict(success, started_at="2026-08-31T00:00:04Z")
+        for extra in ([again], [dict(again, diagnostics=[])], [failed, again]):
+            with self.subTest(extra=extra), self.assertRaisesRegex(ValueError, "nfs40.delete"):
+                self.validator.validate_report(dict(report, operations=attempts + extra))
+        attempts.remove(success)
+        self.validator.validate_report(dict(report, operations=attempts + [failed, dict(again, diagnostics=[])]))
+
     def test_latest_operation_attempt_must_support_the_cleanup_summary(self):
-        for operation in ("nfs40.delete", "cifs.delete.source", "hdfs.delete", "dxn.recheck", "dxn.verify", "cifs.verify.destination"):
+        for operation in ("cifs.delete.source", "hdfs.delete", "dxn.recheck", "dxn.verify", "cifs.verify.destination"):
             with self.subTest(operation=operation):
                 report = self.report()
                 success = next(item for item in report["operations"] if item["operation"] == operation)
                 failed = {**success, "status": "failed", "exit_code": 1, "write_outcome": "unknown"}
-                if operation == "nfs40.delete":
-                    failed.update(started_at="2026-08-31T00:00:03Z", diagnostics=[], cause="unclassified")
-                    success = {**success, "started_at": "2026-08-31T00:00:04Z"}
                 report["operations"].append(failed)
                 with self.assertRaisesRegex(ValueError, operation):
                     self.validator.validate_report(report)

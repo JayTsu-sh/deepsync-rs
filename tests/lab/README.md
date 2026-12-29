@@ -669,7 +669,8 @@ remain private. Validation uses each operation's timezone-aware `started_at`
 and elapsed `duration_ms` to require that the claim finished before the first
 NFSv4.0 transfer and that every such transfer finished before the first delete
 attempt. Delete retries must follow the recorded attempt order without
-overlap. An interrupted attempt can lack a duration. For each failed delete,
+overlap. A successful deletion is final. Only failed or interrupted attempts
+can precede another delete. An interrupted attempt can lack a duration. For each failed delete,
 the publisher and validator derive the cause and write outcome from that
 attempt's exit status and diagnostics. An uncertain write takes precedence
 over an earlier acknowledgement, even after a successful retry. A confirmed
