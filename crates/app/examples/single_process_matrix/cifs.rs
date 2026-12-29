@@ -72,8 +72,8 @@ impl CifsError {
             Self::Role(error) | Self::CreateCell(CreateDirectoryAllFailure::Role(error)) => Cause::role(error),
             Self::DeleteEntry(error) => Cause::entry(error),
             Self::DeleteTerminal(DeleteTreeTerminalFailure::Session(error)) => Cause::session(error),
-            Self::Credentials => Cause::class(FailureClass::Authentication),
-            Self::InvalidScope | Self::Path(_) => Cause::class(FailureClass::InvalidInput),
+            // 本地校验尚未联系端点。只有远端拒绝才应阻止修正配置后的清理。
+            Self::Credentials | Self::InvalidScope | Self::Path(_) => Cause::class(FailureClass::InvalidInput),
             Self::Ownership | Self::ScopeRemaining => Cause::class(FailureClass::Conflict),
             Self::ClaimOutcomeUnknown => Cause::unknown_outcome(FailureClass::Conflict),
             Self::Cancelled => Cause::class(FailureClass::Cancelled),
@@ -674,6 +674,27 @@ mod tests {
                 Err(CifsError::Credentials)
             ));
         }
+        Ok(())
+    }
+
+    #[test]
+    fn local_share_mismatch_does_not_block_cleanup_after_correction() -> TestResult {
+        if env::var_os("MATRIX_SHARE_MISMATCH_CHILD").is_some() {
+            let error = at("load_receipt", selected_share_from_env()).unwrap_err();
+            assert_eq!(error.source.cause().failure_class(), Some(FailureClass::InvalidInput));
+            assert!(!error.blocks_cleanup());
+            return Ok(());
+        }
+        let output = Command::new(env::current_exe()?)
+            .args([
+                "--exact",
+                "cifs::tests::local_share_mismatch_does_not_block_cleanup_after_correction",
+            ])
+            .env("MATRIX_SHARE_MISMATCH_CHILD", "1")
+            .env("LAB_CIFS_NIGHTLY_USERNAME", USERNAME)
+            .env("LAB_CIFS_NIGHTLY_SHARE", FORK_SHARE)
+            .output()?;
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stdout));
         Ok(())
     }
 

@@ -822,6 +822,8 @@ elif len(args) == 3:
         state["phase"] = "Ready"
         save(state)
     elif action in ("--delete-cifs-run", "--confirm-cifs-run"):
+        if mode == "wrong_share":
+            diagnostic("load_receipt", role, "InvalidInput")
         if mode == "cleanup_failure" and role == "source":
             diagnostic("connect", role, "Connectivity")
         if state["phase"] == "Creating":
@@ -1242,6 +1244,23 @@ class MatrixRunnerTest(unittest.TestCase):
             self.assertEqual(sentinel.read_text(), "inspect")
             self.assertTrue((scope / ".owner").is_dir())
             self.assertTrue((self.state / "driver").exists())
+
+    def test_corrected_share_retries_the_same_ready_receipt(self):
+        with self.start("cancel") as producer:
+            self.stop_when_ready(producer, signal.SIGTERM)
+        with self.start("wrong_share", reconcile=True) as process:
+            report, _, _, stderr = self.finish(process)
+        self.assertNotEqual(process.returncode, 0, stderr)
+        self.assertEqual(json.loads(self.receipt.read_text())["phase"], "Ready")
+        self.assertEqual(report["cifs"]["cleanup"], {"source": "failed", "destination": "failed"})
+        with self.start("", reconcile=True) as retry:
+            report, _, _, stderr = self.finish(retry)
+        self.assertEqual(retry.returncode, 0, stderr)
+        self.assertEqual(report["cleanup"]["cifs"], "passed")
+        for role in ("source", "destination"):
+            attempts = [op for op in report["operations"] if op["operation"] == f"cifs.delete.{role}"]
+            self.assertEqual([op["status"] for op in attempts], ["failed", "passed"])
+            self.assertEqual(attempts[0]["cause"], "InvalidInput")
 
     def test_denied_cleanup_observation_preserves_both_endpoints_across_retries(self):
         self.assert_cleanup_blocked("cleanup_marker_denied", ["source"])
