@@ -781,9 +781,15 @@ read_timeout = 30
                                paths=len(paths), files=len(files), observed=int(cursor["observed_entries"]),
                                archive_equal=archived == final, task_errors=final["task_error_count"],
                                entry_errors=final["detail"]["error_count"]))
+            if stage == "after":
+                epoch = int(state["scan_epoch"])
+                rounds[-1]["events"] = sql(
+                    f"SELECT epoch,relative_path,operation_type,comment FROM {db}.incremental FINAL "
+                    f"WHERE job_id='scan_result' AND epoch={epoch}")
             previous = state
         def report(r, diagnostics):
-            return dict(execution=r["callback_identity"]["attempt_id"], task_error_count=r["task_error_count"],
+            return dict(execution=r["callback_identity"]["attempt_id"], round_id=r["callback_identity"]["round_id"],
+                        task_error_count=r["task_error_count"],
                         error_count=r["detail"]["error_count"], errors=list(diagnostics.values()))
         evidence = dict(id=manifest["id"], rounds=rounds, case=case, execution=attempt, exit_code=result.returncode,
                     dataset_sha256=hashlib.sha256(payload).hexdigest(), observed_profiles=observed,

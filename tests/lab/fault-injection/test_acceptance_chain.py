@@ -165,6 +165,10 @@ class AcceptanceChain(unittest.TestCase):
                         rows = []
                     elif "kind=2" in sql:
                         rows = [dict(payload_json=json.dumps(dict(payload_json=json.dumps(rounds[-1]))))]
+                    elif ".incremental FINAL" in sql:
+                        self.assertIn("job_id='scan_result'", sql)
+                        self.assertIn("epoch=2", sql)
+                        rows = [dict(epoch="2", relative_path="item", operation_type="data_changed", comment=None)]
                     elif "scan_epoch" in sql:
                         rows = [dict(scan_epoch=i, scan_state=i)]
                     elif "modified_unix_nanos" in sql:
@@ -192,6 +196,12 @@ class AcceptanceChain(unittest.TestCase):
                         else:
                             evidence = driver.run("run", work, request)
                             nightly.verify(request, json.loads(json.dumps(evidence)), fixture)
+                            first, last = evidence["rounds"]
+                            for bad in (dict(attempt="other"), dict(attempt=first["attempt"]),
+                                        dict(events=[]), dict(events=[dict(epoch="1", relative_path="item",
+                                                                          operation_type="data_changed")])):
+                                with self.subTest(bad=bad), self.assertRaises(ValueError):
+                                    nightly.verify(request, dict(evidence,rounds=[first,dict(last,**bad)]), fixture)
                         self.assertEqual(len(versions), 2)
                         self.assertNotEqual(versions[0]//10**9, versions[1]//10**9)
                     finally:
@@ -220,3 +230,25 @@ class AcceptanceChain(unittest.TestCase):
             self.assertEqual(len(observed), 3)
             self.assertTrue(all(attempt=="fault" and start <= stamp <= end for attempt,stamp in observed))
             self.assertCountEqual(list(map(json.loads, (path/"callback.jsonl").read_text().splitlines())), reports)
+
+    def test_d2_event_multiset_and_rename_semantics(self):
+        from fixtures.smb_tree import delta
+        files = {f"root-file{i:03d}":bytes([i]) for i in range(4)}
+        fixture = dict(changes=delta(files), after=dict(dirs=["dir001"], files=files))
+        def event(op, path, old=None):
+            return dict(operation_type=op, relative_path=path, comment=old, epoch="20")
+        common = [event("new","dir000/新增.txt"),event("deleted","root-file001"),
+                  event("data_changed","root-file000"), event("both_changed","root-file003")]
+        rename = event("rename","dir001/renamed.txt","root-file002")
+        separate = [event("new","dir001/renamed.txt"),event("deleted","root-file002")]
+        meta = event("metadata_changed","dir001")
+        def verify(rows):
+            nightly.verify_scan_events(fixture,dict(epoch=20,events=rows))
+        verify([rename,meta]+common[::-1])
+        verify(common+separate)
+        verify(common[:2]+common[3:]+[rename,event("deleted","root-file000"),event("new","root-file000")])
+        for rows in (common, common+[dict(rename,comment="wrong")], common+[rename]+separate,
+                     common+[rename,rename], common+[rename,meta,meta], common[1:]+[rename],
+                     common+[dict(rename,epoch=19)], common+[rename,event("deleted","other")]):
+            with self.subTest(rows=rows), self.assertRaises(ValueError):
+                verify(rows)

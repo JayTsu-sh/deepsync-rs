@@ -64,6 +64,8 @@ runner 预置 LISA_FI_DRIVER 可执行文件路径。调用 DRIVER prepare|run|r
 
 ## 数据集和驱动返回值
 
+D1 和 D3 命令行构建器在输出目录上串行发布。已有非空 source 必须有匹配的确定性清单，含未知文件或符号链接时拒绝构建，--force 只修复已登记的内容。标准 S3 和 DXN 都需要可确认从未启用版本化的桶，写入前和清理前都检查版本状态。开租回执缺失或身份不明时停止套件并保留失败裁决，需由控制端核查可能已创建的会话，不能直接再开一次。
+
 ```bash
 python3 -m fixtures.smb_tree build --dir /tmp/fi-example/dataset --datasets D1 D2 D6
 python3 -m fixtures.smb_tree verify --dir /tmp/fi-example/dataset --datasets D1 D2 D6
@@ -80,7 +82,7 @@ python3 -m fixtures.smb_tree verify --dir /tmp/fi-example/dataset --datasets D1 
 - 涉及 SMB 的阶段都使用产品内置 smb-rs，记录实际 backend，禁止内核挂载替代。原 SMB 专项的源树包含空文件、空目录、中文、空格、深目录、大文件。迁移增加 SMB 目标及双端组合。增量必须先提交基线，再增删改名、同尺寸覆写。续跑先中断形成非零 checkpoint，随后对恢复轮注入。
 - 普通场景不注入。业务网和管理网分别隔离，保留另一路探针和带外通道。单节点逐台覆盖启动前下电、执行节点中途下电、非执行节点中途下电，核对实际角色。整集群须同时离线，再恢复至健康后复跑。启动前下电用例必须记录降级启动轮的 degraded_execution 和 degraded_exit_code。该轮须退出成功，execution、callback 和 CH 终报须对应同一轮。恢复后重跑只用于排查，不能覆盖降级启动失败。硬断电以带外电源状态为准。进程突然消失时由外部观察者取证，不要求死进程发送回调。
 - SMB 故障由服务端测试共享或隔离代理制造。临时断连恢复不计错，永久权限、共享、配额、发布失败按指定路径和原因计错。永久故障的 fault_round 独立提供 execution、exit_code、committed、callback 和 ch_report。迁移还需提供 generation 与 phase，重试前核对对应 ClickHouse 代次为 failed、状态未提交。rounds 按代次记录全部执行，含中断和失败。扫描在重试前保存 fault_round.snapshot 和 round_id。失败轮对照 expected_errors，恢复轮须用不同的执行身份且两类错误均为零。
-- run 返回字段以 nightly.verify 为准。expected_errors 来自注入计划与独立观察，按执行 ID 和批次去掉重投，callback 来自 HTTP 捕获，ch_report 和 ch_rows 独立查询 CH，expected_rows 由数据集独立生成活动路径集合。驱动另查 CH 活动状态和代次，增量扫描和迁移都在 rounds 记录基线和变更轮的 generation、source_versions 和 ch_versions。扫描另存 epoch。迁移在 after 轮的 changed_sequences 记录新增及变更文件的路径与 copy_sequence，代次须晚于基线且与该次执行匹配，允许复用失败轮已确认的新版本。对清单中同名、同尺寸且散列改变的文件，对比源端修改时间与 CH modified_unix_nanos，按整秒对齐。为覆盖仅有秒精度的对象存储，增量扫描和迁移在写入 D2 前等待 1.01 秒，两轮时间相同则不予通过。源目标散列由独立客户端读取。禁用从实际结果反推期望。双进程本地测试不接 CH。
+- run 返回字段以 nightly.verify 为准。expected_errors 来自注入计划与独立观察，按执行 ID 和批次去掉重投，callback 来自 HTTP 捕获，ch_report 和 ch_rows 独立查询 CH，expected_rows 由数据集独立生成活动路径集合。驱动另查 CH 活动状态和代次，增量扫描和迁移都在 rounds 记录基线和变更轮的 generation、source_versions 和 ch_versions。扫描两轮分别保存 epoch 和不同的 attempt。after 的 attempt 和 HTTP/CH 终报 execution 一致，round_id 为 scan_result:<epoch>。after.events 保存从本作业本轮 incremental FINAL 取得的 epoch、relative_path、operation_type、comment。按 D2 逐项对账，改名可以是带原路径的 rename 或一删一增，身份变化的替换可以是同路径的一删一增，目录元数据变化单独核对。迁移在 after 轮的 changed_sequences 记录新增及变更文件的路径与 copy_sequence，代次须晚于基线且与该次执行匹配，允许复用失败轮已确认的新版本。对清单中同名、同尺寸且散列改变的文件，对比源端修改时间与 CH modified_unix_nanos，按整秒对齐。为覆盖仅有秒精度的对象存储，增量扫描和迁移在写入 D2 前等待 1.01 秒，两轮时间相同则不予通过。源目标散列由独立客户端读取。禁用从实际结果反推期望。双进程本地测试不接 CH。
 
 ## 真实任务入口
 

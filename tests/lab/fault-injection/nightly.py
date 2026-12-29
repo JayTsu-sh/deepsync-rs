@@ -162,6 +162,46 @@ def verify_versions(fixture, rounds, *, scan=True):
             "indistinguishable source versions")
 
 
+def verify_scan_events(fixture, after):
+    # 同一改名可表示为保留身份的 rename，也可由无稳定身份的后端报告一删一增。
+    # 以多重集核对，不能让重复事件抵消其他路径的遗漏。
+    changes = fixture["changes"]
+    renames = {(c["path"], c["to"]) for c in changes if c["operation"] == "rename"}
+    expected = Counter()
+    for change in changes:
+        op, path = change["operation"], change["path"]
+        if op == "rename":
+            expected["deleted", path] += 1
+            expected["new", change["to"]] += 1
+        else:
+            expected[{"add":"new", "delete":"deleted", "modify":"changed",
+                      "overwrite-same-size":"changed"}[op], path] += 1
+    actual = Counter()
+    directories = set(fixture["after"]["dirs"])
+    for row in after["events"]:
+        require(str(row["epoch"]) == str(after["epoch"]), "foreign scan event epoch")
+        op, path = row["operation_type"], row["relative_path"]
+        if op == "rename":
+            old = row.get("comment")
+            require((old, path) in renames, "wrong rename source")
+            actual["deleted", old] += 1
+            actual["new", path] += 1
+        elif op in ("data_changed", "both_changed"):
+            actual["changed", path] += 1
+        elif op == "metadata_changed" and path in directories:
+            directories.remove(path)
+        else:
+            require(op in ("new", "deleted"), "unexpected scan event")
+            actual[op, path] += 1
+    # 对象或文件被整体替换、跨轮身份改变时会产生同路径的一删一增。
+    for op, path in expected:
+        if op == "changed" and actual["new", path] and actual["deleted", path]:
+            actual["new", path] -= 1
+            actual["deleted", path] -= 1
+            actual["changed", path] += 1
+    require(+actual == expected, "incremental event mismatch")
+
+
 def verify_unfinished_scan(phase, data, point):
     fault_steps.verify_scan_snapshot(point, phase)
     rounds = data["rounds"]
@@ -230,6 +270,12 @@ def verify(case, data, fixture=None, *, budget=None):
         rounds = data["rounds"]
         if phase == "scan.incremental":
             verify_versions(fixture, rounds)
+            first, after = rounds
+            require(valid_id(first.get("attempt")) and after.get("attempt") == data["execution"]
+                    and first["attempt"] != after["attempt"]
+                    and data["callback"].get("round_id") == f"scan_result:{after['epoch']}",
+                    "incremental attempt")
+            verify_scan_events(fixture, after)
         else:
             require(rounds and rounds[-1]["execution"] == data["execution"]
                     and all(r["generation"] == i for i, r in enumerate(rounds, 1))
