@@ -19,6 +19,7 @@ PROFILES = (
     "hdfs",
 )
 DEFERRED_PROFILES = ("cifs_fas2750",)
+CIFS_SERVERS = {"source": "10.128.61.102", "destination": "10.128.61.103"}
 SHA = re.compile(r"^[0-9a-f]{40}$")
 DIGEST = re.compile(r"[0-9a-f]{64}")
 RUN_ID = re.compile(r"(nightly|release)-[A-Za-z0-9._-]{1,80}")
@@ -86,22 +87,26 @@ def validate_nfs40_success(attempt):
         raise ValueError(f"{name} success contradicts nfs40 outcome")
     if not isinstance(diagnostics, list):
         raise ValueError(f"{name} diagnostics must be an array")
-    for item in diagnostics:
-        if (not isinstance(item, dict) or item.get("class") is not None or item.get("cause") is not None
-                or item.get("write_outcome") != "acknowledged"):
-            raise ValueError(f"{name} success contradicts nfs40 diagnostics")
-    # 旧记录可能没有明细。存在时只允许驱动实际输出的成功阶段序列。
+    # 旧记录可能没有明细。已有明细必须对应驱动在该端点确认的目录操作。
     if not diagnostics:
         return
-    phases = [item.get("phase") for item in diagnostics]
+    role, endpoint = "destination", None
     if name == "nfs40.claim":
-        if phases not in (["create_scope", "create_data"], ["create_parent", "create_scope", "create_data"]):
-            raise ValueError("nfs40.claim has inconsistent creation evidence")
+        sequences = (["create_scope", "create_data"], ["create_parent", "create_scope", "create_data"])
     elif name == "nfs40.delete":
-        if phases not in (["delete_scope"], ["delete_data", "delete_scope"]):
-            raise ValueError("nfs40.delete has inconsistent deletion evidence")
-    elif phases != ["create_cell"] or not any(e.startswith("cifs_fas2750:") for e in attempt["endpoints"]):
-        raise ValueError(f"{name} has inconsistent nfs40 transfer evidence")
+        sequences = (["delete_scope"], ["delete_data", "delete_scope"])
+    else:
+        # 与 NFS 交叉的传输只有 CIFS 端会报告 create_cell。
+        role = next((r for r in CIFS_SERVERS if f"cifs_fas2750:{r}" in attempt["endpoints"]), None)
+        if role is None:
+            raise ValueError(f"{name} has unexpected nfs40 transfer diagnostics")
+        endpoint = CIFS_SERVERS[role]
+        sequences = (["create_cell"],)
+
+    expected = {"role": role, "endpoint": endpoint, "operation": "Namespace", "provenance": "typed",
+                "class": None, "cause": None, "write_outcome": "acknowledged"}
+    if not any(diagnostics == [{**expected, "phase": phase} for phase in phases] for phases in sequences):
+        raise ValueError(f"{name} success contradicts nfs40 diagnostics")
 
 
 def validate_nfs40(operations, identity, claim, transfers):
@@ -135,10 +140,10 @@ def validate_nfs40(operations, identity, claim, transfers):
             ):
                 raise ValueError("unexpected nfs40 operation or endpoint")
             continue
-        if attempt.get("status") == "passed":
-            validate_nfs40_success(attempt)
         if endpoints != expected:
             raise ValueError(f"{name} must match the nfs40 operation endpoints")
+        if attempt.get("status") == "passed":
+            validate_nfs40_success(attempt)
         endpoint = attempt.get("nfs40")
         if endpoint != identity or any(type(endpoint[k]) is not int for k in ("uid", "gid")):
             raise ValueError(f"{name} must match the nfs40 run identity")
@@ -227,7 +232,7 @@ def validate_endpoints(cell, cifs, nfs40):
             raise ValueError(f"{cell['gate_id']} {role} must omit nfs40 evidence")
         field = f"{role}_cifs_share"
         if cell[f"{role}_profile"] == "cifs_fas2750":
-            expected = f"fas2750/10.128.61.102+10.128.61.103/{cifs['share']}"
+            expected = f"fas2750/{'+'.join(CIFS_SERVERS.values())}/{cifs['share']}"
             if cell.get(field) != cifs["share"] or fingerprint != expected:
                 raise ValueError(f"{cell['gate_id']} {role} CIFS share must match the run receipt")
         elif field in cell or fingerprint.startswith("fas2750/"):

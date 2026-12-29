@@ -337,17 +337,29 @@ class SingleProcessMatrixTest(unittest.TestCase):
             self.validator.validate_report(report)
 
     def test_nfs40_success_cannot_contradict_diagnostics(self):
-        for name, phases in (("nfs40.claim", ["create_scope", "create_data"]),
-                             ("nfs40.delete", ["delete_data", "delete_scope"]),
-                             ("nfs40__cifs_fas2750.copy", ["create_cell"])):
+        for name, phases, role, endpoint in (
+            ("nfs40.claim", ["create_scope", "create_data"], "destination", None),
+            ("nfs40.claim", ["create_parent", "create_scope", "create_data"], "destination", None),
+            ("nfs40.delete", ["delete_data", "delete_scope"], "destination", None),
+            ("nfs40.delete", ["delete_scope"], "destination", None),
+            ("nfs40__cifs_fas2750.copy", ["create_cell"], "destination", "10.128.61.103"),
+            ("cifs_fas2750__nfs40.copy", ["create_cell"], "source", "10.128.61.102"),
+        ):
             report = self.report()
             op = next(item for item in report["operations"] if item["operation"] == name)
-            op["diagnostics"] = [{"phase": phase, "class": None, "cause": None, "write_outcome": "acknowledged"}
-                                 for phase in phases]
+            op["diagnostics"] = [
+                {"phase": phase, "class": None, "cause": None, "write_outcome": "acknowledged",
+                 "role": role, "endpoint": endpoint, "operation": "Namespace", "provenance": "typed"}
+                for phase in phases
+            ]
             self.validator.validate_report(report)
             original = op.copy()
+            other_role = "source" if role == "destination" else "destination"
+            other_endpoint = "10.128.61.102" if other_role == "source" else "10.128.61.103"
             for fault in ({"class": "PermissionDenied"}, {"cause": "OutcomeUnknown"},
-                          {"write_outcome": "unknown"}, {"write_outcome": "changed_or_unknown"}):
+                          {"write_outcome": "unknown"}, {"write_outcome": "changed_or_unknown"},
+                          {"role": other_role}, {"endpoint": other_endpoint}, {"operation": "Read"},
+                          {"role": other_role, "endpoint": other_endpoint}, {"provenance": "unclassified"}):
                 with self.subTest(operation=name, fault=fault):
                     op["diagnostics"] = [*original["diagnostics"][:-1], {**original["diagnostics"][-1], **fault}]
                     with self.assertRaisesRegex(ValueError, name):
@@ -1024,7 +1036,7 @@ class SingleProcessMatrixTest(unittest.TestCase):
                 self.validator.validate_report(report)
 
     def test_report_only_never_certifies_contradictory_evidence(self):
-        for change in ("duplicate_claim", "mixed_share", "duplicate_copy", "late_timeout", "claim_denied"):
+        for change in ("duplicate_claim", "mixed_share", "duplicate_copy", "late_timeout", "claim_denied", "wrong_peer"):
             with self.subTest(change=change), tempfile.TemporaryDirectory() as directory:
                 state = self.write_run_fixture(directory, "finished")
                 evidence = state / "evidence"
@@ -1039,6 +1051,15 @@ class SingleProcessMatrixTest(unittest.TestCase):
                     data = json.loads(claim.read_text())
                     data["diagnostics"] = [{"phase": "create_data", "class": "PermissionDenied", "write_outcome": "unknown"}]
                     claim.write_text(json.dumps(data))
+                elif change == "wrong_peer":
+                    copy = evidence / "nfs40__cifs_fas2750.copy.0001.json"
+                    data = json.loads(copy.read_text())
+                    data["diagnostics"] = [{
+                        "phase": "create_cell", "role": "source", "endpoint": "10.128.61.102",
+                        "operation": "Namespace", "provenance": "typed", "write_outcome": "acknowledged",
+                        "class": None, "cause": None,
+                    }]
+                    copy.write_text(json.dumps(data))
                 elif change == "duplicate_copy":
                     copy = evidence / "local__nfs40.copy.0001.json"
                     shutil.copy2(copy, evidence / "local__nfs40.copy.0002.json")
