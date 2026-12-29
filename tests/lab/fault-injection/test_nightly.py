@@ -59,7 +59,7 @@ class Contracts(unittest.TestCase):
                     checkpoint=2, rounds=[dict(epoch="5", attempt="new")], restart_snapshot=before, injected_ms=0, detected_ms=0, recovered_or_stopped_ms=1, injected="cluster-power", hits=1, progress=0.4, offline=[0,1,2],
                     rerun=True, power_windows=[dict(node=i, off_ms=0, on_ms=2) for i in range(3)], resume_ms=3, interruption=before)
         n.verify(case, data)
-        for change in [dict(execution="new"), dict(delete_detection_started=True),
+        for change in [dict(epoch="999"), dict(execution="new"), dict(delete_detection_started=True),
                        dict(generation_at_snapshot=6), dict(snapshot_ms=3), dict(checkpoint=2)]:
             with self.assertRaises(ValueError):
                 n.verify(case, dict(data, interruption={**before, **change}))
@@ -345,3 +345,40 @@ class Contracts(unittest.TestCase):
                 n.verify(case, dict(data, fault_round={**failed, **bad}))
         with self.assertRaises(ValueError):
             n.verify(case, dict(data, callback=fault, ch_report=fault))
+
+    def test_copy_restart_binds_both_interruptions(self):
+        case = dict(phase="migrate.resume", path="smb-rs->local", fault="cluster-power")
+        report = dict(execution="new", errors=[], error_count=0, task_error_count=0)
+        size = 64 * 1024**2
+        initial = dict(job_id="job", stage="interrupted", generation=1, execution="initial", checkpoint_before=size)
+        stopped = dict(job_id="job", stage="interrupted", generation=2, execution="old")
+        last = dict(job_id="job", stage="baseline", generation=3, execution="new")
+        point = dict(job_id="job", execution="old", generation=2, progress=.5, exit_observed=True,
+                     exit_ms=1, snapshot_ms=2)
+        data = dict(case=case, client="smb-rs", smb_sessions=SESSIONS, execution="new", job_id="job",
+                    callback=report, ch_report=report, expected_errors=[], expected_rows=["x"], ch_rows=["x"],
+                    source_hashes={"x":"a"}, target_hashes={"x":"a"}, partial_files=[], committed=True,
+                    checkpoint_before=size, checkpoint_file="SMB 专项/large file.bin", resume_started=True,
+                    rounds=[initial,stopped,last], checkpoint_execution="initial", injected="cluster-power",
+                    hits=1, progress=.5, offline=[0,1,2], rerun=True, resume_ms=3, interruption=point,
+                    power_windows=[dict(node=i, off_ms=0, on_ms=2) for i in range(3)])
+        n.verify(case, data)
+        for change in (dict(interruption=dict(point, execution="fiction")), dict(interruption=dict(point, generation=1)),
+                       dict(rounds=[initial,last]), dict(rounds=[initial,dict(stopped, job_id="foreign"),last]),
+                       dict(checkpoint_execution="old"), dict(rounds=[initial,stopped,dict(last, execution="old")])):
+            with self.assertRaises(ValueError):
+                n.verify(case, dict(data, **change))
+
+    def test_observed_window_and_exit_clock_are_bound(self):
+        case, = n.engine.select(n.engine.load_cases(), "FI_PWR-FSCAN_NFS3-0001")
+        point = dict(job_id="job", execution="old", progress=.3, trigger_rows=300, exit_observed=True,
+                     exit_ms=3010, snapshot_ms=90001, generation_before=1, generation_at_snapshot=1,
+                     delete_detection_started=False, checkpoint=300, durable_rows=900)
+        data = dict(job_id="job", execution="new", interruption=point, resume_ms=90002,
+                    injected_ms=0, detected_ms=10, recovered_or_stopped_ms=3010)
+        n.verify_scan_outage(case.raw, data)
+        n.verify_scan_outage(case.raw, dict(data, interruption=dict(point, progress=.9, trigger_rows=900)))
+        for bad in (dict(progress=.01, trigger_rows=10), dict(trigger_rows=301), dict(exit_ms=90000),
+                    dict(durable_rows=0, checkpoint=0), dict(progress=.901, trigger_rows=901, durable_rows=901)):
+            with self.assertRaises(ValueError):
+                n.verify_scan_outage(case.raw, dict(data, interruption=dict(point, **bad)))

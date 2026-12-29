@@ -94,12 +94,15 @@ class ProtocolMatrix(unittest.TestCase):
         report = dict(execution="new", errors=[], task_error_count=0, error_count=0)
         data = dict(case=case, execution="new", observed_profiles=dict(source="nfs41", target="s3_dxn"),
                     checkpoint_file="transfer/large.bin", checkpoint_before=8388608,
+                    job_id="job", checkpoint_execution="old",
+                    rounds=[dict(job_id="job", generation=1, stage="interrupted", execution="old", checkpoint_before=8388608),
+                            dict(job_id="job", generation=2, stage="baseline", execution="new")],
                     resume_started=True, transferred_after_resume=96*1024**2, multipart_checkpoint_persisted=True, remaining_uploads=[],
                     callback=report, ch_report=report, expected_errors=[], committed=True,
                     premature_commit=False, expected_rows=["a"], ch_rows=["a"],
                     source_hashes={"a":"x"}, target_hashes={"a":"x"}, partial_files=[])
         n.verify(case, data)
-        for change in (dict(remaining_uploads=["leftover"]), dict(multipart_checkpoint_persisted=False),
+        for change in (dict(job_id="other"), dict(checkpoint_execution="new"), dict(rounds=[]), dict(remaining_uploads=["leftover"]), dict(multipart_checkpoint_persisted=False),
                        dict(observed_profiles=dict(source="nfs41", target="s3_standard")),
                        dict(checkpoint_before=96*1024**2), dict(smb_sessions={"source":{}})):
             with self.assertRaises(ValueError):

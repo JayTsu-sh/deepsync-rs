@@ -116,6 +116,9 @@ else:
         execution="one", callback=report, ch_report=report, expected_errors=[],
         expected_rows=paths, ch_rows=paths, committed=True, premature_commit=False,
         source_hashes=hashes, target_hashes=hashes, partial_files=[], checkpoint_before=67108864, checkpoint_file="SMB 专项/large file.bin",
+        job_id="job", checkpoint_execution="old",
+        rounds=[dict(job_id="job", generation=1, stage="interrupted", execution="old", checkpoint_before=67108864),
+                dict(job_id="job", generation=2, stage="baseline", execution="one")],
         resume_started=True)))
 ''')
             driver.chmod(0o700)

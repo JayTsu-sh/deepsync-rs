@@ -24,11 +24,11 @@ class Steps(unittest.TestCase):
         baseline = 3 if case["phase"] == "scan.incremental" else None
         result = dict(job_id="job", execution="new" if stopped else "old")
         replies = {
-            "placement": dict(executor_node=executor),
+            "placement": dict(executor_node=executor, job_id="job"),
             "network-baseline": dict(business_up=True, management_up=True, dependency="source",
                                      active_network=fault.removesuffix("-loss")),
             "baseline": dict(committed=True), "delta": dict(verified=True),
-            "checkpoint": dict(exit_observed=True, durable=2, snapshot=dict(epoch=1, checkpoint=2, durable_rows=2,
+            "checkpoint": dict(job_id="job", execution="initial", exit_observed=True, durable=2, snapshot=dict(epoch=1, checkpoint=2, durable_rows=2,
                                generation_before=None, generation_at_snapshot=None, confirmed_absent_before=True,
                                confirmed_absent_at_snapshot=True, delete_detection_started=False)),
             "start": dict(executor_node=executor, execution="old", job_id="job", task_started_ms=11),
@@ -147,3 +147,13 @@ class Steps(unittest.TestCase):
             with self.assertRaises(ValueError):
                 self.drive(spec, {"exit":{"exit_ms":1}, "snapshot":{"snapshot_ms":2}})
             self.assertNotIn("restart", self.actions)
+
+    def test_only_same_job_successor_can_use_checkpoint(self):
+        for spec in self.specs:
+            if not spec["scenario"]["phase"].endswith(".resume"):
+                continue
+            for change in ({"job_id": "foreign"}, {"job_id": ""}, {"execution": " "}, {"execution":"old"}):
+                with self.subTest(case=spec["id"], change=change), self.assertRaises(ValueError):
+                    self.drive(spec, {"checkpoint": change})
+                if change.get("execution") != "old":
+                    self.assertNotIn("inject", self.actions)

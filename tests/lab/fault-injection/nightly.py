@@ -37,8 +37,7 @@ def require(ok, field):
         raise ValueError(field)
 
 
-def valid_id(value):
-    return isinstance(value, str) and bool(value.strip())
+valid_id = fault_steps.valid_id
 
 
 def verify_interruption(data, scan):
@@ -52,6 +51,53 @@ def verify_interruption(data, scan):
             "interruption evidence")
     if scan:
         fault_steps.verify_scan_snapshot(before)
+
+
+def verify_scan_outage(spec, data):
+    from fixtures.d1_tree.build import plan
+
+    verify_interruption(data, True)
+    point = data["interruption"]
+    trigger, = [s["trigger"] for s in spec["steps"] if s.get("hook") == "pve-guest-stop"]
+    wait, = [s["expect"] for s in spec["steps"] if s["kind"] == "expect-exit" and s["expect"].get("nonzero")]
+    total = sum(map(len, plan()))
+    observed = point.get("trigger_rows")
+    require(type(observed) is int and trigger["min_pct"] * total <= observed * 100 <= trigger["max_pct"] * total
+            and point["progress"] == observed / total and observed <= point["durable_rows"] <= total,
+            "scan injection progress")
+    require(point["exit_ms"] == data["recovered_or_stopped_ms"]
+            and 0 <= point["exit_ms"] - data["injected_ms"] <= engine.parse_duration(wait["within"]) * 1000,
+            "scan exit timing")
+
+
+def verify_copy_history(phase, data, interrupted, failed):
+    # There may be two distinct interruptions: preparation of a checkpoint,
+    # then loss of the executor while the successor is running.
+    rounds = data.get("rounds", [])
+    incremental = phase == "migrate.incremental"
+    resume = phase == "migrate.resume"
+    stages = ["baseline"] if incremental else (["interrupted"] if resume else [])
+    if interrupted:
+        stages.append("interrupted")
+    if failed:
+        stages.append("failed")
+    stages.append("after" if incremental else "baseline")
+    require([r["stage"] for r in rounds] == stages
+            and all(type(r["generation"]) is int and r["generation"] == i and valid_id(r["execution"])
+                    for i, r in enumerate(rounds, 1))
+            and len({r["execution"] for r in rounds}) == len(rounds)
+            and data["execution"] == rounds[-1]["execution"], "copy history")
+    if resume or interrupted:
+        require(valid_id(data.get("job_id")) and all(r.get("job_id") == data["job_id"] for r in rounds
+                if r["stage"] != "failed"), "copy job")
+    if resume:
+        require(rounds[0]["execution"] == data.get("checkpoint_execution")
+                and rounds[0].get("checkpoint_before") == data["checkpoint_before"], "copy checkpoint identity")
+    if interrupted or failed:
+        point = data["interruption"] if interrupted else data["fault_round"]
+        require(point["execution"] == rounds[-2]["execution"]
+                and type(point.get("generation")) is int and point["generation"] == rounds[-2]["generation"],
+                "copy interruption identity")
 
 
 def verify_timing(data, detect_ms, recovery_ms):
@@ -243,8 +289,8 @@ def verify(case, data, fixture=None, *, budget=None):
         verify_exits(spec, data)
         for check in spec["keywords"]["verify"]:
             require(data["checks"][check] is True, check)
-        if spec["id"] == "FI_PWR-FSCAN_NFS3-0001":
-            verify_interruption(data, True)
+        if "interruption" in spec["keywords"]["verify"]:
+            verify_scan_outage(spec, data)
         if spec["keywords"]["phase"].startswith("scan."):
             budget = spec["budget"]
             verify_timing(data, engine.parse_duration(budget["detect"]) * 1000,
@@ -277,10 +323,7 @@ def verify(case, data, fixture=None, *, budget=None):
                     "incremental attempt")
             verify_scan_events(fixture, after)
         else:
-            require(rounds and rounds[-1]["execution"] == data["execution"]
-                    and all(r["generation"] == i for i, r in enumerate(rounds, 1))
-                    and len({r["execution"] for r in rounds}) == len(rounds)
-                    and all(r["stage"] in ("failed", "interrupted") for r in rounds[1:-1]), "copy history")
+            require(len(rounds) >= 2, "copy history")
             verify_versions(fixture, [rounds[0], rounds[-1]], scan=False)
     if phase.endswith("resume"):
         require(type(data["checkpoint_before"]) is int and data["checkpoint_before"] > 0
@@ -293,6 +336,10 @@ def verify(case, data, fixture=None, *, budget=None):
             facts = fault_steps.copy_checkpoint(case, data["checkpoint_before"], data)
             if "multipart_checkpoint_persisted" in facts:
                 require(data["remaining_uploads"] == [], "multipart resume")
+    interrupted = fault == "cluster-power" or case.get("role") == "executor"
+    permanent = fault in ("access-denied", "share-unavailable", "disk-full", "rename-denied", "sharing-violation")
+    if phase.startswith("migrate.") and (interrupted or permanent or phase != "migrate.full"):
+        verify_copy_history(phase, data, interrupted, permanent)
     if fault != "normal":
         verify_hits(data)
         require(data["injected"] == fault, "fault")
@@ -305,14 +352,16 @@ def verify(case, data, fixture=None, *, budget=None):
             require(valid_id(data["degraded_execution"])
                     and data["degraded_execution"] == data["execution"]
                     and data["degraded_exit_code"] == 0, "degraded execution")
-        if fault == "cluster-power" or case.get("role") == "executor":
+        if interrupted:
             verify_interruption(data, phase.startswith("scan"))
             if phase.startswith("scan"):
                 point = data["restart_snapshot"]
                 verify_unfinished_scan(phase, data, point)
-                require(all(point[k] == data["interruption"][k] for k in (
-                    "generation_before", "generation_at_snapshot", "checkpoint", "durable_rows")),
+                require(all(point[k] == data["interruption"].get(k) for k in (
+                    "epoch", "generation_before", "generation_at_snapshot", "checkpoint", "durable_rows")),
                     "power snapshot mismatch")
+                if phase == "scan.resume":
+                    require(point["checkpoint"] > data["checkpoint_before"], "no resume progress")
         if fault.endswith("loss"):
             require(data["other_network_up"] is True, "network")
             allowed = ("source", "clickhouse") if phase.startswith("scan.") else ("source", "target", "clickhouse")
@@ -331,7 +380,7 @@ def verify(case, data, fixture=None, *, budget=None):
                         "power timing mismatch")
     verify_sessions(case, data.get("smb_sessions", {}))
     errors = data["expected_errors"]
-    if fault in ("access-denied", "share-unavailable", "disk-full", "rename-denied", "sharing-violation"):
+    if permanent:
         failed = data["fault_round"]
         require(failed["execution"] != data["execution"] and failed["committed"] is False
                 and failed["exit_code"] != 0, "failed attempt")
@@ -342,16 +391,7 @@ def verify(case, data, fixture=None, *, budget=None):
             verify_unfinished_scan(phase, data, point)
             require(failed["round_id"] == f"scan_result:{point['epoch']}", "wrong failed scan")
         else:
-            rounds = data["rounds"]
-            expected_stages = {"migrate.full": [], "migrate.incremental": ["baseline"],
-                               "migrate.resume": ["interrupted"]}[phase]
-            require([r["stage"] for r in rounds] == expected_stages + ["failed", "after" if
-                    phase == "migrate.incremental" else "baseline"]
-                    and all(r["generation"] == i for i, r in enumerate(rounds, 1))
-                    and len({r["execution"] for r in rounds}) == len(rounds)
-                    and failed["phase"] == "failed" and failed["generation"] == rounds[-2]["generation"]
-                    and failed["execution"] == rounds[-2]["execution"] and data["execution"] == rounds[-1]["execution"],
-                    "copy retry history")
+            require(failed["phase"] == "failed", "copy retry history")
     else:
         require(errors == [], "recovered fault counted as error")
     if fault == "session-reset":

@@ -47,10 +47,10 @@ def power(command, env, work, sql, db, total, out, rounds, peer, read_prefix=Non
                 task.send_signal(signal.SIGCONT)
                 return sp.CompletedProcess(command, task.wait(timeout=110), stdout=b"")
             execution = prepared(sql, db, sequence)
-            point.update(generation=sequence, execution=execution)
+            point.update(job_id="mig_result", generation=sequence, execution=execution)
             point["durable_bytes" if point.get("unit") == "bytes" else "durable_rows"] = point["checkpoint"]
             boot = Path("/proc/sys/kernel/random/boot_id").read_text().strip()
-            info = dict(stage=out.name, point=point, rounds=rounds + [dict(stage="interrupted",
+            info = dict(stage=out.name, point=point, rounds=rounds + [dict(stage="interrupted", job_id="mig_result",
                         execution=execution, generation=sequence)], previous=None, interrupted=None)
             with (work/"restart.json").open("x") as saved:
                 json.dump(info, saved)

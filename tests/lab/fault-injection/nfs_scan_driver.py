@@ -111,7 +111,7 @@ def check_copy(sql, db, stage, final, expected, target, fixture, rounds, source_
     # delete_target=false retains the original names of removed or renamed files.
     retained = {**fixture["baseline"]["files"], **expected["files"]}
     inventory(target, dict(dirs=expected["dirs"], files=retained))
-    rounds.append(dict(stage=stage, execution=execution, generation=sequence, paths=len(paths),
+    rounds.append(dict(stage=stage, job_id="mig_result", execution=execution, generation=sequence, paths=len(paths),
                        source_versions=source_versions, ch_versions=ch_versions, changed_sequences=changed_sequences,
                        files=len(expected["files"]), task_errors=final["task_error_count"],
                        entry_errors=final["detail"]["error_count"]))
@@ -688,7 +688,7 @@ read_timeout = 30
                     first, = sql(f"SELECT sequence,execution_id,JSONExtractString(descriptor,'phase') AS phase "
                                  f"FROM {db}.generations_mig_result FINAL")
                     require(int(first["sequence"]) == 1 and first["phase"] == "prepared", "interrupted generation")
-                    rounds.append(dict(stage="interrupted", execution=first["execution_id"], generation=1,
+                    rounds.append(dict(stage="interrupted", job_id=job_id, execution=first["execution_id"], generation=1,
                                        checkpoint_before=before))
                 prior = read_prefix = None
                 if case["phase"] == "migrate.resume" and (power_copy or network_scan or rpc):
@@ -791,7 +791,7 @@ read_timeout = 30
             return dict(execution=r["callback_identity"]["attempt_id"], round_id=r["callback_identity"]["round_id"],
                         task_error_count=r["task_error_count"],
                         error_count=r["detail"]["error_count"], errors=list(diagnostics.values()))
-        evidence = dict(id=manifest["id"], rounds=rounds, case=case, execution=attempt, exit_code=result.returncode,
+        evidence = dict(id=manifest["id"], job_id=job_id, rounds=rounds, case=case, execution=attempt, exit_code=result.returncode,
                     dataset_sha256=hashlib.sha256(payload).hexdigest(), observed_profiles=observed,
                     observed_paths=src.read_tree(expected) if src else inventory(root, expected), baseline_committed=bool(rounds), delta_applied=stage=="after",
                     callback=report(final, events), ch_report=report(archived, journal), expected_errors=[],
@@ -813,7 +813,7 @@ read_timeout = 30
             require(transferred >= 0, "negative transfer count")
             if isinstance(dst, Objects):
                 evidence.update(multipart_checkpoint_persisted=True, remaining_uploads=dst.uploads())
-            evidence.update(transferred_after_resume=transferred, checkpoint_before=before, checkpoint_file=relative, resume_started=True)
+            evidence.update(checkpoint_execution=rounds[0]["execution"], transferred_after_resume=transferred, checkpoint_before=before, checkpoint_file=relative, resume_started=True)
         if interrupted:
             require(cursor["event_time"] == interrupted["event_time"], "restarted instead of resuming")
             evidence.update(checkpoint_before=int(interrupted["observed_entries"]), resume_started=True,

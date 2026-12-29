@@ -174,3 +174,9 @@ smb-lisa 的 156 条用例均可通过 FI_GUEST_SOCKET 交给已登记的控制�
 驱动在写入和清理前分别核验租约及 data 子目录的身份。观察挂载须支持 Linux 文件句柄或稳定的目录创建时间，否则准备失败。清理先将 data 移至本租约的私有路径，再复核身份并删除。持久化清空状态后，重试仅允许删除空目录。恢复未确认时保留工作目录和归属记录，删除已知临时凭据，停止本轮执行。Runner 的单案裁决与脱敏报告均标记 failed 和 restore_unconfirmed，尚未执行的用例保持 not_run。
 
 SMB 专项在断点或迁移进度确认后触发。永久故障按服务端命中路径、错误码和清单建立预期，核对失败轮、恢复轮以及独立 CH 归档。缺少命中、未撤销、不匹配均保留失败。预检不执行故障，不表示环境具备全部专项能力。实跑必须检查隔离共享的受保护 DACL、独立文件观察器和受限故障窗口配置。
+
+### 恢复身份与断电时序
+
+分步驱动的续跑 placement 先声明 job_id。checkpoint 必须返回同一 job_id 和已退出的 execution，start 必须更换 execution。续迁最终回执包含 job_id、checkpoint_execution 和按 generation 从 1 连续排序的 rounds。首条 interrupted 记录包含 job_id、execution 和 checkpoint_before。执行节点或全集群断电时，恢复前还有一条独立的 interrupted 记录，其 job_id、execution、generation 必须与 interruption 对应。恢复成功轮也记录 job_id。扫描重启快照与 interruption 要求 epoch 一致，续扫二次中断时持久游标须超过首次断点。
+
+单机 D1 断电扫描的 interruption.trigger_rows 是注入时观测的 CH 行数，progress 使用该数除以 D1 总条目数。快照持久行不得少于触发行，exit_ms 必须等于 recovered_or_stopped_ms，同时满足清单退出预算。

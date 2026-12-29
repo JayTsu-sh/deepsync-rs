@@ -8,6 +8,10 @@ def check(ok, message):
         raise ValueError(message)
 
 
+def valid_id(value):
+    return isinstance(value, str) and bool(value.strip())
+
+
 def copy_checkpoint(case, size, observed):
     destination = case["path"].split("->")[1]
     name = "transfer/large.bin" if "protocol_code" in case else "SMB 专项/large file.bin"
@@ -87,20 +91,28 @@ def execute(spec, call, total):
     if phase.endswith(".incremental"):
         check(step("baseline")["committed"] is True, "baseline")
         check(step("delta")["verified"] is True, "delta")
+    checkpoint = None
     checkpoint_facts = {}
     if phase.endswith(".resume"):
         checkpoint = step("checkpoint")
+        check(valid_id(placement.get("job_id")) and checkpoint.get("job_id") == placement["job_id"]
+              and valid_id(checkpoint.get("execution")), "foreign checkpoint identity")
         check(checkpoint["exit_observed"] is True and type(checkpoint["durable"]) is int
               and checkpoint["durable"] > 0, "checkpoint")
         if phase == "migrate.resume":
             checkpoint_facts = copy_checkpoint(case, checkpoint["durable"], checkpoint)
+        checkpoint_facts.update(checkpoint_execution=checkpoint["execution"])
         if phase == "scan.resume":
             verify_scan_snapshot(checkpoint["snapshot"], phase)
             check(checkpoint["snapshot"]["checkpoint"] == checkpoint["durable"], "foreign checkpoint")
     before = role == "before-start"
     def start():
         task = step("start")
-        check(task["executor_node"] == executor and task["execution"] and task["job_id"], "execution placement")
+        check(task["executor_node"] == executor and valid_id(task["execution"])
+              and valid_id(task["job_id"]), "execution placement")
+        if checkpoint:
+            check(task["job_id"] == checkpoint["job_id"] and task["execution"] != checkpoint["execution"],
+                  "foreign resume")
         return task
 
     if not before:
@@ -143,7 +155,8 @@ def execute(spec, call, total):
         rerun = step("restart")
         check(type(rerun["resume_ms"]) is int and rerun["resume_ms"] > snapshot["snapshot_ms"],
               "premature restart")
-        check(rerun["job_id"] == started["job_id"] and rerun["execution"] != started["execution"],
+        check(rerun["job_id"] == started["job_id"] and valid_id(rerun["execution"])
+              and rerun["execution"] not in (started["execution"], checkpoint_facts.get("checkpoint_execution")),
               "invalid restart")
     result = step("collect")["result"]
     check(result["execution"] == (rerun if interrupted else started)["execution"]
