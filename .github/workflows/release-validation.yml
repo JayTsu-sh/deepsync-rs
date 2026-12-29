@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       ref:
-        description: Branch, commit, or tag with TS-SINGLE v7, matrix v4 checks v2 and S3 slow Complete tests (defaults to the dispatch commit)
+        description: Branch, commit, or tag with TS-SINGLE v7, matrix v4 checks v3 and S3 slow Complete tests (defaults to the dispatch commit)
         required: false
 
 permissions:
@@ -50,7 +50,7 @@ jobs:
             exit 2
           fi
           lifecycle=tests/lab/run-and-reconcile-single-process-matrix.sh
-          matrix_contract='# TS-SINGLE matrix report v4, checks v2'
+          matrix_contract='# TS-SINGLE matrix report v4, checks v3'
           if [[ ! -x "$lifecycle" || ! -x tests/lab/run-single-process-matrix.sh ||
                 ! -x tests/lab/reconcile-single-process-matrix.sh || ! -x tests/lab/validate-single-process-matrix.py ||
                 ! -x tests/lab/with-hdfs-tunnel.sh || ! -r tests/lab/single-matrix-evidence.py ||
@@ -62,7 +62,7 @@ jobs:
              ! grep -Fxq "$matrix_contract" tests/lab/single-matrix-evidence.py ||
              ! grep -Fxq "$matrix_contract" tests/lab/reconcile-single-process-matrix.sh ||
              ! grep -Fxq '# TS-SINGLE lifecycle contract v7' "$lifecycle"; then
-            echo '::error::The selected release ref requires TS-SINGLE lifecycle contract v7 and matrix report v4 with checks v2. Select a ref containing the current matrix producer and reconciler.'
+            echo '::error::The selected release ref requires TS-SINGLE lifecycle contract v7 and matrix report v4 with checks v3. Select a ref containing the current matrix producer and reconciler.'
             exit 2
           fi
       - uses: dtolnay/rust-toolchain@stable

@@ -754,16 +754,18 @@ class SingleProcessMatrixTest(unittest.TestCase):
             ):
                 shutil.copy2(ROOT / "tests/lab" / filename, lab)
             subprocess.run(["bash", "-ec", command], cwd=directory, check=True)
-            # 早期 v4 同样带有生命周期 v7，但没有校验重试时序和归属明细。
-            for name in ("run-single-process-matrix.sh", "reconcile-single-process-matrix.sh",
-                         "single-matrix-evidence.py", VALIDATOR_PATH.name):
-                with self.subTest(legacy_v4=name):
+            # 同为 v4 和生命周期 v7 的旧引用可能缺少重试时序或失败明细核验。
+            scripts = ("run-single-process-matrix.sh", "reconcile-single-process-matrix.sh",
+                       "single-matrix-evidence.py", VALIDATOR_PATH.name)
+            marker = "# TS-SINGLE matrix report v4"
+            for name, legacy in itertools.product(scripts, (marker, marker + ", checks v2")):
+                with self.subTest(script=name, legacy=legacy):
                     script = lab / name
-                    script.write_text(script.read_text().replace(
-                        "# TS-SINGLE matrix report v4, checks v2", "# TS-SINGLE matrix report v4"))
+                    current = (ROOT / "tests/lab" / name).read_text()
+                    script.write_text(current.replace(marker + ", checks v3", legacy))
                     result = subprocess.run(["bash", "-ec", command], cwd=directory, capture_output=True)
+                    script.write_text(current)
                     self.assertEqual(result.returncode, 2)
-                    shutil.copy2(ROOT / "tests/lab" / name, script)
             # 旧版脚本即使齐全，v6 仍可能产出 terrasync 二进制和证据目录。
             lifecycle = lab / LIFECYCLE_PATH.name
             lifecycle.write_text(lifecycle.read_text().replace("lifecycle contract v7", "lifecycle contract v6"))

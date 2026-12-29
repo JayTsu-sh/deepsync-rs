@@ -693,13 +693,13 @@ reconciliation; unknown outcomes are omitted and unconfirmed exit codes remain n
 Dispatch Release validation from `main`. It defaults to the dispatch commit.
 A supplied branch, commit or tag must resolve to a commit reachable from
 `main` and include `TS-SINGLE lifecycle contract v7`,
-`TS-SINGLE matrix report v4, checks v2`,
+`TS-SINGLE matrix report v4, checks v3`,
 `tests/lab/run-s3-complete.sh`
 and `tests/lab/s3_complete.py`. The job checks the
 selected checkout before starting lab checks or fixture setup. The producer,
 reconciler, publisher and validator must all carry the checks revision.
-This excludes earlier v4 refs that could certify inconsistent ownership or
-retry evidence without changing the JSON schema or recovery rules. Version 7
+This excludes earlier v4 refs that could certify inconsistent ownership,
+retry timing or failed delete outcomes. The JSON schema remains v4. Version 7
 requires `target/release/deepsync` and the `deepsync-single-matrix` evidence
 root. A v6 checkout can still produce the old binary and evidence paths.
 Release runs the slow Complete test with the default-feature CLI, then builds
