@@ -94,6 +94,22 @@ class ScanAdapter(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, r"extra_in_ch=\[10\]"):
                 driver.match_reports(sql, "db", "job", [first])
 
+    @patch("nfs_scan_driver.time.sleep")
+    def test_partial_schema_visibility_retries_only_code_60(self, sleep):
+        from urllib.error import HTTPError
+        from io import BytesIO
+        from unittest.mock import Mock
+        def missing(code):
+            return HTTPError("http://test/", 404, "missing", {"X-ClickHouse-Exception-Code": code}, BytesIO())
+        query = Mock(side_effect=[missing("60"), [{"saved": 1}]])
+        self.assertEqual(driver.read_checkpoint(query, "SELECT"), [{"saved": 1}])
+        self.assertEqual(query.call_count, 2)
+        for code, maximum in (("60", 5), ("81", 1)):
+            query = Mock(side_effect=missing(code))
+            with self.assertRaises(HTTPError):
+                driver.read_checkpoint(query, "SELECT")
+            self.assertEqual(query.call_count, maximum)
+
     def test_resume_requires_nonempty_partial_cursor(self):
         row = dict(saved=1, phase=0, observed_entries="100")
         self.assertTrue(driver.partial(row, 1000))

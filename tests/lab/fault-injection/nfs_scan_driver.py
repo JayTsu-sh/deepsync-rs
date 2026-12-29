@@ -115,6 +115,19 @@ def match_reports(sql, db, job_id, finals):
                      f"extra_in_ch={extra}, changed={changed}")
 
 
+def read_checkpoint(sql, statement):
+    # A distributed table can be visible locally before the remote DDL is applied.
+    for attempt in range(5):
+        try:
+            return sql(statement)
+        except urllib.error.HTTPError as error:
+            error.close()
+            if (attempt == 4 or error.code != 404
+                    or error.headers.get("X-ClickHouse-Exception-Code") != "60"):
+                raise
+            time.sleep(0.15)
+
+
 def interrupt_scan(command, env, work, db, sql, count):
     """Terminate only our own test child, after ClickHouse persisted a partial cursor."""
     statement = (f"SELECT phase,observed_entries,event_time,notEmpty(checkpoint) AS saved "
@@ -125,7 +138,7 @@ def interrupt_scan(command, env, work, db, sql, count):
         try:
             while time.monotonic() < deadline and child.poll() is None:
                 if sql(f"EXISTS TABLE {db}.scan_resume")[0]["result"]:
-                    snapshots = sql(statement)
+                    snapshots = read_checkpoint(sql, statement)
                     if snapshots and partial(snapshots[0], count):
                         child.kill()
                         require(child.wait(timeout=10) == -9, "interruption")
@@ -137,9 +150,9 @@ def interrupt_scan(command, env, work, db, sql, count):
             if child.poll() is None:
                 child.kill()
                 child.wait()
-    persisted, = sql(statement)
+    persisted, = read_checkpoint(sql, statement)
     require(partial(persisted, count), "partial cursor after interruption")
-    require(not sql(f"SELECT epoch FROM {db}.state FINAL WHERE job_id='scan_result'"), "premature baseline")
+    require(not read_checkpoint(sql, f"SELECT epoch FROM {db}.state FINAL WHERE job_id='scan_result'"), "premature baseline")
     return persisted
 
 
