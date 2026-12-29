@@ -93,6 +93,17 @@ class Attempts(unittest.TestCase):
                     hits=1, progress=.5, fault_round=failed,
                     rounds=[dict(stage="baseline", attempt="retry", epoch="8", generation=0)])
         nightly.verify(case, data)
+        share = dict(case, fault="share-unavailable")
+        for path in ("", ".", "other"):
+            expected = [dict(category="task", reason=share["fault"], path=path)]
+            report = dict(fault, errors=expected, task_error_count=1, error_count=0)
+            observed = dict(data, case=share, injected=share["fault"], expected_errors=expected,
+                            fault_round=dict(failed, callback=report, ch_report=report))
+            if path == "other":
+                with self.assertRaises(ValueError):
+                    nightly.verify(share, observed)
+            else:
+                nightly.verify(share, observed)
         for change in (dict(delete_detection_started=True), dict(generation_at_snapshot=0),
                        dict(epoch="8"), dict(checkpoint=1), dict(durable_rows=0)):
             with self.subTest(change=change), self.assertRaises(ValueError):

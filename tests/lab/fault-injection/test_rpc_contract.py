@@ -171,3 +171,16 @@ class RpcContracts(unittest.TestCase):
         for change in (dict(execution="wrong"), dict(recovered_or_stopped_ms=15)):
             with self.assertRaises(ValueError):
                 n.verify({"manifest":case.raw}, dict(data, **change))
+
+    def test_task_level_connection_loss_does_not_prove_entry_fault(self):
+        case, = n.engine.select(self.cases, "FI_RPC-ISCAN_NFS3-0001", {"fault_mode":"reset"})
+        data = receipt(case.raw)
+        name = "start-incremental"
+        for row in data["http_callbacks"][name]:
+            row.update(task_error_count=1, detail=dict(error_count=0))
+            if row.get("diagnostics"):
+                event = row["diagnostics"]["events"][0]
+                event.update(path="", message="Nfs Traverse ConnectionLost")
+        data["ch_attempts"][name].update(task_error_count=1, error_count=0, events=[event])
+        with self.assertRaisesRegex(ValueError, "expected entry"):
+            n.verify({"manifest":case.raw}, data)

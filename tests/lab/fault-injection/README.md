@@ -62,7 +62,7 @@ runner 预置 LISA_FI_DRIVER 可执行文件路径。调用 DRIVER prepare|run|r
 
 原始单进程扫描和迁移有四条清单要求 HTTP 证据。调度器为每个标注 `capture_callback` 的 spawn 分配独立回环端口，写入该步骤的 `env.LAB_SINGLE_CALLBACK_PORT`，并将检查项的 `callback_capture` 指向合并记录。外驱须逐步传递 env，使用本次带 `lab-fault-injection` 的 CLI，并确保子进程可访问调度器的回环接收端和检查项指定的文件。跨主机或独立网络命名空间需要控制端提供相应转发。原始 POST 还按步骤分别保存。验收直接读接收记录，逐轮比对作业、尝试、退出码、错误计数和无明细最终汇总，驱动返回的 checks 不能替代实收记录。双进程仍单独使用 `LAB_REMOTE_CALLBACK_PORT`。
 
-单进程外驱须按步骤名提供 ch_attempts，每个值来自独立 CH 查询，包含 job_id、round_id、attempt_id、generation_commit_result、task_error_count、error_count 和 events（原始诊断列表）。这些用例在发布前注入故障，预期失败轮的 HTTP 各批终报与 CH 提交结果均须为 not_committed，成功轮均为 committed。提供 interruption 的续扫要求两次尝试的 round_id 均为 job_id:epoch，epoch 来自中断快照。fault_observation 由注入端记录同一组身份和去重的受影响 paths。仅任务级断电或目标端故障可另记 task_error=true，必须有对应无路径诊断。永久 NFS RPC 错误必须逐路径核对。成功轮不得有错误，保留和跳过事件按产品语义核对。按序号比较任务错误数、条目错误数及累计保留数，完全相同的重投只计算一次，终报各批计数须一致。
+单进程外驱须按步骤名提供 ch_attempts，每个值来自独立 CH 查询，包含 job_id、round_id、attempt_id、generation_commit_result、task_error_count、error_count 和 events（原始诊断列表）。这些用例在发布前注入故障，预期失败轮的 HTTP 各批终报与 CH 提交结果均须为 not_committed，成功轮均为 committed。提供 interruption 的续扫要求两次尝试的 round_id 均为 job_id:epoch，epoch 来自中断快照。fault_observation 由注入端记录同一组身份和去重的受影响 paths。仅任务级断电或目标端故障可另记 task_error=true，必须有对应无路径诊断。永久 NFS RPC 错误必须逐路径核对。仅有任务级 ConnectionLost 时仍判失败，保存实际回调，不将任务错误换算为条目错误。成功轮不得有错误，保留和跳过事件按产品语义核对。按序号比较任务错误数、条目错误数及累计保留数，完全相同的重投只计算一次，终报各批计数须一致。
 
 ### NFSv3 增量故障
 
@@ -89,7 +89,7 @@ python3 -m fixtures.smb_tree verify --dir /tmp/fi-example/dataset --datasets D1 
 - callback 和 ch_report 分别从 HTTP 与归档提取 execution、errors、task_error_count、error_count。每条错误按 category 标为 task 或 entry，分别核对任务累计数与条目累计数。expected_errors 使用同样的分类。
 - 涉及 SMB 的阶段都使用产品内置 smb-rs，记录实际 backend，禁止内核挂载替代。原 SMB 专项的源树包含空文件、空目录、中文、空格、深目录、大文件。迁移增加 SMB 目标及双端组合。增量必须先提交基线，再增删改名、同尺寸覆写。续跑先中断形成非零 checkpoint，随后对恢复轮注入。
 - 普通场景不注入。业务网和管理网分别隔离，保留另一路探针和带外通道。单节点逐台覆盖启动前下电、执行节点中途下电、非执行节点中途下电，核对实际角色。整集群须同时离线，再恢复至健康后复跑。启动前下电用例必须记录降级启动轮的 degraded_execution 和 degraded_exit_code。该轮须退出成功，execution、callback 和 CH 终报须对应同一轮。恢复后重跑只用于排查，不能覆盖降级启动失败。硬断电以带外电源状态为准。进程突然消失时由外部观察者取证，不要求死进程发送回调。
-- SMB 故障由服务端测试共享或隔离代理制造。临时断连恢复不计错，永久权限、共享、配额、发布失败按指定路径和原因计错。永久故障的 fault_round 独立提供 execution、exit_code、committed、callback 和 ch_report。迁移还需提供 generation 与 phase，重试前核对对应 ClickHouse 代次为 failed、状态未提交。rounds 按代次记录全部执行，含中断和失败。扫描在重试前保存 fault_round.snapshot 和 round_id。失败轮对照 expected_errors，恢复轮须用不同的执行身份且两类错误均为零。
+- SMB 故障由服务端测试共享或隔离代理制造。临时断连恢复不计错，永久权限、共享、配额、发布失败按指定路径和原因计错。共享不可用须为单个任务级错误。来宾先比对 HTTP 和 CH 原始诊断，再将该任务的空路径表示为共享根 `.`。条目错误仍须有实际路径。永久故障的 fault_round 独立提供 execution、exit_code、committed、callback 和 ch_report。迁移还需提供 generation 与 phase，重试前核对对应 ClickHouse 代次为 failed、状态未提交。rounds 按代次记录全部执行，含中断和失败。扫描在重试前保存 fault_round.snapshot 和 round_id。失败轮对照 expected_errors，恢复轮须用不同的执行身份且两类错误均为零。
 - run 返回字段以 nightly.verify 为准。expected_errors 来自注入计划与独立观察，按执行 ID 和批次去掉重投，callback 来自 HTTP 捕获，ch_report 和 ch_rows 独立查询 CH，expected_rows 由数据集独立生成活动路径集合。驱动另查 CH 活动状态和代次，增量扫描和迁移都在 rounds 记录基线和变更轮的 generation、source_versions 和 ch_versions。扫描两轮分别保存 epoch 和不同的 attempt。after 的 attempt 和 HTTP/CH 终报 execution 一致，round_id 为 scan_result:<epoch>。after.events 保存从本作业本轮 incremental FINAL 取得的 epoch、relative_path、operation_type、comment。按 D2 逐项对账，改名可以是带原路径的 rename 或一删一增，身份变化的替换可以是同路径的一删一增，目录元数据变化单独核对。迁移在 after 轮的 changed_sequences 记录新增及变更文件的路径与 copy_sequence，代次须晚于基线且与该次执行匹配，允许复用失败轮已确认的新版本。对清单中同名、同尺寸且散列改变的文件，对比源端修改时间与 CH modified_unix_nanos，按整秒对齐。为覆盖仅有秒精度的对象存储，增量扫描和迁移在写入 D2 前等待 1.01 秒，两轮时间相同则不予通过。源目标散列由独立客户端读取。禁用从实际结果反推期望。双进程本地测试不接 CH。
 
 ## 真实任务入口

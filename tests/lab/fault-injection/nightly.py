@@ -387,7 +387,11 @@ def verify(case, data, fixture=None, *, budget=None):
         failed = data["fault_round"]
         require(failed["execution"] != data["execution"] and failed["committed"] is False
                 and failed["exit_code"] != 0, "failed attempt")
-        require(errors and all(e["reason"] == fault and e["path"] for e in errors), "cause")
+        if fault == "share-unavailable":
+            require(len(errors) == 1 and errors[0]["category"] == "task"
+                    and errors[0]["reason"] == fault and errors[0]["path"] in ("", "."), "share cause")
+        else:
+            require(errors and all(e["reason"] == fault and e["path"] for e in errors), "cause")
         verify_report(failed, errors)
         if phase.startswith("scan."):
             point = failed["snapshot"]

@@ -64,7 +64,12 @@ def failure(case, hit, paths, out, sql, db, job, rc):
         for event in diagnostics.values():
             reason = (event["code"] + " " + event["message"]).lower()
             require(any(word in reason for word in CAUSES[fault]), "wrong fault reason or path")
-            details.append(dict(reason=fault, category=category, path=event.get("path")))
+            path = event.get("path")
+            # record_task_failures uses an empty PathBuf. The raw HTTP and CH
+            # events already matched before projecting a share-wide task error.
+            if category == "task" and path == "":
+                path = "."
+            details.append(dict(reason=fault, category=category, path=path))
         require(details == [expected], "wrong fault reason or path")
         return dict(execution=row["callback_identity"]["attempt_id"], errors=details,
                     task_error_count=tasks, error_count=entries)

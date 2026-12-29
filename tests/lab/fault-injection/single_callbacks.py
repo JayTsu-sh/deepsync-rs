@@ -125,8 +125,10 @@ def verify(spec, data, fixture=None):
         if failed:
             paths = hit["paths"]
             observed_paths = [e.get("path") for e in errors.values() if e.get("path") not in (None, "")]
-            require(counts == (int(hit.get("task_error", False)), len(paths))
-                    and len(errors) == sum(counts) and sorted(observed_paths) == sorted(paths),
+            require(counts[0] == int(hit.get("task_error", False)),
+                    "unexpected task error, expected entry diagnostics" if counts[0] else "missing task error")
+            require(counts[1] == len(paths) and len(errors) == sum(counts)
+                    and sorted(observed_paths) == sorted(paths),
                     "fault paths or counts")
             for event in errors.values():
                 text = event["code"] + " " + event["message"]
