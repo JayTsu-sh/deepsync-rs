@@ -735,6 +735,15 @@ class SingleProcessMatrixTest(unittest.TestCase):
                 else:
                     self.validator.validate_report(report)
 
+    def test_outer_cleanup_accepts_existing_dotted_id_but_not_paths(self):
+        # 只运行参数校验，不执行真实数据库或远端清理。
+        script = ROOT / "tests/lab/cleanup-run.sh"
+        admission, marker, _ = script.read_text().partition("database_name=")
+        self.assertTrue(marker)
+        for run_id, expected in (("nightly-a..b", 0), ("release-../peer", 2)):
+            result = subprocess.run(["bash", "-c", admission, str(script), run_id], capture_output=True)
+            self.assertEqual(result.returncode, expected, result.stderr)
+
     def test_reconcile_existing_run_checks_identity_before_publication(self):
         with tempfile.TemporaryDirectory() as directory:
             state = self.write_run_fixture(directory, "running")
