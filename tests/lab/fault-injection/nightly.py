@@ -1,6 +1,8 @@
 """Nightly inventory and independent assertions for isolated lab observations."""
 import argparse
 import contextlib
+import signal
+import time
 from collections import Counter
 import lab_session
 from lab_session import RestoreFailed
@@ -283,6 +285,58 @@ def driver_work():
                 raise RestoreFailed("private work cleanup failed") from exc
 
 
+def stop_on_termination(signum, frame):
+    # 使工作流取消也经过驱动和租约的 finally 清理。
+    raise SystemExit(128 + signum)
+
+
+def run_driver(command, *, input, timeout):
+    """单个驱动动作独占进程组。恢复前必须收束同组的负载和观察程序。"""
+    process = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                               text=True, start_new_session=True)
+    try:
+        try:
+            stdout, _ = process.communicate(input, timeout=timeout)
+        finally:
+            try:
+                os.killpg(process.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            except OSError as exc:
+                raise RestoreFailed("driver group termination failed") from exc
+            try:
+                process.wait(timeout=10)
+            except subprocess.TimeoutExpired as exc:
+                raise RestoreFailed("driver exit unconfirmed") from exc
+            # 孤儿进程由系统回收。已退出但尚未回收的僵尸不会继续写入。
+            deadline = time.monotonic() + 10
+            while live_group(process.pid):
+                if time.monotonic() >= deadline:
+                    raise RestoreFailed("driver group exit unconfirmed")
+                time.sleep(.05)
+        if process.returncode:
+            raise subprocess.CalledProcessError(process.returncode, command)
+        return subprocess.CompletedProcess(command, process.returncode, stdout)
+    finally:
+        process.stdin.close()
+        process.stdout.close()
+
+
+def live_group(pgid):
+    try:
+        os.killpg(pgid, 0)
+    except ProcessLookupError:
+        return False
+    for stat in Path("/proc").glob("[0-9]*/stat"):
+        try:
+            state, _, group, *_ = stat.read_bytes().rsplit(b") ", 1)[1].split()
+        except (ProcessLookupError, FileNotFoundError):
+            continue
+        if int(group) == pgid and state not in (b"Z", b"X"):
+            return True
+    return False
+
+
 def isolated(driver, case, evidence=None):
     spec = case.get("manifest", {})
     if evidence is None:
@@ -297,8 +351,7 @@ def isolated(driver, case, evidence=None):
             shutil.copyfile(root / "manifest.json", evidence / "dataset.json")
 
         def call(action, timeout):
-            out = subprocess.run([driver, action, work], input=json.dumps(case), text=True,
-                                 stdout=subprocess.PIPE, timeout=timeout, check=True)
+            out = run_driver([driver, action, work], input=json.dumps(case), timeout=timeout)
             result = json.loads(out.stdout)
             (evidence / (action + ".json")).write_text(json.dumps(result))
             return result
@@ -342,7 +395,7 @@ def verified_guest(case, evidence):
         try:
             verify_restore({"manifest": case.raw}, result["restoration"])
         except (KeyError, ValueError, TypeError, AttributeError) as exc:
-            raise RuntimeError("missing guest restoration evidence") from exc
+            raise RestoreFailed("missing guest restoration evidence") from exc
         require(result["dataset_sha256"] == digest, "guest dataset")
         require(sorted(result["observed_paths"]) == sorted(final["dirs"] + list(final["files"])),
                 "guest source inventory")
@@ -372,18 +425,25 @@ def configured(adapter):
             "runner-normal": lease, "external": False}[adapter]
 
 
-def run_isolated(c, summary=None):
+def resolve_adapter(case):
+    route = adapter_for(case)
+    if configured(route):
+        return route, None
     driver = os.getenv("LISA_FI_DRIVER")
+    return "external", shutil.which(driver) if driver else None
+
+
+def run_isolated(c, summary=None):
     evidence = engine.EVIDENCE_ROOT / uuid.uuid4().hex / c.id
     verdict = dict(case_id=c.id, started_at=engine.utcnow(), status="failed")
     try:
-        route = adapter_for(c)
-        if route.startswith("runner-") and configured(route):
+        route, driver = resolve_adapter(c)
+        if route.startswith("runner-"):
             with lab_session.lease(c) as adapter:
                 isolated(adapter, {"manifest": c.raw}, evidence)
-        elif route in ("guest", "guest-storage") and configured(route):
+        elif route in ("guest", "guest-storage"):
             verified_guest(c, evidence)
-        elif not driver or not shutil.which(driver):
+        elif not driver:
             evidence.mkdir(mode=0o700, parents=True)
             verdict.update(status="blocked", reason="missing executable LISA_FI_DRIVER")
             return 2
@@ -556,4 +616,5 @@ def main():
 
 
 if __name__ == "__main__":
+    signal.signal(signal.SIGTERM, stop_on_termination)
     sys.exit(main())

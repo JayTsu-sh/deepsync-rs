@@ -1,4 +1,5 @@
 import unittest
+import json
 from unittest.mock import patch
 import tempfile
 
@@ -90,11 +91,11 @@ class Steps(unittest.TestCase):
 
     def test_failed_step_still_restores(self):
         spec = next(s for s in self.specs if s["scenario"]["fault"] == "cluster-power")
-        with tempfile.TemporaryDirectory() as d, patch("nightly.subprocess.run") as run:
+        with tempfile.TemporaryDirectory() as d, patch("nightly.run_driver") as run:
             run.side_effect = [nightly.subprocess.CompletedProcess([], 0,
                 '{"isolated":true,"watchdog_armed":true,"protocol":"lisa-steps-v1"}'),
                 nightly.subprocess.TimeoutExpired([], 1),
-                nightly.subprocess.CompletedProcess([], 0, '{"healthy":true,"healthy_replica_nodes":[0,1,2]}')]
+                nightly.subprocess.CompletedProcess([], 0, json.dumps(dict(case=spec["id"], healthy=True, healthy_replica_nodes=[0,1,2])))]
             with self.assertRaises(nightly.subprocess.TimeoutExpired):
                 nightly.isolated("driver", {"manifest": spec}, nightly.Path(d)/"evidence")
             self.assertEqual([c.args[0][1] for c in run.call_args_list], ["prepare", "placement", "restore"])

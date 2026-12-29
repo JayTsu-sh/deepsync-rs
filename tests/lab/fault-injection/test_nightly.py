@@ -38,7 +38,7 @@ class Contracts(unittest.TestCase):
 
     def test_restore_after_timeout(self):
         with n.tempfile.TemporaryDirectory() as work, patch.object(n.engine, "EVIDENCE_ROOT", n.Path(work)), \
-             patch("nightly.subprocess.run") as run:
+             patch("nightly.run_driver") as run:
             run.side_effect = [n.subprocess.CompletedProcess([], 0, '{"isolated":true,"watchdog_armed":true}'),
                                n.subprocess.TimeoutExpired([], 1),
                                n.subprocess.CompletedProcess([], 0, '{"healthy":false}')]

@@ -31,7 +31,7 @@ class RecoveryBoundaries(unittest.TestCase):
             with self.subTest(reply=reply), patch.object(nightly.engine, "EVIDENCE_ROOT", self.work), \
                     patch.object(nightly.engine, "acquire_lock", contextlib.nullcontext), \
                     patch.object(nightly, "configured", return_value=True), \
-                    patch.dict(os.environ, FI_GUEST_SOCKET="unused"), \
+                    patch.dict(os.environ, FI_GUEST_SOCKET="unused", FI_SUITE_REPORT=str(self.work/"suite.json")), \
                     patch.object(guest_session, "ticket", return_value="stub"), \
                     patch.object(guest_session.socket, "socket") as socket, \
                     patch.object(nightly, "prepare", side_effect=self.prepare), \
@@ -41,6 +41,9 @@ class RecoveryBoundaries(unittest.TestCase):
                 with self.assertRaisesRegex(RuntimeError, "restore"):
                     nightly.run_selected(cases, {})
                 channel.sendall.assert_called_once()
+                summary = json.loads((self.work/"suite.json").read_text())
+                self.assertEqual(summary[cases[0].id]["reason"], "restore_unconfirmed")
+                self.assertEqual(summary[cases[1].id]["status"], "not_run")
 
     @staticmethod
     def prepare(root, _):
@@ -64,7 +67,7 @@ class RecoveryBoundaries(unittest.TestCase):
             nightly.verified_guest(case, self.work/"good")
 
     def test_prepare_timeout_also_calls_restore(self):
-        with patch.object(nightly.subprocess, "run") as run:
+        with patch.object(nightly, "run_driver") as run:
             run.side_effect = [subprocess.TimeoutExpired("prepare", 540),
                                subprocess.CompletedProcess([], 0, '{"healthy":true}')]
             with self.assertRaises(subprocess.TimeoutExpired):
@@ -224,7 +227,7 @@ class RecoveryBoundaries(unittest.TestCase):
         lock = self.work/"lock"
         with lock.open("a") as owner, patch.dict(os.environ, env), \
                 patch.object(fixtures, "__file__", str(job/"fi"/"guard.py")), \
-                patch.object(fixtures.time, "sleep", side_effect=lambda _: rmtree(job)), \
+                patch.object(fixtures, "time", Mock(sleep=lambda _: rmtree(job))), \
                 patch.object(fixtures, "LAB_LOCK", lock):
             fcntl.flock(owner, fcntl.LOCK_EX)
             blocked = []
@@ -364,7 +367,7 @@ class RecoveryBoundaries(unittest.TestCase):
                             patch.object(nightly, "prepare", side_effect=self.prepare), \
                             patch.object(driver, "nfs_endpoint", return_value="mock/{name}"), \
                             patch.object(driver.urllib.request, "urlopen", side_effect=sql), \
-                            patch.object(fixtures, "arm"), patch.object(subprocess, "run", side_effect=invoke), \
+                            patch.object(fixtures, "arm"), patch.object(nightly, "run_driver", side_effect=invoke), \
                             patch.object(tempfile, "tempdir", d), \
                             contextlib.redirect_stdout(io.StringIO()):
                         if stopped:

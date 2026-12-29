@@ -685,10 +685,12 @@ def run_case(case: Case, overrides: Dict[str, str]) -> int:
 
 
 def dry_run(case: Case, overrides: Dict[str, str]) -> None:
-    from nightly import LOCAL
+    from nightly import LOCAL, resolve_adapter
     if case.id not in LOCAL:
         print(json.dumps(case.raw, ensure_ascii=False, indent=1))
-        if not shutil.which(os.getenv("LISA_FI_DRIVER", "")):
+        route, driver = resolve_adapter(case)
+        print("adapter:", route)
+        if route == "external" and not driver:
             print("[BLOCKER] missing executable LISA_FI_DRIVER")
         return
     provisional = EVIDENCE_ROOT / "<run-id>" / case.id
@@ -796,4 +798,6 @@ def main(argv: Optional[List[str]] = None) -> int:
 
 if __name__ == "__main__":
     sys.modules["run-fault-case"] = sys.modules[__name__]
+    from nightly import stop_on_termination
+    signal.signal(signal.SIGTERM, stop_on_termination)
     sys.exit(main())

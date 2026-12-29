@@ -1,6 +1,7 @@
 """Submit a manifest ID to a trusted operator. No guest commands or credentials cross the API."""
 import json
 import guest_storage
+from lab_session import RestoreFailed
 import os
 import socket
 import urllib.parse
@@ -58,8 +59,11 @@ def verify_restore(case, result):
     scenario = spec.get("scenario", case)
     if result.get("healthy") is not True:
         raise ValueError("health")
-    if (scenario.get("fault") in ("node-power", "cluster-power")
-            or spec.get("id") == "FI_PWR-FSYNC_NFS3_LOC-0001"):
+    power = (scenario.get("fault") in ("node-power", "cluster-power")
+             or spec.get("id") == "FI_PWR-FSYNC_NFS3_LOC-0001")
+    if "id" in spec and (power or "case" in result) and result.get("case") != spec["id"]:
+        raise ValueError("wrong restoration case")
+    if power:
         nodes = result.get("healthy_replica_nodes")
         if (not isinstance(nodes, list) or not all(type(i) is int for i in nodes)
                 or sorted(nodes) != [0, 1, 2]):
@@ -85,7 +89,7 @@ def execute(case):
                     raise ValueError("wrong restoration case")
                 verify_restore({"manifest": case.raw}, data["restoration"])
         except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
-            raise RuntimeError("guest controller did not confirm restore") from exc
+            raise RestoreFailed("guest controller did not confirm restore") from exc
     if data.get("missing_storage") is True:
         raise MissingStorage()
     if data.get("failed") is True:
