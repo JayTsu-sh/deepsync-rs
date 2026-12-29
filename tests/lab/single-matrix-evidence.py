@@ -252,6 +252,10 @@ def finish(path, exit_code, log):
             status["write_outcome"] = "acknowledged"
     else:
         cause = {124: "Timeout", 137: "Killed", 130: "Cancelled", 143: "Cancelled"}.get(exit_code)
+        if cause is None and status["operation"] == "nfs40.delete":
+            # 条目失败后会话仍可能以鉴权失败结束。保留原始顺序，摘要优先报告拒绝。
+            cause = next((item["class"] for item in diagnostics
+                          if item["class"] in {"Authentication", "PermissionDenied"}), None)
         cause = cause or next((item["class"] for item in diagnostics if item["class"]), "unclassified")
         status.update(status="failed", cause=cause)
         if diagnostics and exit_code not in (124, 130, 137, 143):

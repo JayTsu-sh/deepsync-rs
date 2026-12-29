@@ -9,8 +9,8 @@ use data_mover::model::{
     BackendSessionFailure, EntryKind, EntryOperationFailure, FailureClass, Operation, StoragePath,
 };
 use data_mover::storage::{
-    BackendConfig, DeleteTreeItem, DeleteTreeRequest, DeleteTreeTerminalFailure, Namespace, NfsBackendConfig, Storage,
-    StorageRoleFailure, connect_backend, delete_tree,
+    BackendConfig, DeleteTreeItem, DeleteTreeOutcome, DeleteTreeRequest, DeleteTreeTerminalFailure, Namespace,
+    NfsBackendConfig, Storage, StorageRoleFailure, connect_backend, delete_tree,
 };
 use nfs_rs::{Mount, Nfs4ErrorCode, NfsError, OperationOutcome, parse_url_and_mount};
 use serde::{Deserialize, Serialize};
@@ -184,6 +184,36 @@ async fn owned_directory(namespace: &dyn Namespace, path: &StoragePath, handle: 
     }
 }
 
+#[derive(Default)]
+struct DeleteFailures {
+    first: Option<EntryOperationFailure>,
+    denial: Option<EntryOperationFailure>,
+}
+
+impl DeleteFailures {
+    fn observe(&mut self, error: EntryOperationFailure) {
+        if matches!(
+            entry_cause(&error).failure_class(),
+            Some(FailureClass::Authentication | FailureClass::PermissionDenied)
+        ) {
+            self.denial.get_or_insert(error);
+        } else {
+            self.first.get_or_insert(error);
+        }
+    }
+
+    fn finish(self, result: Result<DeleteTreeOutcome, DeleteTreeTerminalFailure>) -> Result<(), MatrixError> {
+        let failure = self.denial.or(self.first);
+        // 正常结束时由外层 at 记录条目错误。中断时它只记录终态，需先保留条目证据。
+        if !matches!(result, Ok(DeleteTreeOutcome::Completed(_)))
+            && let Some(entry) = &failure
+        {
+            record("delete_data", "destination", None, entry_cause(entry), "unknown");
+        }
+        check_nfs_cleanup(result?, failure)
+    }
+}
+
 async fn delete_data(storage: &Storage, root: StoragePath) -> Result<(), MatrixError> {
     let limit = NonZeroUsize::new(4).ok_or(MatrixError::Usage)?;
     let mut session = delete_tree(
@@ -196,13 +226,13 @@ async fn delete_data(storage: &Storage, root: StoragePath) -> Result<(), MatrixE
             cancel: CancellationToken::new(),
         },
     )?;
-    let mut first_failure = None;
+    let mut failures = DeleteFailures::default();
     while let Some(item) = session.next_item().await {
         if let DeleteTreeItem::EntryFailure(error) = item {
-            first_failure.get_or_insert(error);
+            failures.observe(error);
         }
     }
-    check_nfs_cleanup(session.finish().await?, first_failure)
+    failures.finish(session.finish().await)
 }
 
 // Namespace::delete 会递归清理 .data-mover-* 产物，运行目录只允许原生空目录删除。
@@ -286,7 +316,9 @@ mod tests {
 
     use async_trait::async_trait;
     use data_mover::model::{BackendKind, Transience};
-    use data_mover::storage::{BackendConnectError, ListRequest, ListingStream, SourceDescriptor};
+    use data_mover::storage::{
+        BackendConnectError, DeleteTreeCompletion, ListRequest, ListingStream, SourceDescriptor,
+    };
     use nfs_rs::{NFSVersion, RequestContext, RetryExhaustion, ServerBusyError};
     use tempfile::{TempDir, tempdir};
 
@@ -329,9 +361,82 @@ mod tests {
     #[error("private mount detail")]
     struct MountDiagnostic(#[source] NfsError);
 
+    const CHILD: &str = "MATRIX_NFS_DIAGNOSTIC_CHILD";
+
+    fn diagnostics_from(test: &str) -> TestResult<Vec<serde_json::Value>> {
+        let output = Command::new(env::current_exe()?)
+            .args(["--exact", test, "--nocapture"])
+            .env(CHILD, "1")
+            .output()?;
+        assert!(output.status.success());
+        let stderr = String::from_utf8(output.stderr)?;
+        assert!(!stderr.contains("private"));
+        Ok(stderr
+            .lines()
+            .filter_map(|line| line.strip_prefix("MATRIX_DIAGNOSTIC="))
+            .map(serde_json::from_str)
+            .collect::<Result<Vec<_>, _>>()?)
+    }
+
+    #[test]
+    fn delete_preserves_late_denial_and_terminal_cause() -> TestResult {
+        if env::var_os(CHILD).is_some() {
+            let lost = BackendSessionFailure::new(
+                Operation::Namespace,
+                FailureClass::Connectivity,
+                Transience::Unknown,
+                "private session",
+            )?;
+            for result in [
+                Ok(DeleteTreeOutcome::Completed(DeleteTreeCompletion {
+                    deleted_entries: 0,
+                    deleted_directories: 0,
+                    entry_failures: 3,
+                })),
+                Err(DeleteTreeTerminalFailure::Session(lost)),
+                Ok(DeleteTreeOutcome::Cancelled),
+            ] {
+                let mut failures = DeleteFailures::default();
+                for class in [
+                    FailureClass::Protocol,
+                    FailureClass::PermissionDenied,
+                    FailureClass::Timeout,
+                ] {
+                    failures.observe(EntryOperationFailure::new(
+                        StoragePath::new("private-path")?,
+                        Operation::Namespace,
+                        class,
+                        Transience::Unknown,
+                        "private entry",
+                    )?);
+                }
+                at("delete_data", failures.finish(result)).unwrap_err();
+            }
+            return Ok(());
+        }
+        let events = diagnostics_from("nfs40::tests::delete_preserves_late_denial_and_terminal_cause")?;
+        assert_eq!(
+            events
+                .iter()
+                .map(|event| event["class"].as_str().unwrap())
+                .collect::<Vec<_>>(),
+            [
+                "PermissionDenied",
+                "PermissionDenied",
+                "Connectivity",
+                "PermissionDenied",
+                "Cancelled"
+            ],
+        );
+        for event in events {
+            assert_eq!(event["phase"], "delete_data");
+            assert_eq!(event["write_outcome"], "unknown");
+        }
+        Ok(())
+    }
+
     #[test]
     fn claim_and_cleanup_diagnostics_preserve_mutation_and_transport_evidence() -> TestResult {
-        const CHILD: &str = "MATRIX_NFS_DIAGNOSTIC_CHILD";
         if env::var_os(CHILD).is_some() {
             // MKDIR 已创建目录，SETATTR 被拒。客户端不返回补偿删除的结果。
             for phase in ["create_parent", "create_scope", "create_data"] {
@@ -377,22 +482,8 @@ mod tests {
             at::<(), _>("delete_data", Err(DeleteTreeTerminalFailure::Session(denied))).unwrap_err();
             return Ok(());
         }
-        let output = Command::new(env::current_exe()?)
-            .args([
-                "--exact",
-                "nfs40::tests::claim_and_cleanup_diagnostics_preserve_mutation_and_transport_evidence",
-                "--nocapture",
-            ])
-            .env(CHILD, "1")
-            .output()?;
-        assert!(output.status.success());
-        let stderr = String::from_utf8(output.stderr)?;
-        assert!(!stderr.contains("private"));
-        let events = stderr
-            .lines()
-            .filter_map(|line| line.strip_prefix("MATRIX_DIAGNOSTIC="))
-            .map(serde_json::from_str::<serde_json::Value>)
-            .collect::<Result<Vec<_>, _>>()?;
+        let events =
+            diagnostics_from("nfs40::tests::claim_and_cleanup_diagnostics_preserve_mutation_and_transport_evidence")?;
         assert_eq!(events.len(), 11);
         for event in &events[..3] {
             assert_eq!(event["class"], "PermissionDenied");

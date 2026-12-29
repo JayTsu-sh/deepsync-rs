@@ -135,6 +135,30 @@ class SingleProcessMatrixTest(unittest.TestCase):
             self.assertNotIn("Authentication", result.stderr)
             self.assertNotIn("secret-value", result.stderr)
 
+    def test_nfs_delete_keeps_entry_and_session_diagnostics(self):
+        script = ROOT / "tests/lab/single-matrix-evidence.py"
+        with tempfile.TemporaryDirectory() as directory:
+            root = pathlib.Path(directory)
+            attempt, log = root / "nfs40.delete.0001.json", root / "private.log"
+            event = dict(phase="delete_data", role="destination", endpoint=None, operation="Namespace",
+                         provenance="typed", cause=None, write_outcome="unknown")
+            for classes, code, expected in (
+                (["PermissionDenied", "Connectivity"], 1, "PermissionDenied"),
+                (["Protocol", "Authentication"], 1, "Authentication"),
+                (["PermissionDenied", "Connectivity"], 124, "Timeout"),
+            ):
+                with self.subTest(classes=classes, code=code):
+                    attempt.write_text(json.dumps(dict(operation="nfs40.delete", started_ns=time.monotonic_ns(),
+                                                       write_outcome="unknown", status="running")))
+                    log.write_text("".join("MATRIX_DIAGNOSTIC=" + json.dumps({**event, "class": item}) + "\n"
+                                           for item in classes))
+                    subprocess.run([sys.executable, script, "finish", root, attempt, str(code), log],
+                                   check=True, capture_output=True)
+                    actual = json.loads(attempt.read_text())
+                    self.assertEqual(actual["cause"], expected)
+                    self.assertEqual(actual["write_outcome"], "unknown")
+                    self.assertEqual([item["class"] for item in actual["diagnostics"]], classes)
+
     def test_complete_64_cell_report_passes(self):
         self.validator.validate_report(self.report())
 
