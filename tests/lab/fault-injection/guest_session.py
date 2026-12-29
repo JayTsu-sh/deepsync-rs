@@ -94,19 +94,23 @@ def receive(channel, case_id, deadline):
     restoring = False
     with channel.makefile("rb") as stream:
         while True:
-            if b"\n" not in pending:
+            # Scan each fragment only once. Older controllers close the stream
+            # immediately after their final JSON object, without a newline.
+            complete = b"\n" in pending
+            while not complete:
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
                     raise TimeoutError("guest deadline")
                 channel.settimeout(remaining)
-                part = stream.read1(min(65536, limit-len(pending)))
+                part = stream.read1(min(65536, limit + 1 - len(pending)))
                 if not part:
-                    raise ValueError("truncated guest response")
+                    if not pending:
+                        raise ValueError("truncated guest response")
+                    break
                 pending.extend(part)
-                if b"\n" not in pending:
-                    if len(pending) >= limit:
-                        raise ValueError("oversized guest response")
-                    continue
+                complete = b"\n" in part
+                if len(pending) > limit and not complete:
+                    raise ValueError("oversized guest response")
             line, _, pending = pending.partition(b"\n")
             now = time.monotonic()
             data = json.loads(line)
@@ -116,7 +120,8 @@ def receive(channel, case_id, deadline):
                 if pending or (restoring and now > deadline):
                     raise ValueError("invalid or late restore")
                 return data, now > deadline
-            if restoring or data != {"case": case_id, "work_done": True} or now > deadline:
+            if (restoring or data.get("work_done") is not True or data.get("case") != case_id
+                    or len(data) != 2 or now > deadline):
                 raise ValueError("invalid work completion")
             restoring = True
             deadline = now + RESTORE_SECONDS

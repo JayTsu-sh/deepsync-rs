@@ -84,3 +84,31 @@ class GuestSuite(unittest.TestCase):
                 guest_session.check_dacl(case.raw, dict(proof, **change))
         with self.assertRaises(ValueError):
             guest_session.check_dacl(case.raw, None)
+
+    def test_guest_stream_end_and_fragmentation(self):
+        import socket
+        import time
+        import threading
+        import json
+        end = json.dumps(dict(case="case", work_done=True)).encode()+b"\n"
+        final = b'{"restored":true}'
+        for payload in (final, final+b"\n", end+final, end+final+b"\n", end, b"", end+final[:-1]):
+            with self.subTest(payload=payload):
+                reader, writer = socket.socketpair()
+                def send():
+                    with writer:
+                        for offset in range(0,len(payload),3):
+                            writer.sendall(payload[offset:offset+3])
+                thread = threading.Thread(target=send)
+                with reader:
+                    thread.start()
+                    try:
+                        if final in payload:
+                            self.assertEqual(guest_session.receive(reader,"case",time.monotonic()+2),
+                                             ({"restored":True},False))
+                        else:
+                            with self.assertRaises(ValueError):
+                                guest_session.receive(reader,"case",time.monotonic()+2)
+                    finally:
+                        thread.join(timeout=2)
+                        self.assertFalse(thread.is_alive())
