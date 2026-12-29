@@ -107,9 +107,11 @@ class Steps(unittest.TestCase):
         spec = next(s for s in self.specs if s["scenario"]["fault"] == "cluster-power")
         with tempfile.TemporaryDirectory() as d, patch("nightly.run_driver") as run:
             run.side_effect = [nightly.subprocess.CompletedProcess([], 0,
-                '{"isolated":true,"watchdog_armed":true,"protocol":"lisa-steps-v1"}'),
+                json.dumps(dict(isolated=True, watchdog_armed=True, protocol="lisa-steps-v1",
+                                case_id=spec["id"], action="prepare"))),
                 nightly.subprocess.TimeoutExpired([], 1),
-                nightly.subprocess.CompletedProcess([], 0, json.dumps(dict(case=spec["id"], healthy=True, healthy_replica_nodes=[0,1,2])))]
+                nightly.subprocess.CompletedProcess([], 0, json.dumps(dict(
+                    case=spec["id"], case_id=spec["id"], action="restore", healthy=True, healthy_replica_nodes=[0,1,2])))]
             with self.assertRaises(nightly.subprocess.TimeoutExpired):
                 nightly.isolated("driver", {"manifest": spec}, nightly.Path(d)/"evidence")
             self.assertEqual([c.args[0][1] for c in run.call_args_list], ["prepare", "placement", "restore"])
@@ -157,3 +159,31 @@ class Steps(unittest.TestCase):
                     self.drive(spec, {"checkpoint": change})
                 if change.get("execution") != "old":
                     self.assertNotIn("inject", self.actions)
+
+    def test_reject_before_restart(self):
+        spec = next(s for s in self.specs if s["id"] == "FI_PWR-CSCAN_LOC-0110")
+        for change in ({"snapshot":{"epoch":50}}, {"snapshot":{"epoch":True}},
+                       {"snapshot":{"checkpoint":1,"durable_rows":1}},
+                       {"snapshot":{"checkpoint":2,"durable_rows":2}},
+                       {"replicas":{"healthy_replica_nodes":[False,True,2]}}):
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                self.drive(spec, change)
+            self.assertNotIn("restart", self.actions)
+
+    def test_step_restore_must_belong_to_current_window(self):
+        spec = next(s for s in self.specs if s["id"] == "FI_NET-FSCAN_LOC-0101")
+        ready = dict(isolated=True, watchdog_armed=True, protocol="lisa-steps-v1", case_id=spec["id"], action="prepare")
+        healthy = dict(healthy=True, case_id=spec["id"], action="restore")
+        for change in (dict(case_id="wrong"), dict(action="other"), dict(case_id=None)):
+            with self.subTest(change=change), tempfile.TemporaryDirectory() as d, patch("nightly.run_driver") as run:
+                run.side_effect = [nightly.subprocess.CompletedProcess([], 0, json.dumps(ready)),
+                                   nightly.subprocess.TimeoutExpired([], 1),
+                                   nightly.subprocess.CompletedProcess([], 0, json.dumps(dict(healthy, **change)))]
+                with self.assertRaises(nightly.RestoreFailed):
+                    nightly.isolated("driver", {"manifest": spec}, nightly.Path(d)/"evidence")
+        with tempfile.TemporaryDirectory() as d, patch("nightly.run_driver") as run:
+            run.side_effect = [nightly.subprocess.CompletedProcess([], 0, json.dumps(r))
+                               for r in (dict(ready, case_id="other"), healthy)]
+            with self.assertRaises(ValueError):
+                nightly.isolated("driver", {"manifest": spec}, nightly.Path(d)/"evidence")
+            self.assertEqual([c.args[0][1] for c in run.call_args_list], ["prepare", "restore"])

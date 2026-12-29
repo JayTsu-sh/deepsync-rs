@@ -55,6 +55,11 @@ else:
             with self.assertRaises(ValueError):
                 n.verify_restore({"manifest":spec}, invalid)
 
+        single, = n.engine.select(n.engine.load_cases(), "FI_PWR-FSCAN_NFS3-0001")
+        n.verify_restore({"manifest":single.raw}, dict(healthy=True, case=single.id))
+        with self.assertRaises(ValueError):
+            n.verify_restore({"manifest":single.raw}, dict(healthy=True))
+
     def test_ready_socket_does_not_require_external_driver(self):
         cases = [n.smb_inventory()[0], n.nfs_inventory()[0], n.network_inventory()[0]]
         with tempfile.TemporaryDirectory() as d, socket.socket(socket.AF_UNIX) as channel:

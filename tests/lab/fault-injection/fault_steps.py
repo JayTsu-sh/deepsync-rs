@@ -1,5 +1,6 @@
 """Coordinate a step-capable LiSA lab driver. The caller always owns final restore."""
 import time
+import guest_session
 from smb_cases import checkpoint_minimum
 
 
@@ -10,6 +11,22 @@ def check(ok, message):
 
 def valid_id(value):
     return isinstance(value, str) and bool(value.strip())
+
+
+def verify_step(spec, name, response):
+    check(response.get("case_id") == spec["id"] and response.get("action") == name,
+          "foreign step evidence")
+
+
+def scan_epoch(point):
+    epoch = str(point.get("epoch"))
+    check(epoch.isascii() and epoch.isdecimal() and not epoch.startswith("0"), "invalid scan epoch")
+    return int(epoch)
+
+
+def verify_resume_progress(first, later):
+    check(scan_epoch(first) == scan_epoch(later) and later["checkpoint"] > first["checkpoint"],
+          "no resume progress")
 
 
 def copy_checkpoint(case, size, observed):
@@ -53,7 +70,7 @@ def verify_scan_snapshot(before, phase=None):
             and type(before["checkpoint"]) is int and type(before["durable_rows"]) is int
             and 0 <= before["checkpoint"] <= before["durable_rows"], "scan snapshot")
     if phase is not None:
-        check(before["durable_rows"] > 0 and int(before["epoch"]) > 0, "empty scan window")
+        check(before["durable_rows"] > 0 and scan_epoch(before) > 0, "empty scan window")
         check((generation is not None) == (phase == "scan.incremental"), "wrong scan baseline")
         expected = before["durable_rows"] if phase == "scan.resume" else 0
         check(before["checkpoint"] == expected, "wrong scan mode")
@@ -73,8 +90,7 @@ def execute(spec, call, total):
         remaining = deadline - time.monotonic()
         check(remaining > 0, "fault budget exhausted")
         response = call(name, remaining)
-        check(response["case_id"] == spec["id"] and response["action"] == name,
-              "foreign step evidence")
+        verify_step(spec, name, response)
         return response
 
     placement = step("placement")
@@ -144,7 +160,7 @@ def execute(spec, call, total):
     check(restored["restored"] is True, "window not restored")
     if power:
         interval = power_interval(case, window["offline"], restored["power_windows"])
-        check(sorted(step("replicas")["healthy_replica_nodes"]) == [0, 1, 2], "replica health")
+        guest_session.verify_replicas(step("replicas"))
     if interrupted:
         snapshot = step("snapshot")
         check(snapshot["execution"] == started["execution"] and snapshot["job_id"] == started["job_id"],
@@ -152,6 +168,8 @@ def execute(spec, call, total):
         check_outage(interval, stopped["exit_ms"], snapshot["snapshot_ms"])
         if phase.startswith("scan."):
             verify_scan_snapshot(snapshot, phase)
+            if phase == "scan.resume":
+                verify_resume_progress(checkpoint["snapshot"], snapshot)
         rerun = step("restart")
         check(type(rerun["resume_ms"]) is int and rerun["resume_ms"] > snapshot["snapshot_ms"],
               "premature restart")

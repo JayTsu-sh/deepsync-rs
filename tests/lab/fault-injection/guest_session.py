@@ -56,20 +56,25 @@ def ticket(case_id):
         return json.load(reply)["value"]
 
 
+def verify_replicas(result):
+    nodes = result.get("healthy_replica_nodes")
+    if (not isinstance(nodes, list) or not all(type(i) is int for i in nodes)
+            or sorted(nodes) != [0, 1, 2]):
+        raise ValueError("replica health")
+
+
 def verify_restore(case, result):
     spec = case.get("manifest", {})
     scenario = spec.get("scenario", case)
     if result.get("healthy") is not True:
         raise ValueError("health")
-    power = (scenario.get("fault") in ("node-power", "cluster-power")
-             or spec.get("id") == "FI_PWR-FSYNC_NFS3_LOC-0001")
+    cluster_power = (scenario.get("fault") in ("node-power", "cluster-power")
+                     or spec.get("id") == "FI_PWR-FSYNC_NFS3_LOC-0001")
+    power = cluster_power or spec.get("keywords", {}).get("fault_layer") == "host-power"
     if "id" in spec and (power or "case" in result) and result.get("case") != spec["id"]:
         raise ValueError("wrong restoration case")
-    if power:
-        nodes = result.get("healthy_replica_nodes")
-        if (not isinstance(nodes, list) or not all(type(i) is int for i in nodes)
-                or sorted(nodes) != [0, 1, 2]):
-            raise ValueError("replica health")
+    if cluster_power:
+        verify_replicas(result)
 
 
 def check_dacl(spec, proof):

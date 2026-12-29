@@ -363,7 +363,7 @@ def verify(case, data, fixture=None, *, budget=None):
                     "epoch", "generation_before", "generation_at_snapshot", "checkpoint", "durable_rows")),
                     "power snapshot mismatch")
                 if phase == "scan.resume":
-                    require(point["checkpoint"] > data["checkpoint_before"], "no resume progress")
+                    fault_steps.verify_resume_progress(data["interrupted_snapshot"], point)
         if fault.endswith("loss"):
             require(data["other_network_up"] is True, "network")
             allowed = ("source", "clickhouse") if phase.startswith("scan.") else ("source", "target", "clickhouse")
@@ -519,12 +519,16 @@ def run_window(driver, case, evidence, total):
             (evidence / (action + ".json")).write_text(json.dumps(result))
             return result
 
+        stepped = False
         try:
             ready = call("prepare", 540)
+            stepped = ready.get("protocol") == "lisa-steps-v1"
+            if stepped:
+                fault_steps.verify_step(spec, "prepare", ready)
             require(ready["isolated"] is True and ready["watchdog_armed"] is True, "isolation")
             guest_session.check_dacl(spec, ready.get("checkpoint_dacl"))
             started = time.monotonic()
-            if ready.get("protocol") == "lisa-steps-v1":
+            if stepped:
                 result = fault_steps.execute(spec, call, total)
                 (evidence / "run.json").write_text(json.dumps(result))
             else:
@@ -551,7 +555,10 @@ def run_window(driver, case, evidence, total):
             return result, elapsed
         finally:
             try:
-                verify_restore(case, call("restore", 1200))
+                restored = call("restore", 1200)
+                if stepped or "case_id" in restored or "action" in restored:
+                    fault_steps.verify_step(spec, "restore", restored)
+                verify_restore(case, restored)
             except Exception as exc:
                 raise RestoreFailed("restore failed, stop suite and recover lab") from exc
 
