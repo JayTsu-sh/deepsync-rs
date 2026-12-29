@@ -40,3 +40,21 @@ class GuestTest(unittest.TestCase):
     def test_cleanup_has_no_restart_context(self):
         guest = Guest("fi8_0123456789ab", "cleanup", "10.42.1.3")
         self.assertIsNone(guest.restart)
+
+    def test_probe_reconciles_write_timeout_only_with_one_confirmed_row(self):
+        import os
+        from unittest.mock import MagicMock
+        guest = Guest("fi8_0123456789ab", "inject", "10.42.1.3")
+        for count in (b"1", b"0", b"2"):
+            reply = MagicMock()
+            reply.__enter__.return_value.read.return_value = count
+            with patch("sys.stdin", StringIO("inject\nstart\n")), patch("sys.stdout", StringIO()), \
+                    patch.dict(os.environ, FI_CH_SESSION="fixture"), \
+                    patch("guest_scan.Path.read_text", return_value="db\nfixture\n"), \
+                    patch("guest_scan.urllib.request.urlopen", side_effect=[TimeoutError(), reply]) as send:
+                if count == b"1":
+                    guest.before_start(None, guest.db)
+                else:
+                    with self.assertRaisesRegex(ValueError, "probe read"):
+                        guest.before_start(None, guest.db)
+                self.assertEqual(send.call_count, 2)

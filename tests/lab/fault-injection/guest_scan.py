@@ -33,8 +33,13 @@ class Guest:
         req = urllib.request.Request(self.url,
             data=f"INSERT INTO {db}.fi_probe VALUES (1)".encode(),
             headers={"X-ClickHouse-User": db, "X-ClickHouse-Key": password})
-        with urllib.request.urlopen(req, timeout=12) as response:
-            require(response.status == 200, "probe write")
+        try:
+            with urllib.request.urlopen(req, timeout=12) as response:
+                require(response.status == 200, "probe write")
+        except TimeoutError:
+            # A Keeper election may delay the reply after commit. This table was
+            # empty at lease creation. Never replay the insert or accept duplicates.
+            print("probe write timed out, checking isolated table", file=sys.stderr)
         req.data = f"SELECT count() FROM {db}.fi_probe".encode()
         with urllib.request.urlopen(req, timeout=12) as response:
             require(response.read().strip() == b"1", "probe read")
