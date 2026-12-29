@@ -43,6 +43,8 @@ jobs:
             exit 2
           fi
       - name: Verify release ref supports the matrix lifecycle
+        env:
+          REQUIRE_HDFS_PRINCIPALS: ${{ secrets.LAB_HDFS_EXPECTED_NAMENODE_PRINCIPALS != '' }}
         shell: bash
         run: |
           if [[ ! -r tests/lab/run-s3-complete.sh || ! -r tests/lab/s3_complete.py ]]; then
@@ -61,6 +63,13 @@ jobs:
              ! grep -Fxq '# TS-SINGLE matrix report v3' tests/lab/single-matrix-evidence.py ||
              ! grep -Fxq '# TS-SINGLE lifecycle contract v7' "$lifecycle"; then
             echo '::error::The selected release ref does not support TS-SINGLE lifecycle contract v7. Select a ref containing the current matrix producer and reconciler.'
+            exit 2
+          fi
+          # 旧 v7 可能只支持普通清理。预检只接收是否已登记，不传主体列表。
+          if [[ "${REQUIRE_HDFS_PRINCIPALS:-false}" == true ]] &&
+             { ! grep -Fxq '# TS-SINGLE NameNode principals v1' "$lifecycle" ||
+               ! grep -Fq 'env::var_os("LAB_HDFS_EXPECTED_NAMENODE_PRINCIPALS")' crates/app/examples/single_process_matrix.rs; }; then
+            echo '::error::Select a release ref supporting registered NameNode principals for the matrix producer.'
             exit 2
           fi
       - uses: dtolnay/rust-toolchain@stable
@@ -90,6 +99,7 @@ jobs:
         if: ${{ success() && !cancelled() }}
         env:
           TS_SINGLE_DEFER_CIFS: "false"
+          TS_SINGLE_HDFS_PRINCIPALS: ${{ secrets.LAB_HDFS_EXPECTED_NAMENODE_PRINCIPALS }}
           LAB_HDFS_NAMESPACE_ANCHOR: ${{ secrets.LAB_HDFS_NAMESPACE_ANCHOR }}
           LAB_HDFS_BLOCK_POOL_ID: ${{ secrets.LAB_HDFS_BLOCK_POOL_ID }}
           LAB_CIFS_NIGHTLY_USERNAME: ${{ secrets.LAB_CIFS_NIGHTLY_USERNAME }}

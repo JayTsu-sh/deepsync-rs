@@ -36,6 +36,15 @@ run_phase() {
 TS_SINGLE_CLAIM_FILE="$(mktemp "${RUNNER_TEMP:-/tmp}/deepsync-matrix-claim.XXXXXXXX")"
 export TS_SINGLE_CLAIM_FILE
 trap 'rm -f -- "$TS_SINGLE_CLAIM_FILE"' EXIT
+# TS-SINGLE NameNode principals v1
+# 两个工作流共用入口。空 secret 表示未登记，直接调用仍沿用驱动环境。
+if [[ -v TS_SINGLE_HDFS_PRINCIPALS ]]; then
+  unset LAB_HDFS_EXPECTED_NAMENODE_PRINCIPALS
+  if [[ -n "$TS_SINGLE_HDFS_PRINCIPALS" ]]; then
+    export LAB_HDFS_EXPECTED_NAMENODE_PRINCIPALS="$TS_SINGLE_HDFS_PRINCIPALS"
+  fi
+  unset TS_SINGLE_HDFS_PRINCIPALS
+fi
 producer_status=0
 run_phase "${producer[@]}" || producer_status=$?
 # NameNode 主体登记仅用于原隧道中的本轮生产和清理。

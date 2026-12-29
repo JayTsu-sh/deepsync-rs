@@ -663,7 +663,10 @@ Dispatch Release validation from `main`. It defaults to the dispatch commit.
 A supplied branch, commit or tag must resolve to a commit reachable from
 `main` and include `TS-SINGLE lifecycle contract v7`, `tests/lab/run-s3-complete.sh`
 and `tests/lab/s3_complete.py`. The job checks the
-selected checkout before starting lab checks or fixture setup. Version 7
+selected checkout before starting lab checks or fixture setup. When NameNode
+principals are registered, it also requires the producer's
+`TS-SINGLE NameNode principals v1` contract and a driver that reads the list.
+An earlier v7 ref remains eligible only without this registration. Version 7
 requires `target/release/deepsync` and the `deepsync-single-matrix` evidence
 root. A v6 checkout can still produce the old binary and evidence paths.
 Release runs the slow Complete test with the default-feature CLI, then builds
@@ -750,13 +753,16 @@ period and worker reaping.
 
 The matrix refuses to start if either `LAB_HDFS_NAMESPACE_ANCHOR` or
 `LAB_HDFS_BLOCK_POOL_ID` has a nonempty value. The runner treats two empty
-Actions secrets as unset. For new Nightly runs, an administrator can register
+Actions secrets as unset. For Nightly and Release, an administrator can register
 the comma-separated list of exact NameNode Kerberos service principals in the
 `LAB_HDFS_EXPECTED_NAMENODE_PRINCIPALS` Actions secret. Confirm the identities
 and exclusive scope independently before retiring the legacy settings. Both
-forms together still fail closed. Check other workflows using the same legacy
-secrets before changing them. The new registration applies to this run on the
-original tunnel only. It never authorizes cross-gateway recovery or cleanup
+forms together still fail closed. Before retiring shared values, check the
+effective secrets for both jobs, including overrides in the `release` environment.
+Deploy the updated workflows and choose a compatible Release ref first. Both
+jobs pass the list only to the matrix producer through the shared lifecycle
+script. The new registration applies to this run on the original tunnel only.
+It never authorizes cross-gateway recovery or cleanup
 of older scopes. Test admission locally with
 `python3 -m unittest discover -s tests/lab -p test_matrix_guard.py`.
 

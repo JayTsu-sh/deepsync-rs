@@ -434,6 +434,23 @@ class SingleProcessMatrixTest(unittest.TestCase):
             ):
                 shutil.copy2(ROOT / "tests/lab" / filename, lab)
             subprocess.run(["bash", "-ec", command], cwd=directory, check=True)
+            # 已登记时，旧 v7 即使包含所有文件也无法保证主体约束。
+            self.assertIn("REQUIRE_HDFS_PRINCIPALS: ${{ secrets.LAB_HDFS_EXPECTED_NAMENODE_PRINCIPALS != '' }}",
+                          release[start:end])
+            required = dict(os.environ, REQUIRE_HDFS_PRINCIPALS="true")
+            driver = pathlib.Path(directory) / "crates/app/examples/single_process_matrix.rs"
+            driver.parent.mkdir(parents=True)
+            shutil.copy2(ROOT / "crates/app/examples" / driver.name, driver)
+            subprocess.run(["bash", "-ec", command], env=required, cwd=directory, check=True)
+            lifecycle = lab / LIFECYCLE_PATH.name
+            for file, marker in ((lifecycle, "TS-SINGLE NameNode principals v1"), (driver, "LAB_HDFS_EXPECTED_NAMENODE_PRINCIPALS")):
+                original = file.read_text()
+                file.write_text(original.replace(marker, "obsolete"))
+                result = subprocess.run(["bash", "-ec", command], env=required, cwd=directory, capture_output=True)
+                self.assertEqual(result.returncode, 2)
+                self.assertIn(b"NameNode", result.stdout)
+                subprocess.run(["bash", "-ec", command], cwd=directory, check=True)
+                file.write_text(original)
             # 旧版脚本即使齐全，v6 仍可能产出 terrasync 二进制和证据目录。
             lifecycle = lab / LIFECYCLE_PATH.name
             lifecycle.write_text(lifecycle.read_text().replace("lifecycle contract v7", "lifecycle contract v6"))
@@ -647,41 +664,61 @@ class SingleProcessMatrixTest(unittest.TestCase):
         )
         self.assertEqual(result.stdout.strip(), "/deepsync_nightly deepsync-rs-nightly-dxn")
 
-    def test_nightly_hdfs_identity_reaches_only_the_producer(self):
-        workflow = (ROOT / ".github/workflows/nightly.yml").read_text()
-        matrix = workflow.split("id: single_matrix", 1)[1].split("id: reconcile_matrix", 1)[0]
+    def test_workflows_bind_hdfs_identity_only_for_the_producer(self):
         key = "LAB_HDFS_EXPECTED_NAMENODE_PRINCIPALS"
-        self.assertIn(f"{key}: ${{{{ secrets.{key} }}}}", matrix)
-        self.assertEqual(workflow.count(f"secrets.{key}"), 1)
-        command = textwrap.dedent(matrix.split("        run: |", 1)[1].split("      - name:", 1)[0])
-        command = command.replace("/tmp/terrasync-lab-tests.lock", "fixture.lock")
+        anchor, pool = "LAB_HDFS_NAMESPACE_ANCHOR", "LAB_HDFS_BLOCK_POOL_ID"
+        principals = "nn/a@EXAMPLE,nn/b@EXAMPLE"
         with tempfile.TemporaryDirectory() as directory:
             lab = pathlib.Path(directory) / "tests" / "lab"
             lab.mkdir(parents=True)
-            shutil.copy2(LIFECYCLE_PATH, lab)
-            # 保留真实的生产、收尾和发布边界，替换隧道与远端操作。
+            for name in (LIFECYCLE_PATH.name, "common.sh", "single-process-matrix-common.sh", "run-single-process-matrix.sh"):
+                shutil.copy2(ROOT / "tests/lab" / name, lab)
+            # 让真实生产脚本执行初始化前的登记检查，截断后续实验室操作。
+            producer = lab / "run-single-process-matrix.sh"
+            prefix, separator, _ = producer.read_text().partition('cd "$repo_root"')
+            self.assertTrue(separator)
+            producer.write_text(prefix + """
+                [[ ! -v TS_SINGLE_HDFS_PRINCIPALS ]]
+                echo "producer ${LAB_HDFS_EXPECTED_NAMENODE_PRINCIPALS-unset}"
+                echo "$1" > "$TS_SINGLE_CLAIM_FILE"
+            """)
             for name, body in {
                 "with-hdfs-tunnel.sh": 'exec "$@"',
-                "run-single-process-matrix.sh": """
-                    [[ "$LAB_HDFS_NAMESPACE_ANCHOR" == anchor && "$LAB_HDFS_BLOCK_POOL_ID" == pool ]]
-                    echo "producer ${LAB_HDFS_EXPECTED_NAMENODE_PRINCIPALS-unset}"
-                    echo "$1" > "$TS_SINGLE_CLAIM_FILE"
-                """,
                 "reconcile-single-process-matrix.sh": 'echo "$2 ${LAB_HDFS_EXPECTED_NAMENODE_PRINCIPALS-unset}"',
             }.items():
                 script = lab / name
                 script.write_text("#!/bin/bash\nset -eu\n" + body + "\n")
                 script.chmod(0o700)
-            for value in ("", "nn/a@EXAMPLE,nn/b@EXAMPLE"):
-                with self.subTest(configured=bool(value)):
-                    env = {key: value, "RUN_ID": "nightly-fixture", "LAB_DXN_S3_ENDPOINT": "fixture",
-                           "LAB_DXN_S3_BUCKET": "fixture", "LAB_HDFS_NAMESPACE_ANCHOR": "anchor",
-                           "LAB_HDFS_BLOCK_POOL_ID": "pool"}
-                    result = subprocess.run(["bash", "-eu", "-c", command], cwd=directory, env=env,
-                                            capture_output=True, text=True, check=True, timeout=10)
-                    self.assertEqual(result.stdout.splitlines(), [
-                        f"producer {value or 'unset'}", "--hdfs-tunnel unset", "--report-only unset",
-                    ])
+            for workflow_name in ("nightly", "release-validation"):
+                workflow = (ROOT / f".github/workflows/{workflow_name}.yml").read_text()
+                matrix, later = workflow.split("id: single_matrix", 1)[1].split("      - name:", 1)
+                self.assertNotIn(f"secrets.{key}", later)
+                self.assertEqual(workflow.count(f"${{{{ secrets.{key} }}}}"), 1)
+                command = textwrap.dedent(matrix.split("        run: |", 1)[1])
+                command = command.replace("/tmp/terrasync-lab-tests.lock", "fixture.lock")
+                for value, old_anchor, old_pool in (
+                    (principals, "", ""), ("", "", ""), ("", "anchor", ""), ("", "", "pool"),
+                    (principals, "anchor", "pool"),
+                ):
+                    with self.subTest(workflow=workflow_name, new=bool(value), anchor=old_anchor, pool=old_pool):
+                        env = {"HOME": directory, "RUN_ID": workflow_name.split("-")[0] + "-fixture",
+                               "LAB_DXN_S3_ENDPOINT": "fixture", "LAB_DXN_S3_BUCKET": "fixture"}
+                        for secret, data in ((key, value), (anchor, old_anchor), (pool, old_pool)):
+                            binding = f"${{{{ secrets.{secret} }}}}"
+                            self.assertEqual(matrix.count(binding), 1)
+                            variable = matrix.split(binding)[0].splitlines()[-1].strip().removesuffix(":")
+                            env[variable] = data
+                        result = subprocess.run(["bash", "-eu", "-c", command], cwd=directory, env=env,
+                                                capture_output=True, text=True, timeout=10)
+                        if old_anchor or old_pool:
+                            self.assertEqual(result.returncode, 2, result.stderr)
+                            self.assertIn("cannot verify HDFS namespace identity", result.stderr)
+                            self.assertEqual(result.stdout, "")
+                        else:
+                            self.assertEqual(result.returncode, 0, result.stderr)
+                            self.assertEqual(result.stdout.splitlines(), [
+                                f"producer {value or 'unset'}", "--hdfs-tunnel unset", "--report-only unset",
+                            ])
 
     def test_hdfs_run_root_preserves_nameservice_case(self):
         command = (
@@ -765,6 +802,9 @@ def diagnostic(phase, role, cause_class, write_outcome="not_indicated", cause=No
 def save(state):
     receipt.write_text(json.dumps(state))
 
+if "hdfs" in args or args[0] == "--delete-hdfs-run":
+    assert os.environ["LAB_HDFS_EXPECTED_NAMENODE_PRINCIPALS"] == "nn/fixture@EXAMPLE"
+    assert "TS_SINGLE_HDFS_PRINCIPALS" not in os.environ
 if args[0] == "--delete-hdfs-run":
     record(args)
     if mode == "hdfs_cleanup_failure":
@@ -985,6 +1025,7 @@ class MatrixRunnerTest(unittest.TestCase):
         return status, report, events, stdout + reconcile_stdout, stderr + reconcile_stderr
 
     def test_64_cells_use_owned_paths_derived_from_cell_and_role(self):
+        self.env["TS_SINGLE_HDFS_PRINCIPALS"] = self.env.pop("LAB_HDFS_EXPECTED_NAMENODE_PRINCIPALS")
         with self.start("", lifecycle=True) as process:
             report, events, stdout, stderr = self.finish(process)
         self.assertEqual(process.returncode, 0, stderr)
