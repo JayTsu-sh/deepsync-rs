@@ -848,6 +848,14 @@ class SingleProcessMatrixTest(unittest.TestCase):
                     with self.assertRaisesRegex(ValueError, "schema_version"):
                         self.validator.validate_report(report)
 
+            (evidence / "local__local.json").unlink()
+            result = subprocess.run(
+                [str(ROOT / "tests/lab/reconcile-single-process-matrix.sh"), state.name, "--direct"],
+                env={**os.environ, "TS_SINGLE_STATE_ROOT": directory}, capture_output=True, timeout=15,
+            )
+            self.assertNotEqual(result.returncode, 0)
+            self.assertEqual(json.loads((evidence / "matrix.json").read_text())["status"], "failed")
+
     def test_report_only_never_certifies_contradictory_evidence(self):
         for change in ("duplicate_claim", "mixed_share"):
             with self.subTest(change=change), tempfile.TemporaryDirectory() as directory:

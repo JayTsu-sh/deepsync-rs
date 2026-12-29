@@ -492,7 +492,11 @@ def main(args):
         publish(evidence)
     elif command == "validation":
         run = read(evidence.parent / "run.json")
-        print("required" if phase_status(run) is None else "skipped")
+        required = phase_status(run) is None
+        # v3 只由发布端按原版本验收，直接恢复仍须返回验收失败。
+        if required and run["schema_version"] == 3 and read(evidence / "matrix.json").get("status") != "completed":
+            raise SystemExit("legacy matrix report failed validation")
+        print("required" if required else "skipped")
     elif command == "interrupt":
         interrupt(evidence)
     elif command == "cifs-cleanup-allowed":
