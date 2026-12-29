@@ -86,16 +86,25 @@ def index_deliveries(reports, jobs):
 
 def verify_counts(batches, job):
     # Transport order is irrelevant. A snapshot may grow until the first terminal batch.
-    previous = (0, 0)
+    previous = (0, 0, 0)
     terminal = False
     for key in sorted(k for k in batches if k[0] == job):
         row = batches[key]
-        counts = row["task_error_count"], row["detail"]["error_count"]
+        counts = row["task_error_count"], row["detail"]["error_count"], row.get("target_preserved_count", 0)
         if (any(type(v) is not int or v < prior for v, prior in zip(counts, previous))
                 or (terminal and (not row["is_final"] or counts != previous))):
             raise ValueError("inconsistent cumulative callback counts")
         previous, terminal = counts, row["is_final"]
-    return previous
+    return previous[:2]
+
+
+def verify_commit(finals, failed):
+    # The planned faults interrupt the work before publication. A generic
+    # process failure alone would not establish this outcome.
+    expected = "not_committed" if failed else "committed"
+    require(all(row.get("generation_commit_result") == expected for row in finals.values()),
+            "unexpected generation commit")
+    return expected
 
 
 def require(ok, field):

@@ -18,7 +18,7 @@ import tempfile
 import urllib.request
 from urllib.parse import parse_qs, urlsplit
 
-from remote_callback import attempt_diagnostics, capture, complete_summary, error_events, index_deliveries, verify_counts
+from remote_callback import attempt_diagnostics, capture, complete_summary, error_events, index_deliveries, verify_commit, verify_counts
 from fixtures.smb_tree import same_size_updates
 from object_fixture import Objects
 from hdfs_fixture import HdfsTree
@@ -166,11 +166,9 @@ def match_reports(sql, db, job_id, deliveries, *, failed=False):
     require(re.fullmatch("[a-zA-Z0-9_-]+", attempt), "attempt")
     if not failed:
         require(final["task_error_count"] == final["detail"]["error_count"] == 0, "unexpected error count")
-    outcome = "not_committed" if failed else "committed"
-    for row in received.values():
-        require(row["generation_commit_result"] == outcome, "attempt")
-        if job_id == "mig_result":
-            require(row["migration"]["execution_id"] == attempt, "migration attempt")
+    verify_commit(received, failed)
+    if job_id == "mig_result":
+        require(all(row["migration"]["execution_id"] == attempt for row in received.values()), "migration attempt")
     for retry in range(6):
         saved = archived_finals(sql, db, job_id, attempt)
         if saved == received:

@@ -27,7 +27,8 @@ def receipt(spec):
                 header = struct.pack(">6I", 17, 0, 2, 100003, 3, 17 if scan else 6)
                 data["rpc_hits"] = [dict(header=header.hex(), path=path, effect="delay" if delay else "reset",
                                          base_us=100, delayed_us=200)]
-        summary = dict(job_id=job, is_final=True, diagnostics_complete=True, task_error_count=0,
+        outcome = "not_committed" if failed else "committed"
+        summary = dict(generation_commit_result=outcome, job_id=job, is_final=True, diagnostics_complete=True, task_error_count=0,
                        detail=dict(error_count=failed), callback_identity=dict(identity, sequence=2))
         if not scan:
             summary["migration"] = dict(execution_id=identity["attempt_id"])
@@ -42,7 +43,7 @@ def receipt(spec):
             rows.extend([batch,batch])
         data["http_callbacks"][name] = rows
         data["ch_attempts"][name] = dict(identity, job_id=job, task_error_count=0, error_count=failed,
-                                          events=copy.deepcopy(events))
+                                          generation_commit_result=outcome, events=copy.deepcopy(events))
     return data
 
 
@@ -105,6 +106,25 @@ class RpcContracts(unittest.TestCase):
                 with self.subTest(case=case.id, defect=defect), self.assertRaises(ValueError):
                     check(bad)
 
+    def test_commit_outcome_is_required_on_both_sides(self):
+        for ident in ("FI_RPC-ISCAN_NFS3-0001", "FI_RPC-ISYNC_NFS3_NFS40-0001"):
+            case, = n.engine.select(self.cases, ident, {"fault_mode":"reset"})
+            original = receipt(case.raw)
+            for name, code in original["exits"].items():
+                if name not in original["ch_attempts"]:
+                    continue
+                for side in ("http", "archive", "both"):
+                    bad = copy.deepcopy(original)
+                    wrong = "committed" if code else "not_committed"
+                    if side != "http":
+                        bad["ch_attempts"][name]["generation_commit_result"] = wrong
+                    if side != "archive":
+                        rows = bad["http_callbacks"][name]
+                        for row in rows:
+                            row["generation_commit_result"] = wrong
+                    with self.subTest(name=name, side=side), self.assertRaises(ValueError):
+                        n.verify({"manifest":case.raw}, bad)
+
     def test_successful_delay_cannot_hide_a_failed_attempt(self):
         for case in n.engine.select(self.cases, filters={"fault_mode":"delay"}):
             data = receipt(case.raw)
@@ -125,10 +145,18 @@ class RpcContracts(unittest.TestCase):
         data = receipt(case.raw)
         data.update(job_id="fi_pwr_001", execution="resume-scan", resume_ms=3100,
                     interruption=dict(job_id="fi_pwr_001", execution="start-scan", progress=.3,
-                                      trigger_rows=300, exit_observed=True, exit_ms=3010, snapshot_ms=3050,
+                                      trigger_rows=300, epoch=7, exit_observed=True, exit_ms=3010, snapshot_ms=3050,
                                       generation_before=1, generation_at_snapshot=1,
                                       delete_detection_started=False, checkpoint=300, durable_rows=300))
         n.verify({"manifest":case.raw}, data)
+        for epoch in (None, True, 8, 7.5):
+            with self.assertRaises(ValueError):
+                n.verify({"manifest":case.raw}, dict(data, interruption=dict(data["interruption"], epoch=epoch)))
+        bad = copy.deepcopy(data)
+        bad["ch_attempts"]["resume-scan"]["round_id"] = "fi_pwr_001:8"
+        bad["http_callbacks"]["resume-scan"][0]["callback_identity"]["round_id"] = "fi_pwr_001:8"
+        with self.assertRaises(ValueError):
+            n.verify({"manifest":case.raw}, bad)
         reports = data["http_callbacks"]["start-scan"]
         for row in reports:
             row.update(task_error_count=1, detail=dict(error_count=0))

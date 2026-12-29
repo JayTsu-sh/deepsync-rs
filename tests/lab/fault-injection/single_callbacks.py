@@ -1,6 +1,7 @@
 """原始单进程清单以作业 ID 绑定单机表和每个进程独立的 HTTP 接收端。"""
 from remote_callback import (attempt_diagnostics, capture, complete_summary, error_events,
-                             index_deliveries, require, verify_counts)
+                             index_deliveries, require, verify_commit, verify_counts)
+from fault_steps import scan_epoch
 import nfs_rpc
 import re
 import copy
@@ -110,13 +111,15 @@ def verify(spec, data, fixture=None):
         require(not omitted, "omitted diagnostic")
         errors = error_events(summary, events)
         identity = dict(job_id=job, round_id=round_id, attempt_id=attempt)
+        failed = data["exits"][name] != 0
+        outcome = verify_commit(finals, failed)
         saved = archived[name]
         require(isinstance(saved, dict) and all(saved.get(k) == v for k,v in identity.items())
+                and saved.get("generation_commit_result") == outcome
                 and all(type(saved.get(k)) is int for k in ("task_error_count", "error_count"))
                 and (saved["task_error_count"], saved["error_count"]) == counts
                 and len(saved["events"]) == len(events)
                 and {event["event_id"]: event for event in saved["events"]} == events, "CH attempt mismatch")
-        failed = data["exits"][name] != 0
         if failed or (delay and step == processes[-1][0]):
             require(all(hit.get(k) == v for k,v in identity.items()), "foreign injection")
         if failed:
@@ -132,5 +135,6 @@ def verify(spec, data, fixture=None):
         else:
             require(counts == (0,0) and not errors, "recovered fault counted as error")
         if "interruption" in spec["keywords"]["verify"]:
+            require(round_id == f"{job}:{scan_epoch(data['interruption'])}", "foreign interruption round")
             expected = data["interruption"] if failed else data
             require(expected["execution"] == attempt and expected["job_id"] == job, "foreign interruption callback")

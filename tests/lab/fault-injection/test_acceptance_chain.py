@@ -101,6 +101,17 @@ class AcceptanceChain(unittest.TestCase):
         info = dict(progress, diagnostics=dict(batch, events=[kept, skip]))
         success = dict(last, target_preserved_count=1, skipped_count=1)
         self.assertEqual(evaluate([success, info, info], [skip, kept])[2:], ({}, {}))
+        initial = dict(info, target_preserved_count=1)
+        middle = dict(progress, callback_identity=dict(progress["callback_identity"], sequence=2))
+        final = dict(success, callback_identity=dict(success["callback_identity"], sequence=3))
+        for value in (0, True, 1, 2):
+            update = dict(middle, target_preserved_count=value)
+            rows = [final, update, initial, update]
+            if type(value) is int and value == 1:
+                evaluate(rows, [skip, kept])
+            else:
+                with self.assertRaises(ValueError):
+                    evaluate(rows, [skip, kept])
         for rows, journal in (([dict(last, diagnostics=batch)], [event]),
                               ([last, dict(progress, task_error_count=1)], []),
                               ([last, info], [kept, skip]), ([success, info], [skip]),

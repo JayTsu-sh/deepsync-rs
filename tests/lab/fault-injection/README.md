@@ -62,7 +62,7 @@ runner 预置 LISA_FI_DRIVER 可执行文件路径。调用 DRIVER prepare|run|r
 
 原始单进程扫描和迁移有四条清单要求 HTTP 证据。调度器为每个标注 `capture_callback` 的 spawn 分配独立回环端口，写入该步骤的 `env.LAB_SINGLE_CALLBACK_PORT`，并将检查项的 `callback_capture` 指向合并记录。外驱须逐步传递 env，使用本次带 `lab-fault-injection` 的 CLI，并确保子进程可访问调度器的回环接收端和检查项指定的文件。跨主机或独立网络命名空间需要控制端提供相应转发。原始 POST 还按步骤分别保存。验收直接读接收记录，逐轮比对作业、尝试、退出码、错误计数和无明细最终汇总，驱动返回的 checks 不能替代实收记录。双进程仍单独使用 `LAB_REMOTE_CALLBACK_PORT`。
 
-单进程外驱须按步骤名提供 ch_attempts，每个值来自独立 CH 查询，包含 job_id、round_id、attempt_id、task_error_count、error_count 和 events（原始诊断列表）。fault_observation 由注入端记录同一组身份和去重的受影响 paths。仅任务级断电或目标端故障可另记 task_error=true，必须有对应无路径诊断。永久 NFS RPC 错误必须逐路径核对。成功轮不得有错误，保留和跳过事件按产品语义核对。按序号比较累计计数，完全相同的重投只计算一次，终报各批计数须一致。
+单进程外驱须按步骤名提供 ch_attempts，每个值来自独立 CH 查询，包含 job_id、round_id、attempt_id、generation_commit_result、task_error_count、error_count 和 events（原始诊断列表）。这些用例在发布前注入故障，预期失败轮的 HTTP 各批终报与 CH 提交结果均须为 not_committed，成功轮均为 committed。提供 interruption 的续扫要求两次尝试的 round_id 均为 job_id:epoch，epoch 来自中断快照。fault_observation 由注入端记录同一组身份和去重的受影响 paths。仅任务级断电或目标端故障可另记 task_error=true，必须有对应无路径诊断。永久 NFS RPC 错误必须逐路径核对。成功轮不得有错误，保留和跳过事件按产品语义核对。按序号比较任务错误数、条目错误数及累计保留数，完全相同的重投只计算一次，终报各批计数须一致。
 
 ### NFSv3 增量故障
 
