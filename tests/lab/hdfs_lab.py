@@ -249,24 +249,19 @@ def locked(run_id, on_busy=None):
             "expected a private, runner-owned persistent state directory"
         )
 
-    def acquire(stream, mode):
-        if on_busy is None:
-            fcntl.flock(stream, mode)
-            return
-        while True:
-            try:
-                fcntl.flock(stream, mode | fcntl.LOCK_NB)
-                return
-            except BlockingIOError:
-                on_busy()
-
     # 锁文件独立于可被清理、重建的暂存目录。同一 ID 的所有操作始终锁同一 inode。
-    # 旧版 reconcile/sweep 仍会独占 registry.lock，新版之间只按运行 ID 互斥。
-    with (STATE / f".attempt-{run_id}.lock").open("a+") as attempt:
-        acquire(attempt, fcntl.LOCK_EX)
-        with (STATE / "registry.lock").open("a+") as registry:
-            acquire(registry, fcntl.LOCK_SH)
-            yield
+    with (STATE / f".attempt-{run_id}.lock").open("a+") as stream:
+        if on_busy is None:
+            fcntl.flock(stream, fcntl.LOCK_EX)
+        else:
+            # 启动时检查取消和期限，后台清理则跳过忙碌实例。
+            while True:
+                try:
+                    fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except BlockingIOError:
+                    on_busy()
+        yield
 
 
 def source_identity():
@@ -709,7 +704,6 @@ class AttemptBusy(Exception):
 def reconcile(run_id, *, cancelled=lambda: False, launcher=False, wait_deadline=None, sweep=False):
     def defer():
         raise AttemptBusy
-
 
     # 只有成功 claim 的启动器续租。所有观察者从同一份状态读取阶段期限。
     attempt = STATE / run_id

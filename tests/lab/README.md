@@ -605,7 +605,10 @@ Pending attempts without a startup deadline or proof of readiness can be
 cleaned up but cannot earn certification. The controller renews the lease
 while the worker queues and times execution separately. The workflow
 allows 225 minutes for this step within the existing 240-minute job.
-Reinstall the managed worker and unit together before running this revision.
+Drain existing attempts and stop old controllers and sweeps before updating
+the managed worker and unit together. Use the same revision for launch,
+reconciliation and the reaper. Different locking protocols cannot safely
+manage one attempt concurrently.
 Admission rejects the old `Type=exec` unit.
 
 Each attempt gets a private loopback ClickHouse server and data directory.
@@ -628,8 +631,7 @@ process creation can delay cancellation of that attempt before admission
 closes. Other attempts can still renew their leases. All state changes
 use the same per-ID lock file `.attempt-<run-id>.lock` beside the attempt
 directory. Keep it in place even if staging fails or cleanup removes the
-directory. Controllers also take a shared lock on `registry.lock` to
-exclude older controllers that still take an exclusive lock there.
+directory.
 Before committing a heartbeat the controller rechecks the
 previous lease, so a delayed write cannot revive an expired attempt. Each heartbeat uses
 the latest recorded execution start and service state under the attempt

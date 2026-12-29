@@ -892,13 +892,13 @@ class HdfsLabTest(unittest.TestCase):
         self.assertFalse(self.work.exists())
         self.assertEqual(self.record()["certification"], "ready")
 
-    def test_registry_is_a_valid_attempt_id_without_colliding_with_legacy_lock(self):
-        with self.controller.locked("registry", self.fail):
-            with (self.state / "registry.lock").open("a+") as legacy:
-                with self.assertRaises(BlockingIOError):
-                    fcntl.flock(legacy, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            with self.controller.locked(RUN_ID, self.fail):
-                pass
+    def test_registry_named_attempt_is_independent_of_other_ids_and_files(self):
+        self.state.mkdir(mode=0o700)
+        with (self.state / "registry.lock").open("a+") as unrelated:
+            fcntl.flock(unrelated, fcntl.LOCK_EX)
+            with self.controller.locked("registry", self.fail):
+                with self.controller.locked(RUN_ID, self.fail):
+                    pass
 
     def test_sweep_recovers_abandoned_caller_after_lease_expires(self):
         self.controller.claim(RUN_ID)
