@@ -17,10 +17,10 @@ args(action=loss):
   duration: "30s"           持续时长(hold 期间若 sender 进程消失则提前撤销)
   dest_dir: str             触发观测目录(递归;staging/最终文件均计入)
   source_dir: str           源目录(取最大文件 size 为阈值基准)
-  trigger: {min_pct, max_pct}  进度窗口:min_pct 达到即注入,超 max_pct 记警告仍注入
+  trigger: {min_pct, max_pct}  进度窗口:min_pct 达到即注入,超 max_pct 拒绝注入
   trigger_timeout_s: 300    等待触发的上限
   poll_ms: 200              轮询间隔
-  sender_patterns: [str]    /proc cmdline 子串;用于 hold 期间检测 sender 提前退出
+  sender_pid: int           引擎本轮启动的发送进程
 args(action=clear):
   port: int                 仅用于指纹核对与日志
 退出码:0 成功/已清理;1 环境不满足或注入失败(失败时尽力回滚)。
@@ -35,6 +35,7 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import re
 import os
 import shutil
 import subprocess
@@ -85,23 +86,22 @@ def max_dest_file_size(dest_dir: Path) -> int:
     return largest
 
 
-def sender_alive(patterns: list[str]) -> bool:
-    excluded = {os.getpid(), os.getppid()}
-    for entry in Path("/proc").iterdir():
-        if not entry.name.isdigit():
-            continue
-        pid = int(entry.name)
-        if pid in excluded:
-            continue
-        try:
-            cmdline = (entry / "cmdline").read_bytes().replace(b"\x00", b" ").decode("utf-8", errors="replace")
-        except OSError:
-            continue
-        if "netns-netem.py" in cmdline or "run-fault-case.py" in cmdline:
-            continue
-        if any(pattern in cmdline for pattern in patterns):
-            return True
-    return False
+def sender_alive(pid):
+    try:
+        return (Path("/proc") / str(pid) / "stat").read_bytes().rsplit(b") ", 1)[1][:1] != b"Z"
+    except (FileNotFoundError, ProcessLookupError):
+        return False
+
+
+def owner(port):
+    netns = os.readlink("/proc/self/ns/net")
+    if netns != os.environ.get("FI_PRIVATE_NETNS"):
+        return None
+    return [netns, os.environ["FI_CASE_ID"], os.environ["FI_RUN_ID"], port]
+
+
+def receipt():
+    return Path(os.environ["FI_EVIDENCE_DIR"]) / "netem-owner.json"
 
 
 def merge_measurements(update: dict) -> None:
@@ -136,16 +136,22 @@ def apply_partition(port: int, percent: int) -> list[str]:
         ("class", "add", "dev", DEV, "parent", HANDLE, "classid", DEFAULT_CLASS, "htb", "rate", "1000mbit"),
         ("qdisc", "add", "dev", DEV, "parent", LOSS_CLASS, "handle", LEAF_HANDLE, "netem", "loss", f"{percent}%"),
         ("filter", "add", "dev", DEV, "parent", HANDLE, "protocol", "ip", "u32",
-         "match", "ip", "dport", str(port), "0xffff", "classid", LOSS_CLASS),
+         "match", "ip", "protocol", "17", "0xff", "match", "ip", "dport", str(port), "0xffff", "classid", LOSS_CLASS),
     ]
+    binding = owner(port)
+    if not binding:
+        raise RuntimeError("missing private namespace")
     applied: list[str] = []
     for index, command in enumerate(commands):
         rc, out = run_tc(*command)
         if rc != 0:
             # 失败回滚:删除已挂的 root,避免留半成品状态
             if applied:
-                run_tc("qdisc", "del", "dev", DEV, "root")
+                do_clear(port)
             raise RuntimeError(f"tc {' '.join(command)} 失败(rc={rc}): {out}")
+        if index == 0:
+            with receipt().open("x") as file:
+                json.dump(binding, file)
         applied.append(command[0])
     return applied
 
@@ -160,7 +166,9 @@ def do_clear(port: int) -> int:
         print(f"clear: lo 无 qdisc(noqueue),已是干净状态;port={port}")
         merge_measurements({"cleared": True, "clear_note": "already-clean"})
         return 0
-    if not is_ours(state):
+    proof = receipt()
+    if (not owner(port) or not proof.is_file() or json.loads(proof.read_text()) != owner(port)
+            or not is_ours(state)):
         print(f"clear: lo root 非本 hook 所挂,拒绝删除共享状态:\n{state}", file=sys.stderr)
         return 1
     rc, out = run_tc("qdisc", "del", "dev", DEV, "root")
@@ -168,6 +176,9 @@ def do_clear(port: int) -> int:
         print(f"clear: tc qdisc del 失败: {out}", file=sys.stderr)
         return 1
     after = lo_root_state()
+    if "noqueue" not in after and after.strip():
+        return 1
+    proof.unlink()
     print(f"clear: 已撤销分区规则;port={port};清理后 lo: {after.splitlines()[0] if after else 'noqueue'}")
     merge_measurements({"cleared": True, "cleared_epoch": time.time()})
     return 0
@@ -184,10 +195,10 @@ def do_loss(spec: dict) -> int:
     max_pct = float(trigger.get("max_pct", 70))
     trigger_timeout = float(spec.get("trigger_timeout_s", 300))
     poll = max(0.05, float(spec.get("poll_ms", 200)) / 1000.0)
-    patterns = [str(p) for p in spec.get("sender_patterns", [])]
+    sender = spec["sender_pid"]
 
-    if os.geteuid() != 0:
-        print("需要 root/CAP_NET_ADMIN 才能操作 tc qdisc", file=sys.stderr)
+    if not owner(port):
+        print("必须由私有网络命名空间执行", file=sys.stderr)
         return 1
     if shutil.which("tc") is None:
         print("缺少 tc(iproute2)", file=sys.stderr)
@@ -224,6 +235,8 @@ def do_loss(spec: dict) -> int:
           f"({min_pct}% x 源最大文件 {largest_source});等待 {trigger_wait_ms}ms"
           +(";警告:已超出 max_pct 窗口才观察到" if overshoot else ""))
 
+    if overshoot or not sender_alive(sender):
+        return 1
     try:
         apply_partition(port, percent)
     except RuntimeError as exc:
@@ -240,12 +253,8 @@ def do_loss(spec: dict) -> int:
     hold_start = time.monotonic()
     while True:
         elapsed = time.monotonic() - hold_start
-        if patterns:
-            if not sender_alive(patterns):
-                gone_after_ms = int(elapsed * 1000)
-                print(f"sender 进程已消失(注入后 {gone_after_ms}ms),撤销分区")
-                break
-        elif elapsed >= duration:
+        if not sender_alive(sender):
+            gone_after_ms = int(elapsed * 1000)
             break
         if elapsed >= max_hold:
             print(f"保持分区已达上限 {max_hold:.0f}s,sender 仍未退出,撤销分区(用例将如实失败)")
@@ -253,12 +262,10 @@ def do_loss(spec: dict) -> int:
         time.sleep(min(poll, 0.5))
     hold_actual_s = time.monotonic() - hold_start
 
-    rc, out = run_tc("qdisc", "del", "dev", DEV, "root")
-    if rc != 0:
-        print(f"撤销失败(需人工清理 lo): {out}", file=sys.stderr)
-        merge_measurements({"injection_leftover": True})
+    rc, stats = run_tc("-s", "qdisc", "show", "dev", DEV)
+    match = re.search(r"qdisc netem 20:.*?dropped (\d+)", stats, re.S)
+    if do_clear(port) or rc or not match or int(match[1]) == 0 or gone_after_ms is None:
         return 1
-    print(f"已撤销分区规则;lo 恢复: {out.splitlines()[0] if out else 'noqueue'}")
 
     merge_measurements({
         "injection_target": f"{DEV} u32 dport={port} (HTB class {LOSS_CLASS} netem leaf)",
@@ -267,6 +274,7 @@ def do_loss(spec: dict) -> int:
         "trigger_threshold_bytes": threshold,
         "trigger_wait_ms": trigger_wait_ms,
         "trigger_window_overshoot": overshoot,
+        "hits": int(match[1]),
         "inject_epoch": inject_epoch,
         "hold_s": hold_actual_s,
         "hold_config_s": duration,

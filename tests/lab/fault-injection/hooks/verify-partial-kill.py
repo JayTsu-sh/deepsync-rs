@@ -2,7 +2,7 @@
 """中断现场校验:读取 $FI_EVIDENCE_DIR/measurements.json,验证强杀发生在传输中途。
 
 args {total_bytes, final_name}:
-  - killed_pids 非空
+  - 两个不同的子进程均由 SIGKILL 终止
   - 0 < trigger_size < total_bytes(触发文件未传完)
   - final_existed_at_kill[final_name] 为 false(最终文件未原子落盘)
 exit 0 现场成立;1 不成立。
@@ -29,8 +29,10 @@ def main() -> int:
         return 1
     measurements = json.loads(measurements_path.read_text(encoding="utf-8"))
     problems = []
-    if not measurements.get("killed_pids"):
-        problems.append("killed_pids 为空")
+    pids = measurements.get("killed_pids", [])
+    if (len(pids) != 2 or len(set(pids)) != 2 or not all(type(p) is int and p > 0 for p in pids)
+            or measurements.get("exit_codes") != [-9, -9]):
+        problems.append("未确认双方均被强杀")
     trigger_size = measurements.get("trigger_size")
     if not (isinstance(trigger_size, int) and 0 < trigger_size < total_bytes):
         problems.append(f"trigger_size={trigger_size} 不满足 0 < size < {total_bytes}")

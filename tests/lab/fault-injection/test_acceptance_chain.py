@@ -25,6 +25,7 @@ class AcceptanceChain(unittest.TestCase):
                     env = dict(FI_NET_002_PORT_R1="49323", FI_NET_002_PORT_R2="49324",
                                FI_LOCK_FILE=d+"/lock", FI_SUITE_REPORT=d+"/report")
                     with patch.dict(os.environ, env), patch.object(engine, "EVIDENCE_ROOT", root), \
+                            patch.object(nightly.local_scope, "dispatch", side_effect=lambda e,c,v: e.run_case(c,v)), \
                             patch.object(engine, "preflight", return_value=([], [])), \
                             patch.object(engine, "execute_steps", return_value=[dict(name="task", status=task)],
                                          side_effect=ValueError() if task=="exception" else None), \

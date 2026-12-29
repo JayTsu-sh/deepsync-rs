@@ -30,7 +30,7 @@
       "preconditions": [
         "lab-lock",
         "tc",
-        "nsenter",
+        "private-netns",
         "python3"
       ],
       "budget": {
@@ -140,9 +140,7 @@
             "source_dir": "${DATASET_DIR}/source",
             "trigger_timeout_s": 300,
             "poll_ms": 200,
-            "sender_patterns": [
-              "${SYNC_ID_R1}"
-            ]
+            "sender": "sender-round1"
           },
           "trigger": {
             "kind": "transfer-progress",
@@ -923,13 +921,9 @@
         },
         {
           "name": "kill-both",
-          "kind": "hook",
-          "hook": "process-kill",
+          "kind": "interrupt",
+          "targets": ["sender-r1", "receiver-r1"],
           "args": {
-            "pid_patterns": [
-              "--id ${SYNC_ID_R1}",
-              "serve --listen ${RECEIVER_ADDR_R1}"
-            ],
             "watch_dir": "${WORK_DIR}/dest",
             "watch_min_bytes": 2097152,
             "final_names": [

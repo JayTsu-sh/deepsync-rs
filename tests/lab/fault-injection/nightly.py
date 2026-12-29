@@ -5,6 +5,7 @@ import signal
 import time
 from collections import Counter
 import lab_session
+import local_scope
 from lab_session import RestoreFailed
 import guest_session
 import guest_storage
@@ -484,7 +485,7 @@ def run_selected(cases, overrides):
             summary.update(c, "running")
         if c.id in LOCAL:
             try:
-                result = engine.run_case(c, overrides)
+                result = local_scope.dispatch(engine, c, overrides)
             except RestoreFailed:
                 if summary:
                     summary.update(c, "failed", restore_failed=True)

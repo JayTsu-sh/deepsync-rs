@@ -1,0 +1,46 @@
+import importlib.util
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+from types import SimpleNamespace
+from unittest.mock import patch
+
+import nightly
+
+engine = nightly.engine
+spec = importlib.util.spec_from_file_location("netem", engine.HOOK_DIR / "netns-netem.py")
+netem = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(netem)
+
+
+class LocalScope(unittest.TestCase):
+    def test_unowned_htb_never_removed(self):
+        with tempfile.TemporaryDirectory() as d, patch.dict(os.environ, FI_EVIDENCE_DIR=d), \
+                patch.object(netem, "lo_root_state", return_value="qdisc htb 1: root refcnt 2"), \
+                patch.object(netem, "run_tc", return_value=(0, "")) as tc:
+            self.assertNotEqual(netem.do_clear(49323), 0)
+            tc.assert_not_called()
+
+    def test_both_owned_children_must_exit_by_signal(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            (root/"payload").write_bytes(b"partial")
+            steps = [dict(kind="spawn", name=name, command=[sys.executable, "-c", "import time;time.sleep(10)"])
+                     for name in ("sender", "receiver")]
+            steps.append(dict(kind="interrupt", targets=["sender","receiver"], args=dict(
+                watch_dir=d, watch_min_bytes=2, final_names=["final"], timeout_s=2)))
+            variables = {"WORK_DIR":d}
+            results = engine.execute_steps(SimpleNamespace(steps=steps), variables, root, time.monotonic()+4)
+            self.assertEqual(results[2]["status"], "passed")
+            evidence = json.loads((root/"measurements.json").read_text())
+            self.assertCountEqual(evidence["killed_pids"], [r["pid"] for r in results[:2]])
+            self.assertEqual(evidence["exit_codes"], [-9, -9])
+            steps[0]["command"] = [sys.executable, "-c", "raise SystemExit(1)"]
+            steps.insert(1,dict(kind="expect-exit",spawn="sender",expect={"nonzero":True}))
+            results = engine.execute_steps(SimpleNamespace(steps=steps), variables, root, time.monotonic()+4)
+            self.assertEqual(results[3]["status"], "failed")

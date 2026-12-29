@@ -1,6 +1,6 @@
 # Nightly 故障验收
 
-由 .github/workflows/nightly.yml 在专用 deepsync-isolated-lab runner 上串行运行 nightly.py。需要独占网络命名空间、tc 权限、预装 Rust 和带外控制器。禁止把共享 VM 104 或共享集群绑定到该 runner。历史工作区副本只用于查阅旧证据。
+由 .github/workflows/nightly.yml 在专用 deepsync-isolated-lab runner 上串行运行 nightly.py。需要预装 Rust 和带外控制器。本地 QUIC 分区使用 unshare 创建独立用户、PID 和网络命名空间，要求 runner 支持非特权用户命名空间并安装 ip 与 tc。仅在私有 lo 上操作，核实丢包计数，禁止回退到宿主网络。禁止把共享 VM 104 或共享集群绑定到该 runner。历史工作区副本只用于查阅旧证据。
 
 清单共 360 个编号，含 48 个正常用例、311 个故障用例、1 个元用例。3 个使用本地引擎，其余 357 个走隔离驱动。coverage.py 只统计 manifest 设计，执行状态看本次 CI 日志和 verdict。缺失驱动返回非零。未部署驱动前不可宣称具备集群验收能力。
 

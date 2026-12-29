@@ -270,7 +270,7 @@ coverage.py 从同一清单统计设计覆盖。正常用例单列在 normal_cas
   (双进程无库),`gate=nightly`
 - 测试目的:QUIC 传输路径分区后 Sender 有界非零退出(不 hang)且日志故障信息准确;分区恢复后
   `--resume` 重跑收敛到与源完全一致,目标无续迁残留。
-- 前置条件:D3 数据集;双方二进制启用 `lab-fault-injection`;`tc` 权限(lo 丢包机制,root);不启动任何数据库。
+- 前置条件:D3 数据集;双方二进制启用 `lab-fault-injection`;允许非特权用户创建独立用户、PID 和网络命名空间，并安装 ip、tc 和 unshare;不启动任何数据库。
 - 测试手段:Receiver `serve` → Sender `sync --remote --resume --qos 64KiB/s --block-size 64KiB` →
   `netns-netem` hook 事件触发(dest 最大文件 ≥ 源最大文件 40%)注入 lo HTB+netem loss 100%
   (u32 dport 过滤,只丢发往测试端口的 UDP)hold 30s 至 sender 进程消失 → 撤销 → 重启 Receiver
@@ -325,7 +325,7 @@ coverage.py 从同一清单统计设计覆盖。正常用例单列在 normal_cas
   重启后 `--resume` 最终收敛，不要求复用前缀。
 - 前置条件:`python3`、`DEEPSYNC_BIN`(启用 `lab-fault-injection`);无数据库、无 lab 凭据,任何机器可跑。
 - 测试手段:第 1 轮 Receiver `serve` + Sender `sync --remote --qos 64KiB/s --block-size 64KiB`
-  传 6MiB 大文件;`process-kill` hook 轮询 /proc 观测目标端 `.deepsync-part` staging 文件,
+  传 6MiB 大文件;引擎持有双方子进程，`interrupt` 步骤观测目标端 staging 文件,
   写入 ≥2MiB 时 SIGKILL 双方(事件触发,非 sleep 定时);第 2 轮重启双方并 `--resume`。
 - 期望结果:kill 证据含触发阈值、双 PID 与 `detection_ms`;resume 后目标与源全量一致
   (6 文件 / 6293632 字节);D3 独立校验通过;无残留半文件。

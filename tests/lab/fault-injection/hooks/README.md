@@ -21,13 +21,16 @@ python3 hooks/<name>.py --args '<json>'
 
 | hook | 用途 | 支撑用例 |
 | --- | --- | --- |
-| `process-kill` | 事件触发 SIGKILL:评估 trigger,扫描 /proc 匹配目标进程并强杀,写 measurements | FI_PRC-CSYNC_LOC_LOC-0001 |
+引擎的 `interrupt` 步骤仅在目标达到阈值后终止本轮持有的两个子进程，并在 measurements 记录两端的 PID 和退出信号。
+
+| hook | 用途 | 支撑用例 |
+|---|---|---|
 | `wait-file` | 等待证书等就绪文件出现(有界超时) | FI_PRC-CSYNC_LOC_LOC-0001 等 |
 | `verify-target-bytes` | 校验目标目录与源逐文件 SHA-256 一致 | FI_PRC-CSYNC_LOC_LOC-0001 等 |
 | `verify-partial-kill` | 校验强杀证据:staging 阈值、被杀 PID 列表、detection_ms | FI_PRC-CSYNC_LOC_LOC-0001 |
-| `netns-netem` | tc 丢包注入/撤销:lo 根 HTB + netem loss 子类 + u32 dport 过滤器(只丢发往目标端口的 UDP);事件触发(目标目录最大文件达阈值)、幂等撤销、拒绝动 foreign qdisc;跨主机/netns 形态未覆盖 | FI_NET-FSYNC_NFS3_LOC-0001 |
-| `verify-fault-detection` | 校验 sender 日志命中故障签名且无成功标记(可选对 inject_epoch 做时序预算校验) | FI_NET-FSYNC_NFS3_LOC-0001 |
-| `verify-resume-convergence` | 断点续迁收敛式校验:目标目录无 `.deepsync-part` 残留 + round2 sender 日志无 `Error:` 行(权威语义见 remote_process_e2e resume e2e:只保证收敛,不断言前缀复用) | FI_NET-FSYNC_NFS3_LOC-0001 |
+| `netns-netem` | tc 丢包注入/撤销:lo 根 HTB + netem loss 子类 + u32 dport 过滤器(只丢发往目标端口的 UDP);事件触发(目标目录最大文件达阈值)、幂等撤销、拒绝动 foreign qdisc;跨主机/netns 形态未覆盖 | FI_NET-FSYNC_LOC_LOC-0001 |
+| `verify-fault-detection` | 校验 sender 日志命中故障签名且无成功标记(可选对 inject_epoch 做时序预算校验) | FI_NET-FSYNC_LOC_LOC-0001 |
+| `verify-resume-convergence` | 断点续迁收敛式校验:目标目录无 `.deepsync-part` 残留 + round2 sender 日志无 `Error:` 行(权威语义见 remote_process_e2e resume e2e:只保证收敛,不断言前缀复用) | FI_NET-FSYNC_LOC_LOC-0001 |
 
 ## 待实现清单(按 preflight blocker 排序)
 

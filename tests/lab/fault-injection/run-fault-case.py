@@ -20,7 +20,7 @@
 模板变量(优先级 --var > 内置 > 环境变量):
   ${ENGINE_DIR} ${EVIDENCE_DIR} ${WORK_DIR} ${RUN_ID} ${CASE_ID} ${DATASET_DIR} ${DEEPSYNC_BIN}
 
-step 种类: spawn / expect-exit / hook / sleep
+step 种类: spawn / expect-exit / interrupt / hook / sleep
 check 种类: command / hook
 hook 契约: hooks/<name>.py 接收 --args '<json>'(已模板解析);环境变量 FI_EVIDENCE_DIR /
 FI_CASE_ID / FI_RUN_ID / FI_HOOK;exit 0 为通过;可向 EVIDENCE_DIR 写 measurements.json
@@ -34,6 +34,7 @@ trigger 条件原样传给 hook,由 hook 自行评估(必须事件触发,禁止 
 from __future__ import annotations
 
 from lab_session import RestoreFailed
+from local_scope import interrupt
 import argparse
 import fcntl
 import json
@@ -57,7 +58,7 @@ EVIDENCE_ROOT = ENGINE_DIR / "evidence"
 GATES = ("ci", "nightly", "release", "manual")
 REQUIRED_KEYWORDS = ("phase", "fault_layer", "fault_point", "fault_mode", "protocol_path",
                      "ch_deployment", "verify", "dataset")
-STEP_KINDS = ("spawn", "expect-exit", "hook", "sleep")
+STEP_KINDS = ("spawn", "expect-exit", "interrupt", "hook", "sleep")
 CHECK_KINDS = ("command", "hook")
 MEASUREMENT_KEYS = ("detection_ms", "recovery_ms", "cancel_ms", "injection_target", "injection_method")
 VAR_RE = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}")
@@ -235,7 +236,7 @@ NATIVE_PRECONDITIONS = {
     "python3": lambda: True,
     "docker": lambda: shutil.which("docker") is not None,
     "tc": lambda: shutil.which("tc") is not None,
-    "nsenter": lambda: shutil.which("nsenter") is not None,
+    "private-netns": lambda: bool(shutil.which("unshare") and shutil.which("ip")),
 }
 
 
@@ -277,6 +278,10 @@ def validate_structure(case: Case) -> List[str]:
                 problems.append(f"step {name}: expect-exit 必须引用先前定义的 spawn(得到 {step.get('spawn')!r})")
             if not isinstance(step.get("expect"), dict):
                 problems.append(f"step {name}: expect 必须是对象")
+        elif kind == "interrupt":
+            targets = step.get("targets", [])
+            if len(targets) != 2 or len(set(targets)) != 2 or not set(targets) <= spawn_names:
+                problems.append(f"step {name}: interrupt 必须引用两个不同的本轮进程")
         elif kind == "hook" and not step.get("hook"):
             problems.append(f"step {name}: 缺少 hook 名称")
         elif kind == "sleep":
@@ -444,8 +449,14 @@ def execute_steps(case: Case, variables: Dict[str, str], evidence_dir: Path, dea
                                 record.update(status="failed", detail="期望非零退出码,实际 0")
                         except subprocess.TimeoutExpired:
                             record.update(status="failed", detail=f"timeout {within}s: {reap(process)}")
+                elif kind == "interrupt":
+                    targets = [spawned[key]["process"] for key in step["targets"]]
+                    reason = interrupt(targets, deep_resolve(step["args"], variables), evidence_dir, deadline)
+                    record.update(status="failed" if reason else "passed", detail=reason or "")
                 elif kind == "hook":
                     args = deep_resolve(step.get("args", {}), variables)
+                    if step["hook"] == "netns-netem" and args.get("action") == "loss":
+                        args["sender_pid"] = spawned[args.pop("sender")]["process"].pid
                     if step.get("trigger") is not None:
                         args = dict(args)
                         args["trigger"] = deep_resolve(step["trigger"], variables)
@@ -466,6 +477,8 @@ def execute_steps(case: Case, variables: Dict[str, str], evidence_dir: Path, dea
             except Exception as exc:  # 引擎容错:记录后继续产出 verdict
                 record.update(status="error", detail=f"{type(exc).__name__}: {exc}")
             record["duration_ms"] = int((time.monotonic() - started) * 1000)
+            if record["status"] in ("failed", "error", "blocked"):
+                break
     finally:
         for target in spawned.values():
             process = target["process"]
