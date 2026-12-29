@@ -60,6 +60,8 @@ runner 预置 LISA_FI_DRIVER 可执行文件路径。调用 DRIVER prepare|run|r
 
 原 9 条清单中委托外部驱动的 6 条故障用例须返回实际命中次数 `hits`、最终退出码 `exit_code` 及 `exits`。其中 `exits` 以每个 expect-exit 对应的 spawn 名称为键，值为实测整数退出码，覆盖基线、故障及恢复。D5 另报实际 `size_mib`、`part_mib` 和 `CompleteMultipartUpload_503`。缺项、未命中或各轮结果与清单不符均失败。
 
+原始单进程扫描和迁移有四条清单要求 HTTP 证据。调度器为每个标注 `capture_callback` 的 spawn 分配独立回环端口，写入该步骤的 `env.LAB_SINGLE_CALLBACK_PORT`，并将检查项的 `callback_capture` 指向合并记录。外驱须逐步传递 env，使用本次带 `lab-fault-injection` 的 CLI，并确保子进程可访问调度器的回环接收端和检查项指定的文件。跨主机或独立网络命名空间需要控制端提供相应转发。原始 POST 还按步骤分别保存。验收直接读接收记录，逐轮比对作业、尝试、退出码、错误计数和无明细最终汇总，驱动返回的 checks 不能替代实收记录。双进程仍单独使用 `LAB_REMOTE_CALLBACK_PORT`。
+
 ## 数据集和驱动返回值
 
 ```bash

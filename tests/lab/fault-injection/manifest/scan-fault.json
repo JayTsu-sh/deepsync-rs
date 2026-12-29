@@ -85,7 +85,8 @@
             "--resume",
             "${SCAN_SOURCE}"
           ],
-          "log": "workload-scan.log"
+          "log": "workload-scan.log",
+          "capture_callback": true
         },
         {
           "name": "inject-poweroff",
@@ -97,7 +98,7 @@
           "trigger": {
             "kind": "ch-observed-window",
             "database": "fi_pwr_001",
-            "table": "scan_resume_resume_case",
+            "table": "scan_resume_fi_pwr_001",
             "min_pct": 30,
             "max_pct": 90
           },
@@ -119,10 +120,10 @@
           "args": {
             "database": "fi_pwr_001",
             "tables": [
-              "scan_resume_resume_case",
-              "base_resume_case",
-              "state_resume_case",
-              "incremental_resume_case"
+              "scan_resume_fi_pwr_001",
+              "base_fi_pwr_001",
+              "state_fi_pwr_001",
+              "incremental_fi_pwr_001"
             ],
             "out": "ch-dump"
           },
@@ -160,7 +161,8 @@
             "--resume",
             "${SCAN_SOURCE}"
           ],
-          "log": "workload-resume.log"
+          "log": "workload-resume.log",
+          "capture_callback": true
         },
         {
           "name": "wait-resume",
@@ -268,7 +270,6 @@
       "notes": [
         "只允许隔离环境,禁止使用共享 VM 104",
         "SCAN_SOURCE 必须由环境提供为被停 VM 上的 NFS 导出路径(无本地缺省);本地 D1 树仅用于数据集身份校验",
-        "CLI 侧 callback 接线待确认:scan 子命令当前不直接设置 callback_url(lab 用库入口 LAB_SCAN_CALLBACK_*);实现 callback-error-count 校验前需先解决接线或改用库入口",
         "识别后恢复须满足故障约束的约 3 秒扫描窗口;检测/恢复耗时由 hook 写入 measurements.json"
       ]
     },
@@ -368,7 +369,8 @@
             "kind": "ch-observed-window",
             "database": "fi_scan_net_003",
             "min_pct": 30,
-            "max_pct": 90
+            "max_pct": 90,
+            "table": "scan_resume_fi_scan_net_003"
           },
           "log": "inject.log"
         },
@@ -579,7 +581,8 @@
             "--resume",
             "${SCAN_SOURCE}"
           ],
-          "log": "workload-incremental.log"
+          "log": "workload-incremental.log",
+          "capture_callback": true
         },
         {
           "name": "inject-rpc-fault",
@@ -597,7 +600,8 @@
             "kind": "ch-observed-window",
             "database": "fi_scan_rpc_002",
             "min_pct": 30,
-            "max_pct": 90
+            "max_pct": 90,
+            "table": "scan_resume_fi_scan_rpc_002"
           },
           "log": "inject.log"
         },
@@ -633,7 +637,8 @@
             "--resume",
             "${SCAN_SOURCE}"
           ],
-          "log": "workload-resume.log"
+          "log": "workload-resume.log",
+          "capture_callback": true
         },
         {
           "name": "wait-resume",
@@ -720,8 +725,7 @@
       "notes": [
         "nfs_fault_rpc.py 位于 data-mover-rs,经 LAB_DATA_MOVER_ROOT 复用",
         "SCAN_SOURCE 缺省为本地 D1 树;真实 NFS 导出用环境变量覆盖,此时 RPC 故障注入才有意义",
-        "瞬态故障只记日志不增 error_count;永久故障才计错并进 callback(故障约束口径)",
-        "callback 接线待确认,同 FI_PWR-FSCAN_NFS3-0001"
+        "瞬态故障只记日志不增 error_count;永久故障才计错并进 callback(故障约束口径)"
       ]
     }
   ]

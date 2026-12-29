@@ -11,6 +11,8 @@
 // 标准库
 use app::error::Result as AppResult;
 use app::scan::ScanRequest;
+#[cfg(feature = "lab-fault-injection")]
+use app::{callback::CallbackEndpoint, error::AppError};
 use std::fs;
 #[cfg(feature = "remote")]
 use std::net::SocketAddr;
@@ -37,6 +39,27 @@ use {
 
 // 内部模块
 use crate::error::{CliError, Result};
+
+/// 实验室只允许本机临时接收端。单进程和远端发送端分别选择自己的端口。
+#[cfg(feature = "lab-fault-injection")]
+fn lab_callback(remote: bool) -> Result<Option<CallbackEndpoint>> {
+    let name = if remote {
+        "LAB_REMOTE_CALLBACK_PORT"
+    } else {
+        "LAB_SINGLE_CALLBACK_PORT"
+    };
+    let Some(value) = std::env::var_os(name) else {
+        return Ok(None);
+    };
+    let port = value
+        .to_str()
+        .and_then(|v| v.parse::<u16>().ok())
+        .filter(|port| *port != 0)
+        .ok_or_else(|| CliError::InvalidParameter(format!("invalid {name}")))?;
+    Ok(Some(
+        CallbackEndpoint::parse(&format!("http://127.0.0.1:{port}/callback")).map_err(AppError::from)?,
+    ))
+}
 
 /// Ctrl+C 只请求停止调度，已发出的操作和终态归档仍由任务收尾。
 async fn run_interruptible<T, F: Future<Output = AppResult<T>>>(
@@ -205,6 +228,10 @@ pub async fn scan_cmd(
     if resume && !config.database.enabled {
         return Err(CliError::InvalidParameter("扫描 --resume 需要启用 ClickHouse".into()));
     }
+    #[cfg(feature = "lab-fault-injection")]
+    let callback_url = lab_callback(false)?;
+    #[cfg(not(feature = "lab-fault-injection"))]
+    let callback_url = None;
     let job_dir = prepare_job("scan", job_id)?;
     run_interruptible(ctrl_c(), |cancel| {
         scan(
@@ -219,7 +246,7 @@ pub async fn scan_cmd(
                 exclude: &effective_exclude,
                 command: raw_command_line,
                 cancel,
-                callback_url: None,
+                callback_url,
                 concurrency: None,
             },
             config,
@@ -312,21 +339,10 @@ pub async fn sync_cmd(
         package_depth: package_depth.unwrap_or(0),
         raw_command_line,
         #[cfg(all(feature = "lab-fault-injection", feature = "remote"))]
-        progress_callback_url: if remote.is_some() {
-            std::env::var("LAB_REMOTE_CALLBACK_PORT")
-                .ok()
-                .map(|value| {
-                    let port = value
-                        .parse::<u16>()
-                        .map_err(|_| CliError::InvalidParameter("invalid LAB_REMOTE_CALLBACK_PORT".to_string()))?;
-                    app::callback::CallbackEndpoint::parse(&format!("http://127.0.0.1:{port}/callback"))
-                        .map_err(|err| CliError::InvalidParameter(err.to_string()))
-                })
-                .transpose()?
-        } else {
-            None
-        },
-        #[cfg(not(all(feature = "lab-fault-injection", feature = "remote")))]
+        progress_callback_url: lab_callback(remote.is_some())?,
+        #[cfg(all(feature = "lab-fault-injection", not(feature = "remote")))]
+        progress_callback_url: lab_callback(false)?,
+        #[cfg(not(feature = "lab-fault-injection"))]
         progress_callback_url: None,
         transfer_mode: TransferMode::from_resume(resume),
         delete_target,

@@ -19,7 +19,7 @@ QUIC_DISCONNECT = re.compile(
 
 
 @contextmanager
-def capture(directory):
+def capture(directory, combined=None):
     class Receiver(BaseHTTPRequestHandler):
         timeout = 3
 
@@ -35,13 +35,16 @@ def capture(directory):
                 with (directory / "error-times.jsonl").open("a") as observations:
                     print(json.dumps([report["callback_identity"]["attempt_id"], time.monotonic_ns() // 1000000]),
                           file=observations)
-            with (directory / "callback.jsonl").open("a") as output:
-                print(json.dumps(report), file=output)
+            line = json.dumps(report) + "\n"
+            for path in (directory/"callback.jsonl", combined):
+                if path is not None:
+                    with path.open("a") as output:
+                        output.write(line)
             self.send_response(204)
             self.end_headers()
 
     with HTTPServer(("127.0.0.1", 0), Receiver) as server:
-        thread = Thread(target=server.serve_forever, daemon=True)
+        thread = Thread(target=server.serve_forever, args=(0.05,), daemon=True)
         thread.start()
         try:
             yield str(server.server_port)

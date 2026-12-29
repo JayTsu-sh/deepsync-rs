@@ -258,6 +258,11 @@ def validate_structure(case: Case) -> List[str]:
     for key, value in case.variables.items():
         if not isinstance(key, str) or not isinstance(value, str):
             problems.append(f"variables.{key}: 必须为字符串键值")
+    import single_callbacks
+    try:
+        single_callbacks.validate(case.raw)
+    except (KeyError, IndexError, TypeError, ValueError, AttributeError):
+        problems.append("invalid single-process callback or scan table binding")
     spawn_names = set()
     for position, step in enumerate(case.steps):
         name = step.get("name") or f"step-{position}"

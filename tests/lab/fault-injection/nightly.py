@@ -6,6 +6,7 @@ import time
 from collections import Counter
 import lab_session
 import local_scope
+import single_callbacks
 from lab_session import RestoreFailed
 import guest_session
 import guest_storage
@@ -211,6 +212,8 @@ def verify(case, data, fixture=None, *, budget=None):
         if spec["id"] == "FI_PWR-FSYNC_NFS3_LOC-0001":
             require(len(data["offline"]) == 1 and data["offline"][0] in range(3), "offline node")
             verify_power(dict(role="before-start", node=data["offline"][0]), data)
+        if "callback-error-count" in spec["keywords"]["verify"]:
+            single_callbacks.verify(spec, data)
         if "CIFS_S3" in spec["id"]:
             verify_uploads(data)
         return
@@ -418,7 +421,8 @@ def isolated(driver, case, evidence=None):
         evidence = engine.EVIDENCE_ROOT / uuid.uuid4().hex / spec.get("id", "driver")
     evidence.mkdir(mode=0o700, parents=True)
     (evidence / "case.json").write_text(json.dumps(case))
-    with driver_work() as work:
+    with driver_work() as work, contextlib.ExitStack() as listeners:
+        case, observations = single_callbacks.bind(listeners, case, evidence)
         if "scenario" in spec or "D2" in spec.get("keywords", {}).get("dataset", []):
             root = Path(work) / "dataset"
             digest = prepare(root, spec["keywords"]["dataset"])
@@ -428,6 +432,8 @@ def isolated(driver, case, evidence=None):
         def call(action, timeout):
             out = run_driver([driver, action, work], input=json.dumps(case), timeout=timeout)
             result = json.loads(out.stdout)
+            if action == "run" and observations:
+                result["http_callbacks"] = single_callbacks.read(observations)
             (evidence / (action + ".json")).write_text(json.dumps(result))
             return result
 

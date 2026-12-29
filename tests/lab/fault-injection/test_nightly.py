@@ -99,6 +99,9 @@ class Contracts(unittest.TestCase):
                     exit_code=0, exits={"round1-sync":1,"round2-sync":0}, hits=1,
                     size_mib=64, part_mib=8, CompleteMultipartUpload_503=1, list_operation="ListMultipartUploads",
                     run_prefix="run/")
+        data["http_callbacks"] = {k: [dict(job_id="fi_pair_004", is_final=True,
+            callback_identity=dict(round_id=k, attempt_id=k, sequence=1), diagnostics_complete=True,
+            task_error_count=v, detail=dict(error_count=0))] for k,v in data["exits"].items()}
         page = dict(Prefix="run/", Uploads=[], IsTruncated=False)
         first = dict(page, IsTruncated=True, NextKeyMarker="run/a", NextUploadIdMarker="id")
         last = dict(page, KeyMarker="run/a", UploadIdMarker="id")
@@ -198,6 +201,10 @@ class Contracts(unittest.TestCase):
                         if name.startswith("FI_NET") else {"build-d1":0, "start-incremental":1, "resume-incremental":0})
             with self.assertRaisesRegex(ValueError, "timing"):
                 n.verify(dict(manifest=spec), data)
+            if name.startswith("FI_RPC"):
+                data["http_callbacks"] = {k: [dict(job_id="fi_scan_rpc_002", is_final=True,
+                    callback_identity=dict(round_id="r", attempt_id=k, sequence=1), diagnostics_complete=True,
+                    task_error_count=v, detail=dict(error_count=0))] for k,v in data["exits"].items() if k!="build-d1"}
             data.update(injected_ms=0, detected_ms=30000, recovered_or_stopped_ms=33000)
             n.verify(dict(manifest=spec), data)
             with self.assertRaises(ValueError):

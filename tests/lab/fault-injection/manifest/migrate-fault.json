@@ -384,7 +384,8 @@
             "${MIG_SOURCE}",
             "${MIG_TARGET}"
           ],
-          "log": "full-sync.log"
+          "log": "full-sync.log",
+          "capture_callback": true
         },
         {
           "name": "wait-full",
@@ -419,7 +420,8 @@
             "${MIG_SOURCE}",
             "${MIG_TARGET}"
           ],
-          "log": "incremental-sync.log"
+          "log": "incremental-sync.log",
+          "capture_callback": true
         },
         {
           "name": "inject-rpc-fault",
@@ -473,7 +475,8 @@
             "${MIG_SOURCE}",
             "${MIG_TARGET}"
           ],
-          "log": "incremental-retry.log"
+          "log": "incremental-retry.log",
+          "capture_callback": true
         },
         {
           "name": "wait-retry",
@@ -572,8 +575,7 @@
       ],
       "notes": [
         "MIG_SOURCE/MIG_TARGET 必须为真实 nfs3 与 nfs40 导出(环境提供,无本地缺省);本地 D1 仅用于数据集身份校验",
-        "nfs_fault_rpc.py 经 LAB_DATA_MOVER_ROOT 复用;AUTH_SYS→uid/gid 身份语义由 identity-stable 校验核对",
-        "callback 接线待确认,同 FI_PWR-FSCAN_NFS3-0001"
+        "nfs_fault_rpc.py 经 LAB_DATA_MOVER_ROOT 复用;AUTH_SYS→uid/gid 身份语义由 identity-stable 校验核对"
       ]
     },
     {
@@ -657,7 +659,8 @@
             "${MIG_SOURCE}",
             "${MIG_TARGET}"
           ],
-          "log": "round1-sync.log"
+          "log": "round1-sync.log",
+          "capture_callback": true
         },
         {
           "name": "wait-round1-exit",
@@ -690,7 +693,8 @@
             "${MIG_SOURCE}",
             "${MIG_TARGET}"
           ],
-          "log": "round2-sync.log"
+          "log": "round2-sync.log",
+          "capture_callback": true
         },
         {
           "name": "wait-round2",
@@ -921,7 +925,10 @@
         {
           "name": "kill-both",
           "kind": "interrupt",
-          "targets": ["sender-r1", "receiver-r1"],
+          "targets": [
+            "sender-r1",
+            "receiver-r1"
+          ],
           "args": {
             "watch_dir": "${WORK_DIR}/dest",
             "watch_min_bytes": 2097152,

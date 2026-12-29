@@ -49,6 +49,11 @@ jobs:
           [[ "$status" == 200 ]] || { echo "ClickHouse readiness returned HTTP $status"; exit 1; }
           "$RUNNER_TEMP/slow-complete/bin/python" tests/lab/ci_s3_complete.py target/debug/deepsync --clickhouse-port "${address##*:}"
 
+      - name: Verify single-process scan and sync callbacks on loopback
+        run: |
+          cargo build --locked --features lab-fault-injection --bin deepsync
+          python3 tests/lab/fault-injection/check_single_callbacks.py target/debug/deepsync
+
   web:
     runs-on: ubuntu-latest
     defaults:
