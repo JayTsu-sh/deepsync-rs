@@ -180,3 +180,11 @@ SMB 专项在断点或迁移进度确认后触发。永久故障按服务端命�
 分步驱动的续跑 placement 先声明 job_id。checkpoint 必须返回同一 job_id 和已退出的 execution，start 必须更换 execution。续迁最终回执包含 job_id、checkpoint_execution 和按 generation 从 1 连续排序的 rounds。首条 interrupted 记录包含 job_id、execution 和 checkpoint_before。执行节点或全集群断电时，恢复前还有一条独立的 interrupted 记录，其 job_id、execution、generation 必须与 interruption 对应。恢复成功轮也记录 job_id。扫描重启快照与 interruption 要求 epoch 一致，续扫二次中断时持久游标须超过首次断点。
 
 单机 D1 断电扫描的 interruption.trigger_rows 是注入时观测的 CH 行数，progress 使用该数除以 D1 总条目数。快照持久行不得少于触发行，exit_ms 必须等于 recovered_or_stopped_ms，同时满足清单退出预算。
+
+### 来宾控制器回执
+
+请求包含清单的 work_seconds 及独立的 restore_seconds（1200 秒）。控制器应在工作截止或连接取消时停止负载并执行带外恢复。完成工作时可先发一行 `{"case":"用例编号","work_done":true}`，此时开始独立恢复预算，下一行必须为原有结果和恢复回执。仅发送合并回执的控制器必须在工作预算内交付。分段传输不延长截止时间，未收到恢复确认时停止套件。
+
+目标为 SMB 的续迁要求控制器在隔离目标临时目录完成 DACL 预检，向来宾 prepare 和 run 提供 checkpoint_dacl。回执包含 case（当前用例编号）、endpoint（target）、read_control、write_dac、protected（三项均为布尔真），以及同一规范化 DACL 写入前后的 written_sha256、read_sha256（相等的 64 位小写十六进制摘要）。来宾任务和独立验收均核验该证据。外部驱动在 prepare 返回同样的证据。控制器确认环境不支持且尚未启动时按 missing_storage、not_started 和 restored 协议报告阻塞。缺失证据不能按成功处理。
+
+observed_profiles 依据实际传给负载的端点 URI 解析 NFS 版本、S3 兼容参数及存储类型，不保存 URI。本矩阵的 SMB profile 为 cifs_fas2750，client 为 smb-rs。协商与签名由控制器另行采集，端点配置本身不能证明服务器已按该配置协商。

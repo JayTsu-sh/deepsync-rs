@@ -181,3 +181,13 @@ class TaskDiagnosticTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "checkpoint payload"):
             driver.hdfs_prefix(dst, pointer)
         self.assertEqual(pointer.unlink.call_count, 5)
+
+    def test_profile_comes_from_job_endpoint(self):
+        for endpoint, expected in (("/tmp/tree", "local"), ("smb://host/share/path", "cifs_fas2750"),
+                ("nfs://host/share:/tree?version=4.0", "nfs40"), ("nfs://host/share:/tree?version=3", "nfs3"),
+                ("nfs://host/share:/tree?version=4.1", "nfs41"), ("hdfs://cluster/path","hdfs"),
+                ("s3://bucket.host/prefix", "s3_standard"), ("s3://bucket.host/prefix?compat=dxn", "s3_dxn")):
+            self.assertEqual(driver.endpoint_profile(endpoint), expected)
+        for bad in ("nfs://host/share", "s3://host/?compat=oops", "nfs://host/?version=3&version=4.1"):
+            with self.assertRaises(ValueError):
+                driver.endpoint_profile(bad)

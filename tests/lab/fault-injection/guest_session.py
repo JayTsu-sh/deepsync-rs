@@ -4,6 +4,8 @@ import guest_storage
 from lab_session import RestoreFailed
 import os
 import socket
+import re
+import time
 import urllib.parse
 import urllib.request
 
@@ -70,18 +72,69 @@ def verify_restore(case, result):
             raise ValueError("replica health")
 
 
-def execute(case, evidence=None):
+def check_dacl(spec, proof):
+    if "protected-checkpoint-dacl" not in spec.get("preconditions", []):
+        return
+    if not (isinstance(proof, dict) and proof.get("case") == spec["id"]
+            and proof.get("endpoint") == "target"
+            and all(proof.get(k) is True for k in ("read_control", "write_dac", "protected"))
+            and isinstance(proof.get("written_sha256"), str)
+            and re.fullmatch("[0-9a-f]{64}", proof["written_sha256"])
+            and proof.get("read_sha256") == proof["written_sha256"]):
+        raise ValueError("missing protected checkpoint DACL readback")
+
+
+RESTORE_SECONDS = 1200
+
+
+def receive(channel, case_id, deadline):
+    # One read1 does at most one socket read. A slow writer cannot renew the deadline.
+    limit = 4 * 1024 * 1024
+    pending = bytearray()
+    restoring = False
+    with channel.makefile("rb") as stream:
+        while True:
+            if b"\n" not in pending:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise TimeoutError("guest deadline")
+                channel.settimeout(remaining)
+                part = stream.read1(min(65536, limit-len(pending)))
+                if not part:
+                    raise ValueError("truncated guest response")
+                pending.extend(part)
+                if b"\n" not in pending:
+                    if len(pending) >= limit:
+                        raise ValueError("oversized guest response")
+                    continue
+            line, _, pending = pending.partition(b"\n")
+            now = time.monotonic()
+            data = json.loads(line)
+            if not isinstance(data, dict):
+                raise ValueError("invalid guest response")
+            if "work_done" not in data:
+                if pending or (restoring and now > deadline):
+                    raise ValueError("invalid or late restore")
+                return data, now > deadline
+            if restoring or data != {"case": case_id, "work_done": True} or now > deadline:
+                raise ValueError("invalid work completion")
+            restoring = True
+            deadline = now + RESTORE_SECONDS
+
+
+def execute(case, evidence=None, *, total):
     if not supports(case):
         raise ValueError("unsupported guest test")
     with socket.socket(socket.AF_UNIX) as channel:
-        channel.settimeout(2400)
+        channel.settimeout(min(15, total))
         channel.connect(os.environ["FI_GUEST_SOCKET"])
-        payload = json.dumps(dict(case=case.id, token=ticket(case.id))).encode()+b"\n"
+        payload = json.dumps(dict(case=case.id, token=ticket(case.id), work_seconds=total,
+                                  restore_seconds=RESTORE_SECONDS)).encode()+b"\n"
         # From sendall onwards a controller may already have applied the fault.
         try:
+            deadline = time.monotonic() + total
             channel.sendall(payload)
-            with channel.makefile("rb") as stream:
-                data = json.loads(stream.readline(4*1024*1024))
+            data, late = receive(channel, case.id, deadline)
             # 原始结果只留在私有目录。控制器拒绝、恢复失败和后续验收失败都要保留观测值。
             if evidence is not None:
                 if isinstance(data.get("restoration"), dict):
@@ -101,6 +154,8 @@ def execute(case, evidence=None):
                 verify_restore({"manifest": case.raw}, data["restoration"])
         except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
             raise RestoreFailed("guest controller did not confirm restore") from exc
+    if late:
+        raise TimeoutError("guest work deadline exceeded")
     if data.get("missing_storage") is True:
         raise MissingStorage()
     if data.get("failed") is True:

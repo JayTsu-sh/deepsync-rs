@@ -37,7 +37,7 @@ class RecoveryBoundaries(unittest.TestCase):
                     patch.object(nightly, "prepare", side_effect=self.prepare), \
                     contextlib.redirect_stdout(io.StringIO()):
                 channel = socket.return_value.__enter__.return_value
-                channel.makefile.return_value.__enter__.return_value.readline.side_effect = [reply]
+                channel.makefile.return_value.__enter__.return_value.read1.side_effect = [reply + b"\n" if isinstance(reply, bytes) and reply else reply]
                 with self.assertRaisesRegex(RuntimeError, "restore"):
                     nightly.run_selected(cases, {})
                 channel.sendall.assert_called_once()
@@ -546,7 +546,7 @@ class RecoveryBoundaries(unittest.TestCase):
                     patch.object(guest_session.socket, "socket") as socket, \
                     patch.object(nightly, "prepare", side_effect=self.prepare), patch("builtins.print"):
                 channel = socket.return_value.__enter__.return_value
-                channel.makefile.return_value.__enter__.return_value.readline.return_value = json.dumps(receipt).encode()
+                channel.makefile.return_value.__enter__.return_value.read1.return_value = json.dumps(receipt).encode()+b"\n"
                 self.assertEqual(nightly.run_selected([case], {}), 1)
                 report = Path(d,"report").read_text()
                 row = json.loads(report)[case.id]

@@ -284,6 +284,7 @@ def verify(case, data, fixture=None, *, budget=None):
         require(data["id"] == spec["id"], "manifest")
         require(type(data.get("exit_code")) is int and data["exit_code"] == 0, "final exit")
         if "scenario" in spec:
+            guest_session.check_dacl(spec, data.get("checkpoint_dacl"))
             return verify(spec["scenario"], data, fixture, budget=spec.get("budget", {}))
         verify_hits(data)
         verify_exits(spec, data)
@@ -489,12 +490,18 @@ def isolated(driver, case, evidence=None):
         try:
             ready = call("prepare", 540)
             require(ready["isolated"] is True and ready["watchdog_armed"] is True, "isolation")
+            guest_session.check_dacl(spec, ready.get("checkpoint_dacl"))
             total = engine.parse_duration(spec.get("budget", {}).get("total"), 1800)
             if ready.get("protocol") == "lisa-steps-v1":
                 result = fault_steps.execute(spec, call, total)
                 (evidence / "run.json").write_text(json.dumps(result))
             else:
                 result = call("run", total)
+            if "protected-checkpoint-dacl" in spec.get("preconditions", []):
+                require(result.get("checkpoint_dacl", ready["checkpoint_dacl"]) == ready["checkpoint_dacl"],
+                        "conflicting DACL preflight")
+                result["checkpoint_dacl"] = ready["checkpoint_dacl"]
+                (evidence / "run.json").write_text(json.dumps(result))
             fixture = None
             if "dataset_sha256" in case:
                 require(result["dataset_sha256"] == case["dataset_sha256"], "dataset identity")
@@ -521,7 +528,7 @@ def verified_guest(case, evidence):
         digest = prepare(root, case.keywords["dataset"])
         fixture = json.loads((root/"manifest.json").read_text())
         final = fixture.get("after", fixture["baseline"])
-        result = guest_session.execute(case, evidence)
+        result = guest_session.execute(case, evidence, total=engine.parse_duration(case.budget["total"]))
         try:
             verify_restore({"manifest": case.raw}, result["restoration"])
         except (KeyError, ValueError, TypeError, AttributeError) as exc:

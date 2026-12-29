@@ -43,3 +43,44 @@ class GuestSuite(unittest.TestCase):
         from collections import Counter
         self.assertEqual(Counter(map(nightly.adapter_for, nightly.protocol_inventory())),
                          {"guest": 63, "runner-network": 48, "runner-normal": 36, "guest-storage": 48})
+
+    def test_guest_deadline_not_reset_by_partial_frames_or_restore(self):
+        import json
+        import time
+        case = nightly.smb_inventory()[0]
+        complete = json.dumps(dict(restored=True, restoration=dict(healthy=True, case=case.id),
+                                   result={"id":case.id})).encode()+b"\n"
+        end = json.dumps(dict(case=case.id, work_done=True)).encode()+b"\n"
+        for parts, exception in (([(1800, complete)], None), ([(1801, complete)], TimeoutError),
+                                 ([(1700, complete[:4]), (1801, complete[4:])], TimeoutError),
+                                 ([(1799, end), (2999, complete)], None),
+                                 ([(1799, end), (3000, complete)], nightly.RestoreFailed),
+                                 ([(10, end+complete)], None), ([(5,end), (6,end)], nightly.RestoreFailed)):
+            with self.subTest(parts=parts), patch.dict(os.environ, FI_GUEST_SOCKET="unused"), \
+                    patch.object(guest_session, "ticket", return_value="unused"), \
+                    patch.object(guest_session.socket, "socket") as connect:
+                channel = connect.return_value.__enter__.return_value
+                clock = [0]
+                items = iter(parts)
+                def read(_):
+                    clock[0], payload = next(items)
+                    return payload
+                channel.makefile.return_value.__enter__.return_value.read1.side_effect = read
+                with patch.object(time, "monotonic", side_effect=lambda: clock[0]):
+                    if exception:
+                        with self.assertRaises(exception):
+                            guest_session.execute(case, total=1800)
+                    else:
+                        self.assertEqual(guest_session.execute(case, total=1800)["id"], case.id)
+
+    def test_checkpoint_preflight_requires_readback_on_this_share(self):
+        case = next(c for c in nightly.smb_inventory() if c.id=="FT_STD-CSYNC_LOC_CIFS-0001")
+        proof = dict(case=case.id, endpoint="target", read_control=True, write_dac=True, protected=True,
+                     written_sha256="a"*64, read_sha256="a"*64)
+        guest_session.check_dacl(case.raw, proof)
+        for change in (dict(case="other"),dict(endpoint="source"),dict(read_control=False),dict(write_dac=1),
+                       dict(protected=False),dict(read_sha256="b"*64),dict(read_sha256="",written_sha256="")):
+            with self.assertRaises(ValueError):
+                guest_session.check_dacl(case.raw, dict(proof, **change))
+        with self.assertRaises(ValueError):
+            guest_session.check_dacl(case.raw, None)

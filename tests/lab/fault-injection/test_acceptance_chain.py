@@ -183,7 +183,7 @@ class AcceptanceChain(unittest.TestCase):
                     return io.BytesIO("".join(json.dumps(r)+"\n" for r in rows).encode())
                 original = subprocess.run
                 with patch.dict(os.environ,env), patch.object(driver.fixture_cleanup, "arm"), \
-                        patch.object(driver, "nfs_endpoint", return_value="mock/{name}"), \
+                        patch.object(driver, "nfs_endpoint", return_value="nfs://server/export:/{name}?version=3"), \
                         patch.object(driver.urllib.request, "urlopen", side_effect=query), \
                         patch.object(driver, "capture", side_effect=lambda _:contextlib.nullcontext("1234")), \
                         patch.object(subprocess,"run",side_effect=callback):

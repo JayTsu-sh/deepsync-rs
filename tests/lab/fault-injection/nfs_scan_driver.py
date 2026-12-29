@@ -16,6 +16,7 @@ import sys
 import time
 import tempfile
 import urllib.request
+from urllib.parse import parse_qs, urlsplit
 
 from remote_callback import capture, complete_summary, index_deliveries
 from fixtures.smb_tree import same_size_updates
@@ -40,6 +41,24 @@ def inventory(root, expected):
         paths.append(name)
     require(sorted(paths) == sorted(expected["dirs"] + list(expected["files"])), "paths")
     return paths
+
+
+def endpoint_profile(endpoint):
+    """Classify the actual workload URI without persisting its authority or credentials."""
+    if os.path.isabs(endpoint):
+        return "local"
+    uri = urlsplit(endpoint)
+    require(uri.hostname, "missing endpoint")
+    options = parse_qs(uri.query, keep_blank_values=True)
+    if uri.scheme == "nfs":
+        version, = options.get("version", [])
+        require(version in ("3", "4.0", "4.1"), "unknown NFS version")
+        return "nfs" + version.replace(".", "")
+    if uri.scheme == "s3":
+        require("compat" not in options or options["compat"] == ["dxn"], "unknown S3 compatibility")
+        return "s3_dxn" if "compat" in options else "s3_standard"
+    require(uri.scheme in ("smb", "hdfs"), "unknown storage scheme")
+    return "cifs_fas2750" if uri.scheme == "smb" else "hdfs"
 
 
 def nfs_endpoint(profile, mount):
@@ -539,7 +558,6 @@ def run(action, work, request, *, guest=None):
         source = src.url if src else nfs_endpoint(profile, mount).format(name=db + "/data")
     roots = [root.parent]
     objects = [o for o in (src, dst) if isinstance(o, Objects)]
-    observed = {"source": profile}
     if migration:
         destination = work if dst or destination_profile == "local" else Path(os.environ["FI_NFS_TARGET"])
         target = destination / (db + "_dst") / "data"
@@ -552,13 +570,13 @@ def run(action, work, request, *, guest=None):
         else:
             target_url = dst.url if dst else nfs_endpoint(destination_profile, destination).format(name=target.parent.name + "/data")
         roots.append(target.parent)
-        observed["target"] = destination_profile
     ownership = json.dumps([str(path) for path in roots] +
                            [[o.profile, o.host, o.bucket, o.prefix] for o in objects] +
                            ([[hdfs.base, hdfs.side, hdfs.url]] if hdfs else []))
     marker = work / "owned-nfs-path"
     timer = "cleanup-" + db
     if action == "prepare":
+        guest_session.check_dacl(manifest, request.get("checkpoint_dacl"))
         require(os.access(os.environ[binary], os.X_OK), "callback binary")
         expected_tables = [{"name": "fi_probe"}] if guest else []
         require(not any(p.exists() for p in roots) and sql(f"SHOW TABLES FROM {db}") == expected_tables,
@@ -595,6 +613,7 @@ def run(action, work, request, *, guest=None):
     require(marker.read_text() == ownership and not any(p.is_symlink() for p in roots), "unowned path")
     require(action == "run", "action")
     fixture_cleanup.verify_local(work, roots, ownership)
+    guest_session.check_dacl(manifest, request.get("checkpoint_dacl"))
     data = work / "dataset"
     payload = (data / "manifest.json").read_bytes()
     fixture = json.loads(payload)
@@ -682,6 +701,11 @@ read_timeout = 30
                     if case["phase"] == "scan.resume":
                         env["LAB_SCAN_CALLBACK_RESUME"] = "1"
                     test = "scan_generation_callback_entrypoint"
+                if migration:
+                    observed = dict(source=endpoint_profile(env["LAB_COPY_RESULT_SOURCE"]),
+                                    target=endpoint_profile(env["LAB_COPY_RESULT_TARGET"]))
+                else:
+                    observed = dict(source=endpoint_profile(env["LAB_SCAN_CALLBACK_SOURCE"]))
                 command = [env[binary], "--ignored", "--exact", test, "--nocapture"]
                 if case["phase"] == "migrate.resume" and not restart:
                     before = interrupt_copy(command, env, work, target, root, dst, relative)
@@ -818,6 +842,10 @@ read_timeout = 30
             require(cursor["event_time"] == interrupted["event_time"], "restarted instead of resuming")
             evidence.update(checkpoint_before=int(interrupted["observed_entries"]), resume_started=True,
                             interrupted_snapshot=interrupted["snapshot"])
+        if "cifs_fas2750" in observed.values():
+            evidence["client"] = "smb-rs"
+        if "protected-checkpoint-dacl" in manifest.get("preconditions", []):
+            evidence["checkpoint_dacl"] = request["checkpoint_dacl"]
         evidence.update(rpc_evidence)
         return evidence
 
