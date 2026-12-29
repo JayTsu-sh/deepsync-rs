@@ -19,8 +19,8 @@ class SMBEvidence(unittest.TestCase):
 
     def test_error_evidence_is_not_inferred_from_the_plan(self):
         def observe(path="name", code="STATUS_DISK_FULL", count=1, invalid_archive=False):
-            event = dict(attempt_id="one", event_id="event", path=path, code=code, message="redacted")
-            row = dict(is_final=True, callback_identity=dict(sequence=1, attempt_id="one"),
+            event = dict(round_id="r", attempt_id="one", event_id="event", path=path, code=code, message="redacted")
+            row = dict(job_id="job", is_final=True, callback_identity=dict(round_id="r", sequence=1, attempt_id="one"),
                        diagnostics=dict(batch_id="a", events=[event], omitted_count=0),
                        diagnostics_complete=True, generation_commit_result="not_committed", task_error_count=0, detail={"error_count":count})
             with tempfile.TemporaryDirectory() as folder, redirect_stderr(StringIO()):

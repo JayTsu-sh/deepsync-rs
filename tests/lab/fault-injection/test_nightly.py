@@ -125,7 +125,7 @@ class Contracts(unittest.TestCase):
     def test_remote_requires_http(self):
         import remote_callback as rc
         success = dict(job_id="two", is_final=True, diagnostics_complete=True,
-                       task_error_count=0, detail=dict(error_count=0), callback_identity={"round_id":2, "attempt_id":"a", "sequence":1})
+                       task_error_count=0, detail=dict(error_count=0), callback_identity={"round_id":"2", "attempt_id":"a", "sequence":1})
         rc.verify([success], "one", "two", False)
         with self.assertRaises(KeyError):
             rc.verify([], "one", "two", False)

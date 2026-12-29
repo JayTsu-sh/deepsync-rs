@@ -16,7 +16,7 @@ import time
 import tempfile
 import urllib.request
 
-from remote_callback import capture
+from remote_callback import capture, index_deliveries
 from fixtures.smb_tree import same_size_updates
 from object_fixture import Objects
 from hdfs_fixture import HdfsTree
@@ -111,9 +111,11 @@ def error_events(row, events):
 
 
 def match_reports(sql, db, job_id, deliveries, *, failed=False):
-    finals = [row for row in deliveries if row["is_final"] is True]
-    require(finals, "missing HTTP final")
-    attempt = finals[0]["callback_identity"]["attempt_id"]
+    identities, batches = index_deliveries(deliveries, {job_id})
+    require(batches, "missing HTTP final")
+    require(batches[max(batches)]["is_final"], "progress after final")
+    finals = [row for row in batches.values() if row["is_final"]]
+    _, attempt = identities[job_id]
     require(re.fullmatch("[a-zA-Z0-9_-]+", attempt), "attempt")
     received = {}
     for row in deliveries:
@@ -124,8 +126,9 @@ def match_reports(sql, db, job_id, deliveries, *, failed=False):
         ident = row["callback_identity"]
         outcome = "not_committed" if failed else "committed"
         require(ident["attempt_id"] == attempt and row["generation_commit_result"] == outcome, "attempt")
-        require(type(ident["sequence"]) is int, "sequence")
-        require(received.setdefault(ident["sequence"], row) == row, "conflicting delivery")
+        if job_id == "mig_result":
+            require(row["migration"]["execution_id"] == attempt, "migration attempt")
+        received[ident["sequence"]] = row
     for retry in range(6):
         records = sql(f"SELECT payload_json FROM {db}.notifications_{job_id} FINAL WHERE kind=2 AND attempt_id='{attempt}'")
         saved = {}
@@ -649,6 +652,14 @@ read_timeout = 30
                     env["LAB_SCAN_CALLBACK_RESUME"] = "1"
                     interrupted = interrupt_scan(command, env, work, db, sql,
                                                  len(expected["dirs"]) + len(expected["files"]))
+                if (interrupted or prior or case["phase"] == "migrate.resume") and not restart:
+                    path = out/"callback.jsonl"
+                    if path.exists():
+                        _, previous_batches = index_deliveries(
+                            map(json.loads, path.read_text().splitlines()), {job_id})
+                        require(not any(row["is_final"] for row in previous_batches.values()),
+                                "terminal before interruption")
+                        path.rename(out/"interrupted.jsonl")
                 if power_scan and stage == ("after" if "after" in fixture else "baseline"):
                     import guest_checkpoint
                     env["LAB_SCAN_CALLBACK_RESUME"] = "1"
@@ -712,6 +723,8 @@ read_timeout = 30
             cursor, = sql(f"SELECT phase,observed_entries,incremental,event_time FROM {db}.scan_resume FINAL WHERE job_id='scan_result'")
             require(cursor["phase"] == 2, "scan not completed")
             require(int(cursor["event_time"]) == int(state["scan_epoch"]), "publication epoch")
+            require(final["callback_identity"]["round_id"] == f"{job_id}:{cursor['event_time']}",
+                    "scan callback round")
             require(bool(cursor["incremental"]) == (stage == "after"), "round kind")
             paths = [r["relative_path"] for r in rows]
             require(sorted(paths) == sorted(expected["dirs"] + list(expected["files"])), "CH paths")

@@ -43,18 +43,16 @@ def capture(directory):
             thread.join()
 
 
-def verify(reports, first, second, partition):
+def index_deliveries(reports, jobs):
     identities = {}
     batches = {}
-    finals = {}
-    errors = {}
     for report in reports:
         job = report["job_id"]
-        if job not in (first, second):
+        if job not in jobs:
             raise ValueError("unexpected callback job")
         identity = report["callback_identity"]
         attempt = (identity["round_id"], identity["attempt_id"])
-        if not all(attempt) or identities.setdefault(job, attempt) != attempt:
+        if not all(isinstance(v, str) and v.strip() for v in attempt) or identities.setdefault(job, attempt) != attempt:
             raise ValueError("missing or changed callback identity")
         sequence = identity["sequence"]
         if type(sequence) is not int or sequence < 0:
@@ -62,9 +60,22 @@ def verify(reports, first, second, partition):
         key = (job, sequence)
         if key in batches:
             if batches[key] != report:
-                raise ValueError("conflicting callback retry")
+                raise ValueError("conflicting delivery")
             continue
+        if type(report["is_final"]) is not bool:
+            raise ValueError("invalid final flag")
+        for event in (report.get("diagnostics") or {}).get("events", []):
+            if (event.get("round_id"), event.get("attempt_id")) != attempt:
+                raise ValueError("foreign diagnostic identity")
         batches[key] = report
+    return identities, batches
+
+
+def verify(reports, first, second, partition):
+    identities, batches = index_deliveries(reports, {first, second})
+    finals = {}
+    errors = {}
+    for (job, sequence), report in batches.items():
         if report["is_final"]:
             expected = int(partition and job == first)
             if report["task_error_count"] != expected or report["detail"]["error_count"] != 0:
@@ -73,7 +84,6 @@ def verify(reports, first, second, partition):
         for event in (report.get("diagnostics") or {}).get("events", []):
             if (job != first or not partition or event["code"] != "Copy"
                     or "QUIC connection closed" not in event["message"]
-                    or (event["round_id"], event["attempt_id"]) != attempt
                     or not event["event_id"] or errors.setdefault(event["event_id"], event) != event):
                 raise ValueError("unexpected callback diagnostic")
 

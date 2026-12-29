@@ -77,12 +77,12 @@ class AcceptanceChain(unittest.TestCase):
                         nightly.verify(case, dict(data, dependency=dep), fixture)
 
     def test_zero_error_success_requires_empty_complete_http_and_journal(self):
-        event = dict(attempt_id="one", event_id="event", code="STATUS_ACCESS_DENIED", path="file")
+        event = dict(round_id="r", attempt_id="one", event_id="event", code="STATUS_ACCESS_DENIED", path="file")
         batch = dict(batch_id="b", omitted_count=0, events=[event])
-        last = dict(is_final=True, callback_identity=dict(attempt_id="one", sequence=2),
+        last = dict(job_id="scan_result", is_final=True, callback_identity=dict(round_id="r", attempt_id="one", sequence=2),
                     generation_commit_result="committed", task_error_count=0, detail={"error_count":0},
                     diagnostics_complete=True)
-        progress = dict(last, is_final=False, callback_identity=dict(attempt_id="one", sequence=1))
+        progress = dict(last, is_final=False, callback_identity=dict(round_id="r", attempt_id="one", sequence=1))
         def evaluate(rows, journal):
             def query(sql):
                 if "kind=1" in sql:
@@ -144,7 +144,8 @@ class AcceptanceChain(unittest.TestCase):
                     if cmd[0] != "/bin/true":
                         return original(cmd, **kwargs)
                     index = len(rounds)+1
-                    final = dict(callback_identity=dict(attempt_id=str(index), sequence=1),
+                    final = dict(job_id="scan_result", callback_identity=dict(
+                                     round_id=f"scan_result:{index}", attempt_id=str(index), sequence=1),
                                  is_final=True, diagnostics_complete=True, generation_commit_result="committed",
                                  task_error_count=0, detail=dict(error_count=0))
                     rounds.append(final)

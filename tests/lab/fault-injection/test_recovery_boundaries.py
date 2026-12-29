@@ -111,11 +111,11 @@ class RecoveryBoundaries(unittest.TestCase):
         self.assertFalse(first.exists())
 
     def test_smb_all_sequences_and_independent_journal(self):
-        event = dict(attempt_id="a", event_id="e1", path="file", code="STATUS_DISK_FULL", message="")
-        first = dict(is_final=True, callback_identity=dict(attempt_id="a",sequence=1),
+        event = dict(round_id="r", attempt_id="a", event_id="e1", path="file", code="STATUS_DISK_FULL", message="")
+        first = dict(job_id="job", is_final=True, callback_identity=dict(round_id="r", attempt_id="a",sequence=1),
                      diagnostics_complete=False, diagnostics=dict(batch_id="b",omitted_count=0,events=[event]),
                      generation_commit_result="not_committed",task_error_count=0,detail={"error_count":1})
-        last = dict(first,callback_identity=dict(attempt_id="a",sequence=2),diagnostics=None,diagnostics_complete=True)
+        last = dict(first,callback_identity=dict(round_id="r", attempt_id="a",sequence=2),diagnostics=None,diagnostics_complete=True)
         def evaluate(saved, journal, received=None):
             rows = received or [first, last, first]
             (self.work/"callback.jsonl").write_text("".join(json.dumps(r)+"\n" for r in rows))
