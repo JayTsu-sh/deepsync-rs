@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# TS-SINGLE matrix report v4, checks v3
+# TS-SINGLE matrix report v4, checks v4
 """Durable progress and redacted evidence for the single-process lab matrix."""
 
 import hashlib
@@ -17,10 +17,6 @@ from pathlib import Path
 CIFS_SERVERS = ("10.128.61.102", "10.128.61.103")
 CIFS_SHARE = "deepsync_nightly"
 CIFS_SHARES = (CIFS_SHARE, "ds_fork_ci")
-CLASSES = {
-    "Authentication", "PermissionDenied", "Connectivity", "Timeout", "InvalidInput", "Unsupported",
-    "NotFound", "Conflict", "Capacity", "Corruption", "Protocol", "Throttled", "Cancelled", "Internal",
-}
 OPERATIONS = {
     "Connect", "Traverse", "Observe", "Read", "Prepare", "Write", "Verify", "Publish", "Namespace",
     "Metadata",
@@ -219,7 +215,7 @@ def diagnostic_rules():
         "phase": PHASES,
         "role": {"source", "destination", "orchestration"},
         "endpoint": {None, *CIFS_SERVERS},
-        "class": CLASSES | {None},
+        "class": validator()["FAILURE_CLASSES"] | {None},
         "operation": OPERATIONS | {None},
         "provenance": {"typed", "classified", "adapter_diagnostic", "unclassified"},
         "cause": CAUSES | {None},
@@ -244,7 +240,7 @@ def redacted_diagnostics(log):
                     yield item
             elif line.startswith("HDFS_CLEANUP_FAILURE="):
                 reason = line.rstrip().partition("=")[2]
-                if reason in CLASSES or reason == "connection_unknown":
+                if reason in validator()["FAILURE_CLASSES"] or reason == "connection_unknown":
                     yield {"class": reason, "operation": "Namespace", "role": "destination"}
 
 

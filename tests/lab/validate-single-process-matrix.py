@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# TS-SINGLE matrix report v4, checks v3
+# TS-SINGLE matrix report v4, checks v4
 """Validate an independently produced deepsync single-process evidence report."""
 
 import json
@@ -19,7 +19,12 @@ PROFILES = (
     "hdfs",
 )
 DEFERRED_PROFILES = ("cifs_fas2750",)
+FAILURE_CLASSES = {
+    "Authentication", "PermissionDenied", "Connectivity", "Timeout", "InvalidInput", "Unsupported",
+    "NotFound", "Conflict", "Capacity", "Corruption", "Protocol", "Throttled", "Cancelled", "Internal",
+}
 OUTCOME_ORDER = ("not_indicated", "acknowledged", "published", "changed_or_unknown", "unknown")
+DENIALS = {"Authentication", "PermissionDenied"}
 SUPERVISOR_CAUSES = {124: "Timeout", 137: "Killed", 130: "Cancelled", 143: "Cancelled"}
 CIFS_SERVERS = {"source": "10.128.61.102", "destination": "10.128.61.103"}
 SHA = re.compile(r"^[0-9a-f]{40}$")
@@ -66,7 +71,7 @@ def failure_summary(operation, code, diagnostics, initial_outcome):
     if operation == "nfs40.delete":
         # 条目失败后会话仍可能以鉴权失败结束，摘要优先报告拒绝。
         cause = next((item["class"] for item in diagnostics
-                      if item["class"] in {"Authentication", "PermissionDenied"}), None)
+                      if item["class"] in DENIALS), None)
     cause = cause or next((item["class"] for item in diagnostics if item["class"]), "unclassified")
     outcome = max((item.get("write_outcome", initial_outcome) for item in diagnostics),
                   default=initial_outcome, key=OUTCOME_ORDER.index)
@@ -78,35 +83,78 @@ def namespace_ack(phase, role="destination", endpoint=None):
             "class": None, "cause": None, "write_outcome": "acknowledged"}
 
 
+NFS40_DIAGNOSTIC_FIELDS = frozenset(namespace_ack("delete_data"))
+# 原生调用没有 data-mover 操作名。其余操作来自挂载、目录 stat 及递归枚举和删除。
+NFS40_DELETE_OPERATIONS = {
+    "load_receipt": (None,),
+    "connect": (None, "Connect"),
+    "observe_scope": (None, "Namespace", "Observe", "Traverse"),
+    "observe_data": (None, "Namespace", "Observe", "Traverse"),
+    "delete_data": (None, "Namespace", "Traverse", "Observe", "Connect"),
+    "delete_scope": (None,),
+    "disconnect": (None,),
+    "confirm_absence": (None, "Namespace", "Observe", "Traverse"),
+}
+
+
+def valid_delete_event(item):
+    if (not isinstance(item, dict) or item.keys() != NFS40_DIAGNOSTIC_FIELDS
+            or not all(value is None or isinstance(value, str) for value in item.values())
+            or item["role"] != "destination" or item["endpoint"] is not None):
+        return False
+    phase, op, source = item["phase"], item["operation"], item["provenance"]
+    if item["write_outcome"] == "acknowledged":
+        return phase in ("delete_data", "delete_scope") and item == namespace_ack(phase)
+    if op not in NFS40_DELETE_OPERATIONS.get(phase, ()):
+        return False
+    uncertain = phase == "delete_data" or item["cause"] == "OutcomeUnknown"
+    if item["write_outcome"] != ("unknown" if uncertain else "not_indicated"):
+        return False
+    if source == "unclassified":
+        return phase == "connect" and op == "Connect" and item["class"] is None and item["cause"] is None
+    if item["class"] not in FAILURE_CLASSES:
+        return False
+    if source == "typed":
+        return op is not None and item["cause"] is None
+    if source != "classified" or item["cause"] not in (None, "OutcomeUnknown"):
+        return False
+    # 无底层操作的本地错误来自回执、归属检查或会话终止，不携带传输原因。
+    if op is None and phase in ("load_receipt", "observe_data", "confirm_absence", "delete_data"):
+        local_classes = ("Internal", "Cancelled") if phase == "delete_data" else ("Internal", "Conflict")
+        return item["class"] in local_classes and item["cause"] is None
+    return True
+
+
+def valid_delete_trace(events):
+    # 递归删除失败即停止，最多记录首次条目失败、后续拒绝和会话终态。
+    if events and events[0]["phase"] == "delete_data":
+        if events[0]["write_outcome"] != "acknowledged":
+            if any(item["phase"] != "delete_data" or item["write_outcome"] != "unknown" for item in events):
+                return False
+            # 两项也可能是同类的条目和会话错误。三项必须含有后到的首个拒绝。
+            return len(events) <= 2 or (
+                len(events) == 3 and events[0]["class"] not in DENIALS and events[1]["class"] in DENIALS
+            )
+        events = events[1:]
+        if events and events[0]["phase"] in ("load_receipt", "observe_data"):
+            return False
+    # 卸载可能在查找或删除失败后再次失败。只有空目录删除已确认才会复查。
+    phases = [item["phase"] for item in events]
+    if phases == ["delete_scope", "confirm_absence"]:
+        return events[0]["write_outcome"] == "acknowledged"
+    return phases in ([], ["load_receipt"], ["connect"], ["observe_data"], ["observe_scope"],
+                      ["observe_scope", "disconnect"], ["delete_scope"], ["delete_scope", "disconnect"])
+
+
 def validate_nfs40_delete_failure(attempt):
     code = attempt.get("exit_code")
-    outcome = attempt.get("write_outcome")
-    allowed = ("not_indicated", "acknowledged", "unknown")
-    if outcome not in allowed:
-        raise ValueError("nfs40.delete requires a valid write outcome")
-    diagnostics = attempt.get("diagnostics", [])
-    if not isinstance(diagnostics, list):
-        raise ValueError("nfs40.delete diagnostics must be an array")
-    phases = ("load_receipt", "connect", "observe_scope", "observe_data", "delete_data",
-              "delete_scope", "disconnect", "confirm_absence")
-    for item in diagnostics:
-        if (not isinstance(item, dict) or item.get("phase") not in phases
-                or item.get("role") != "destination" or "endpoint" not in item or item["endpoint"] is not None
-                or "class" not in item or not isinstance(item["class"], (str, type(None)))
-                or item.get("write_outcome") not in allowed):
-            raise ValueError("nfs40.delete has invalid failure diagnostics")
-        if item["write_outcome"] == "acknowledged":
-            if item not in (namespace_ack("delete_data"), namespace_ack("delete_scope")):
-                raise ValueError("nfs40.delete has invalid acknowledgement")
-        elif item.get("cause") == "OutcomeUnknown" or item["phase"] == "delete_data":
-            if item["write_outcome"] != "unknown":
-                raise ValueError("nfs40.delete must preserve an uncertain mutation")
-    # 旧记录可能省略明细和原因。显式空数组表示驱动没有提供确认。
-    legacy = "diagnostics" not in attempt
-    if legacy and code is not None and code not in SUPERVISOR_CAUSES:
-        return
+    # interrupt 只能收尾未完成的 begin。finish 总会写入明细数组，即使日志为空。
+    diagnostics = attempt.get("diagnostics", [] if code is None else None)
+    if (not isinstance(diagnostics, list) or (code is None and diagnostics) or len(diagnostics) > 3
+            or not all(valid_delete_event(item) for item in diagnostics) or not valid_delete_trace(diagnostics)):
+        raise ValueError("nfs40.delete has invalid failure diagnostics")
     cause, expected = failure_summary("nfs40.delete", code, diagnostics, "unknown")
-    if outcome != expected or attempt.get("cause", cause if legacy else None) != cause:
+    if attempt.get("write_outcome") != expected or attempt.get("cause") != cause:
         raise ValueError("nfs40.delete failure contradicts its diagnostics or exit status")
 
 
@@ -138,26 +186,22 @@ def first_nfs40_delete(operations):
 
 def validate_nfs40_success(attempt):
     name = attempt["operation"]
-    diagnostics = attempt.get("diagnostics", [])
+    diagnostics = attempt.get("diagnostics")
     if attempt.get("cause") is not None or attempt.get("write_outcome") != "acknowledged":
         raise ValueError(f"{name} success contradicts nfs40 outcome")
     if not isinstance(diagnostics, list):
         raise ValueError(f"{name} diagnostics must be an array")
-    # 旧记录可能没有明细。已有明细必须对应驱动在该端点确认的目录操作。
-    if not diagnostics:
-        return
     role, endpoint = "destination", None
     if name == "nfs40.claim":
         sequences = (["create_scope", "create_data"], ["create_parent", "create_scope", "create_data"])
     elif name == "nfs40.delete":
-        sequences = (["delete_scope"], ["delete_data", "delete_scope"])
+        # 重试时运行目录可能已经消失，fresh stat 确认缺失时不会再有目录写入。
+        sequences = ([], ["delete_scope"], ["delete_data", "delete_scope"])
     else:
         # 与 NFS 交叉的传输只有 CIFS 端会报告 create_cell。
         role = next((r for r in CIFS_SERVERS if f"cifs_fas2750:{r}" in attempt["endpoints"]), None)
-        if role is None:
-            raise ValueError(f"{name} has unexpected nfs40 transfer diagnostics")
-        endpoint = CIFS_SERVERS[role]
-        sequences = (["create_cell"],)
+        endpoint = CIFS_SERVERS.get(role)
+        sequences = (["create_cell"],) if role else ([],)
 
     if not any(diagnostics == [namespace_ack(phase, role, endpoint) for phase in phases] for phases in sequences):
         raise ValueError(f"{name} success contradicts nfs40 diagnostics")

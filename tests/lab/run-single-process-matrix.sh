@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# TS-SINGLE matrix report v4, checks v3
+# TS-SINGLE matrix report v4, checks v4
 set -euo pipefail
 umask 077
 source "$(dirname "$0")/single-process-matrix-common.sh"

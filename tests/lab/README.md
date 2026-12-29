@@ -672,10 +672,17 @@ the publisher and validator derive the cause and write outcome from that
 attempt's exit status and diagnostics. An uncertain write takes precedence
 over an earlier acknowledgement, even after a successful retry. A confirmed
 partial deletion can retain its acknowledgement if no write is uncertain.
-For older records without a diagnostics field, ordinary failures retain the
-recorded outcome. An explicit empty list provides no evidence of a write,
-so a failed delete retains its initial unknown outcome.
-Successful operations must agree with their diagnostic records.
+The driver records the first recursive delete error as it arrives, then
+the first higher-priority denial and any separate session failure. A timeout
+or cancellation retains the diagnostics already emitted. Each finished
+NFSv4.0 operation requires a diagnostics array. An interrupted operation
+without an exit code may lack that array. An empty array on a failed delete
+leaves its write outcome unknown. A successful delete can have an empty
+array when the run directory is already absent.
+The validator checks the operation, origin and order of each delete event.
+A successful claim must confirm both directory creations in order. A
+transfer between NFSv4.0 and CIFS must confirm the CIFS cell creation
+on the corresponding endpoint.
 A local preload for an NFSv4.0 destination can precede the claim.
 `TS_SINGLE_DEFER_CIFS=true` runs the 49 non-CIFS pairs as a diagnostic.
 
@@ -693,13 +700,14 @@ reconciliation; unknown outcomes are omitted and unconfirmed exit codes remain n
 Dispatch Release validation from `main`. It defaults to the dispatch commit.
 A supplied branch, commit or tag must resolve to a commit reachable from
 `main` and include `TS-SINGLE lifecycle contract v7`,
-`TS-SINGLE matrix report v4, checks v3`,
+`TS-SINGLE matrix report v4, checks v4`,
 `tests/lab/run-s3-complete.sh`
 and `tests/lab/s3_complete.py`. The job checks the
 selected checkout before starting lab checks or fixture setup. The producer,
 reconciler, publisher and validator must all carry the checks revision.
 This excludes earlier v4 refs that could certify inconsistent ownership,
-retry timing or failed delete outcomes. The JSON schema remains v4. Version 7
+retry timing or missing and inconsistent diagnostic records. The JSON schema
+remains v4. Version 7
 requires `target/release/deepsync` and the `deepsync-single-matrix` evidence
 root. A v6 checkout can still produce the old binary and evidence paths.
 Release runs the slow Complete test with the default-feature CLI, then builds
