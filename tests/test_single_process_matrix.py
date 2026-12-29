@@ -32,7 +32,11 @@ class SingleProcessMatrixTest(unittest.TestCase):
         self.profiles = list(self.validator.PROFILES)
 
     def report(self, share="deepsync_nightly"):
+        nfs40 = {"server": "10.128.135.141", "export": "/labenv-nfs", "uid": 1001, "gid": 2002}
+
         def endpoint(profile):
+            if profile == "nfs40":
+                return "dxn-nfs40/10.128.135.141/labenv-nfs"
             return f"fas2750/10.128.61.102+10.128.61.103/{share}" if profile == "cifs_fas2750" else f"lab/{profile}"
 
         cells = []
@@ -62,6 +66,9 @@ class SingleProcessMatrixTest(unittest.TestCase):
                     transfers.append({
                         "operation": f"{source}__{destination}.{phase}",
                         "endpoints": endpoints,
+                        "started_at": "2026-08-31T00:00:00+00:00",
+                        "duration_ms": 100,
+                        **({"nfs40": dict(nfs40)} if any(e.startswith("nfs40:") for e in endpoints) else {}),
                         "status": "passed",
                         "exit_code": 0,
                         "write_outcome": "acknowledged",
@@ -69,6 +76,7 @@ class SingleProcessMatrixTest(unittest.TestCase):
         run_id = "release-matrix-test"
         return {
             "schema_version": 4,
+            "nfs40": nfs40,
             "phases": {"execution": 0, "cleanup": 0},
             "source_state": "clean",
             "repository": "JayTsu-sh/deepsync-rs",
@@ -88,7 +96,11 @@ class SingleProcessMatrixTest(unittest.TestCase):
             "cleanup": {"nfs40": "passed", "hdfs": "passed", "s3_dxn": "passed", "cifs": "passed"},
             "operations": transfers + [
                 {"operation": name, "endpoints": ["nfs40"], "status": "passed", "exit_code": 0,
-                 "write_outcome": "acknowledged"} for name in ("nfs40.claim", "nfs40.delete")
+                 "write_outcome": "acknowledged", "nfs40": dict(nfs40), "duration_ms": 100,
+                 "started_at": started} for name, started in (
+                     ("nfs40.claim", "2026-08-30T23:59:59+00:00"),
+                     ("nfs40.delete", "2026-08-31T00:00:02+00:00"),
+                 )
             ] + [
                 {"operation": name, "status": "passed", "exit_code": 0, "write_outcome": outcome}
                 for name, outcome in (
@@ -250,6 +262,56 @@ class SingleProcessMatrixTest(unittest.TestCase):
                          [{**claim, "endpoints": []}], [{**claim, "write_outcome": "unknown"}]):
             with self.subTest(attempts=attempts), self.assertRaisesRegex(ValueError, "nfs40.claim"):
                 self.validator.validate_report({**report, "operations": operations + attempts})
+
+    def test_nfs40_claim_and_all_deletes_bound_actual_transfers(self):
+        for operation, changes in (
+            ("nfs40.claim", {"duration_ms": 1001}),
+            ("nfs40.claim", {"started_at": None}),
+            ("local__nfs40.copy", {"started_at": "2026-08-30T23:00:00Z"}),
+            ("nfs40__local.preload", {"duration_ms": -1}),
+            ("local__nfs40.readback", {"duration_ms": 2001}),
+            ("nfs40.delete", {"started_at": "2026-08-30T22:00:00Z"}),
+        ):
+            with self.subTest(operation=operation, changes=changes):
+                report = self.report()
+                attempt = next(op for op in report["operations"] if op["operation"] == operation)
+                attempt.update(changes)
+                with self.assertRaisesRegex(ValueError, "nfs40"):
+                    self.validator.validate_report(report)
+        report = self.report()
+        delete = next(op for op in report["operations"] if op["operation"] == "nfs40.delete")
+        report["operations"].insert(0, {**delete, "status": "interrupted", "write_outcome": "unknown",
+                                        "started_at": "2026-08-30T22:00:00Z"})
+        with self.assertRaisesRegex(ValueError, "nfs40"):
+            self.validator.validate_report(report)
+
+    def test_nfs40_only_bounds_phases_that_use_the_export(self):
+        report = self.report()
+        preload = next(op for op in report["operations"] if op["operation"] == "local__nfs40.preload")
+        preload["started_at"] = "2026-08-30T23:00:00Z"
+        self.validator.validate_report(report)
+
+    def test_nfs40_identity_and_both_fingerprints_match_the_claim(self):
+        for operation, field in (("nfs40.claim", "server"), ("nfs40.delete", "export"),
+                                 ("local__nfs40.copy", "uid"), ("nfs40__local.preload", "gid")):
+            with self.subTest(operation=operation):
+                report = self.report()
+                attempt = next(op for op in report["operations"] if op["operation"] == operation)
+                attempt["nfs40"][field] = 0 if field in ("uid", "gid") else "other"
+                with self.assertRaisesRegex(ValueError, "nfs40"):
+                    self.validator.validate_report(report)
+        for side in (0, 1):
+            report = self.report()
+            cell = next(c for c in report["cells"] if c["gate_id"] == "TS-SINGLE/nfs40__nfs40")
+            parts = cell["environment_fingerprint"].split(" -> ")
+            parts[side] = "dxn-nfs40/10.131.7.201/deepsync_nightly"
+            cell["environment_fingerprint"] = " -> ".join(parts)
+            with self.assertRaisesRegex(ValueError, "nfs40"):
+                self.validator.validate_report(report)
+        report = self.report()
+        del report["nfs40"]
+        with self.assertRaisesRegex(ValueError, "nfs40"):
+            self.validator.validate_report(report)
 
     def test_latest_operation_attempt_must_support_the_cleanup_summary(self):
         for operation in ("nfs40.delete", "cifs.delete.source", "hdfs.delete", "dxn.recheck", "dxn.verify", "cifs.verify.destination"):
@@ -557,7 +619,7 @@ class SingleProcessMatrixTest(unittest.TestCase):
         evidence = state / "evidence"
         evidence.mkdir(parents=True)
         report = self.report()
-        run = {key: report[key] for key in ("schema_version", "phases", "repository", "exact_commit", "dependency_commits", "source_state", "run_id", "mode")}
+        run = {key: report[key] for key in ("schema_version", "nfs40", "phases", "repository", "exact_commit", "dependency_commits", "source_state", "run_id", "mode")}
         run.update(run_id="nightly-fixture", profiles=self.profiles, deferred_profiles=[], producer=producer, touched=["hdfs", "dxn"])
         (state / "run.json").write_text(json.dumps(run))
         receipt = {"run_id": run["run_id"], "scope": "fixture", "share": report["cifs"]["share"]}
@@ -717,6 +779,12 @@ class SingleProcessMatrixTest(unittest.TestCase):
         env["LAB_CIFS_NIGHTLY_SHARE"] = "unrelated"
         with self.assertRaises(ValueError):
             evidence.fingerprint("cifs_fas2750", env)
+        if sys.platform.startswith("linux"):
+            self.assertEqual(evidence.nfs40_identity(env), {
+                "server": "dxn", "export": "/isolated", "uid": os.geteuid(), "gid": os.getegid(),
+            })
+            with self.assertRaisesRegex(ValueError, "invalid nfs40"):
+                evidence.nfs40_identity({**env, "LAB_NFS40_EXPORT": "/isolated?token=private"})
         self.assertEqual(evidence.fingerprint("nfs40", env), "dxn-nfs40/dxn/isolated")
         self.assertEqual(evidence.fingerprint("s3_dxn", env), "shared-real-dxn/http://dxn:8184/private-bucket")
         self.assertEqual(evidence.fingerprint("hdfs", env), "test-route")

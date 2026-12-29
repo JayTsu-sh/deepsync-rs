@@ -660,6 +660,13 @@ attempts must succeed for each cell with the expected endpoints. The latest
 attempts must also confirm CIFS setup and NFSv4.0, HDFS, CIFS and DXN cleanup.
 Matrix report v4 requires exactly one acknowledged NFSv4.0 claim, even when
 CIFS is deferred. Only deletion may be retried for NFSv4.0.
+The report records the NFSv4.0 server, export, UID and GID at startup and
+for each claim, transfer using that export and deletion attempt. Each NFSv4.0
+endpoint fingerprint must match the recorded server and export. File handles
+remain private. Validation uses each operation's timezone-aware `started_at`
+and elapsed `duration_ms` to require that the claim finished before the first
+NFSv4.0 transfer and that every such transfer finished before the first delete
+attempt. A local preload for an NFSv4.0 destination can precede the claim.
 `TS_SINGLE_DEFER_CIFS=true` runs the 49 non-CIFS pairs as a diagnostic.
 
 Recovery reports retain the producer outcome, the initial finalizer outcome,

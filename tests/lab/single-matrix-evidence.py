@@ -69,8 +69,21 @@ def sync_directory(path):
         os.close(directory)
 
 
+def nfs40_route(env):
+    # 只发布挂载所用的公开字段。不得复制挂载 URL、私有回执或文件句柄。
+    server, export = env["LAB_NFS40_DATA"], env["LAB_NFS40_EXPORT"]
+    if not re.fullmatch(r"[a-zA-Z0-9.-]+", server) or not re.fullmatch(r"/[a-zA-Z0-9._/-]*", export):
+        raise ValueError("invalid nfs40 server or export")
+    return server, export
+
+
+def nfs40_identity(env):
+    server, export = nfs40_route(env)
+    return {"server": server, "export": export, "uid": os.geteuid(), "gid": os.getegid()}
+
+
 def init(evidence, run_id, commit, dependency, source_state, profiles, deferred):
-    durable_write(evidence.parent / "run.json", {
+    run = {
         "schema_version": 4,
         "phases": {"execution": None, "cleanup": None},
         "repository": "JayTsu-sh/deepsync-rs",
@@ -83,7 +96,10 @@ def init(evidence, run_id, commit, dependency, source_state, profiles, deferred)
         "deferred_profiles": deferred.split(",") if deferred else [],
         "producer": "running",
         "touched": [],
-    })
+    }
+    if "nfs40" in run["profiles"]:
+        run["nfs40"] = nfs40_identity(os.environ)
+    durable_write(evidence.parent / "run.json", run)
     sync_directory(evidence.parent.parent)
     sync_directory(evidence.parent.parent.parent)
     publish(evidence)
@@ -186,6 +202,8 @@ def begin(evidence, operation, mutates, *endpoints):
         "started_at": datetime.now(UTC).isoformat(),
         "started_ns": time.monotonic_ns(),
     }
+    if any(endpoint.partition(":")[0] == "nfs40" for endpoint in endpoints):
+        status["nfs40"] = nfs40_identity(os.environ)
     durable_write(path, status)
     print(path)
 
@@ -257,7 +275,8 @@ def fingerprint(profile, env):
     if profile == "local":
         return "vm102-data-mover-rs/local-filesystem"
     if profile == "nfs40":
-        return f"dxn-nfs40/{env['LAB_NFS40_DATA']}{env['LAB_NFS40_EXPORT']}"
+        server, export = nfs40_route(env)
+        return f"dxn-nfs40/{server}{export}"
     if profile == "cifs_fas2750":
         return f"fas2750/{'+'.join(CIFS_SERVERS)}/{cifs_share(env)}"
     if profile == "s3_dxn":

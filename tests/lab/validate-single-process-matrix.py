@@ -5,6 +5,7 @@
 import json
 import re
 import sys
+from datetime import datetime, timedelta
 from pathlib import Path
 
 PROFILES = (
@@ -34,7 +35,52 @@ CELL_FIELDS = (
 )
 
 
-def validate_operation_evidence(operations, profiles, deferred, version):
+def nfs40_start(attempt):
+    try:
+        start = datetime.fromisoformat(attempt.get("started_at"))
+    except (TypeError, ValueError) as exc:
+        raise ValueError("nfs40 operation requires a valid start time") from exc
+    if start.tzinfo is None:
+        raise ValueError("nfs40 operation requires a timezone")
+    return start
+
+
+def nfs40_end(attempt):
+    duration = attempt.get("duration_ms")
+    if type(duration) is not int or duration < 0:
+        raise ValueError("nfs40 operation requires a non-negative duration")
+    try:
+        return nfs40_start(attempt) + timedelta(milliseconds=duration)
+    except OverflowError as exc:
+        raise ValueError("invalid nfs40 duration") from exc
+
+
+def validate_nfs40(operations, identity, claim, transfers):
+    if (
+        not isinstance(identity, dict) or set(identity) != {"server", "export", "uid", "gid"}
+        or not isinstance(identity["server"], str) or not re.fullmatch(r"[a-zA-Z0-9.-]+", identity["server"])
+        or not isinstance(identity["export"], str) or not re.fullmatch(r"/[a-zA-Z0-9._/-]*", identity["export"])
+        or any(type(identity[k]) is not int or not 0 <= identity[k] < 2**32 for k in ("uid", "gid"))
+    ):
+        raise ValueError("nfs40 requires the run server, export and numeric identity")
+
+    # 文件名只能确定同名重试的顺序。按实际端点核对每次传输与最早的删除尝试。
+    claimed = nfs40_end(claim)
+    first_delete = min(nfs40_start(op) for op in operations if op["operation"] == "nfs40.delete")
+    for attempt in operations:
+        name = attempt["operation"]
+        if name not in transfers and name not in ("nfs40.claim", "nfs40.delete"):
+            continue
+        endpoint = attempt.get("nfs40")
+        if endpoint != identity or any(type(endpoint[k]) is not int for k in ("uid", "gid")):
+            raise ValueError(f"{name} must match the nfs40 run identity")
+        if name in transfers and (nfs40_start(attempt) <= claimed or nfs40_end(attempt) >= first_delete):
+            raise ValueError(f"{name} must run after nfs40.claim and before nfs40.delete")
+
+
+def validate_operation_evidence(report, profiles, deferred):
+    operations = report.get("operations")
+    version = report["schema_version"]
     if not isinstance(operations, list):
         raise TypeError("operation evidence must be an array")
     latest = {}
@@ -83,6 +129,7 @@ def validate_operation_evidence(operations, profiles, deferred, version):
             confirm(name, {"acknowledged"}, ["nfs40"])
     for name, outcomes in required.items():
         confirm(name, outcomes)
+    nfs40_transfers = set()
     for source in profiles:
         for destination in profiles:
             cell = f"{source}__{destination}"
@@ -92,14 +139,24 @@ def validate_operation_evidence(operations, profiles, deferred, version):
                 "readback": [f"{destination}:destination", "local:destination"],
             }
             for phase, endpoints in phases.items():
-                confirm(f"{cell}.{phase}", {"acknowledged"}, endpoints)
+                name = f"{cell}.{phase}"
+                confirm(name, {"acknowledged"}, endpoints)
+                if any(endpoint.startswith("nfs40:") for endpoint in endpoints):
+                    nfs40_transfers.add(name)
+    if version == 4:
+        validate_nfs40(operations, report.get("nfs40"), latest["nfs40.claim"], nfs40_transfers)
 
 
-def validate_endpoints(cell, cifs):
+def validate_endpoints(cell, cifs, nfs40):
     fingerprints = cell["environment_fingerprint"]
     if not isinstance(fingerprints, str) or len(parts := fingerprints.split(" -> ")) != 2:
         raise ValueError(f"{cell['gate_id']} requires two endpoint fingerprints")
     for role, fingerprint in zip(("source", "destination"), parts, strict=True):
+        if cell[f"{role}_profile"] == "nfs40":
+            if fingerprint != f"dxn-nfs40/{nfs40['server']}{nfs40['export']}":
+                raise ValueError(f"{cell['gate_id']} {role} must match the nfs40 export")
+        elif fingerprint.startswith("dxn-nfs40/"):
+            raise ValueError(f"{cell['gate_id']} {role} must omit nfs40 evidence")
         field = f"{role}_cifs_share"
         if cell[f"{role}_profile"] == "cifs_fas2750":
             expected = f"fas2750/10.128.61.102+10.128.61.103/{cifs['share']}"
@@ -178,7 +235,7 @@ def validate_report(report, *, version=4):
         if cifs.get("setup") != "passed" or cifs.get("cleanup") != {"source": "passed", "destination": "passed"}:
             raise ValueError("CIFS ownership verification and cleanup on both endpoints must pass")
 
-    validate_operation_evidence(report.get("operations"), profiles, deferred, version)
+    validate_operation_evidence(report, profiles, deferred)
 
     cells = report.get("cells")
     expected_count = len(profiles) ** 2
@@ -206,7 +263,7 @@ def validate_report(report, *, version=4):
         if not all(str(cell[field]).strip() for field in CELL_FIELDS[4:8]):
             raise ValueError(f"{expected_gate} has blank evidence fields")
         if version == 4:
-            validate_endpoints(cell, cifs)
+            validate_endpoints(cell, cifs, report["nfs40"])
         links = cell["artifact_links"]
         if not isinstance(links, list) or not links or not all(str(link).strip() for link in links):
             raise ValueError(f"{expected_gate} requires artifact links")
