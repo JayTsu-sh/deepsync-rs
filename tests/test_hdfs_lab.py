@@ -1098,6 +1098,49 @@ class HdfsLabTest(unittest.TestCase):
         self.assertEqual(self.manager.commands, ["start"])
         self.assertEqual(self.record()["certification"], "published")
 
+    def check_runtime_query_crossing_deadline(self, *, exits):
+        origin = self.now
+
+        def start():
+            self.worker_state(populated=True, test="running", execution_started=origin)
+
+        def tick(seconds):
+            self.advance(seconds)
+            if self.now == origin + 5 and exits:
+                self.controller.note(RUN_ID, test="passed")
+            elif self.now > origin + 5:
+                if not exits:
+                    self.assertIn("stop", self.manager.commands)
+                self.finish_worker()
+
+        def manager(command, *args, **kwargs):
+            result = self.manager(command, *args, **kwargs)
+            if command == "show" and self.now == origin + 5:
+                # 快照仍为 active。主进程可在响应到达前退出，ExecStopPost 等待写入结果。
+                self.advance(0.5)
+                if exits:
+                    self.manager.state["ActiveState"] = "deactivating"
+                self.advance(1)
+            return result
+
+        self.manager.on_start = start
+        with (
+            patch.object(self.controller, "ATTEMPT_LIMIT", 6),
+            patch.object(self.controller, "systemctl", manager),
+            patch.object(self.controller.time, "sleep", side_effect=tick),
+        ):
+            result = self.controller.run(RUN_ID, self.output)
+        self.assertEqual(self.manager.commands, ["start"] if exits else ["start", "stop"])
+        self.assertEqual(result, 0 if exits else 1)
+        self.assertEqual(self.certification.exists(), exits)
+        self.assertEqual(read_json(self.diagnostics)["test"], "passed" if exits else "cancelled")
+
+    def test_timely_exit_during_last_runtime_query_is_certified(self):
+        self.check_runtime_query_crossing_deadline(exits=True)
+
+    def test_still_active_after_last_runtime_query_is_stopped_without_another_heartbeat(self):
+        self.check_runtime_query_crossing_deadline(exits=False)
+
     def test_timely_exit_during_last_execution_heartbeat_is_not_cancelled(self):
         origin = self.now
 

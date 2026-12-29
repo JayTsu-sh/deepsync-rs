@@ -628,7 +628,9 @@ process creation can delay cancellation before admission closes.
 Before committing a heartbeat the controller rechecks the
 previous lease, so a delayed write cannot revive an expired attempt. Each heartbeat uses
 the latest recorded execution start and service state under the registry
-lock. A deactivating unit or a worker whose unit has already failed or gone
+lock. If a service query starts before the execution deadline and returns
+an active snapshot at or after it, the launcher checks again immediately
+before stopping the unit for exceeding its runtime. A deactivating unit or a worker whose unit has already failed or gone
 inactive moves to cleanup even if its cgroup is still populated. An inactive
 unit with a queued start job and no worker invocation is still starting.
 Cleanup waits for the job to finish and the cgroup to drain before removing

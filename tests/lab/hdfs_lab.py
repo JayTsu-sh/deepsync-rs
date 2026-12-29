@@ -726,23 +726,35 @@ def reconcile(run_id, *, cancelled=lambda: False, launcher=False, wait_deadline=
             wait_deadline = end
         elif wait_deadline is not None:
             wait_deadline = min(wait_deadline, end)
-        if wait_deadline is not None and time.monotonic() >= wait_deadline:
+        execution_end = (
+            record["execution_started"] + ATTEMPT_LIMIT
+            if launcher and "execution_started" in record else float("inf")
+        )
+        query_started = time.monotonic()
+        if wait_deadline is not None and query_started >= wait_deadline:
             return record
         observed = unit_state(run_id, deadline=wait_deadline)
+        now = time.monotonic()
+        # 跨过执行期限的 active 快照不能证明超时。立即复查一次，不多等一个心跳。
+        if (
+            query_started < execution_end <= now
+            and record["admission"] == "open"
+            and service_in_progress(observed, record)
+            and not cancelled()
+            and not lease_expired(record, now)
+        ):
+            observed = unit_state(run_id, deadline=wait_deadline)
+            now = time.monotonic()
         # 服务一旦终止就进入收尾。cgroup 是否排空只决定能否清理资源。
         active = record["admission"] == "open" and service_in_progress(observed, record)
-        now = time.monotonic()
         cancel_requested = (
             record.get("cancel_requested")
             or cancelled()
             or lease_expired(record, now)
             or startup_expired(record, now, active=active)
             or now >= end
+            or (active and now >= execution_end)
         )
-        # READY 与注册锁同步，服务退出则可能发生在心跳写盘期间。
-        # 仅在观察到服务仍在执行时判执行超时，不在提交时复用旧的服务状态。
-        if launcher and active and "execution_started" in record:
-            cancel_requested = cancel_requested or now >= record["execution_started"] + ATTEMPT_LIMIT
         # 首次关闭与心跳同时落盘，后续续租不改变恢复期限。
         renew = launcher and now - record["lease"] >= HEARTBEAT
         if active and not cancel_requested:
