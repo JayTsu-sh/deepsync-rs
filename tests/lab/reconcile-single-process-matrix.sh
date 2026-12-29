@@ -80,7 +80,7 @@ if [[ -e "$state_root/nfs40.mount" ]]; then
   status=1
 elif [[ "$nfs40_delete" != passed && ( "$nfs40_claim" != not_attempted || -e "$TS_SINGLE_NFS40_RECEIPT" ) ]]; then
   if [[ "$schema_version" != 4 || ! -s "$TS_SINGLE_NFS40_RECEIPT" || "$nfs40_claim" == not_attempted ]] ||
-     ! validate_run_id "$run_id"; then
+     ! validate_matrix_run_id "$run_id"; then
     echo "NFSv4.0 ownership unconfirmed for $run_id. Retaining state for inspection." >&2
     status=1
   elif record_operation nfs40.delete true 120s nfs40 -- \

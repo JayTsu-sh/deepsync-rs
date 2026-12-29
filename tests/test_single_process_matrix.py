@@ -831,6 +831,19 @@ class SingleProcessMatrixTest(unittest.TestCase):
                 else:
                     self.validator.validate_report(report)
 
+    def test_other_lab_commands_keep_the_original_run_id_rules(self):
+        for name in ("prepare-run", "run-e2e", "run-s3-complete", "run-hdfs-e2e"):
+            script = ROOT / f"tests/lab/{name}.sh"
+            lines = script.read_text().splitlines()
+            # 只执行公共函数加载和参数校验，禁止连接实验室。
+            admission = [line for line in lines if line.startswith(("source ", "validate_run_id "))]
+            self.assertEqual(len(admission), 2)
+            for run_id, expected in (("nightly-a..b", 0), ("release-../peer", 2)):
+                with self.subTest(script=name, run=run_id):
+                    result = subprocess.run(["bash", "-ec", "\n".join(admission), str(script), run_id],
+                                            env={**os.environ, "run_id": run_id}, capture_output=True)
+                    self.assertEqual(result.returncode, expected, result.stderr)
+
     def test_outer_cleanup_accepts_existing_dotted_id_but_not_paths(self):
         # 只运行参数校验，不执行真实数据库或远端清理。
         script = ROOT / "tests/lab/cleanup-run.sh"

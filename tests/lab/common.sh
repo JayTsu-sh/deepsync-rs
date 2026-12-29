@@ -179,9 +179,7 @@ ssh_lab_root() {
 
 validate_run_id() {
   local run_id="$1"
-  # 恢复时只允许按单个路径分量定位既有状态。新建和 NFS 删除仍禁止连续点。
-  [[ "$run_id" =~ ^(nightly|release)-[A-Za-z0-9._-]{1,80}$ &&
-     ( "${2:-}" == existing || "$run_id" != *..* ) ]] || {
+  [[ "$run_id" =~ ^(nightly|release)-[A-Za-z0-9._-]{1,80}$ ]] || {
     echo "unsafe run id: $run_id" >&2
     return 2
   }
