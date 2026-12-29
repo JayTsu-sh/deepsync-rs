@@ -11,9 +11,15 @@ class MissingStorage(Exception):
     pass
 
 
+def smb_window(spec):
+    return ("protocol_code" not in spec
+            and spec.get("path") in ("smb-rs->local", "local->smb-rs", "smb-rs->smb-rs")
+            and spec.get("fault") in ("normal", "node-power", "cluster-power", "management-loss", "business-loss"))
+
+
 def supports(case):
     spec = case.raw.get("scenario") or {}
-    if guest_storage.services(spec):
+    if smb_window(spec) or guest_storage.services(spec):
         return True
     if spec.get("phase", "").startswith("migrate.") and "protocol_code" in spec:
         return ((spec["path"] in ("local->nfs41", "nfs3->smb-rs") and spec["fault"] == "node-power"

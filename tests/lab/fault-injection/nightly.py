@@ -445,7 +445,7 @@ def preflight(cases):
 def select_ids(cases, suite, raw):
     if not raw:
         return cases
-    require(suite in ("nfs-lisa", "object-lisa", "hdfs-lisa", "guest-lisa", "network-lisa", "storage-lisa"), "case selection requires a scoped suite")
+    require(suite in ("smb-lisa", "nfs-lisa", "object-lisa", "hdfs-lisa", "guest-lisa", "network-lisa", "storage-lisa"), "case selection requires a scoped suite")
     ids = [part.strip() for part in raw.split(",")]
     require(len(set(ids)) == len(ids) and set(ids) <= {case.id for case in cases},
             "unknown or duplicated case ID")

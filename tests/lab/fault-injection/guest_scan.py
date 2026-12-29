@@ -69,11 +69,13 @@ def main():
     spec = info["manifest"]
     guest_storage.configure(spec["scenario"])
     source, destination = spec["scenario"]["path"].split("->")
+    if "smb-rs" in (source, destination):
+        password = info.pop("smb_password")
+        require(re.fullmatch("[A-Za-z0-9_-]{30,50}", password), "invalid share profile")
+        os.environ["FI_SMB_TEST_PASSWORD"] = password
+    if source == "smb-rs":
+        os.environ["FI_NFS_ROOT"] = "/mnt/fi8-nfs3/smb-target"
     if spec["scenario"]["phase"].startswith("migrate."):
-        if destination == "smb-rs":
-            password = info.pop("smb_password")
-            require(re.fullmatch("[A-Za-z0-9_-]{30,50}", password), "invalid share profile")
-            os.environ["FI_SMB_TEST_PASSWORD"] = password
         os.environ.update(LAB_COPY_RESULT_CALLBACK_DRIVER=str(work.parent/"copy.sh"),
                           FI_NFS_TARGET=("/mnt/fi8-nfs3/smb-target" if destination == "smb-rs" else "/mnt/fi8-" + destination),
                           PATH=str(work.parent) + os.pathsep + os.environ["PATH"])

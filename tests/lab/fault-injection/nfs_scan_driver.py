@@ -258,23 +258,23 @@ def hdfs_prefix(dst, pointer):
             pointer.unlink(missing_ok=True)
 
 
-def resumed_prefix(target, dst, minimum):
+def resumed_prefix(target, dst, minimum, relative="transfer/large.bin"):
     """Read the actual D7 destination checkpoint while the successor is prepared."""
     if isinstance(dst, Objects):
         part = dst.checkpoint()
         size = part[1] if part else 0
     else:
-        name = b"large.bin"
+        name = Path(relative).name.encode()
         digest = b3(b"data-mover/artifact-name/v1\0" + len(name).to_bytes(8, "little") + name)[:32]
-        pointer = target / "transfer" / (".data-mover-" + digest + ".pointer")
+        pointer = target / Path(relative).parent / (".data-mover-" + digest + ".pointer")
         size = hdfs_prefix(dst, pointer) if isinstance(dst, HdfsTree) else prefix_at(pointer)
     return size if size >= minimum else 0
 
 
-def interrupt_copy(command, env, work, target, source, objects=None):
-    name = b"large.bin"
+def interrupt_copy(command, env, work, target, source, objects=None, relative="transfer/large.bin"):
+    name = Path(relative).name.encode()
     digest = b3(b"data-mover/artifact-name/v1\0" + len(name).to_bytes(8, "little") + name)[:32]
-    stem = target / "transfer" / (".data-mover-" + digest)
+    stem = target / Path(relative).parent / (".data-mover-" + digest)
     pointer = stem.with_suffix(".pointer")
     stage = stem.with_suffix(".stage")
     deadline = time.monotonic() + 180
@@ -316,8 +316,8 @@ def interrupt_copy(command, env, work, target, source, objects=None):
         return persisted[1]
     before = prefix_at(pointer)
     require(64 * 1024**2 <= before < 96 * 1024**2, "durable migration prefix")
-    require(stage.stat().st_size >= before and not (target/"transfer/large.bin").exists(), "stage size")
-    with stage.open("rb") as dest, (source/"transfer/large.bin").open("rb") as src:
+    require(stage.stat().st_size >= before and not (target/relative).exists(), "stage size")
+    with stage.open("rb") as dest, (source/relative).open("rb") as src:
         require(dest.read(before) == src.read(before), "stage contents")
     return before
 
@@ -354,10 +354,19 @@ def run(action, work, request, *, guest=None):
         interrupt = case["fault"] == "cluster-power" or case.get("role") == "executor"
         power_scan = not migration and interrupt
         power_copy = migration and (interrupt or case.get("role") == "peer")
+    smb = guest is not None and guest_session.smb_window(case)
+    relative = "SMB 专项/large file.bin" if smb else "transfer/large.bin"
+    if smb:
+        degraded = case.get("role") == "before-start"
+        peer = not migration and case.get("role") == "peer"
+        interrupt = case["fault"] == "cluster-power" or case.get("role") == "executor"
+        power_scan = not migration and interrupt
+        power_copy = migration and (interrupt or case.get("role") == "peer")
+        network_scan = case["fault"] in ("business-loss", "management-loss")
     runner_network = guest is None and guest_session.runner_network(case)
     network_scan = network_scan or runner_network
     restart = guest.restart if power_scan or power_copy else None
-    require(degraded or power_scan or power_copy or peer or network_scan or (case["fault"] == "normal" and (case["phase"] in ("scan.full", "scan.incremental", "scan.resume") or
+    require(smb or degraded or power_scan or power_copy or peer or network_scan or (case["fault"] == "normal" and (case["phase"] in ("scan.full", "scan.incremental", "scan.resume") or
             (migration and case["path"] in ("nfs3->nfs41", "nfs40->s3_standard",
                                            "nfs41->s3_dxn", "s3_dxn->nfs3", "hdfs->nfs40", "s3_standard->hdfs")))), "unsupported scenario")
     if guest is not None and getattr(guest, "mode", "") == "control":
@@ -390,7 +399,10 @@ def run(action, work, request, *, guest=None):
         hdfs = dst = HdfsTree(db, work, "dst")
     mount = work if src or profile == "local" else Path(os.environ["FI_NFS_ROOT"])
     root = mount / db
-    if profile == "local":
+    if profile == "smb-rs":
+        require(smb and mount == Path("/mnt/fi8-nfs3/smb-target"), "SMB source observer path")
+        source = f"smb://fi_smb_test:{os.environ['FI_SMB_TEST_PASSWORD']}@10.131.5.8:1445/fi/{db}"
+    elif profile == "local":
         source = str(root)
     else:
         source = src.url if src else nfs_endpoint(profile, mount).format(name=db)
@@ -398,9 +410,11 @@ def run(action, work, request, *, guest=None):
     objects = [o for o in (src, dst) if isinstance(o, Objects)]
     observed = {"source": profile}
     if migration:
-        destination = work if dst else Path(os.environ["FI_NFS_TARGET"])
+        destination = work if dst or destination_profile == "local" else Path(os.environ["FI_NFS_TARGET"])
         target = destination / (db + "_dst")
-        if destination_profile == "smb-rs":
+        if destination_profile == "local":
+            target_url = str(target)
+        elif destination_profile == "smb-rs":
             # The independent observer sees server files through a separate NFS mount.
             require(guest and destination == Path("/mnt/fi8-nfs3/smb-target"), "SMB observer path")
             secret = os.environ["FI_SMB_TEST_PASSWORD"]
@@ -535,7 +549,7 @@ read_timeout = 30
                     test = "scan_generation_callback_entrypoint"
                 command = [env[binary], "--ignored", "--exact", test, "--nocapture"]
                 if case["phase"] == "migrate.resume" and not restart:
-                    before = interrupt_copy(command, env, work, target, root, dst)
+                    before = interrupt_copy(command, env, work, target, root, dst, relative)
                     first, = sql(f"SELECT sequence,execution_id,JSONExtractString(descriptor,'phase') AS phase "
                                  f"FROM {db}.generations_mig_result FINAL")
                     require(int(first["sequence"]) == 1 and first["phase"] == "prepared", "interrupted generation")
@@ -546,7 +560,7 @@ read_timeout = 30
                     env["LAB_COPY_RESULT_QOS"] = "4MiB/s"
                     prior = rounds[0]["execution"]
                     def read_prefix():
-                        return resumed_prefix(target, dst, rounds[0]["checkpoint_before"])
+                        return resumed_prefix(target, dst, rounds[0]["checkpoint_before"], relative)
                 if case["phase"] == "scan.resume" and not restart:
                     env["LAB_SCAN_CALLBACK_RESUME"] = "1"
                     interrupted = interrupt_scan(command, env, work, db, sql,
@@ -644,7 +658,7 @@ read_timeout = 30
             require(0 < transferred <= total - before, "recovery did not reuse durable bytes")
             if isinstance(dst, Objects):
                 evidence.update(multipart_checkpoint_persisted=True, remaining_uploads=dst.uploads())
-            evidence.update(transferred_after_resume=transferred, checkpoint_before=before, checkpoint_file="transfer/large.bin", resume_started=True)
+            evidence.update(transferred_after_resume=transferred, checkpoint_before=before, checkpoint_file=relative, resume_started=True)
         if interrupted:
             require(cursor["event_time"] == interrupted["event_time"], "restarted instead of resuming")
             evidence.update(checkpoint_before=int(interrupted["observed_entries"]), resume_started=True)
