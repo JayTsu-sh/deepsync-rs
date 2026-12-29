@@ -189,6 +189,8 @@ def validate_report(report, *, version=4):
         validate_evidence(report, version=version)
     if report.get("status") != "completed":
         raise ValueError("matrix run must be completed")
+    if "validation_error" in report:
+        raise ValueError("completed report must omit validation_error")
 
     if report.get("producer_outcome") != "success" or any(
         report.get(field, "success") != "success" for field in ("lifecycle_outcome", "initial_finalizer_outcome")

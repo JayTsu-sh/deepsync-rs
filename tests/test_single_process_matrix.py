@@ -225,6 +225,12 @@ class SingleProcessMatrixTest(unittest.TestCase):
                     with self.assertRaisesRegex(ValueError, "both finish successfully"):
                         self.validator.validate_report(report)
 
+    def test_completed_report_must_omit_validation_error(self):
+        report = self.report()
+        report["validation_error"] = "nfs40.claim must occur exactly once"
+        with self.assertRaisesRegex(ValueError, "validation_error"):
+            self.validator.validate_report(report)
+
     def test_completed_report_cannot_contradict_observed_outcomes(self):
         for field in ("producer_outcome", "initial_finalizer_outcome", "lifecycle_outcome"):
             for outcome in ("failure", "cancelled"):

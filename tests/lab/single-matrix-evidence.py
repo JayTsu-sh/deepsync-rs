@@ -391,7 +391,7 @@ def publish(evidence):
     report = read(evidence.parent / "run.json")
     overall = phase_status(report)
     touched = report.pop("touched")
-    for field in ("producer", "workflow_outcome", "hdfs_target", "dxn_target", "hdfs_guard"):
+    for field in ("producer", "workflow_outcome", "hdfs_target", "dxn_target", "hdfs_guard", "validation_error"):
         report.pop(field, None)
     operations = [read(path) for path in attempt_paths(evidence)]
     latest = {op["operation"]: op for op in operations}
