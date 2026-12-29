@@ -322,6 +322,20 @@ class SingleProcessMatrixTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "CIFS"):
             self.validator.validate_report(dict(report, operations=[earlier, *report["operations"]]))
 
+    def test_cifs_setup_is_unique_and_each_successful_delete_is_final(self):
+        report = self.report()
+        operations = report["operations"]
+        for op in operations:
+            if not op["operation"].startswith("cifs."):
+                continue
+            duplicate = dict(op, started_at="2026-08-31T00:00:05Z")
+            with self.subTest(name=op["operation"]), self.assertRaisesRegex(ValueError, op["operation"]):
+                self.validator.validate_report(dict(report, operations=[*operations, duplicate]))
+        claim = next(op for op in operations if op["operation"] == "cifs.claim.source")
+        prior = dict(claim, status="interrupted", exit_code=None, write_outcome="unknown")
+        with self.assertRaisesRegex(ValueError, "cifs.claim.source"):
+            self.validator.validate_report(dict(report, operations=[prior, *operations]))
+
     def test_cifs_operations_require_the_recorded_role_even_on_recheck(self):
         for name in ("cifs.prepare.source", "cifs.claim.source", "cifs.verify.destination",
                      "cifs.delete.source", "cifs.delete.destination"):
@@ -360,7 +374,8 @@ class SingleProcessMatrixTest(unittest.TestCase):
                 with self.subTest(role=role, error=error, phase=phase, cause=cause):
                     event = {"role": role, "endpoint": "10.128.61.102" if role == "source" else "10.128.61.103",
                              "phase": phase, "class": error, "cause": cause}
-                    failed = dict(confirmed, status="failed", exit_code=1, cause=error, diagnostics=[event])
+                    failed = dict(confirmed, status="failed", exit_code=1, cause=error, diagnostics=[event],
+                                  started_at="2026-08-31T00:00:02.500Z")
                     candidate = dict(report, operations=[failed, *report["operations"]])
                     if blocked:
                         with self.assertRaisesRegex(ValueError, "CIFS cleanup"):
@@ -397,7 +412,7 @@ class SingleProcessMatrixTest(unittest.TestCase):
                          "class": "Conflict", "cause": cause, "provenance": provenance,
                          "operation": None if provenance == "classified" else "Observe",
                          "write_outcome": "unknown" if provenance == "adapter_diagnostic" else "not_indicated"}
-                prior = dict(delete, status="failed", exit_code=1, cause="Conflict",
+                prior = dict(delete, status="failed", exit_code=1, cause="Conflict", started_at="2026-08-31T00:00:02.500Z",
                              write_outcome=event["write_outcome"], diagnostics=[event])
                 candidate = dict(report, operations=[prior, *report["operations"]])
                 with self.subTest(event=event):
@@ -744,16 +759,17 @@ class SingleProcessMatrixTest(unittest.TestCase):
         self.validator.validate_report(dict(report, operations=attempts + [failed, dict(again, diagnostics=[])]))
 
     def test_latest_operation_attempt_must_support_the_cleanup_summary(self):
-        for operation in ("cifs.delete.source", "hdfs.delete", "dxn.recheck", "dxn.verify", "cifs.verify.destination"):
+        for operation in ("cifs.delete.source", "hdfs.delete", "dxn.recheck", "dxn.verify"):
             with self.subTest(operation=operation):
                 report = self.report()
                 success = next(item for item in report["operations"] if item["operation"] == operation)
+                report["operations"].remove(success)
                 failed = {**success, "status": "failed", "exit_code": 1, "write_outcome": "unknown"}
                 report["operations"].append(failed)
                 with self.assertRaisesRegex(ValueError, operation):
                     self.validator.validate_report(report)
                 if operation == "cifs.delete.source":
-                    success = {**success, "write_outcome": "not_indicated"}
+                    success = {**success, "write_outcome": "not_indicated", "started_at": "2026-08-31T00:00:05Z"}
                 report["operations"].append(dict(success))
                 self.validator.validate_report(report)
 

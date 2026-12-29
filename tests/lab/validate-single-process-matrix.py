@@ -286,10 +286,15 @@ def cifs_cleanup_blocked(attempt):
     return False
 
 
-def validate_cifs_attempt(attempt):
+def validate_cifs_attempt(attempt, previous):
     name = attempt["operation"]
     if name not in CIFS_OPERATIONS:
         raise ValueError("unexpected CIFS operation")
+    if previous is not None:
+        if not name.startswith("cifs.delete."):
+            raise ValueError(f"{name} must occur exactly once")
+        if previous.get("status") not in ("failed", "interrupted"):
+            raise ValueError(f"{name} cannot retry after confirmed success")
     role = name.rsplit(".", 1)[1]
     if attempt.get("endpoints") != [f"cifs_fas2750:{role}"]:
         raise ValueError(f"{name} must match its CIFS endpoint")
@@ -339,7 +344,7 @@ def validate_operation_evidence(report, profiles, deferred):
         if version == 4 and name == "nfs40.delete" and latest.get(name, {}).get("status") == "passed":
             raise ValueError("nfs40.delete cannot retry after confirmed success")
         if version == 4 and name.startswith("cifs."):
-            validate_cifs_attempt(attempt)
+            validate_cifs_attempt(attempt, latest.get(name))
         latest[name] = attempt
 
     required = {

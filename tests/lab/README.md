@@ -753,7 +753,8 @@ must match that share. Each v4 prepare and claim attempt must identify the
 source endpoint, verification must identify the destination, and each
 delete or read-only confirmation must identify its own role. Diagnostic
 events must match that role and its server. Preparation, claim and
-verification must finish in order. Each transfer using CIFS must run
+verification must each occur once, in order. Only a failed or interrupted
+cleanup attempt can be retried on that endpoint. Each transfer using CIFS must run
 between the end of verification and the first cleanup attempt on either endpoint.
 Non-CIFS endpoints must omit CIFS share fields and
 fingerprints, including every endpoint in deferred runs. The driver records
