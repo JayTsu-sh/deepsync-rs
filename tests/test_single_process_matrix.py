@@ -31,7 +31,10 @@ class SingleProcessMatrixTest(unittest.TestCase):
         self.validator = load_validator()
         self.profiles = list(self.validator.PROFILES)
 
-    def report(self):
+    def report(self, share="deepsync_nightly"):
+        def endpoint(profile):
+            return f"fas2750/10.128.61.102+10.128.61.103/{share}" if profile == "cifs_fas2750" else f"lab/{profile}"
+
         cells = []
         transfers = []
         for source in self.profiles:
@@ -44,7 +47,9 @@ class SingleProcessMatrixTest(unittest.TestCase):
                     "fixture_set": "single-process-functional-v1",
                     "started_at": "2026-08-31T00:00:00Z",
                     "completed_at": "2026-08-31T00:00:01Z",
-                    "environment_fingerprint": f"lab/{source}/{destination}",
+                    "environment_fingerprint": f"{endpoint(source)} -> {endpoint(destination)}",
+                    **({"source_cifs_share": share} if source == "cifs_fas2750" else {}),
+                    **({"destination_cifs_share": share} if destination == "cifs_fas2750" else {}),
                     "artifact_links": [f"cell:{source}__{destination}"],
                     "expected_sha256": "d" * 64,
                     "readback_sha256": "d" * 64,
@@ -74,6 +79,7 @@ class SingleProcessMatrixTest(unittest.TestCase):
             "producer_outcome": "success",
             "cifs": {
                 "scope": "opaque-cifs-scope",
+                "share": share,
                 "run_id": run_id,
                 "setup": "passed",
                 "cleanup": {"source": "passed", "destination": "passed"},
@@ -119,6 +125,30 @@ class SingleProcessMatrixTest(unittest.TestCase):
 
     def test_complete_64_cell_report_passes(self):
         self.validator.validate_report(self.report())
+
+    def test_cifs_share_must_match_receipt_and_each_endpoint(self):
+        self.validator.validate_report(self.report("ds_fork_ci"))
+        with self.assertRaisesRegex(ValueError, "CIFS share"):
+            self.validator.validate_report(self.report("unrelated"))
+        report = self.report()
+        del report["cifs"]["share"]
+        with self.assertRaisesRegex(ValueError, "CIFS share"):
+            self.validator.validate_report(report)
+        for role in ("source", "destination"):
+            for change in ("missing", "mixed", "fingerprint"):
+                with self.subTest(role=role, change=change):
+                    report = self.report()
+                    cell = next(c for c in report["cells"] if c[f"{role}_profile"] == "cifs_fas2750"
+                                and "local" in c["gate_id"])
+                    if change == "missing":
+                        del cell[f"{role}_cifs_share"]
+                    elif change == "mixed":
+                        cell[f"{role}_cifs_share"] = "ds_fork_ci"
+                    else:
+                        cell["environment_fingerprint"] = cell["environment_fingerprint"].replace(
+                            "deepsync_nightly", "ds_fork_ci")
+                    with self.assertRaisesRegex(ValueError, "CIFS share"):
+                        self.validator.validate_report(report)
 
     def test_hdfs_recovery_uses_private_intent_and_refuses_unknown_writes(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -525,7 +555,8 @@ class SingleProcessMatrixTest(unittest.TestCase):
         run = {key: report[key] for key in ("schema_version", "phases", "repository", "exact_commit", "dependency_commits", "source_state", "run_id", "mode")}
         run.update(run_id="nightly-fixture", profiles=self.profiles, deferred_profiles=[], producer=producer, touched=["hdfs", "dxn"])
         (state / "run.json").write_text(json.dumps(run))
-        (state / "cifs-receipt.json").write_text(json.dumps({"run_id": "nightly-fixture", "scope": "fixture"}))
+        receipt = {"run_id": run["run_id"], "scope": "fixture", "share": report["cifs"]["share"]}
+        (state / "cifs-receipt.json").write_text(json.dumps(receipt))
         for cell in report["cells"]:
             (evidence / f'{cell["source_profile"]}__{cell["destination_profile"]}.json').write_text(json.dumps(cell))
         for operation in report["operations"]:
@@ -561,6 +592,27 @@ class SingleProcessMatrixTest(unittest.TestCase):
             self.assertEqual(snapshot(), before)
             self.assertNotIn("state_created=true", output.read_text())
             self.assertNotIn("reconciled=true", output.read_text())
+
+    def test_report_only_publishes_only_the_allowed_receipt_share(self):
+        with tempfile.TemporaryDirectory() as directory:
+            state = self.write_run_fixture(directory, "finished")
+            receipt = state / "cifs-receipt.json"
+            env = {**os.environ, "TS_SINGLE_STATE_ROOT": directory, "LAB_CIFS_NIGHTLY_SHARE": "ds_fork_ci"}
+            for share in ("deepsync_nightly", "private-value", None):
+                with self.subTest(share=share):
+                    receipt.write_text(json.dumps({"run_id": state.name, "scope": "fixture", "share": share}))
+                    subprocess.run(
+                        [str(ROOT / "tests/lab/reconcile-single-process-matrix.sh"), state.name,
+                         "--report-only", "success"], check=True, env=env, capture_output=True, timeout=15,
+                    )
+                    data = (state / "evidence/matrix.json").read_text()
+                    self.assertNotIn("private-value", data)
+                    report = json.loads(data)
+                    if share == "deepsync_nightly":
+                        self.validator.validate_report(report)
+                    else:
+                        self.assertNotIn("share", report["cifs"])
+                        self.assertEqual(report["status"], "failed")
 
     def test_recovery_reports_producer_and_lifecycle_outcomes_separately(self):
         for mode in ("--direct", "--report-only"):
@@ -819,7 +871,8 @@ elif len(args) == 3:
     record(args)
     if action == "--prepare-cifs-run":
         assert role == "source"
-        save({"run_id": run_id, "scope": "mock-scope", "phase": "Prepared", "token": "b" * 32})
+        save({"run_id": run_id, "scope": "mock-scope", "phase": "Prepared", "token": "b" * 32,
+              "share": os.environ.get("LAB_CIFS_NIGHTLY_SHARE", "deepsync_nightly")})
         sys.exit(0)
     state = json.loads(receipt.read_text())
     scope = root / "share" / state["scope"]
@@ -1033,6 +1086,7 @@ class MatrixRunnerTest(unittest.TestCase):
         return status, report, events, stdout + reconcile_stdout, stderr + reconcile_stderr
 
     def test_64_cells_use_owned_paths_derived_from_cell_and_role(self):
+        self.env["LAB_CIFS_NIGHTLY_SHARE"] = "ds_fork_ci"
         with self.start("", lifecycle=True) as process:
             report, events, stdout, stderr = self.finish(process)
         self.assertEqual(process.returncode, 0, stderr)
@@ -1042,6 +1096,7 @@ class MatrixRunnerTest(unittest.TestCase):
         self.assertEqual(report["initial_finalizer_outcome"], "success")
         load_validator().validate_report(report)
         self.assertEqual(report["cifs"]["run_id"], self.run_id)
+        self.assertEqual(report["cifs"]["share"], json.loads(self.receipt.read_text())["share"])
         self.assertEqual(events[:3], [
             ["--prepare-cifs-run", self.run_id, "source"],
             ["--claim-cifs-run", self.run_id, "source"],

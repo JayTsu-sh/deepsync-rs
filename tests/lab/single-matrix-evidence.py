@@ -14,6 +14,7 @@ from pathlib import Path
 
 CIFS_SERVERS = ("10.128.61.102", "10.128.61.103")
 CIFS_SHARE = "deepsync_nightly"
+CIFS_SHARES = (CIFS_SHARE, "ds_fork_ci")
 CLASSES = {
     "Authentication", "PermissionDenied", "Connectivity", "Timeout", "InvalidInput", "Unsupported",
     "NotFound", "Conflict", "Capacity", "Corruption", "Protocol", "Throttled", "Cancelled", "Internal",
@@ -243,6 +244,13 @@ def finish(path, exit_code, log):
     durable_write(path, status)
 
 
+def cifs_share(env):
+    share = env.get("LAB_CIFS_NIGHTLY_SHARE", CIFS_SHARE)
+    if share not in CIFS_SHARES:
+        raise ValueError("unknown CIFS matrix share")
+    return share
+
+
 def fingerprint(profile, env):
     """Only include public routing fields. A storage URL can contain credentials."""
     if profile == "local":
@@ -250,10 +258,7 @@ def fingerprint(profile, env):
     if profile == "nfs40":
         return f"dxn-nfs40/{env['LAB_NFS40_DATA']}{env['LAB_NFS40_EXPORT']}"
     if profile == "cifs_fas2750":
-        share = env.get("LAB_CIFS_NIGHTLY_SHARE", CIFS_SHARE)
-        if share not in (CIFS_SHARE, "ds_fork_ci"):
-            raise ValueError("unknown CIFS matrix share")
-        return f"fas2750/{'+'.join(CIFS_SERVERS)}/{share}"
+        return f"fas2750/{'+'.join(CIFS_SERVERS)}/{cifs_share(env)}"
     if profile == "s3_dxn":
         return f"shared-real-dxn/{env['LAB_DXN_S3_ENDPOINT']}/{env['LAB_DXN_S3_BUCKET']}"
     if profile == "hdfs":
@@ -264,7 +269,7 @@ def fingerprint(profile, env):
 
 def cell(evidence, source, destination, outcome, started, completed, expected, actual):
     name = f"{source}__{destination}.json"
-    durable_write(evidence / name, {
+    entry = {
         "gate_id": f"TS-SINGLE/{source}__{destination}",
         "source_profile": source,
         "destination_profile": destination,
@@ -276,7 +281,11 @@ def cell(evidence, source, destination, outcome, started, completed, expected, a
         "artifact_links": [f"artifact:{name}"],
         "expected_sha256": expected,
         "readback_sha256": actual or None,
-    })
+    }
+    for role, profile in (("source", source), ("destination", destination)):
+        if profile == "cifs_fas2750":
+            entry[f"{role}_cifs_share"] = cifs_share(os.environ)
+    durable_write(evidence / name, entry)
 
 
 def interrupt(evidence):
@@ -399,6 +408,9 @@ def publish(evidence):
         "cleanup": cifs_roles,
     }
 
+    if ownership.get("share") in CIFS_SHARES:
+        report["cifs"]["share"] = ownership["share"]
+
     def cleanup_result(backend, *operations):
         if backend not in touched:
             return "not_attempted"
@@ -417,7 +429,7 @@ def publish(evidence):
     cells = [read(path) for path in sorted(path for path in evidence.glob("*__*.json") if path.name.count(".") == 1)]
     required_cleanup = ("nfs40", "hdfs", "s3_dxn") + (() if report["deferred_profiles"] else ("cifs",))
     if overall is None:
-        cifs_ready = report["deferred_profiles"] or (ownership and report["cifs"]["setup"] == "passed")
+        cifs_ready = report["deferred_profiles"] or ("share" in report["cifs"] and report["cifs"]["setup"] == "passed")
         overall = "completed" if (
             report["source_state"] == "clean"
             and report["phases"] == {"execution": 0, "cleanup": 0}

@@ -714,7 +714,10 @@ through SMB, alternate exports and local access. Trusted CI uses the shared lab
 lock. Path-based ownership checks depend on this exclusive-writer property.
 
 Before the first CIFS mutation, the driver durably records a receipt with the
-run ID, a random share-relative scope and a private marker token. It records
+run ID, share, a random share-relative scope and a private marker token.
+The public report takes `cifs.share` from this receipt. Each CIFS endpoint's
+`source_cifs_share` or `destination_cifs_share` and its environment fingerprint
+must match that share. Deferred runs omit these fields. The driver records
 the create intent before sending the request and the acknowledged exclusive
 scope create before creating the marker. Cell writes require a record of the
 destination's marker verification.

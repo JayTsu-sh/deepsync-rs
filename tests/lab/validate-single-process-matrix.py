@@ -150,6 +150,8 @@ def validate_report(report):
         }:
             raise ValueError("deferred CIFS must have no setup or cleanup activity")
     else:
+        if cifs.get("share") not in ("deepsync_nightly", "ds_fork_ci"):
+            raise ValueError("CIFS share must identify an allowed share for this run")
         scope = cifs.get("scope")
         # Scope is opaque to the report reader. The CIFS driver associates it with the run.
         if cifs.get("run_id") != run_id or not isinstance(scope, str) or not re.fullmatch(r"[a-zA-Z0-9_-]{1,128}", scope):
@@ -171,7 +173,7 @@ def validate_report(report):
         if missing:
             raise ValueError(f"cell {index} is missing fields: {', '.join(missing)}")
         pair = (cell["source_profile"], cell["destination_profile"])
-        if pair in actual:
+        if pair not in expected or pair in actual:
             raise ValueError("cells must equal the complete ordered profile product")
         actual.add(pair)
         expected_gate = f"TS-SINGLE/{pair[0]}__{pair[1]}"
@@ -184,6 +186,15 @@ def validate_report(report):
             raise ValueError(f"{expected_gate} requires matching fixture and readback checksums")
         if not all(str(cell[field]).strip() for field in CELL_FIELDS[4:8]):
             raise ValueError(f"{expected_gate} has blank evidence fields")
+        if "cifs_fas2750" in pair:
+            fingerprints = str(cell["environment_fingerprint"]).split(" -> ")
+            for side, role in enumerate(("source", "destination")):
+                if pair[side] == "cifs_fas2750" and (
+                    cell.get(f"{role}_cifs_share") != cifs["share"]
+                    or len(fingerprints) != 2
+                    or fingerprints[side] != f"fas2750/10.128.61.102+10.128.61.103/{cifs['share']}"
+                ):
+                    raise ValueError(f"{expected_gate} {role} CIFS share must match the run receipt")
         links = cell["artifact_links"]
         if not isinstance(links, list) or not links or not all(str(link).strip() for link in links):
             raise ValueError(f"{expected_gate} requires artifact links")
