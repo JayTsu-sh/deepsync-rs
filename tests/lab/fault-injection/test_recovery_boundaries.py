@@ -218,14 +218,182 @@ class RecoveryBoundaries(unittest.TestCase):
                    RUNTIME_DIRECTORY=str(runtime))
         payload = dict(work=str(self.work), db="fi8_123456789abc", binding="binding",
                        env=env, hdfs="src", objects=[], roots=[])
-        original = fixtures.independent_hdfs
-        with patch.dict(os.environ, env), patch.object(fixtures, "__file__", str(job/"fi"/"guard.py")), \
+        import fcntl
+        import threading
+        lock = self.work/"lock"
+        with lock.open("a") as owner, patch.dict(os.environ, env), \
+                patch.object(fixtures, "__file__", str(job/"fi"/"guard.py")), \
                 patch.object(fixtures.time, "sleep", side_effect=lambda _: rmtree(job)), \
-                patch.object(fixtures, "independent_hdfs") as snapshot:
-            def isolated_lock(hdfs, folder):
-                original(hdfs, folder)
-                hdfs.prefix[3] = str(self.work/"lock")
-            snapshot.side_effect = isolated_lock
-            fixtures.supervise(payload)
+                patch.object(fixtures, "LAB_LOCK", lock):
+            fcntl.flock(owner, fcntl.LOCK_EX)
+            blocked = []
+            def release():
+                blocked.append(not (self.work/"cleaned").exists())
+                fcntl.flock(owner, fcntl.LOCK_UN)
+            timer = threading.Timer(0.15, release)
+            timer.start()
+            try:
+                fixtures.supervise(payload)
+            finally:
+                timer.join()
+            self.assertEqual(blocked, [True])
         self.assertTrue((self.work/"cleaned").exists())
         self.assertFalse((self.work/"hdfs-receipt").exists())
+
+    def test_retry_every_local_cleanup_boundary_with_two_roots(self):
+        for step in ("retire", "tree", "proof", "parent"):
+            for index in (0, 1):
+                with self.subTest(step=step, index=index), tempfile.TemporaryDirectory() as d:
+                    work = Path(d)
+                    roots = [work/"src", work/"dst"]
+                    fixtures.claim_local(work, roots, "binding")
+                    for root in roots:
+                        (root/"data"/"content").touch()
+                    victim = roots[index]
+                    rename, rmdir, remove = Path.rename, Path.rmdir, fixtures.shutil.rmtree
+                    def after(operation, path, *args, **kwargs):
+                        result = operation(path, *args, **kwargs)
+                        if ((step == "retire" and path == victim/"data") or
+                            (step == "tree" and path.parent == victim and path.name.startswith(".retired-")) or
+                            (step == "proof" and path.parent == victim and path.name.startswith(".owner-")) or
+                            (step == "parent" and path == victim)):
+                            raise InterruptedError(step)
+                        return result
+                    with patch.object(Path, "rename", lambda p,t: after(rename,p,t)), \
+                            patch.object(Path, "rmdir", lambda p: after(rmdir,p)), \
+                            patch.object(fixtures.shutil, "rmtree", lambda p: after(remove,p)), \
+                            self.assertRaises(InterruptedError):
+                        fixtures.remove_local(work, roots, "binding")
+                    with self.assertRaises((ValueError, FileNotFoundError)):
+                        fixtures.verify_local(work, roots, "binding")
+                    for _ in range(2):
+                        fixtures.remove_local(work, roots, "binding")
+                    self.assertEqual(list(work.iterdir()), [])
+
+    def test_collision_and_replacement_survive_all_cleanup_layers(self):
+        for mode in ("collision", "replace", "sibling", "symlink"):
+            with self.subTest(mode=mode), tempfile.TemporaryDirectory() as d:
+                work = Path(d)
+                root = work/"lease"
+                tree = root/"data"
+                mkdir = Path.mkdir
+                def collide(path, *args, **kwargs):
+                    if path == tree:
+                        mkdir(tree)
+                        (tree/"foreign").touch()
+                    return mkdir(path, *args, **kwargs)
+                with patch.object(nightly.tempfile, "mkdtemp", return_value=d), nightly.driver_work():
+                    (work/"guard-ready").touch()
+                    if mode == "collision":
+                        with patch.object(Path, "mkdir", collide), self.assertRaises(FileExistsError):
+                            fixtures.claim_local(work, [root], "binding")
+                    else:
+                        fixtures.claim_local(work, [root], "binding")
+                        fixtures.verify_local(work, [root], "binding")
+                        if mode == "sibling":
+                            tree = root
+                        else:
+                            tree.rename(work/"previous")
+                            if mode == "symlink":
+                                tree.symlink_to(work/"previous", target_is_directory=True)
+                            else:
+                                tree.mkdir()
+                        (tree/"foreign").touch()
+                    if mode != "sibling":
+                        with self.assertRaises(ValueError):
+                            fixtures.verify_local(work, [root], "binding")
+                    for _ in range(2):
+                        with self.assertRaisesRegex(RuntimeError, "unconfirmed"):
+                            fixtures.cleanup(work, [root], "binding", [], None)
+                self.assertTrue((tree/"foreign").exists())
+                self.assertTrue((work/"local-claims").exists())
+
+    def test_driver_verification_restore_and_public_report_matrix(self):
+        cases = [c for c in nightly.protocol_inventory()
+                 if c.id in ("FT_STD-FSCAN_NFS3-0101", "FT_STD-FSCAN_NFS40-0101")]
+        self.assertEqual(len(cases), 2)
+        for defect in ("none", "ch", "callback"):
+            for interrupted in (False, True):
+                with self.subTest(defect=defect, interrupted=interrupted), tempfile.TemporaryDirectory() as d:
+                    base = Path(d)
+                    session = base/"session"
+                    session.touch(mode=0o600)
+                    db = "fi8_123456789abc"
+                    session.write_text(db+"\n"+"0"*48)
+                    public = base/"summary.json"
+                    env = dict(FI_CH_SESSION=str(session), FI_NFS_ROOT=d, FI_SUITE_REPORT=str(public),
+                               LAB_SCAN_CALLBACK_DRIVER=sys.executable)
+                    def sql(req, **kwargs):
+                        return io.BytesIO(b'{"alive":1}\n' if req.data.startswith(b"SELECT") else b"")
+                    original = subprocess.run
+                    def invoke(cmd, **kwargs):
+                        if cmd[0] != "adapter":
+                            return original(cmd, **kwargs)
+                        _, action, folder = cmd
+                        request = json.loads(kwargs["input"])
+                        spec = request["manifest"]
+                        if action != "run":
+                            result = driver.run(action, Path(folder), request)
+                        else:
+                            first = spec["id"] == cases[0].id
+                            if first and interrupted:
+                                (base/db/"unknown").touch()
+                            report = dict(execution="x", errors=[], task_error_count=0, error_count=0)
+                            result = dict(id=spec["id"], case=spec["scenario"], execution="x", exit_code=0,
+                                dataset_sha256="digest", observed_profiles=nightly.profiles(spec["scenario"]),
+                                observed_paths=["real"], expected_rows=["real"], checkpoint=1,
+                                ch_rows=["wrong"] if first and defect=="ch" else ["real"],
+                                callback=dict(report, error_count=int(first and defect=="callback")),
+                                ch_report=report, expected_errors=[], committed=True, premature_commit=False,
+                                premature_delete=False)
+                        return subprocess.CompletedProcess(cmd, 0, json.dumps(result))
+                    with patch.dict(os.environ, env), patch.object(nightly.engine, "EVIDENCE_ROOT", base), \
+                            patch.object(nightly.engine, "acquire_lock", contextlib.nullcontext), \
+                            patch.object(nightly.lab_session, "lease", side_effect=lambda _: contextlib.nullcontext("adapter")), \
+                            patch.object(nightly, "configured", return_value=True), \
+                            patch.object(nightly, "prepare", side_effect=self.prepare), \
+                            patch.object(driver, "nfs_endpoint", return_value="mock/{name}"), \
+                            patch.object(driver.urllib.request, "urlopen", side_effect=sql), \
+                            patch.object(fixtures, "arm"), patch.object(subprocess, "run", side_effect=invoke), \
+                            patch.object(nightly.tempfile, "mkdtemp", side_effect=[str(base/"one"),str(base/"two")]), \
+                            contextlib.redirect_stdout(io.StringIO()):
+                        (base/"one").mkdir()
+                        (base/"two").mkdir()
+                        if interrupted:
+                            with self.assertRaises(nightly.RestoreFailed):
+                                nightly.run_selected(cases, {})
+                        else:
+                            self.assertEqual(nightly.run_selected(cases, {}), int(defect != "none"))
+                    rows = json.loads(public.read_text())
+                    first, second = [rows[c.id] for c in cases]
+                    verdict, = base.glob("*/"+cases[0].id+"/verdict.json")
+                    self.assertEqual(first["status"], json.loads(verdict.read_text())["status"])
+                    self.assertEqual(first["status"], "failed" if interrupted or defect != "none" else "passed")
+                    self.assertEqual(first["callback"]["error_count"], int(defect=="callback"))
+                    self.assertEqual(second["status"], "not_run" if interrupted else "passed")
+                    self.assertEqual((base/db/"unknown").exists(), interrupted)
+                    if interrupted:
+                        self.assertEqual(first["reason"], "restore_unconfirmed")
+                        self.assertTrue((base/"one"/"local-claims").exists())
+                    self.assertNotIn(str(base), public.read_text())
+
+    def test_private_cleanup_failure_cannot_downgrade_stop_to_case_failure(self):
+        with patch.object(nightly.tempfile, "mkdtemp", return_value=str(self.work)):
+            with self.assertRaises(nightly.RestoreFailed):
+                with nightly.driver_work():
+                    (self.work/"config.toml").mkdir()
+                    (self.work/"task.ccache").touch()
+                    raise nightly.RestoreFailed("unconfirmed")
+        self.assertTrue((self.work/"config.toml").is_dir())
+        self.assertFalse((self.work/"task.ccache").exists())
+
+    def test_mount_without_stable_identity_never_populates_data(self):
+        root = self.work/"lease"
+        with patch.object(fixtures.ctypes, "CDLL") as libc, \
+                patch.object(fixtures.subprocess, "check_output", return_value="-"):
+            libc.return_value.name_to_handle_at.return_value = -1
+            with self.assertRaisesRegex(RuntimeError, "stable fixture identity"):
+                fixtures.claim_local(self.work, [root], "binding")
+        self.assertFalse((root/"data").exists())
+        fixtures.cleanup(self.work, [root], "binding", [], None)
+        self.assertFalse(root.exists())

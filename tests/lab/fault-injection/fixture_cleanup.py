@@ -1,9 +1,12 @@
 """Lease-scoped fixture receipts shared by normal teardown and the independent runner guard."""
+import ctypes
+import fcntl
 import json
 import os
 from pathlib import Path
 import secrets
 import shutil
+import signal
 import stat
 import subprocess
 import sys
@@ -11,12 +14,17 @@ import time
 
 
 def record(work, name, value):
-    pending = work / (name + ".new")
+    pending = work / (name + "." + secrets.token_hex(8) + ".new")
     with pending.open("x") as out:
         json.dump(value, out)
         out.flush()
         os.fsync(out.fileno())
     pending.replace(work / name)
+    directory = os.open(work, os.O_DIRECTORY | os.O_RDONLY)
+    try:
+        os.fsync(directory)
+    finally:
+        os.close(directory)
 
 
 def identity(path):
@@ -24,6 +32,23 @@ def identity(path):
     if not stat.S_ISDIR(info.st_mode):
         raise ValueError("unowned path")
     return [info.st_ino, info.st_uid]
+
+
+def tree_identity(path):
+    # Linux NFS handles include the generation. Local filesystems that do not
+    # export handles must provide a stable creation time, never just inode/uid.
+    inode = identity(path)
+    handle = (ctypes.c_uint * 34)()
+    handle[0] = ctypes.sizeof(handle) - 8
+    mount = ctypes.c_int()
+    libc = ctypes.CDLL(None, use_errno=True)
+    if libc.name_to_handle_at(-100, os.fsencode(path), handle, ctypes.byref(mount), 0) == 0:
+        return [*inode, "handle", bytes(handle)[4:8+handle[0]].hex()]
+    birth = subprocess.check_output(["stat", "-c", "%w", "--", path], text=True,
+                                    env=dict(os.environ, TZ="UTC", LC_ALL="C"), timeout=10).strip()
+    if not birth or birth == "-":
+        raise RuntimeError("no stable fixture identity")
+    return [*inode, "birth", birth]
 
 
 def claim_local(work, roots, binding):
@@ -42,7 +67,25 @@ def claim_local(work, roots, binding):
         (root / (".owner-" + token)).mkdir(mode=0o700)
         paths[str(root)]["identity"] = identity(root)
         record(work, "local-claims", dict(binding=binding, paths=paths))
-        (root / "data").mkdir(mode=0o755)
+        # Fail before creating any business data on unsupported mounts.
+        tree_identity(root)
+        tree = root / "data"
+        tree.mkdir(mode=0o755)
+        paths[str(root)]["tree"] = tree_identity(tree)
+        record(work, "local-claims", dict(binding=binding, paths=paths))
+
+
+def verify_local(work, roots, binding):
+    data = json.loads((work / "local-claims").read_text())
+    if data["binding"] != binding or set(data["paths"]) != set(map(str, roots)):
+        raise ValueError("unowned path")
+    for root in roots:
+        claim = data["paths"][str(root)]
+        proof = root / (".owner-" + claim["token"])
+        if (claim.get("drained") or identity(root) != claim.get("identity")
+                or not proof.is_dir() or proof.is_symlink()
+                or tree_identity(root/"data") != claim.get("tree")):
+            raise ValueError("unconfirmed fixture")
 
 
 def remove_local(work, roots, binding):
@@ -59,17 +102,35 @@ def remove_local(work, roots, binding):
         except FileNotFoundError:
             continue
         proof = root / (".owner-" + claim["token"])
-        if current != claim.get("identity", current) or not proof.is_dir() or proof.is_symlink():
-            raise ValueError("replaced or unconfirmed fixture")
-        # Never recurse into the lease itself. Unknown siblings prevent rmdir.
-        tree = root / "data"
-        if tree.exists():
-            shutil.rmtree(tree)
-        proof.rmdir()
+        if current != claim.get("identity", current):
+            raise ValueError("replaced fixture")
+        if not claim.get("drained"):
+            if not proof.is_dir() or proof.is_symlink():
+                raise ValueError("replaced or unconfirmed fixture")
+            tree = root / "data"
+            retired = root / (".retired-" + claim["token"])
+            if any(entry not in (tree, retired, proof) for entry in root.iterdir()):
+                raise ValueError("unowned fixture entry")
+            if tree.exists() or tree.is_symlink():
+                if retired.exists() or tree_identity(tree) != claim.get("tree"):
+                    raise ValueError("replaced or unclaimed data")
+                tree.rename(retired)
+            if retired.exists() or retired.is_symlink():
+                if tree_identity(retired) != claim.get("tree"):
+                    raise ValueError("replaced retired data")
+                shutil.rmtree(retired)
+            # After this durable transition a retry may only remove empty dirs.
+            claim.update(drained=True, identity=current)
+            record(work, "local-claims", data)
+        if proof.exists():
+            proof.rmdir()
         root.rmdir()
         if root.exists():
             raise RuntimeError("fixture still present")
     receipt.unlink()
+
+
+LAB_LOCK = "/tmp/terrasync-lab-tests.lock"
 
 
 def arm(work, db, roots, binding, objects, hdfs):
@@ -85,7 +146,7 @@ def arm(work, db, roots, binding, objects, hdfs):
                    hdfs=hdfs.side if hdfs else None, env={k:os.environ[k] for k in keys if k in os.environ})
     # The transient unit owns the guard even when the runner's process group disappears.
     child = subprocess.Popen(["systemd-run", "--user", "--quiet", "--collect", "--pipe",
-                              "--unit", "cleanup-"+db, "-p", "RuntimeMaxSec=3900",
+                              "--unit", "cleanup-"+db, "-p", "RuntimeMaxSec=infinity" if hdfs else "RuntimeMaxSec=3900",
                               "-p", "RuntimeDirectory=fi-guard-"+db, "-p", "RuntimeDirectoryMode=0700",
                               sys.executable, "-B", str(Path(__file__).resolve())],
                              stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
@@ -133,7 +194,7 @@ def independent_hdfs(hdfs, runtime):
     wrapper = Path(__file__).resolve().parents[1] / "with-hdfs-tunnel.sh"
     tunnel = shutil.copy2(wrapper, runtime / "tunnel.sh")
     hdfs.binary = str(shutil.copy2(hdfs.binary, runtime / "helper"))
-    hdfs.prefix = ["flock", "--wait", "300", "/tmp/terrasync-lab-tests.lock", "bash", str(tunnel)]
+    hdfs.prefix = ["bash", str(tunnel)]
     hdfs.env["FI_HDFS_CACHE"] = "FILE:" + str(runtime / "observer.ccache")
     for key in ("KRB5_CONFIG", "LAB_HDFS_CONFIG_DIR", "LD_PRELOAD", "NSS_WRAPPER_HOSTS",
                 "LAB_HDFS_MANAGED_DIR", "RUNNER_TEMP"):
@@ -152,7 +213,19 @@ def supervise(payload):
         independent_hdfs(hdfs, Path(os.environ["RUNTIME_DIRECTORY"]))
     (work/"guard-ready").touch(exist_ok=False)
     time.sleep(45*60)
-    cleanup(work, list(map(Path, payload["roots"])), payload["binding"], objects, hdfs)
+    roots = list(map(Path, payload["roots"]))
+    if not hdfs:
+        cleanup(work, roots, payload["binding"], objects, None)
+        return
+    # The next shard can own the lab for hours. Queue behind it without
+    # starting the tunnel/cleanup timeout until the lock has actually passed.
+    with open(LAB_LOCK, "a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        signal.alarm(1200)
+        try:
+            cleanup(work, roots, payload["binding"], objects, hdfs)
+        finally:
+            signal.alarm(0)
 
 
 if __name__ == "__main__":

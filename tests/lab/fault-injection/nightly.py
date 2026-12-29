@@ -223,20 +223,30 @@ def verify(case, data, fixture=None):
 @contextlib.contextmanager
 def driver_work():
     work = Path(tempfile.mkdtemp(prefix="fi-driver-"))
+    failed = False
     try:
         yield str(work)
+    except RestoreFailed:
+        failed = True
+        raise
     finally:
-        # The independent guard still needs its receipts after a failed restore.
-        receipts = {"owned-nfs-path", "local-claims", "hdfs-receipt"}
-        if (work/"guard-ready").exists() and any((work/name).exists() for name in receipts):
-            for item in work.iterdir():
-                if item.name not in receipts:
-                    if item.is_symlink() or not item.is_dir():
-                        item.unlink(missing_ok=True)
-                    else:
-                        shutil.rmtree(item)
+        # Never bypass a failed ownership check by deleting its parent.
+        receipts = ("owned-nfs-path", "local-claims", "hdfs-receipt")
+        if failed or any((work/name).exists() for name in receipts):
+            failure = None
+            for name in ("config.toml", "observer.ccache", "task.ccache", "guard-ready"):
+                try:
+                    (work/name).unlink(missing_ok=True)
+                except OSError as exc:
+                    failure = exc
+            if failure:
+                raise RestoreFailed("private work cleanup failed") from failure
         else:
             shutil.rmtree(work)
+
+
+class RestoreFailed(RuntimeError):
+    pass
 
 
 def isolated(driver, case, evidence=None):
@@ -284,7 +294,7 @@ def isolated(driver, case, evidence=None):
             try:
                 verify_restore(case, call("restore", 1200))
             except Exception as exc:
-                raise RuntimeError("restore failed, stop suite and recover lab") from exc
+                raise RestoreFailed("restore failed, stop suite and recover lab") from exc
 
 
 def verified_guest(case, evidence):
@@ -347,6 +357,9 @@ def run_isolated(c, summary=None):
             isolated(driver, {"manifest": c.raw}, evidence)
         verdict["status"] = "passed"
         return 0
+    except RestoreFailed:
+        verdict["reason"] = "restore_unconfirmed"
+        raise
     except guest_session.MissingStorage:
         verdict.update(status="blocked", reason="guest storage profile unavailable")
         return 2
@@ -359,7 +372,8 @@ def run_isolated(c, summary=None):
         if summary:
             observed = evidence / "run.json"
             result = json.loads(observed.read_text()) if observed.is_file() else None
-            summary.update(c, verdict["status"], result if isinstance(result, dict) else None)
+            summary.update(c, verdict["status"], result if isinstance(result, dict) else None,
+                           restore_failed=verdict.get("reason") == "restore_unconfirmed")
         print(verdict["status"], c.id, verdict.get("reason", ""), evidence)
 
 

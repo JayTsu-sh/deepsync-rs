@@ -9,8 +9,10 @@ class SuiteReport:
         self.rows = {case.id: {"status": "not_run"} for case in cases}
         self.save()
 
-    def update(self, case, status, result=None):
+    def update(self, case, status, result=None, *, restore_failed=False):
         row = {"status": status}
+        if restore_failed:
+            row.update(status="failed", reason="restore_unconfirmed")
         if result:
             # Never export driver text, target paths, credentials or raw evidence.
             for name in ("hits", "checkpoint_before", "detected_ms", "injected_ms",

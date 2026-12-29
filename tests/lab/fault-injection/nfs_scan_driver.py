@@ -500,6 +500,7 @@ def run(action, work, request, *, guest=None):
         return dict(healthy=not any(p.exists() for p in roots) and sql("SELECT 1 AS alive") == [{"alive": 1}])
     require(marker.read_text() == ownership and not any(p.is_symlink() for p in roots), "unowned path")
     require(action == "run", "action")
+    fixture_cleanup.verify_local(work, roots, ownership)
     data = work / "dataset"
     payload = (data / "manifest.json").read_bytes()
     fixture = json.loads(payload)
