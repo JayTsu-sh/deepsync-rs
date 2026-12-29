@@ -336,6 +336,29 @@ class SingleProcessMatrixTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "nfs40"):
             self.validator.validate_report(report)
 
+    def test_nfs40_interrupted_delete_must_keep_unknown_write_after_retry(self):
+        report = self.report()
+        attempts = report["operations"]
+        delete = next(op for op in attempts if op["operation"] == "nfs40.delete")
+        previous = {**delete, "status": "interrupted", "write_outcome": "unknown"}
+        del previous["exit_code"], previous["duration_ms"]
+        attempts.insert(0, previous)
+        delete["started_at"] = "2026-08-31T00:03:00Z"
+        for code in (None, 124, 130, 137, 143):
+            attempt = previous.copy()
+            if code is not None:
+                attempt.update(status="failed", exit_code=code, duration_ms=120001)
+            attempts[0] = attempt
+            self.validator.validate_report(report)
+            for outcome in ("acknowledged", "not_indicated", None):
+                with self.subTest(code=code, outcome=outcome):
+                    attempt["write_outcome"] = outcome
+                    with self.assertRaisesRegex(ValueError, "nfs40.delete"):
+                        self.validator.validate_report(report)
+        # 正常退出时可以在部分删除已确认后遇到其他错误。
+        attempts[0] = {**previous, "status": "failed", "exit_code": 1, "duration_ms": 100, "write_outcome": "acknowledged"}
+        self.validator.validate_report(report)
+
     def test_nfs40_success_cannot_contradict_diagnostics(self):
         for name, phases, role, endpoint in (
             ("nfs40.claim", ["create_scope", "create_data"], "destination", None),
@@ -1036,15 +1059,20 @@ class SingleProcessMatrixTest(unittest.TestCase):
                 self.validator.validate_report(report)
 
     def test_report_only_never_certifies_contradictory_evidence(self):
-        for change in ("duplicate_claim", "mixed_share", "duplicate_copy", "late_timeout", "claim_denied", "wrong_peer"):
+        for change in ("duplicate_claim", "mixed_share", "duplicate_copy", "late_timeout", "interrupted_ack",
+                       "claim_denied", "wrong_peer"):
             with self.subTest(change=change), tempfile.TemporaryDirectory() as directory:
                 state = self.write_run_fixture(directory, "finished")
                 evidence = state / "evidence"
-                if change == "late_timeout":
+                if change in ("late_timeout", "interrupted_ack"):
                     delete = evidence / "nfs40.delete.0001.json"
                     shutil.copy2(delete, evidence / "nfs40.delete.0002.json")
                     data = json.loads(delete.read_text())
-                    data.update(started_at="2026-08-31T00:00:05Z", status="failed", exit_code=124, write_outcome="unknown")
+                    if change == "late_timeout":
+                        data.update(started_at="2026-08-31T00:00:05Z", status="failed", exit_code=124, write_outcome="unknown")
+                    else:
+                        data.update(started_at="2026-08-31T00:00:01Z", status="interrupted", write_outcome="acknowledged")
+                        del data["exit_code"], data["duration_ms"]
                     delete.write_text(json.dumps(data))
                 elif change == "claim_denied":
                     claim = evidence / "nfs40.claim.0001.json"

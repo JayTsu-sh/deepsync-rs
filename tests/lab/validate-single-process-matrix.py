@@ -75,6 +75,9 @@ def first_nfs40_delete(operations):
             previous_end = nfs40_end(attempt)
         else:
             raise ValueError("nfs40.delete attempt has inconsistent status or exit code")
+        # 与发布端一致。监督进程超时或被信号终止时，后一次成功也无法确认本次写入。
+        if (status == "interrupted" or code in (124, 130, 137, 143)) and attempt.get("write_outcome") != "unknown":
+            raise ValueError("interrupted or timed-out nfs40.delete must retain an unknown write outcome")
     if first is None:
         raise ValueError("missing nfs40.delete")
     return first
