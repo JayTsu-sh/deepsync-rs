@@ -12,12 +12,12 @@ use std::path::PathBuf;
 use app::error::StorageError;
 use app::migration::local_transfer::{LocalTransferConfig, LocalTransferSink, run_local_transfer};
 use async_trait::async_trait;
-use data_mover::model::{EntryOperationFailure, FailureClass, ModelValueError, ObservedEntry, StoragePath};
+use data_mover::model::{FailureClass, ModelValueError, ObservedEntry, StoragePath};
 use data_mover::storage::{
     BackendConfig, BackendConnectError, HdfsBackendConfig, LocalBackendConfig, NfsBackendConfig, S3BackendConfig,
     StorageRoleFailure, connect_backend,
 };
-use data_mover::storage::{DeleteTreeOutcome, DeleteTreeTerminalFailure, HdfsConfig};
+use data_mover::storage::{DeleteTreeTerminalFailure, HdfsConfig};
 use data_mover::transfer::{TransferFailure, TransferOutcome, TransferPolicy, TransferSide, TransferValueError};
 use data_mover::traversal::{TraversalCompletion, TraversalItem, TraversalOutcome, TraversalSession};
 use thiserror::Error;
@@ -336,38 +336,6 @@ fn hdfs_cleanup_target(
 mod cleanup_scope_tests {
     use super::{MatrixError, hdfs_cleanup_target, hdfs_client};
 
-    use data_mover::model::{EntryOperationFailure, FailureClass, Operation, StoragePath, Transience};
-    use data_mover::storage::{DeleteTreeCompletion, DeleteTreeOutcome, StorageRoleFailure};
-
-    #[test]
-    fn nfs_cleanup_preserves_the_failed_entry() {
-        let denied = EntryOperationFailure::new(
-            StoragePath::new("child").unwrap(),
-            Operation::Namespace,
-            FailureClass::PermissionDenied,
-            Transience::Permanent,
-            "injected NFS child denial",
-        )
-        .unwrap();
-        let outcome = DeleteTreeOutcome::Completed(DeleteTreeCompletion {
-            deleted_entries: 1,
-            deleted_directories: 0,
-            entry_failures: 1,
-        });
-        assert!(matches!(
-            super::check_nfs_cleanup(outcome, Some(denied.clone())),
-            Err(MatrixError::Role(StorageRoleFailure::Entry(error))) if error == denied
-        ));
-        assert!(matches!(
-            super::check_nfs_cleanup(outcome, None),
-            Err(MatrixError::NfsCleanup)
-        ));
-        assert!(matches!(
-            super::check_nfs_cleanup(DeleteTreeOutcome::Cancelled, None),
-            Err(MatrixError::Cancelled)
-        ));
-    }
-
     #[test]
     fn verified_cleanup_refuses_an_unsupported_guard_before_connecting() {
         assert!(matches!(
@@ -410,17 +378,6 @@ fn nfs40_run_path(run: &str, uid: u32) -> Option<StoragePath> {
         return None;
     }
     StoragePath::new(format!("ci-{uid}/{run}")).ok()
-}
-
-fn check_nfs_cleanup(outcome: DeleteTreeOutcome, failure: Option<EntryOperationFailure>) -> Result<(), MatrixError> {
-    match outcome {
-        DeleteTreeOutcome::Cancelled => Err(MatrixError::Cancelled),
-        DeleteTreeOutcome::Completed(done) => match failure {
-            Some(error) => Err(StorageRoleFailure::Entry(error).into()),
-            None if done.entry_failures == 0 => Ok(()),
-            None => Err(MatrixError::NfsCleanup),
-        },
-    }
 }
 
 #[test]

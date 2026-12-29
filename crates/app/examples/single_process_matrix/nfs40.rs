@@ -18,7 +18,7 @@ use tempfile::NamedTempFile;
 use tokio_util::sync::CancellationToken;
 
 use super::diagnostic::{Cause, record};
-use super::{MatrixError, check_nfs_cleanup, nfs40_run_path};
+use super::{MatrixError, nfs40_run_path};
 
 const DATA: &str = "single-process-matrix";
 
@@ -210,7 +210,14 @@ impl DeleteFailures {
         {
             record("delete_data", "destination", None, entry_cause(entry), "unknown");
         }
-        check_nfs_cleanup(result?, failure)
+        match result? {
+            DeleteTreeOutcome::Cancelled => Err(MatrixError::Cancelled),
+            DeleteTreeOutcome::Completed(done) => match failure {
+                Some(error) => Err(StorageRoleFailure::Entry(error).into()),
+                None if done.entry_failures == 0 => Ok(()),
+                None => Err(MatrixError::NfsCleanup),
+            },
+        }
     }
 }
 
@@ -303,6 +310,40 @@ pub(super) async fn run(command: &str, mount: &str, run: &str, uid: u32, receipt
         .await,
     )?;
     cleanup(&storage, &root, &owned, remove_empty_run(&owned)).await
+}
+
+#[test]
+fn nfs_cleanup_preserves_the_failed_entry() {
+    use data_mover::model::Transience;
+    use data_mover::storage::DeleteTreeCompletion;
+
+    let denied = EntryOperationFailure::new(
+        StoragePath::new("child").unwrap(),
+        Operation::Namespace,
+        FailureClass::PermissionDenied,
+        Transience::Permanent,
+        "injected NFS child denial",
+    )
+    .unwrap();
+    let outcome = DeleteTreeOutcome::Completed(DeleteTreeCompletion {
+        deleted_entries: 1,
+        deleted_directories: 0,
+        entry_failures: 1,
+    });
+    let mut failures = DeleteFailures::default();
+    failures.observe(denied.clone());
+    assert!(matches!(
+        failures.finish(Ok(outcome)),
+        Err(MatrixError::Role(StorageRoleFailure::Entry(error))) if error == denied
+    ));
+    assert!(matches!(
+        DeleteFailures::default().finish(Ok(outcome)),
+        Err(MatrixError::NfsCleanup)
+    ));
+    assert!(matches!(
+        DeleteFailures::default().finish(Ok(DeleteTreeOutcome::Cancelled)),
+        Err(MatrixError::Cancelled)
+    ));
 }
 
 #[cfg(all(test, unix))]
