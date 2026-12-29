@@ -1,0 +1,196 @@
+编号,分组,数据集,阶段,路径,故障,角色,节点索引,基线,最新结果,证据分类,健康对照,对照任务/条目错误,对照诊断,最新回调任务/条目错误,CH核对或任务/条目错误,CH行数,最新诊断,关联issue或对比项,运行ID或来源,测试提交,记录次数
+FT_STD-FSCAN_NFS3-0101,原通过,D1,scan.full,nfs3->local,normal,,,passed,passed,通过,,,,0/0,0/0,1000,,,52298980482,,2
+FT_STD-FSCAN_NFS40-0101,原通过,D1,scan.full,nfs40->local,normal,,,passed,passed,通过,,,,0/0,0/0,1000,,,52298980482,,2
+FT_STD-FSCAN_NFS41-0101,原通过,D1,scan.full,nfs41->local,normal,,,passed,passed,通过,,,,0/0,0/0,1000,,,52298980482,,2
+FT_STD-FSCAN_S3-0101,原通过,D1,scan.full,s3_standard->local,normal,,,passed,passed,通过,,,,0/0,0/0,1000,,,52267161461,,2
+FT_STD-FSCAN_S3DXN-0101,原通过,D1,scan.full,s3_dxn->local,normal,,,passed,passed,通过,,,,0/0,0/0,1000,,,52267161461,,1
+FT_STD-FSCAN_HDFS-0101,原通过,D1,scan.full,hdfs->local,normal,,,passed,passed,通过,,,,0/0,0/0,1000,,,52267807978,,2
+FI_NET-FSCAN_LOC-0101,原通过,D1,scan.full,local->local,business-loss,,,passed,passed,通过,,,,0/0,0/0,,,,trusted controller,,1
+FI_NET-FSCAN_NFS3-0101,原通过,D1,scan.full,nfs3->local,business-loss,,,passed,passed,通过,,,,0/0,0/0,1000,,,52310855849,,1
+FI_NET-FSCAN_NFS40-0101,原通过,D1,scan.full,nfs40->local,business-loss,,,passed,passed,通过,,,,0/0,0/0,1000,,,52314486012,,1
+FI_NET-FSCAN_NFS41-0101,原通过,D1,scan.full,nfs41->local,business-loss,,,passed,passed,通过,,,,0/0,0/0,1000,,,52314486012,,1
+FI_NET-FSCAN_S3-0101,原通过,D1,scan.full,s3_standard->local,business-loss,,,passed,passed,通过,,,,0/0,0/0,1000,,,52311710274,,1
+FI_NET-FSCAN_S3DXN-0101,原通过,D1,scan.full,s3_dxn->local,business-loss,,,passed,passed,通过,,,,0/0,0/0,1000,,,52311710274,,1
+FI_NET-FSCAN_HDFS-0101,原通过,D1,scan.full,hdfs->local,business-loss,,,passed,passed,通过,,,,0/0,0/0,1000,,,52311710274,,1
+FI_NET-FSCAN_LOC-0102,原通过,D1,scan.full,local->local,management-loss,,,passed,passed,通过,,,,0/0,0/0,1000,,,52310855849,,1
+FI_NET-FSCAN_NFS3-0102,原通过,D1,scan.full,nfs3->local,management-loss,,,passed,passed,通过,,,,0/0,0/0,1000,,,52310855849,,1
+FI_NET-FSCAN_NFS40-0102,原通过,D1,scan.full,nfs40->local,management-loss,,,passed,passed,通过,,,,0/0,0/0,1000,,,52318825338,,3
+FI_NET-FSCAN_NFS41-0102,原通过,D1,scan.full,nfs41->local,management-loss,,,passed,passed,通过,,,,0/0,0/0,1000,,,52409545990,,5
+FI_NET-FSCAN_S3-0102,原通过,D1,scan.full,s3_standard->local,management-loss,,,passed,passed,通过,,,,0/0,0/0,1000,,,52329672805,,1
+FI_NET-FSCAN_S3DXN-0102,原通过,D1,scan.full,s3_dxn->local,management-loss,,,passed,passed,通过,,,,0/0,0/0,1000,,,52378327528,,2
+FI_NET-FSCAN_HDFS-0102,原通过,D1,scan.full,hdfs->local,management-loss,,,passed,passed,通过,,,,0/0,0/0,1000,,,52329672805,,1
+FI_PWR-FSCAN_LOC-0101,18已关联,D1,scan.full,local->local,node-power,before-start,0,failed,failed,降级启动失败,,,,2/0,unavailable,,,222,trusted controller,,1
+FI_PWR-FSCAN_NFS3-0105,原通过,D1,scan.full,nfs3->local,node-power,executor,1,passed,passed,通过,,,,0/0,0/0,1000,,,52327994526,,2
+FI_PWR-FSCAN_NFS40-0109,31待定位,D1,scan.full,nfs40->local,node-power,peer,2,failed,failed,运行中对端下电后任务失败,passed,0/0,,2/0,不可查询,,"Scan,journal_unavailable,Timeout,CH unavailable",222,trusted controller,74dbb73f,5
+FI_PWR-FSCAN_NFS41-0101,18已关联,D1,scan.full,nfs41->local,node-power,before-start,0,failed,failed,降级启动失败,,,,2/0,unavailable,,,222,trusted controller,,1
+FI_PWR-FSCAN_S3-0105,原通过,D1,scan.full,s3_standard->local,node-power,executor,1,passed,passed,通过,,,,0/0,0/0,1000,,,52323888085,,3
+FI_PWR-FSCAN_S3DXN-0109,31待定位,D1,scan.full,s3_dxn->local,node-power,peer,2,failed,failed,运行中对端下电后任务失败,passed,0/0,,2/0,不可查询,,"Scan,journal_unavailable,Timeout,CH unavailable",222,trusted controller,74dbb73f,4
+FI_PWR-FSCAN_HDFS-0101,18原阻塞,D1,scan.full,hdfs->local,node-power,before-start,0,blocked,failed,降级启动失败,,,,2/0,不可查询,,"Scan,journal_unavailable,CH unavailable,drain_timeout",222,52443634295,,3
+FI_PWR-FSCAN_LOC-0110,原通过,D1,scan.full,local->local,cluster-power,,,passed,passed,通过,,,,0/0,0/0,,,,trusted controller,,1
+FI_PWR-FSCAN_NFS3-0110,原通过,D1,scan.full,nfs3->local,cluster-power,,,passed,passed,通过,,,,0/0,0/0,,,,trusted controller,,1
+FI_PWR-FSCAN_NFS40-0110,原通过,D1,scan.full,nfs40->local,cluster-power,,,passed,passed,通过,,,,0/0,0/0,,,,trusted controller,,1
+FI_PWR-FSCAN_NFS41-0110,原通过,D1,scan.full,nfs41->local,cluster-power,,,passed,passed,通过,,,,0/0,0/0,,,,trusted controller,,1
+FI_PWR-FSCAN_S3-0110,原通过,D1,scan.full,s3_standard->local,cluster-power,,,passed,passed,通过,,,,0/0,0/0,1000,,,52323888085,,2
+FI_PWR-FSCAN_S3DXN-0110,原通过,D1,scan.full,s3_dxn->local,cluster-power,,,passed,passed,通过,,,,0/0,0/0,1000,,,52323888085,,2
+FI_PWR-FSCAN_HDFS-0110,18原阻塞,D1,scan.full,hdfs->local,cluster-power,,,blocked,passed,通过,,,,0/0,0/0,1000,,,52443634295,,3
+FT_STD-ISCAN_NFS3-0101,原通过,D1+D2,scan.incremental,nfs3->local,normal,,,passed,passed,通过,,,,0/0,0/0,1000,,,52298980482,,2
+FT_STD-ISCAN_NFS40-0101,原通过,D1+D2,scan.incremental,nfs40->local,normal,,,passed,passed,通过,,,,0/0,0/0,1000,,,52298980482,,2
+FT_STD-ISCAN_NFS41-0101,原通过,D1+D2,scan.incremental,nfs41->local,normal,,,passed,passed,通过,,,,0/0,0/0,1000,,,52298980482,,2
+FT_STD-ISCAN_S3-0101,原通过,D1+D2,scan.incremental,s3_standard->local,normal,,,passed,passed,通过,,,,0/0,0/0,1000,,,52267161461,,1
+FT_STD-ISCAN_S3DXN-0101,原通过,D1+D2,scan.incremental,s3_dxn->local,normal,,,passed,passed,通过,,,,0/0,0/0,1000,,,52267161461,,1
+FT_STD-ISCAN_HDFS-0101,原通过,D1+D2,scan.incremental,hdfs->local,normal,,,passed,passed,通过,,,,0/0,0/0,1000,,,52267807978,,2
+FI_NET-ISCAN_LOC-0101,原通过,D1+D2,scan.incremental,local->local,business-loss,,,passed,passed,通过,,,,0/0,0/0,,,,trusted controller,,2
+FI_NET-ISCAN_NFS3-0101,原通过,D1+D2,scan.incremental,nfs3->local,business-loss,,,passed,passed,通过,,,,0/0,0/0,1000,,,52317544286,,2
+FI_NET-ISCAN_NFS40-0101,原通过,D1+D2,scan.incremental,nfs40->local,business-loss,,,passed,passed,通过,,,,0/0,0/0,1000,,,52317544286,,2
+FI_NET-ISCAN_NFS41-0101,原通过,D1+D2,scan.incremental,nfs41->local,business-loss,,,passed,passed,通过,,,,0/0,0/0,1000,,,52314486012,,1
+FI_NET-ISCAN_S3-0101,原通过,D1+D2,scan.incremental,s3_standard->local,business-loss,,,passed,passed,通过,,,,0/0,0/0,1000,,,52378327528,,2
+FI_NET-ISCAN_S3DXN-0101,原通过,D1+D2,scan.incremental,s3_dxn->local,business-loss,,,passed,passed,通过,,,,0/0,0/0,1000,,,52329672805,,1
+FI_NET-ISCAN_HDFS-0101,原通过,D1+D2,scan.incremental,hdfs->local,business-loss,,,passed,passed,通过,,,,0/0,0/0,1000,,,52329672805,,1
+FI_NET-ISCAN_LOC-0102,原通过,D1+D2,scan.incremental,local->local,management-loss,,,passed,passed,通过,,,,0/0,0/0,1000,,,52397525527,,4
+FI_NET-ISCAN_NFS3-0102,31待定位,D1+D2,scan.incremental,nfs3->local,management-loss,,,failed,passed,复跑通过，原失败原因未确认,passed,0/0,,0/0,0/0,1000,,,trusted controller,74dbb73f,5
+FI_NET-ISCAN_NFS40-0102,原通过,D1+D2,scan.incremental,nfs40->local,management-loss,,,passed,passed,通过,,,,0/0,0/0,1000,,,52336310511,,3
+FI_NET-ISCAN_NFS41-0102,原通过,D1+D2,scan.incremental,nfs41->local,management-loss,,,passed,passed,通过,,,,0/0,0/0,1000,,,52336310511,,3
+FI_NET-ISCAN_S3-0102,原通过,D1+D2,scan.incremental,s3_standard->local,management-loss,,,passed,passed,通过,,,,0/0,0/0,1000,,,52378327528,,2
+FI_NET-ISCAN_S3DXN-0102,原通过,D1+D2,scan.incremental,s3_dxn->local,management-loss,,,passed,passed,通过,,,,0/0,0/0,1000,,,52329672805,,1
+FI_NET-ISCAN_HDFS-0102,原通过,D1+D2,scan.incremental,hdfs->local,management-loss,,,passed,passed,通过,,,,0/0,0/0,1000,,,52338339085,,1
+FI_PWR-ISCAN_LOC-0102,31待定位,D1+D2,scan.incremental,local->local,node-power,executor,0,failed,failed,执行节点恢复后等待历史操作超时,passed,0/0,,1/0,终报一致,,"Scan,CH_final_equal=True,drain_timeout",231,trusted controller,74dbb73f,3
+FI_PWR-ISCAN_NFS3-0106,31待定位,D1+D2,scan.incremental,nfs3->local,node-power,peer,1,failed,failed,运行中对端下电后任务失败,passed,0/0,,2/0,不可查询,,"Scan,journal_unavailable,Timeout,CH unavailable",222,trusted controller,74dbb73f,4
+FI_PWR-ISCAN_NFS40-0107,31待定位,D1+D2,scan.incremental,nfs40->local,node-power,before-start,2,failed,failed,降级启动失败,passed,0/0,,2/0,不可查询,,"Scan,journal_unavailable,CH unavailable,drain_timeout",222,trusted controller,74dbb73f,5
+FI_PWR-ISCAN_NFS41-0102,31待定位,D1+D2,scan.incremental,nfs41->local,node-power,executor,0,failed,passed,复跑通过，原失败原因未确认,passed,0/0,,0/0,0/0,1000,,,trusted controller,74dbb73f,6
+FI_PWR-ISCAN_S3-0106,31待定位,D1+D2,scan.incremental,s3_standard->local,node-power,peer,1,failed,failed,运行中对端下电后任务失败,passed,0/0,,2/0,不可查询,,"Scan,journal_unavailable,Timeout,CH unavailable",222,trusted controller,74dbb73f,4
+FI_PWR-ISCAN_S3DXN-0107,31待定位,D1+D2,scan.incremental,s3_dxn->local,node-power,before-start,2,failed,failed,降级启动失败,passed,0/0,,2/0,不可查询,,"Scan,journal_unavailable,CH unavailable,drain_timeout",222,trusted controller,74dbb73f,4
+FI_PWR-ISCAN_HDFS-0102,18原阻塞,D1+D2,scan.incremental,hdfs->local,node-power,executor,0,blocked,failed,执行节点恢复后等待历史操作超时,,,,1/0,终报一致,,"Scan,CH_final_equal=True,drain_timeout",231,trusted controller,74dbb73f,4
+FI_PWR-ISCAN_LOC-0110,原通过,D1+D2,scan.incremental,local->local,cluster-power,,,passed,passed,通过,,,,0/0,0/0,,,,trusted controller,,1
+FI_PWR-ISCAN_NFS3-0110,原通过,D1+D2,scan.incremental,nfs3->local,cluster-power,,,passed,passed,通过,,,,0/0,0/0,,,,trusted controller,,1
+FI_PWR-ISCAN_NFS40-0110,原通过,D1+D2,scan.incremental,nfs40->local,cluster-power,,,passed,passed,通过,,,,0/0,0/0,,,,trusted controller,,1
+FI_PWR-ISCAN_NFS41-0110,原通过,D1+D2,scan.incremental,nfs41->local,cluster-power,,,passed,passed,通过,,,,0/0,0/0,,,,trusted controller,,1
+FI_PWR-ISCAN_S3-0110,原通过,D1+D2,scan.incremental,s3_standard->local,cluster-power,,,passed,passed,通过,,,,0/0,0/0,1000,,,52385885752,,3
+FI_PWR-ISCAN_S3DXN-0110,原通过,D1+D2,scan.incremental,s3_dxn->local,cluster-power,,,passed,passed,通过,,,,0/0,0/0,1000,,,52385885752,,3
+FI_PWR-ISCAN_HDFS-0110,18原阻塞,D1+D2,scan.incremental,hdfs->local,cluster-power,,,blocked,passed,通过,,,,0/0,0/0,1000,,,52444676237,,2
+FT_STD-CSCAN_NFS3-0101,原通过,D1,scan.resume,nfs3->local,normal,,,passed,passed,通过,,,,0/0,0/0,1000,,,52298980482,,2
+FT_STD-CSCAN_NFS40-0101,原通过,D1,scan.resume,nfs40->local,normal,,,passed,passed,通过,,,,0/0,0/0,1000,,,52298980482,,2
+FT_STD-CSCAN_NFS41-0101,原通过,D1,scan.resume,nfs41->local,normal,,,passed,passed,通过,,,,0/0,0/0,1000,,,52298980482,,2
+FT_STD-CSCAN_S3-0101,原通过,D1,scan.resume,s3_standard->local,normal,,,passed,passed,通过,,,,0/0,0/0,1000,,,52267161461,,1
+FT_STD-CSCAN_S3DXN-0101,原通过,D1,scan.resume,s3_dxn->local,normal,,,passed,passed,通过,,,,0/0,0/0,1000,,,52267161461,,1
+FT_STD-CSCAN_HDFS-0101,原通过,D1,scan.resume,hdfs->local,normal,,,passed,passed,通过,,,,0/0,0/0,1000,,,52267807978,,2
+FI_NET-CSCAN_LOC-0101,原通过,D1,scan.resume,local->local,business-loss,,,passed,passed,通过,,,,0/0,0/0,1000,,,52345225488,,1
+FI_NET-CSCAN_NFS3-0101,原通过,D1,scan.resume,nfs3->local,business-loss,,,passed,passed,通过,,,,0/0,0/0,1000,,,52345225488,,1
+FI_NET-CSCAN_NFS40-0101,原通过,D1,scan.resume,nfs40->local,business-loss,,,passed,passed,通过,,,,0/0,0/0,1000,,,52345225488,,1
+FI_NET-CSCAN_NFS41-0101,31待定位,D1,scan.resume,nfs41->local,business-loss,,,failed,passed,复跑通过，原失败原因未确认,passed,0/0,,0/0,0/0,1000,,,trusted controller,74dbb73f,3
+FI_NET-CSCAN_S3-0101,原通过,D1,scan.resume,s3_standard->local,business-loss,,,passed,passed,通过,,,,0/0,0/0,1000,,,52338339085,,1
+FI_NET-CSCAN_S3DXN-0101,原通过,D1,scan.resume,s3_dxn->local,business-loss,,,passed,passed,通过,,,,0/0,0/0,1000,,,52338339085,,1
+FI_NET-CSCAN_HDFS-0101,原通过,D1,scan.resume,hdfs->local,business-loss,,,passed,passed,通过,,,,0/0,0/0,1000,,,52338339085,,1
+FI_NET-CSCAN_LOC-0102,原通过,D1,scan.resume,local->local,management-loss,,,passed,passed,通过,,,,0/0,0/0,1000,,,52345225488,,1
+FI_NET-CSCAN_NFS3-0102,原通过,D1,scan.resume,nfs3->local,management-loss,,,passed,passed,通过,,,,0/0,0/0,1000,,,52398864150,,2
+FI_NET-CSCAN_NFS40-0102,原通过,D1,scan.resume,nfs40->local,management-loss,,,passed,passed,通过,,,,0/0,0/0,1000,,,52354622112,,1
+FI_NET-CSCAN_NFS41-0102,31待定位,D1,scan.resume,nfs41->local,management-loss,,,failed,failed,管理网恢复窗口耗尽,passed,0/0,,1/0,终报一致,,"Scan,CH_final_equal=True",232,trusted controller,74dbb73f,3
+FI_NET-CSCAN_S3-0102,原通过,D1,scan.resume,s3_standard->local,management-loss,,,passed,passed,通过,,,,0/0,0/0,1000,,,52406979098,,3
+FI_NET-CSCAN_S3DXN-0102,原通过,D1,scan.resume,s3_dxn->local,management-loss,,,passed,passed,通过,,,,0/0,0/0,1000,,,52338339085,,1
+FI_NET-CSCAN_HDFS-0102,原通过,D1,scan.resume,hdfs->local,management-loss,,,passed,passed,通过,,,,0/0,0/0,1000,,,52338339085,,1
+FI_PWR-CSCAN_LOC-0103,31待定位,D1,scan.resume,local->local,node-power,peer,0,failed,failed,运行中对端下电后任务失败,passed,0/0,,2/0,不可查询,,"Scan,journal_unavailable,Timeout,CH unavailable",222,trusted controller,74dbb73f,7
+FI_PWR-CSCAN_NFS3-0104,31待定位,D1,scan.resume,nfs3->local,node-power,before-start,1,failed,failed,降级启动失败,passed,0/0,,2/0,不可查询,,"Scan,journal_unavailable,CH unavailable,drain_timeout",222,trusted controller,74dbb73f,3
+FI_PWR-CSCAN_NFS40-0108,31待定位,D1,scan.resume,nfs40->local,node-power,executor,2,failed,failed,执行节点恢复后等待历史操作超时,passed,0/0,,1/0,终报一致,,"Scan,CH_final_equal=True,drain_timeout",231,trusted controller,74dbb73f,4
+FI_PWR-CSCAN_NFS41-0103,31待定位,D1,scan.resume,nfs41->local,node-power,peer,0,failed,failed,运行中对端下电后任务失败,passed,0/0,,1/0,不可查询,,"Scan,TimedOut,CH unavailable",222,trusted controller,74dbb73f,4
+FI_PWR-CSCAN_S3-0104,31待定位,D1,scan.resume,s3_standard->local,node-power,before-start,1,failed,failed,降级启动失败,passed,0/0,,2/0,不可查询,,"Scan,journal_unavailable,CH unavailable,drain_timeout",222,trusted controller,74dbb73f,4
+FI_PWR-CSCAN_S3DXN-0108,原通过,D1,scan.resume,s3_dxn->local,node-power,executor,2,passed,passed,通过,,,,0/0,0/0,1000,,,52389311355,,3
+FI_PWR-CSCAN_HDFS-0103,18原阻塞,D1,scan.resume,hdfs->local,node-power,peer,0,blocked,failed,恢复后孤立只读表,,,,1/0,不可查询,,"Scan,Timeout,CH unavailable",230,trusted controller,74dbb73,4
+FI_PWR-CSCAN_LOC-0110,原通过,D1,scan.resume,local->local,cluster-power,,,passed,passed,通过,,,,0/0,0/0,,,,trusted controller,,1
+FI_PWR-CSCAN_NFS3-0110,原通过,D1,scan.resume,nfs3->local,cluster-power,,,passed,passed,通过,,,,0/0,0/0,,,,trusted controller,,2
+FI_PWR-CSCAN_NFS40-0110,原通过,D1,scan.resume,nfs40->local,cluster-power,,,passed,passed,通过,,,,0/0,0/0,,,,trusted controller,,1
+FI_PWR-CSCAN_NFS41-0110,原通过,D1,scan.resume,nfs41->local,cluster-power,,,passed,passed,通过,,,,0/0,0/0,,,,trusted controller,,1
+FI_PWR-CSCAN_S3-0110,原通过,D1,scan.resume,s3_standard->local,cluster-power,,,passed,passed,通过,,,,0/0,0/0,1000,,,52342223532,,2
+FI_PWR-CSCAN_S3DXN-0110,原通过,D1,scan.resume,s3_dxn->local,cluster-power,,,passed,passed,通过,,,,0/0,0/0,1000,,,52342223532,,2
+FI_PWR-CSCAN_HDFS-0110,18原阻塞,D1,scan.resume,hdfs->local,cluster-power,,,blocked,passed,通过,,,,0/0,0/0,1000,,,52444676237,,2
+FT_STD-FSYNC_NFS3_NFS41-0101,原通过,D1,migrate.full,nfs3->nfs41,normal,,,passed,passed,通过,,,,0/0,0/0,1000,,,52298980482,,2
+FT_STD-FSYNC_NFS40_S3-0101,原通过,D1,migrate.full,nfs40->s3_standard,normal,,,passed,passed,通过,,,,0/0,0/0,1000,,,52267161461,,1
+FT_STD-FSYNC_NFS41_S3DXN-0101,原通过,D1,migrate.full,nfs41->s3_dxn,normal,,,passed,passed,通过,,,,0/0,0/0,1000,,,52267161461,,1
+FT_STD-FSYNC_S3_HDFS-0101,原通过,D1,migrate.full,s3_standard->hdfs,normal,,,passed,passed,通过,,,,0/0,0/0,1000,,,52267807978,,2
+FT_STD-FSYNC_S3DXN_NFS3-0101,原通过,D1,migrate.full,s3_dxn->nfs3,normal,,,passed,passed,通过,,,,0/0,0/0,1000,,,52267161461,,1
+FT_STD-FSYNC_HDFS_NFS40-0101,18已关联,D1,migrate.full,hdfs->nfs40,normal,,,failed,failed,属主属组策略失败,,,,未取得,未取得,,,224,52267807978,,1
+FI_NET-FSYNC_NFS3_NFS40-0101,18已关联,D1,migrate.full,nfs3->nfs40,business-loss,,,failed,failed,权限错误,,,,0/5,终报一致,,"PermissionDenied,NFS4ERR,CH_final_equal=True",228,52409545990,,4
+FI_NET-FSYNC_NFS40_NFS41-0101,18已关联,D1,migrate.full,nfs40->nfs41,business-loss,,,failed,failed,元数据错误,,0/970,"MetadataApplication,MetadataVerification",0/970,未取得,,,226,52318825338,,1
+FI_NET-FSYNC_NFS41_S3-0101,原通过,D1,migrate.full,nfs41->s3_standard,business-loss,,,passed,passed,通过,,,,0/0,0/0,1000,,,52338339085,,1
+FI_NET-FSYNC_S3_S3DXN-0101,原通过,D1,migrate.full,s3_standard->s3_dxn,business-loss,,,passed,passed,通过,,,,0/0,0/0,1000,,,52346899100,,1
+FI_NET-FSYNC_S3DXN_HDFS-0101,原通过,D1,migrate.full,s3_dxn->hdfs,business-loss,,,passed,passed,通过,,,,0/0,0/0,1000,,,52346899100,,1
+FI_NET-FSYNC_HDFS_NFS3-0101,31待定位,D1,migrate.full,hdfs->nfs3,business-loss,,,failed,failed,健康对照属主属组策略失败,failed,1/970,"OwnerAndGroupDropped,RequireExact,CH_final_equal=True",未取得,未取得,,,224,52408909457,,4
+FI_NET-FSYNC_NFS3_S3-0102,原通过,D1,migrate.full,nfs3->s3_standard,management-loss,,,passed,passed,通过,,,,0/0,0/0,1000,,,52346899100,,1
+FI_NET-FSYNC_NFS40_S3DXN-0102,原通过,D1,migrate.full,nfs40->s3_dxn,management-loss,,,passed,passed,通过,,,,0/0,0/0,1000,,,52346899100,,1
+FI_NET-FSYNC_NFS41_HDFS-0102,原通过,D1,migrate.full,nfs41->hdfs,management-loss,,,passed,passed,通过,,,,0/0,0/0,1000,,,52381350139,,2
+FI_NET-FSYNC_S3_NFS3-0102,原通过,D1,migrate.full,s3_standard->nfs3,management-loss,,,passed,passed,通过,,,,0/0,0/0,1000,,,52346899100,,1
+FI_NET-FSYNC_S3DXN_NFS40-0102,原通过,D1,migrate.full,s3_dxn->nfs40,management-loss,,,passed,passed,通过,,,,0/0,0/0,1000,,,52406979098,,3
+FI_NET-FSYNC_HDFS_NFS41-0102,31待定位,D1,migrate.full,hdfs->nfs41,management-loss,,,failed,failed,健康对照属主属组策略失败,failed,1/970,"OwnerAndGroupDropped,RequireExact,CH_final_equal=True",未取得,未取得,,,224,52408909457,,4
+FI_PWR-FSYNC_LOC_NFS41-0101,31待定位,D1,migrate.full,local->nfs41,node-power,before-start,0,failed,failed,健康对照元数据校验失败,failed,0/970,"MetadataVerification,MetadataApplication,PublishedDataMetadata,CopyEntryFailed,CH_final_equal=True",2/0,不可查询,,"TimedOut,CH unavailable",226,52404550480,,3
+FI_PWR-FSYNC_NFS3_CIFS-0105,18已关联,D1,migrate.full,nfs3->smb-rs,node-power,executor,1,failed,failed,SMB复制错误,,,,未取得,未取得,,,227,52327994526,,2
+FI_PWR-FSYNC_NFS40_S3-0109,31待定位,D1,migrate.full,nfs40->s3_standard,node-power,peer,2,failed,failed,运行中对端下电后任务失败,passed,0/0,,1/0,终报一致,,"other,CH_final_equal=True",222,trusted controller,74dbb73f,4
+FI_PWR-FSYNC_NFS41_S3DXN-0101,31待定位,D1,migrate.full,nfs41->s3_dxn,node-power,before-start,0,failed,failed,降级启动失败,passed,0/0,,3/0,不可查询,,"journal_unavailable,other,Timeout,TimedOut,CH unavailable",222,trusted controller,74dbb73f,5
+FI_PWR-FSYNC_S3_HDFS-0105,18原阻塞,D1,migrate.full,s3_standard->hdfs,node-power,executor,1,blocked,passed,通过,,,,0/0,0/0,1000,,,52445802780,,2
+FI_PWR-FSYNC_S3DXN_NFS3-0109,31待定位,D1,migrate.full,s3_dxn->nfs3,node-power,peer,2,failed,failed,运行中对端下电后任务失败,passed,0/0,,4/2,终报一致,,"other,CH_final_equal=True",222,trusted controller,74dbb73f,5
+FI_PWR-FSYNC_HDFS_NFS40-0101,18原阻塞,D1,migrate.full,hdfs->nfs40,node-power,before-start,0,blocked,failed,降级启动失败,,,,3/0,不可查询,,"journal_unavailable,other,TimedOut,CH unavailable",222,trusted controller,74dbb73f,3
+FI_PWR-FSYNC_NFS3_S3DXN-0110,原通过,D1,migrate.full,nfs3->s3_dxn,cluster-power,,,passed,passed,通过,,,,0/0,0/0,1000,,,52350544485,,2
+FI_PWR-FSYNC_NFS40_HDFS-0110,18原阻塞,D1,migrate.full,nfs40->hdfs,cluster-power,,,blocked,passed,通过,,,,0/0,0/0,1000,,,52445802780,,2
+FI_PWR-FSYNC_NFS41_NFS3-0110,18已关联,D1,migrate.full,nfs41->nfs3,cluster-power,,,failed,failed,元数据错误,,1/970,"OwnerAndGroupDropped,RequireExact",未取得,未取得,,,226,52318825338,,1
+FI_PWR-FSYNC_S3_NFS40-0110,原通过,D1,migrate.full,s3_standard->nfs40,cluster-power,,,passed,passed,通过,,,,0/0,0/0,1000,,,52350544485,,2
+FI_PWR-FSYNC_S3DXN_NFS41-0110,原通过,D1,migrate.full,s3_dxn->nfs41,cluster-power,,,passed,passed,通过,,,,0/0,0/0,1000,,,52350544485,,2
+FI_PWR-FSYNC_HDFS_S3-0110,18原阻塞,D1,migrate.full,hdfs->s3_standard,cluster-power,,,blocked,passed,通过,,,,0/0,0/0,1000,,,trusted controller,74dbb73f,2
+FT_STD-ISYNC_NFS3_NFS41-0101,原通过,D1+D2,migrate.incremental,nfs3->nfs41,normal,,,passed,passed,通过,,,,0/0,0/0,1000,,,52298980482,,2
+FT_STD-ISYNC_NFS40_S3-0101,原通过,D1+D2,migrate.incremental,nfs40->s3_standard,normal,,,passed,passed,通过,,,,0/0,0/0,1000,,,52267161461,,1
+FT_STD-ISYNC_NFS41_S3DXN-0101,原通过,D1+D2,migrate.incremental,nfs41->s3_dxn,normal,,,passed,passed,通过,,,,0/0,0/0,1000,,,52267161461,,1
+FT_STD-ISYNC_S3_HDFS-0101,原通过,D1+D2,migrate.incremental,s3_standard->hdfs,normal,,,passed,passed,通过,,,,0/0,0/0,1000,,,52267807978,,1
+FT_STD-ISYNC_S3DXN_NFS3-0101,原通过,D1+D2,migrate.incremental,s3_dxn->nfs3,normal,,,passed,passed,通过,,,,0/0,0/0,1000,,,52267161461,,1
+FT_STD-ISYNC_HDFS_NFS40-0101,18已关联,D1+D2,migrate.incremental,hdfs->nfs40,normal,,,failed,failed,属主属组策略失败,,,,未取得,未取得,,,224,52267807978,,1
+FI_NET-ISYNC_NFS3_NFS40-0101,18已关联,D1+D2,migrate.incremental,nfs3->nfs40,business-loss,,,failed,failed,权限错误,,0/9,"PermissionDenied,CopyEntryFailed,NFS4ERR",0/6,终报一致,,"PermissionDenied,CopyEntryFailed,NFS4ERR,CH_final_equal=True",228,52362722453,,1
+FI_NET-ISYNC_NFS40_NFS41-0101,18已关联,D1+D2,migrate.incremental,nfs40->nfs41,business-loss,,,failed,failed,元数据错误,,,,0/970,终报一致,,"MetadataVerification,MetadataApplication,PublishedDataMetadata,CopyEntryFailed,CH_final_equal=True",226,52404550480,,2
+FI_NET-ISYNC_NFS41_S3-0101,原通过,D1+D2,migrate.incremental,nfs41->s3_standard,business-loss,,,passed,passed,通过,,,,0/0,0/0,1000,,,52355837603,,1
+FI_NET-ISYNC_S3_S3DXN-0101,原通过,D1+D2,migrate.incremental,s3_standard->s3_dxn,business-loss,,,passed,passed,通过,,,,0/0,0/0,1000,,,52355837603,,1
+FI_NET-ISYNC_S3DXN_HDFS-0101,原通过,D1+D2,migrate.incremental,s3_dxn->hdfs,business-loss,,,passed,passed,通过,,,,0/0,0/0,1000,,,52355837603,,1
+FI_NET-ISYNC_HDFS_NFS3-0101,18已关联,D1+D2,migrate.incremental,hdfs->nfs3,business-loss,,,failed,failed,属主属组策略失败,,,,未取得,未取得,,,224,52382224473,,2
+FI_NET-ISYNC_NFS3_S3-0102,原通过,D1+D2,migrate.incremental,nfs3->s3_standard,management-loss,,,passed,passed,通过,,,,0/0,0/0,1000,,,52382224473,,2
+FI_NET-ISYNC_NFS40_S3DXN-0102,原通过,D1+D2,migrate.incremental,nfs40->s3_dxn,management-loss,,,passed,passed,通过,,,,0/0,0/0,1000,,,52382224473,,2
+FI_NET-ISYNC_NFS41_HDFS-0102,原通过,D1+D2,migrate.incremental,nfs41->hdfs,management-loss,,,passed,passed,通过,,,,0/0,0/0,1000,,,52355837603,,1
+FI_NET-ISYNC_S3_NFS3-0102,原通过,D1+D2,migrate.incremental,s3_standard->nfs3,management-loss,,,passed,passed,通过,,,,0/0,0/0,1000,,,52382224473,,2
+FI_NET-ISYNC_S3DXN_NFS40-0102,原通过,D1+D2,migrate.incremental,s3_dxn->nfs40,management-loss,,,passed,passed,通过,,,,0/0,0/0,1000,,,52364156710,,1
+FI_NET-ISYNC_HDFS_NFS41-0102,18已关联,D1+D2,migrate.incremental,hdfs->nfs41,management-loss,,,failed,failed,属主属组策略失败,,,,未取得,未取得,,,224,52382224473,,2
+FI_PWR-ISYNC_LOC_NFS41-0102,18已关联,D1+D2,migrate.incremental,local->nfs41,node-power,executor,0,failed,failed,元数据错误,,0/970,"MetadataVerification,MetadataApplication,PublishedDataMetadata,CopyEntryFailed",0/970,终报一致,,"MetadataVerification,MetadataApplication,PublishedDataMetadata,CopyEntryFailed,CH_final_equal=True",226,52362722453,,1
+FI_PWR-ISYNC_NFS3_CIFS-0106,18已关联,D1+D2,migrate.incremental,nfs3->smb-rs,node-power,peer,1,failed,failed,SMB复制错误,,,,0/78,终报一致,,"NotFound,CopyEntryFailed,CH_final_equal=True",227,52404550480,,3
+FI_PWR-ISYNC_NFS40_S3-0107,31待定位,D1+D2,migrate.incremental,nfs40->s3_standard,node-power,before-start,2,failed,failed,降级启动失败,passed,0/0,,2/0,不可查询,,"journal_unavailable,other,Timeout,TimedOut,CH unavailable",222,trusted controller,74dbb73f,4
+FI_PWR-ISYNC_NFS41_S3DXN-0102,原通过,D1+D2,migrate.incremental,nfs41->s3_dxn,node-power,executor,0,passed,passed,通过,,,,0/0,0/0,1000,,,52392582163,,3
+FI_PWR-ISYNC_S3_HDFS-0106,18原阻塞,D1+D2,migrate.incremental,s3_standard->hdfs,node-power,peer,1,blocked,failed,运行中对端下电后任务失败,,,,9/0,不可查询,,"journal_unavailable,other,CH unavailable",222,trusted controller,74dbb73f,2
+FI_PWR-ISYNC_S3DXN_NFS3-0107,31待定位,D1+D2,migrate.incremental,s3_dxn->nfs3,node-power,before-start,2,failed,failed,降级启动失败,passed,0/0,,2/0,不可查询,,"journal_unavailable,other,TimedOut,CH unavailable",222,trusted controller,74dbb73f,4
+FI_PWR-ISYNC_HDFS_NFS40-0102,18原阻塞,D1+D2,migrate.incremental,hdfs->nfs40,node-power,executor,0,blocked,failed,注入前属主属组策略失败,,,,1/970,终报一致,,"other,PublishedDataMetadata,OwnerAndGroupDropped,RequireExact,PermissionDenied,MetadataPlanError,CopyEntryFailed,NFS4ERR,CH_final_equal=True",224,trusted controller,74dbb73f,2
+FI_PWR-ISYNC_NFS3_S3DXN-0110,原通过,D1+D2,migrate.incremental,nfs3->s3_dxn,cluster-power,,,passed,passed,通过,,,,0/0,0/0,1000,,,52392582163,,5
+FI_PWR-ISYNC_NFS40_HDFS-0110,18原阻塞,D1+D2,migrate.incremental,nfs40->hdfs,cluster-power,,,blocked,passed,通过,,,,0/0,0/0,1000,,,trusted controller,74dbb73f,2
+FI_PWR-ISYNC_NFS41_NFS3-0110,18已关联,D1+D2,migrate.incremental,nfs41->nfs3,cluster-power,,,failed,failed,元数据错误,,,,1/970,终报一致,,"PublishedDataMetadata,OwnerAndGroupDropped,RequireExact,MetadataPlanError,CopyEntryFailed,CH_final_equal=True",226,52362722453,,1
+FI_PWR-ISYNC_S3_NFS40-0110,18已关联,D1+D2,migrate.incremental,s3_standard->nfs40,cluster-power,,,failed,failed,权限错误,,,,0/5,终报一致,,"PermissionDenied,CopyEntryFailed,NFS4ERR,CH_final_equal=True",228,52392582163,,3
+FI_PWR-ISYNC_S3DXN_NFS41-0110,原通过,D1+D2,migrate.incremental,s3_dxn->nfs41,cluster-power,,,passed,passed,通过,,,,0/0,0/0,1000,,,52369035728,,3
+FI_PWR-ISYNC_HDFS_S3-0110,18原阻塞,D1+D2,migrate.incremental,hdfs->s3_standard,cluster-power,,,blocked,passed,通过,,,,0/0,0/0,1000,,,trusted controller,74dbb73f,2
+FT_STD-CSYNC_NFS3_NFS41-0101,原通过,D3+D7,migrate.resume,nfs3->nfs41,normal,,,passed,passed,通过,,,,0/0,0/0,8,,,52298980482,,2
+FT_STD-CSYNC_NFS40_S3-0101,原通过,D3+D7,migrate.resume,nfs40->s3_standard,normal,,,passed,passed,通过,,,,0/0,0/0,8,,,52267161461,,1
+FT_STD-CSYNC_NFS41_S3DXN-0101,原通过,D3+D7,migrate.resume,nfs41->s3_dxn,normal,,,passed,passed,通过,,,,0/0,0/0,8,,,52267161461,,1
+FT_STD-CSYNC_S3_HDFS-0101,原通过,D3+D7,migrate.resume,s3_standard->hdfs,normal,,,passed,passed,通过,,,,0/0,0/0,8,,,52267807978,,1
+FT_STD-CSYNC_S3DXN_NFS3-0101,原通过,D3+D7,migrate.resume,s3_dxn->nfs3,normal,,,passed,passed,通过,,,,0/0,0/0,8,,,52298733195,,2
+FT_STD-CSYNC_HDFS_NFS40-0101,18已关联,D3+D7,migrate.resume,hdfs->nfs40,normal,,,failed,failed,属主属组策略失败,,,,未取得,未取得,,,224,52267807978,,1
+FI_NET-CSYNC_NFS3_NFS40-0101,原通过,D3+D7,migrate.resume,nfs3->nfs40,business-loss,,,passed,passed,通过,,,,0/0,0/0,8,,,52404550480,,2
+FI_NET-CSYNC_NFS40_NFS41-0101,31待定位,D3+D7,migrate.resume,nfs40->nfs41,business-loss,,,failed,failed,健康对照元数据校验失败,failed,0/7,"MetadataVerification,MetadataApplication,PublishedDataMetadata,CH_final_equal=True",0/7,终报一致,,CH_final_equal=True,226,52405356126,,2
+FI_NET-CSYNC_NFS41_S3-0101,原通过,D3+D7,migrate.resume,nfs41->s3_standard,business-loss,,,passed,passed,通过,,,,0/0,0/0,8,,,52384796062,,3
+FI_NET-CSYNC_S3_S3DXN-0101,原通过,D3+D7,migrate.resume,s3_standard->s3_dxn,business-loss,,,passed,passed,通过,,,,0/0,0/0,8,,,52373107223,,2
+FI_NET-CSYNC_S3DXN_HDFS-0101,原通过,D3+D7,migrate.resume,s3_dxn->hdfs,business-loss,,,passed,passed,通过,,,,0/0,0/0,8,,,52373107223,,2
+FI_NET-CSYNC_HDFS_NFS3-0101,31待定位,D3+D7,migrate.resume,hdfs->nfs3,business-loss,,,failed,failed,健康对照属主属组策略失败,failed,1/7,"OwnerAndGroupDropped,RequireExact,CH_final_equal=True",未取得,未取得,,,224,52406979098,,4
+FI_NET-CSYNC_NFS3_S3-0102,原通过,D3+D7,migrate.resume,nfs3->s3_standard,management-loss,,,passed,passed,通过,,,,0/0,0/0,8,,,52373107223,,2
+FI_NET-CSYNC_NFS40_S3DXN-0102,原通过,D3+D7,migrate.resume,nfs40->s3_dxn,management-loss,,,passed,passed,通过,,,,0/0,0/0,8,,,52372121654,,3
+FI_NET-CSYNC_NFS41_HDFS-0102,原通过,D3+D7,migrate.resume,nfs41->hdfs,management-loss,,,passed,passed,通过,,,,0/0,0/0,8,,,52384796062,,3
+FI_NET-CSYNC_S3_NFS3-0102,原通过,D3+D7,migrate.resume,s3_standard->nfs3,management-loss,,,passed,passed,通过,,,,0/0,0/0,8,,,52373981377,,4
+FI_NET-CSYNC_S3DXN_NFS40-0102,原通过,D3+D7,migrate.resume,s3_dxn->nfs40,management-loss,,,passed,passed,通过,,,,0/0,0/0,8,,,52373981377,,2
+FI_NET-CSYNC_HDFS_NFS41-0102,31待定位,D3+D7,migrate.resume,hdfs->nfs41,management-loss,,,failed,failed,健康对照属主属组策略失败,failed,1/7,"OwnerAndGroupDropped,RequireExact,CH_final_equal=True",未取得,未取得,,,224,52406979098,,4
+FI_PWR-CSYNC_LOC_NFS41-0103,31待定位,D3+D7,migrate.resume,local->nfs41,node-power,peer,0,failed,failed,健康对照元数据校验失败,failed,0/7,"MetadataVerification,MetadataApplication,PublishedDataMetadata,CH_final_equal=True",2/0,不可查询,,CH unavailable,226,52405356126,,2
+FI_PWR-CSYNC_NFS3_CIFS-0104,31待定位,D3+D7,migrate.resume,nfs3->smb-rs,node-power,before-start,1,failed,failed,健康对照断点写入不支持,failed,0/1,,1/1,未取得,,TimedOut,229,52405356126,,3
+FI_PWR-CSYNC_NFS40_S3-0108,原通过,D3+D7,migrate.resume,nfs40->s3_standard,node-power,executor,2,passed,passed,通过,,,,0/0,0/0,8,,,52396174179,,5
+FI_PWR-CSYNC_NFS41_S3DXN-0103,31待定位,D3+D7,migrate.resume,nfs41->s3_dxn,node-power,peer,0,failed,failed,运行中对端下电后任务失败,passed,0/0,,3/0,不可查询,,"journal_unavailable,other,CH unavailable",222,trusted controller,74dbb73f,6
+FI_PWR-CSYNC_S3_HDFS-0104,18原阻塞,D3+D7,migrate.resume,s3_standard->hdfs,node-power,before-start,1,blocked,failed,降级启动失败,,,,2/0,不可查询,,"journal_unavailable,other,TimedOut,CH unavailable",222,trusted controller,74dbb73f,2
+FI_PWR-CSYNC_S3DXN_NFS3-0108,31待定位,D3+D7,migrate.resume,s3_dxn->nfs3,node-power,executor,2,failed,passed,复跑通过，原失败原因未确认,passed,0/0,,0/0,0/0,8,,,trusted controller,74dbb73f,5
+FI_PWR-CSYNC_HDFS_NFS40-0103,18原阻塞,D3+D7,migrate.resume,hdfs->nfs40,node-power,peer,0,blocked,failed,运行中对端下电后任务失败,,,,4/0,不可查询,,"journal_unavailable,other,RequireExact,CH unavailable",222,trusted controller,74dbb73f,2
+FI_PWR-CSYNC_NFS3_S3DXN-0110,原通过,D3+D7,migrate.resume,nfs3->s3_dxn,cluster-power,,,passed,passed,通过,,,,0/0,0/0,8,,,52374671548,,3
+FI_PWR-CSYNC_NFS40_HDFS-0110,18原阻塞,D3+D7,migrate.resume,nfs40->hdfs,cluster-power,,,blocked,passed,通过,,,,0/0,0/0,8,,,trusted controller,74dbb73f,2
+FI_PWR-CSYNC_NFS41_NFS3-0110,18已关联,D3+D7,migrate.resume,nfs41->nfs3,cluster-power,,,failed,failed,元数据错误,,,,1/7,终报一致,,"PublishedDataMetadata,OwnerAndGroupDropped,RequireExact,MetadataPlanError,CH_final_equal=True",226,52405356126,,2
+FI_PWR-CSYNC_S3_NFS40-0110,原通过,D3+D7,migrate.resume,s3_standard->nfs40,cluster-power,,,passed,passed,通过,,,,0/0,0/0,8,,,52374671548,,3
+FI_PWR-CSYNC_S3DXN_NFS41-0110,原通过,D3+D7,migrate.resume,s3_dxn->nfs41,cluster-power,,,passed,passed,通过,,,,0/0,0/0,8,,,52376864855,,3
+FI_PWR-CSYNC_HDFS_S3-0110,18原阻塞,D3+D7,migrate.resume,hdfs->s3_standard,cluster-power,,,blocked,passed,通过,,,,0/0,0/0,8,,,trusted controller,74dbb73f,2

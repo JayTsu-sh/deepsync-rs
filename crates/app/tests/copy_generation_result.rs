@@ -48,7 +48,15 @@ fn request(scope: ConfigScope) -> TestResult<SyncJobConfig> {
 #[tokio::test]
 #[ignore = "requires the isolated copy generation lab"]
 async fn copy_generation_callback_entrypoint() -> TestResult<()> {
-    let job = request(ConfigScope::All)?;
+    #[cfg(feature = "lab-fault-injection")]
+    if std::env::var_os("DEEPSYNC_LAB_TRACE_RECOVERY").is_some() {
+        utils::logger::init_test_logging();
+    }
+    let mut job = request(ConfigScope::All)?;
+    if env::var_os("LAB_COPY_RESULT_RESUME").is_some() {
+        job.transfer_mode = TransferMode::Checkpoint;
+        job.qos = env::var("LAB_COPY_RESULT_QOS").ok();
+    }
     sync(job, CancellationToken::new(), &AppConfig::fetch()?, None).await?;
     Ok(())
 }

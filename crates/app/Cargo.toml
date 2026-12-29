@@ -43,6 +43,7 @@ tempfile      = "3"
 workspace = true
 
 [dev-dependencies]
+hdfs-native = { git = "https://github.com/kimahriman/hdfs-native", rev = "fff40c1b310c2035ef25343c9d67ea7616906d54" }
 tokio = { workspace = true, features = ["test-util"] }
 clickhouse = { version = "0.14.2", features = ["test-util"] }
 serial_test = "3.4.0"

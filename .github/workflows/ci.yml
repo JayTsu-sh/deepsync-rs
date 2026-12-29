@@ -26,6 +26,8 @@ jobs:
           spool_test=consumer::stats::delivery::tests::rejected_remote_final_preserves_files_after_consumer_drop
           cargo test --workspace --exclude deepsync-rs --locked --lib -- --exact "$spool_test"
           cargo test --workspace --exclude deepsync-rs --locked --no-fail-fast -- --exact --skip "$spool_test"
+      - run: cargo test --locked -p app --example lab_hdfs_tree
+      - run: cargo test --locked -p app --features lab-fault-injection --lib scan::persisted
       - name: CLI and remote process E2E (serial)
         run: cargo test --locked --test selection_cli --test deletion_cli --test extension_cli --test remote_process_e2e -- --test-threads=1
 
@@ -47,6 +49,11 @@ jobs:
           [[ "$status" == 200 ]] || { echo "ClickHouse readiness returned HTTP $status"; exit 1; }
           "$RUNNER_TEMP/slow-complete/bin/python" tests/lab/ci_s3_complete.py target/debug/deepsync --clickhouse-port "${address##*:}"
 
+      - name: Verify single-process scan and sync callbacks on loopback
+        run: |
+          cargo build --locked --features lab-fault-injection --bin deepsync
+          python3 tests/lab/fault-injection/check_single_callbacks.py target/debug/deepsync
+
   web:
     runs-on: ubuntu-latest
     defaults:
@@ -67,6 +74,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v5
+      - name: Validate fault manifests, fixtures and evidence contracts without lab access
+        run: python3 -m unittest discover -s tests/lab/fault-injection
       - name: Scan performance report and gate contract
         run: python3 -m unittest discover -s tests/lab -p "test_scan_performance.py"
       - name: HDFS attempt lifecycle contract
