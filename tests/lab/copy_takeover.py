@@ -102,6 +102,10 @@ def check_route(database, job, shards, selected, expected):
 def check_completed(database, job, sequence, mode):
     current = generations(database, job)[-1]
     assert (current["sequence"], current["phase"], current["plan"]["mode"]) == (sequence, "completed", mode), current
+    if mode == "incremental":
+        # 接管后两轮都要独立验证清理授权和对账完成，零删除也不能跳过。
+        assert current["request"]["delete_target"] is True, current
+        assert current["target_reconciliation_completed"] is True, current
     execution_id = current["request"]["execution_id"]
     report = archive(database, job, execution_id)
     assert report["generation_commit_result"] == "committed", report

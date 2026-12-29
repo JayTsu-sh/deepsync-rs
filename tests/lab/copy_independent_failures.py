@@ -147,9 +147,9 @@ def verify(case):
     retry = case.sync("retry", options=MIRROR_OPTIONS)
     assert retry["generation"]["request"]["delete_target"] is True, retry["generation"]
     assert retry["report"]["detail"]["deleted_count"] == 1, retry["report"]
-    deleted = [(event["relative_path"], event["source_presence"]) for event in retry["events"]
+    deleted = [(event["relative_path"], event["source_presence"], event["operation_type"]) for event in retry["events"]
                if event["target_outcome"] == "deleted"]
-    assert deleted == [("missing", "absent")], deleted
+    assert deleted == [("missing", "absent", "source_deleted")], deleted
     assert contents(case.target) == source
     print(f"cluster={case.cluster} independent task errors=2, staging drained, eligible target deletion blocked, baseline not submitted", flush=True)
 
