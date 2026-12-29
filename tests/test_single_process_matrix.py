@@ -210,8 +210,19 @@ class SingleProcessMatrixTest(unittest.TestCase):
                         report["operations"].append(success)
                         self.validator.validate_report(report)
 
+    def test_nfs40_requires_one_confirmed_claim(self):
+        report = self.report()
+        operations = report["operations"]
+        claim = next(item for item in operations if item["operation"] == "nfs40.claim")
+        operations.remove(claim)
+        interrupted = {**claim, "status": "interrupted", "exit_code": None, "write_outcome": "unknown"}
+        for attempts in ([], [interrupted], [interrupted, claim], [claim, claim],
+                         [{**claim, "endpoints": []}], [{**claim, "write_outcome": "unknown"}]):
+            with self.subTest(attempts=attempts), self.assertRaisesRegex(ValueError, "nfs40.claim"):
+                self.validator.validate_report({**report, "operations": operations + attempts})
+
     def test_latest_operation_attempt_must_support_the_cleanup_summary(self):
-        for operation in ("nfs40.claim", "nfs40.delete", "cifs.delete.source", "hdfs.delete", "dxn.recheck", "dxn.verify", "cifs.verify.destination"):
+        for operation in ("nfs40.delete", "cifs.delete.source", "hdfs.delete", "dxn.recheck", "dxn.verify", "cifs.verify.destination"):
             with self.subTest(operation=operation):
                 report = self.report()
                 success = next(item for item in report["operations"] if item["operation"] == operation)

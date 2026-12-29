@@ -45,6 +45,8 @@ def validate_operation_evidence(operations, profiles, deferred):
         name = attempt["operation"]
         if deferred and (name.startswith("cifs.") or "cifs_fas2750" in name.rpartition(".")[0].split("__")):
             raise ValueError("deferred CIFS must have no operation attempts")
+        if name == "nfs40.claim" and name in latest:
+            raise ValueError("nfs40.claim must occur exactly once")
         latest[name] = attempt
 
     required = {
