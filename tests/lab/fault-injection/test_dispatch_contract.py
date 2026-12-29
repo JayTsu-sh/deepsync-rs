@@ -65,3 +65,19 @@ else:
                     with contextlib.redirect_stdout(io.StringIO()) as output:
                         n.engine.dry_run(case, {})
                     self.assertNotIn("[BLOCKER]", output.getvalue())
+
+    def test_external_evidence_requires_hits_and_both_exits(self):
+        cases = [c for c in n.engine.load_cases() if c.id not in n.LOCAL and "scenario" not in c.raw]
+        self.assertEqual(len(cases), 6)
+        for c in cases:
+            exits = {s["spawn"]: int(bool(s["expect"].get("nonzero"))) for s in c.steps
+                     if s["kind"] == "expect-exit"}
+            data = dict(id=c.id, checks=dict.fromkeys(c.keywords["verify"], True),
+                        injected_ms=1, detected_ms=2, recovered_or_stopped_ms=3,
+                        exit_code=0, hits=1, exits=exits)
+            invalid = [dict(hits=0), dict(hits=True), dict(exit_code=1), dict(exit_code=False)]
+            if exits:
+                invalid.extend([dict(exits={}), dict(exits={k:1-v for k,v in exits.items()})])
+            for delta in invalid:
+                with self.subTest(case=c.id, delta=delta), self.assertRaisesRegex(ValueError,"hit|exit"):
+                    n.verify({"manifest":c.raw}, dict(data, **delta))

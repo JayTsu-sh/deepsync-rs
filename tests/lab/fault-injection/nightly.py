@@ -66,7 +66,8 @@ def verify_timing(data, detect_ms, recovery_ms):
 def verify_uploads(data):
     prefix = data["run_prefix"]
     pages = data["upload_pages"]
-    require(data["CompleteMultipartUpload_503"] > 0 and prefix and pages
+    require(type(data["CompleteMultipartUpload_503"]) is int and 0 < data["CompleteMultipartUpload_503"] <= data["hits"]
+            and data["size_mib"] == 64 and data["part_mib"] == 8 and prefix and pages
             and data["list_operation"] == "ListMultipartUploads", "multipart")
     marker = (None, None)
     seen = set()
@@ -153,13 +154,29 @@ def verify_scan_versions(fixture, rounds):
             "indistinguishable source versions")
 
 
+def verify_hits(data):
+    require(type(data.get("hits")) is int and data["hits"] > 0, "missing fault hits")
+
+
+def verify_exits(spec, data):
+    exits = data.get("exits")
+    waits = [step for step in spec["steps"] if step["kind"] == "expect-exit"]
+    require(isinstance(exits, dict) and set(exits) == {s["spawn"] for s in waits}, "missing step exits")
+    for step in waits:
+        code = exits[step["spawn"]]
+        require(type(code) is int and ((code != 0) if step["expect"].get("nonzero") else (code == 0)),
+                "unexpected step exit")
+
+
 def verify(case, data, fixture=None, *, budget=None):
     if "manifest" in case:
         spec = case["manifest"]
-        if "scenario" in spec:
-            require(data["id"] == spec["id"] and data["exit_code"] == 0, "case outcome")
-            return verify(spec["scenario"], data, fixture, budget=spec.get("budget", {}))
         require(data["id"] == spec["id"], "manifest")
+        require(type(data.get("exit_code")) is int and data["exit_code"] == 0, "final exit")
+        if "scenario" in spec:
+            return verify(spec["scenario"], data, fixture, budget=spec.get("budget", {}))
+        verify_hits(data)
+        verify_exits(spec, data)
         for check in spec["keywords"]["verify"]:
             require(data["checks"][check] is True, check)
         if spec["id"] == "FI_PWR-FSCAN_NFS3-0001":
@@ -200,7 +217,8 @@ def verify(case, data, fixture=None, *, budget=None):
                 require(data["multipart_checkpoint_persisted"] is True
                         and data["remaining_uploads"] == [], "multipart resume")
     if fault != "normal":
-        require(data["injected"] == fault and data["hits"] > 0, "fault")
+        verify_hits(data)
+        require(data["injected"] == fault, "fault")
         if case.get("role") != "before-start":
             require(0 < data["progress"] < 1, "trigger")
         if fault in ("node-power", "cluster-power"):

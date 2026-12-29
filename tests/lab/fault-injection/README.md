@@ -58,6 +58,8 @@ python3 -m unittest discover
 
 runner 预置 LISA_FI_DRIVER 可执行文件路径。调用 DRIVER prepare|run|restore WORKDIR，标准输入为同一 JSON 用例，标准输出仅允许 JSON。prepare 只检查目标隔离、独立控制通道和预置自动恢复，返回 isolated=true、watchdog_armed=true。run 执行测试并采集证据。restore 幂等撤销故障、启动全部节点、检查服务及副本健康，返回 healthy=true。控制器必须在 job 取消、主机退出时独立恢复。禁止在输出中包含凭据。所有用例定义通过 manifest 字段传入，驱动按 steps/checks 执行，返回 id、按 verify 命名的 checks 和 multipart 实际命中次数及残留上传列表。
 
+原 9 条清单中委托外部驱动的 6 条故障用例须返回实际命中次数 `hits`、最终退出码 `exit_code` 及 `exits`。其中 `exits` 以每个 expect-exit 对应的 spawn 名称为键，值为实测整数退出码，覆盖基线、故障及恢复。D5 另报实际 `size_mib`、`part_mib` 和 `CompleteMultipartUpload_503`。缺项、未命中或各轮结果与清单不符均失败。
+
 ## 数据集和驱动返回值
 
 ```bash

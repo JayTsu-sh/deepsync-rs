@@ -95,7 +95,8 @@ class Contracts(unittest.TestCase):
         spec = next(c.raw for c in n.engine.load_cases() if "CIFS_S3" in c.id)
         case = dict(manifest=spec)
         data = dict(id=spec["id"], checks={k: True for k in spec["keywords"]["verify"]},
-                    CompleteMultipartUpload_503=1, list_operation="ListMultipartUploads",
+                    exit_code=0, exits={"round1-sync":1,"round2-sync":0}, hits=1,
+                    size_mib=64, part_mib=8, CompleteMultipartUpload_503=1, list_operation="ListMultipartUploads",
                     run_prefix="run/")
         page = dict(Prefix="run/", Uploads=[], IsTruncated=False)
         first = dict(page, IsTruncated=True, NextKeyMarker="run/a", NextUploadIdMarker="id")
@@ -191,7 +192,9 @@ class Contracts(unittest.TestCase):
     def test_both_scan_manifests_require_timing(self):
         for name in ("FI_NET-FSCAN_NFS3-0001", "FI_RPC-ISCAN_NFS3-0001"):
             spec = next(c.raw for c in n.engine.load_cases() if c.id == name)
-            data = dict(id=name, checks=dict.fromkeys(spec["keywords"]["verify"], True))
+            data = dict(id=name, checks=dict.fromkeys(spec["keywords"]["verify"], True),
+                        exit_code=0, hits=1, exits={"build-d1":0, "start-scan":1, "resume-scan":0}
+                        if name.startswith("FI_NET") else {"build-d1":0, "start-incremental":1, "resume-incremental":0})
             with self.assertRaisesRegex(ValueError, "timing"):
                 n.verify(dict(manifest=spec), data)
             data.update(injected_ms=0, detected_ms=30000, recovered_or_stopped_ms=33000)
