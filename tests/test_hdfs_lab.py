@@ -420,7 +420,7 @@ class HdfsLabTest(unittest.TestCase):
         self.assertEqual(self.record()["invocation"], "invocation-1")
         self.assertFalse(self.work.exists())
 
-    def test_worker_refuses_second_invocation_for_claimed_run(self):
+    def prepare_worker(self):
         self.controller.claim(RUN_ID)
         read_text = Path.read_text
 
@@ -429,21 +429,43 @@ class HdfsLabTest(unittest.TestCase):
                 return f"0::{self.group}\n"
             return read_text(path, *args, **kwargs)
 
-        with (
-            patch.dict(
-                sys.modules, {"hdfs_lab_clickhouse": SimpleNamespace(start=None)}
-            ),
-            patch.object(Path, "read_text", read_cgroup),
-            patch.object(
-                self.controller, "receive_lab_lock", return_value=False
-            ) as acquire,
-        ):
-            with patch.dict(os.environ, {"INVOCATION_ID": "invocation-1"}):
-                self.assertEqual(self.cli("worker", RUN_ID), 143)
+        self.enterContext(patch.object(Path, "read_text", read_cgroup))
+        self.enterContext(patch.dict(sys.modules, {"hdfs_lab_clickhouse": SimpleNamespace(start=None)}))
+        self.enterContext(patch.dict(os.environ, {"INVOCATION_ID": "invocation-1"}))
+
+    def test_worker_refuses_second_invocation_for_claimed_run(self):
+        self.prepare_worker()
+        with patch.object(self.controller, "receive_lab_lock", return_value=False) as acquire:
+            self.assertEqual(self.cli("worker", RUN_ID), 143)
             with patch.dict(os.environ, {"INVOCATION_ID": "invocation-2"}):
                 self.assertEqual(self.cli("worker", RUN_ID), 1)
             acquire.assert_called_once()
         self.assertEqual(self.record()["invocation"], "invocation-1")
+
+    def test_expired_lease_while_queued_stops_worker_before_next_sweep(self):
+        self.prepare_worker()
+        owner = self.enterContext(self.lab_lock.open("a+"))
+        fcntl.flock(owner, fcntl.LOCK_EX)
+
+        def abandon_launcher(seconds):
+            # 先正常续租超过原等待上限，然后停止续租。清理器尚未运行。
+            self.advance(60)
+            if self.now <= 1180:
+                self.controller.note(RUN_ID, lease=self.now)
+            else:
+                self.advance(35)
+                fcntl.flock(owner, fcntl.LOCK_UN)
+
+        with (
+            patch.object(self.controller.time, "sleep", side_effect=abandon_launcher),
+            patch.object(self.controller.ctypes, "CDLL") as notify,
+        ):
+            self.assertEqual(self.cli("worker", RUN_ID), 143)
+            notify.assert_not_called()
+        self.assertEqual(self.now, 1275)
+        self.assertEqual(self.record()["test"], "cancelled")
+        self.assertEqual(self.record()["stage"], "lab_lock")
+        self.assertFalse(self.scratch.exists())
 
     def test_sweep_recovers_abandoned_caller_after_lease_expires(self):
         self.controller.claim(RUN_ID)

@@ -607,6 +607,8 @@ It keeps a copy of the existing lab lock descriptor even if the main
 process is killed. After readiness the unit runs
 for up to 40 minutes, and stopping it allows up to 75 seconds before
 systemd signals remaining processes. The caller renews a 90-second lease.
+The worker checks that lease while queuing, before readiness and during
+execution, so an expired attempt need not wait for the next cleanup sweep.
 The independent timer stops abandoned attempts and reconciles local
 resources after verifying that the cgroup is empty. It checks the lease at
 30-second intervals. If it cannot prove quiescence, it leaves the private

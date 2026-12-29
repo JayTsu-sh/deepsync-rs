@@ -402,6 +402,10 @@ def receive_lab_lock(run_id, cancelled):
         return True
 
 
+def lease_expired(record):
+    return record["boot_id"] != BOOT or time.monotonic() - record["lease"] > LEASE
+
+
 def worker(run_id):
     from hdfs_lab_clickhouse import start
 
@@ -415,20 +419,18 @@ def worker(run_id):
         interrupted = True
 
     def cancelled():
-        return interrupted or read_json(state_path)["admission"] != "open"
+        if interrupted:
+            return True
+        # 调用方可能在长排队期间退出，不能等下一轮定时清理才停止。
+        current = read_json(state_path)
+        return current["admission"] != "open" or lease_expired(current)
 
     for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
         signal.signal(sig, cancel)
     with locked():
         record = read_json(state_path)
         invocation = os.environ["INVOCATION_ID"]
-        if (
-            record["boot_id"] != BOOT
-            or record["admission"] != "open"
-            or record.get("invocation")
-        ):
-            return 1
-        if time.monotonic() - record["lease"] > LEASE:
+        if record["admission"] != "open" or record.get("invocation") or lease_expired(record):
             return 1
         group = Path("/proc/self/cgroup").read_text().strip().removeprefix("0::")
         if not group.startswith("/") or Path(group).name != unit(run_id):
@@ -584,9 +586,7 @@ def reconcile(run_id, cancel_requested=False, background=False):
                 atomic_json(path, record)
             return record
         observed = unit_state(run_id)
-        expired = (
-            record["boot_id"] != BOOT or time.monotonic() - record["lease"] > LEASE
-        )
+        expired = lease_expired(record)
         unfinished_start = (
             not record.get("invocation")
             and record["boot_id"] == BOOT
