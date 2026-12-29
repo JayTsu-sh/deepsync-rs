@@ -5,7 +5,9 @@ use std::io::ErrorKind;
 use std::num::NonZeroUsize;
 use std::path::Path;
 
-use data_mover::model::{EntryKind, FailureClass, StoragePath};
+use data_mover::model::{
+    BackendSessionFailure, EntryKind, EntryOperationFailure, FailureClass, Operation, StoragePath,
+};
 use data_mover::storage::{
     BackendConfig, DeleteTreeItem, DeleteTreeRequest, DeleteTreeTerminalFailure, Namespace, NfsBackendConfig, Storage,
     StorageRoleFailure, connect_backend, delete_tree,
@@ -89,23 +91,34 @@ fn native_cause(error: &NfsError) -> Cause {
     }
 }
 
+// 挂载、目录核验和递归删除都保留底层类型。只细化适配器兜底的 Protocol。
+fn refine_cause(cause: Cause, operation: Operation, error: &dyn Error) -> Cause {
+    if cause.failure_class() == Some(FailureClass::Protocol)
+        && let Some(native) = error.source().and_then(|source| source.downcast_ref::<NfsError>())
+    {
+        return native_cause(native).with_operation(operation);
+    }
+    cause
+}
+
+fn entry_cause(error: &EntryOperationFailure) -> Cause {
+    refine_cause(Cause::entry(error), error.operation(), error)
+}
+
+fn session_cause(error: &BackendSessionFailure) -> Cause {
+    refine_cause(Cause::session(error), error.operation(), error)
+}
+
 fn at<T, E: Into<MatrixError>>(phase: &'static str, result: Result<T, E>) -> Result<T, MatrixError> {
     result.map_err(Into::into).inspect_err(|error| {
         let cause = match error {
             MatrixError::NfsNative(error) => native_cause(error),
-            MatrixError::BackendConnect(error) => {
-                // 首次清理挂载经 data-mover。只细化兜底的 Protocol，保留其他已分类的会话错误。
-                if let Some(session) = error.session_failure()
-                    && session.class() == FailureClass::Protocol
-                    && let Some(native) = session.source().and_then(|source| source.downcast_ref::<NfsError>())
-                {
-                    native_cause(native).with_operation(session.operation())
-                } else {
-                    Cause::connect(error, false)
-                }
-            }
-            MatrixError::Role(error) => Cause::role(error),
-            MatrixError::DeleteTree(DeleteTreeTerminalFailure::Session(error)) => Cause::session(error),
+            MatrixError::BackendConnect(error) => error
+                .session_failure()
+                .map_or_else(|| Cause::connect(error, false), session_cause),
+            MatrixError::Role(StorageRoleFailure::Entry(error)) => entry_cause(error),
+            MatrixError::Role(StorageRoleFailure::Session(error))
+            | MatrixError::DeleteTree(DeleteTreeTerminalFailure::Session(error)) => session_cause(error),
             MatrixError::NfsOwnership => Cause::class(FailureClass::Conflict),
             MatrixError::Cancelled => Cause::class(FailureClass::Cancelled),
             _ => Cause::class(FailureClass::Internal),
@@ -272,7 +285,7 @@ mod tests {
     use std::time::Duration;
 
     use async_trait::async_trait;
-    use data_mover::model::{BackendKind, BackendSessionFailure, Operation, Transience};
+    use data_mover::model::{BackendKind, Transience};
     use data_mover::storage::{BackendConnectError, ListRequest, ListingStream, SourceDescriptor};
     use nfs_rs::{NFSVersion, RequestContext, RetryExhaustion, ServerBusyError};
     use tempfile::{TempDir, tempdir};
@@ -339,6 +352,29 @@ mod tests {
             )?;
             let mount = BackendConnectError::from_roles(BackendKind::Nfs, &session);
             at::<(), _>("connect", Err(mount)).unwrap_err();
+            let entry = EntryOperationFailure::new(
+                StoragePath::new("private-path")?,
+                Operation::Observe,
+                FailureClass::Protocol,
+                Transience::Unknown,
+                MountDiagnostic(NfsError::Nfs4(Nfs4ErrorCode::NFS4ERR_WRONGSEC)),
+            )?;
+            at::<(), _>("observe_scope", Err(StorageRoleFailure::Entry(entry))).unwrap_err();
+            let lookup = BackendSessionFailure::new(
+                Operation::Observe,
+                FailureClass::Protocol,
+                Transience::Unknown,
+                MountDiagnostic(NfsError::Io(ErrorKind::NetworkUnreachable.into())),
+            )?;
+            at::<(), _>("confirm_absence", Err(StorageRoleFailure::Session(lookup))).unwrap_err();
+            at::<(), _>("delete_data", Err(DeleteTreeTerminalFailure::Session(session))).unwrap_err();
+            let denied = BackendSessionFailure::new(
+                Operation::Namespace,
+                FailureClass::PermissionDenied,
+                Transience::Permanent,
+                MountDiagnostic(NfsError::Io(ErrorKind::HostUnreachable.into())),
+            )?;
+            at::<(), _>("delete_data", Err(DeleteTreeTerminalFailure::Session(denied))).unwrap_err();
             return Ok(());
         }
         let output = Command::new(env::current_exe()?)
@@ -357,7 +393,7 @@ mod tests {
             .filter_map(|line| line.strip_prefix("MATRIX_DIAGNOSTIC="))
             .map(serde_json::from_str::<serde_json::Value>)
             .collect::<Result<Vec<_>, _>>()?;
-        assert_eq!(events.len(), 7);
+        assert_eq!(events.len(), 11);
         for event in &events[..3] {
             assert_eq!(event["class"], "PermissionDenied");
             assert_eq!(event["write_outcome"], "unknown");
@@ -367,6 +403,12 @@ mod tests {
         assert_eq!(events[5]["write_outcome"], "unknown");
         assert_eq!(events[6]["class"], "Connectivity");
         assert_eq!(events[6]["operation"], "Connect");
+        assert_eq!(events[7]["class"], "Authentication");
+        assert_eq!(events[7]["operation"], "Observe");
+        assert_eq!(events[8]["class"], "Connectivity");
+        assert_eq!(events[8]["operation"], "Observe");
+        assert_eq!(events[9]["class"], "Connectivity");
+        assert_eq!(events[10]["class"], "PermissionDenied");
         Ok(())
     }
 
