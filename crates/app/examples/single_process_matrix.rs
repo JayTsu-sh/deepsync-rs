@@ -12,14 +12,12 @@ use std::path::PathBuf;
 use app::error::StorageError;
 use app::migration::local_transfer::{LocalTransferConfig, LocalTransferSink, run_local_transfer};
 use async_trait::async_trait;
-use data_mover::model::{EntryKind, EntryOperationFailure, FailureClass, ModelValueError, ObservedEntry, StoragePath};
+use data_mover::model::{EntryOperationFailure, FailureClass, ModelValueError, ObservedEntry, StoragePath};
 use data_mover::storage::{
     BackendConfig, BackendConnectError, HdfsBackendConfig, LocalBackendConfig, NfsBackendConfig, S3BackendConfig,
     StorageRoleFailure, connect_backend,
 };
-use data_mover::storage::{
-    DeleteTreeItem, DeleteTreeOutcome, DeleteTreeRequest, DeleteTreeTerminalFailure, HdfsConfig, delete_tree,
-};
+use data_mover::storage::{DeleteTreeOutcome, DeleteTreeTerminalFailure, HdfsConfig};
 use data_mover::transfer::{TransferFailure, TransferOutcome, TransferPolicy, TransferSide, TransferValueError};
 use data_mover::traversal::{TraversalCompletion, TraversalItem, TraversalOutcome, TraversalSession};
 use thiserror::Error;
@@ -31,6 +29,8 @@ use tokio_util::sync::CancellationToken;
 mod cifs;
 #[path = "single_process_matrix/diagnostic.rs"]
 mod diagnostic;
+#[path = "single_process_matrix/nfs40.rs"]
+mod nfs40;
 
 const PAYLOAD: &str = "payload.bin";
 
@@ -45,9 +45,15 @@ enum MatrixError {
     #[error("matrix profile is not one of the supported lab profiles")]
     UnknownProfile,
     #[error(
-        "usage: single_process_matrix SOURCE_PROFILE SOURCE_ROLE SOURCE_ROOT DESTINATION_PROFILE DESTINATION_ROLE DESTINATION_ROOT JOB_ID, --delete-hdfs-run or --delete-verified-hdfs-run with HDFS_BASE RUN_ID, or a CIFS run command with RUN_ID ROLE"
+        "usage: single_process_matrix SOURCE_PROFILE SOURCE_ROLE SOURCE_ROOT DESTINATION_PROFILE DESTINATION_ROLE DESTINATION_ROOT JOB_ID, --delete-hdfs-run or --delete-verified-hdfs-run with HDFS_BASE RUN_ID, a CIFS run command with RUN_ID ROLE, or --claim-nfs40-run / --delete-nfs40-run with MOUNT RUN_ID UID"
     )]
     Usage,
+    #[error("unverified NFSv4.0 matrix ownership")]
+    NfsOwnership,
+    #[error(transparent)]
+    NfsNative(#[from] nfs_rs::NfsError),
+    #[error("invalid NFSv4.0 ownership receipt")]
+    NfsReceipt(#[from] serde_json::Error),
     #[error("NFSv4.0 matrix cleanup incomplete")]
     NfsCleanup,
     #[error(transparent)]
@@ -417,47 +423,6 @@ fn check_nfs_cleanup(outcome: DeleteTreeOutcome, failure: Option<EntryOperationF
     }
 }
 
-async fn cleanup_nfs40(mount: &str, run: &str, uid: u32) -> Result<(), MatrixError> {
-    let root = nfs40_run_path(run, uid).ok_or(MatrixError::Usage)?;
-    let storage = connect_backend(BackendConfig::Nfs(NfsBackendConfig {
-        url: mount.to_owned(),
-        block_size: None,
-        ensure_dir: false,
-        transfer_concurrency: None,
-    }))
-    .await?;
-    let namespace = storage.namespace()?;
-    match namespace.stat(&root, false).await {
-        Err(StorageRoleFailure::Entry(e)) if e.class() == FailureClass::NotFound => return Ok(()),
-        Err(error) => return Err(error.into()),
-        Ok(entry) if entry.kind == EntryKind::Directory => {}
-        Ok(_) => return Err(MatrixError::NfsCleanup),
-    }
-    let limit = NonZeroUsize::new(4).ok_or(MatrixError::Usage)?;
-    let mut session = delete_tree(
-        &storage,
-        DeleteTreeRequest {
-            root: root.clone(),
-            delete_root: true,
-            max_inflight_operations: limit,
-            max_buffered_items: limit,
-            cancel: CancellationToken::new(),
-        },
-    )?;
-    let mut first_failure = None;
-    while let Some(item) = session.next_item().await {
-        if let DeleteTreeItem::EntryFailure(error) = item {
-            first_failure.get_or_insert(error);
-        }
-    }
-    check_nfs_cleanup(session.finish().await?, first_failure)?;
-    match namespace.stat(&root, false).await {
-        Err(StorageRoleFailure::Entry(e)) if e.class() == FailureClass::NotFound => Ok(()),
-        Err(error) => Err(error.into()),
-        Ok(_) => Err(MatrixError::NfsCleanup),
-    }
-}
-
 #[test]
 fn cleanup_only_accepts_one_confined_nfs40_run() {
     for invalid in [
@@ -480,9 +445,11 @@ fn cleanup_only_accepts_one_confined_nfs40_run() {
 async fn main() -> Result<(), MatrixError> {
     let args = env::args().skip(1).collect::<Vec<_>>();
     if let [command, mount, run, uid] = args.as_slice()
-        && command == "--delete-nfs40-run"
+        && matches!(command.as_str(), "--claim-nfs40-run" | "--delete-nfs40-run")
     {
-        return cleanup_nfs40(mount, run, uid.parse().map_err(|_| MatrixError::Usage)?).await;
+        let uid = uid.parse().map_err(|_| MatrixError::Usage)?;
+        let receipt = PathBuf::from(required("TS_SINGLE_NFS40_RECEIPT")?);
+        return nfs40::run(command, mount, run, uid, &receipt).await;
     }
     if let [command, run_id, role] = args.as_slice()
         && let Some(action) = cifs::Action::parse(command)

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# TS-SINGLE matrix report v3
+# TS-SINGLE matrix report v4
 """Durable progress and redacted evidence for the single-process lab matrix."""
 
 import hashlib
@@ -27,7 +27,7 @@ PHASES = {
     "create_scope", "create_marker", "observe_scope", "observe_marker", "observe_data", "check_ownership",
     "delete_data", "delete_marker", "delete_scope", "confirm_absence", "create_cell", "observe_source",
     "cleanup_stage", "Preflight", "Prepare", "Transfer", "Verify", "Publish", "Metadata", "Describe",
-    "Checkpoint",
+    "Checkpoint", "create_parent", "create_data", "disconnect",
 }
 CAUSES = {
     "TimedOut", "ConnectionLost", "SessionInvalidated", "OutcomeUnknown", "smb_logon_rejected",
@@ -69,7 +69,7 @@ def sync_directory(path):
 
 def init(evidence, run_id, commit, dependency, source_state, profiles, deferred):
     durable_write(evidence.parent / "run.json", {
-        "schema_version": 3,
+        "schema_version": 4,
         "phases": {"execution": None, "cleanup": None},
         "repository": "JayTsu-sh/deepsync-rs",
         "exact_commit": commit or None,
@@ -405,18 +405,23 @@ def publish(evidence):
         result = combined(operations)
         return "unknown" if result == "not_attempted" else result
 
+    nfs40 = status("nfs40.delete")
+    if nfs40 == "not_attempted" and status("nfs40.claim") != "not_attempted":
+        nfs40 = "unknown"
     cleanup = {
+        "nfs40": nfs40,
         "hdfs": cleanup_result("hdfs", "hdfs.delete"),
         "s3_dxn": cleanup_result("dxn", "dxn.recheck", "dxn.abort", "dxn.delete", "dxn.verify"),
         "cifs": combined(("cifs.delete.source", "cifs.delete.destination")),
     }
     cells = [read(path) for path in sorted(path for path in evidence.glob("*__*.json") if path.name.count(".") == 1)]
-    required_cleanup = ("hdfs", "s3_dxn") if report["deferred_profiles"] else ("hdfs", "s3_dxn", "cifs")
+    required_cleanup = ("nfs40", "hdfs", "s3_dxn") + (() if report["deferred_profiles"] else ("cifs",))
     if overall is None:
         cifs_ready = report["deferred_profiles"] or (ownership and report["cifs"]["setup"] == "passed")
         overall = "completed" if (
             report["source_state"] == "clean"
             and report["phases"] == {"execution": 0, "cleanup": 0}
+            and status("nfs40.claim") == "passed"
             and cifs_ready
             and all(cleanup[name] == "passed" for name in required_cleanup)
             and len(cells) == len(report["profiles"]) ** 2

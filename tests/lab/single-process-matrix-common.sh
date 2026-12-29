@@ -11,6 +11,7 @@ matrix_paths() {
   results_root="$state_root/evidence"
   aggregate="$results_root/matrix.json"
   binary="$state_root/driver"
+  export TS_SINGLE_NFS40_RECEIPT="$state_root/nfs40-receipt.json"
   export TS_SINGLE_MATRIX_RUN_ID="$run_id" TS_SINGLE_CIFS_RECEIPT="$state_root/cifs-receipt.json"
   export LAB_CIFS_NIGHTLY_USERNAME LAB_CIFS_NIGHTLY_PASSWORD
   export LAB_HDFS_LOCATION LAB_HDFS_ADMIN_USER LAB_HDFS_CONFIG_DIR LAB_HDFS_KEYTAB

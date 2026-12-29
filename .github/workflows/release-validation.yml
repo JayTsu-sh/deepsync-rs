@@ -56,11 +56,11 @@ jobs:
                 ! -r tests/lab/common.sh || ! -r tests/lab/single-process-matrix-common.sh ||
                 ! -r tests/lab/run-single-matrix-operation.py ]] ||
              ! grep -Fxq '# HDFS matrix tunnel v2' tests/lab/with-hdfs-tunnel.sh ||
-             ! grep -Fxq '# TS-SINGLE matrix report v3' tests/lab/run-single-process-matrix.sh ||
-             ! grep -Fxq '# TS-SINGLE matrix report v3' tests/lab/validate-single-process-matrix.py ||
-             ! grep -Fxq '# TS-SINGLE matrix report v3' tests/lab/single-matrix-evidence.py ||
+             ! grep -Fxq '# TS-SINGLE matrix report v4' tests/lab/run-single-process-matrix.sh ||
+             ! grep -Fxq '# TS-SINGLE matrix report v4' tests/lab/validate-single-process-matrix.py ||
+             ! grep -Fxq '# TS-SINGLE matrix report v4' tests/lab/single-matrix-evidence.py ||
              ! grep -Fxq '# TS-SINGLE lifecycle contract v7' "$lifecycle"; then
-            echo '::error::The selected release ref does not support TS-SINGLE lifecycle contract v7. Select a ref containing the current matrix producer and reconciler.'
+            echo '::error::The selected release ref requires TS-SINGLE lifecycle contract v7 and matrix report v4. Select a ref containing the current matrix producer and reconciler.'
             exit 2
           fi
       - uses: dtolnay/rust-toolchain@stable

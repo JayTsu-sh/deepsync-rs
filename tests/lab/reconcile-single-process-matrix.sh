@@ -72,13 +72,20 @@ cleanup_runtime="$(mktemp -d "${RUNNER_TEMP:-/tmp}/deepsync-matrix-cleanup.XXXXX
 raw_log="$cleanup_runtime/operation.log"
 
 status=0
-if [[ -f "$state_root/nfs40.mount" ]]; then
-  if [[ "$(<"$state_root/nfs40.mount")" == "$nfs40_mount" ]] &&
-     run_bounded 120s "$binary" --delete-nfs40-run "$nfs40_mount" "$run_id" "$nfs40_uid"; then
-    unlink "$state_root/nfs40.mount"
+nfs40_claim="$(evidence status nfs40.claim)"
+nfs40_delete="$(evidence status nfs40.delete)"
+if [[ -e "$state_root/nfs40.mount" ]]; then
+  echo "Legacy NFSv4.0 mount record cannot establish ownership for $run_id" >&2
+  status=1
+elif [[ "$nfs40_delete" != passed && ( "$nfs40_claim" != not_attempted || -e "$TS_SINGLE_NFS40_RECEIPT" ) ]]; then
+  if [[ ! -s "$TS_SINGLE_NFS40_RECEIPT" || "$nfs40_claim" == not_attempted ]]; then
+    echo "NFSv4.0 ownership unconfirmed for $run_id. Retaining state for inspection." >&2
+    status=1
+  elif record_operation nfs40.delete true 120s nfs40 -- \
+      "$binary" --delete-nfs40-run "$nfs40_mount" "$run_id" "$nfs40_uid"; then
+    unlink "$TS_SINGLE_NFS40_RECEIPT"
     echo "NFSv4.0 matrix run removed and absence verified"
   else
-    echo "NFSv4.0 target changed or cleanup failed for $run_id" >&2
     status=1
   fi
 fi

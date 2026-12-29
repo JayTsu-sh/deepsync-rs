@@ -63,7 +63,7 @@ class SingleProcessMatrixTest(unittest.TestCase):
                     })
         run_id = "release-matrix-test"
         return {
-            "schema_version": 3,
+            "schema_version": 4,
             "phases": {"execution": 0, "cleanup": 0},
             "source_state": "clean",
             "repository": "JayTsu-sh/deepsync-rs",
@@ -79,8 +79,11 @@ class SingleProcessMatrixTest(unittest.TestCase):
                 "cleanup": {"source": "passed", "destination": "passed"},
             },
             "mode": "deepsync_single_process",
-            "cleanup": {"hdfs": "passed", "s3_dxn": "passed", "cifs": "passed"},
+            "cleanup": {"nfs40": "passed", "hdfs": "passed", "s3_dxn": "passed", "cifs": "passed"},
             "operations": transfers + [
+                {"operation": name, "endpoints": ["nfs40"], "status": "passed", "exit_code": 0,
+                 "write_outcome": "acknowledged"} for name in ("nfs40.claim", "nfs40.delete")
+            ] + [
                 {"operation": name, "status": "passed", "exit_code": 0, "write_outcome": outcome}
                 for name, outcome in (
                     ("hdfs.delete", "acknowledged"),
@@ -208,7 +211,7 @@ class SingleProcessMatrixTest(unittest.TestCase):
                         self.validator.validate_report(report)
 
     def test_latest_operation_attempt_must_support_the_cleanup_summary(self):
-        for operation in ("cifs.delete.source", "hdfs.delete", "dxn.recheck", "dxn.verify", "cifs.verify.destination"):
+        for operation in ("nfs40.claim", "nfs40.delete", "cifs.delete.source", "hdfs.delete", "dxn.recheck", "dxn.verify", "cifs.verify.destination"):
             with self.subTest(operation=operation):
                 report = self.report()
                 success = next(item for item in report["operations"] if item["operation"] == operation)
@@ -592,7 +595,7 @@ class SingleProcessMatrixTest(unittest.TestCase):
                     else:
                         self.assertNotIn("initial_finalizer_outcome", published)
                     if expected == "failed":
-                        self.assertEqual(published["cleanup"], {"hdfs": "passed", "s3_dxn": "passed", "cifs": "passed"})
+                        self.assertEqual(published["cleanup"], {"nfs40": "passed", "hdfs": "passed", "s3_dxn": "passed", "cifs": "passed"})
                     omitted = subprocess.run(
                         [str(ROOT / "tests/lab/reconcile-single-process-matrix.sh"), "nightly-fixture", "--report-only", "success"],
                         check=False, env={**os.environ, "TS_SINGLE_STATE_ROOT": directory}, capture_output=True, text=True, timeout=15,
@@ -765,8 +768,23 @@ def diagnostic(phase, role, cause_class, write_outcome="not_indicated", cause=No
 def save(state):
     receipt.write_text(json.dumps(state))
 
+nfs = root / "nfs" / run_id
+nfs_receipt = pathlib.Path(os.environ["TS_SINGLE_NFS40_RECEIPT"])
+if args[0] == "--claim-nfs40-run":
+    record(args)
+    assert args[2] == run_id and args[3] == str(os.getuid())
+    if nfs.exists():
+        diagnostic("create_scope", "destination", "Conflict")
+    nfs.mkdir(parents=True)
+    if mode == "nfs_unknown":
+        diagnostic("create_scope", "destination", "Connectivity", "unknown")
+    nfs_receipt.write_text(json.dumps(args[1:]))
+    sys.exit(0)
 if args[0] == "--delete-nfs40-run":
     assert args[2] == run_id and args[3] == str(os.getuid())
+    record(args)
+    if mode == "nfs_denied":
+        diagnostic("delete_data", "destination", "PermissionDenied", "unknown")
     if mode == "nfs_cleanup_worker":
         if os.fork() == 0:
             signal.signal(signal.SIGTERM, signal.SIG_IGN)
@@ -774,7 +792,9 @@ if args[0] == "--delete-nfs40-run":
             while True:
                 signal.pause()
         signal.pause()
-    record(args)
+    assert json.loads(nfs_receipt.read_text()) == args[1:]
+    if nfs.exists():
+        nfs.rmdir()
     sys.exit(0)
 if args[0] == "--delete-hdfs-run":
     record(args)
@@ -871,6 +891,11 @@ elif len(args) == 3:
 else:
     source, source_role, source_path, destination, destination_role, destination_path, job = args
     record(args)
+    if mode == "pause_preload" and job == "matrix-preload-local__nfs40":
+        (root / "ready").touch()
+        signal.pause()
+    if "nfs40" in (source, destination):
+        assert nfs_receipt.is_file()
     if "cifs_fas2750" in (source, destination):
         assert json.loads(receipt.read_text())["phase"] == "Ready"
         report = json.loads((receipt.parent / "evidence" / "matrix.json").read_text())
@@ -1112,7 +1137,7 @@ class MatrixRunnerTest(unittest.TestCase):
         with self.start("", reconcile=True) as retry:
             report, events, stdout, stderr = self.finish(retry)
         self.assertEqual(retry.returncode, 0, stderr)
-        self.assertEqual(report["cleanup"], {"hdfs": "passed", "s3_dxn": "passed", "cifs": "passed"})
+        self.assertEqual(report["cleanup"], {"nfs40": "passed", "hdfs": "passed", "s3_dxn": "passed", "cifs": "passed"})
         self.assertEqual(report["status"], "failed")
         self.assertEqual(report["phases"], {"execution": 0, "cleanup": 1})
         for state in (initial, json.loads(run_path.read_text()), report):
@@ -1159,7 +1184,7 @@ class MatrixRunnerTest(unittest.TestCase):
         self.assertNotEqual(producer.returncode, 0)
         self.assertIn("hdfs.delete failed: PermissionDenied", stderr)
         self.assertEqual(report["phases"], {"execution": 0, "cleanup": 1})
-        self.assertEqual(report["cleanup"], {"hdfs": "failed", "s3_dxn": "passed", "cifs": "passed"})
+        self.assertEqual(report["cleanup"], {"nfs40": "passed", "hdfs": "failed", "s3_dxn": "passed", "cifs": "passed"})
         self.assertEqual(sum(event[0] == "--delete-hdfs-run" for event in events), 1)
         with self.start("", reconcile=True) as retry:
             report, events, _, _ = self.finish(retry)
@@ -1174,7 +1199,7 @@ class MatrixRunnerTest(unittest.TestCase):
         self.assertEqual(retry.returncode, 0)
         self.assertEqual(report["status"], "cancelled")
         self.assertEqual(report["phases"], {"execution": None, "cleanup": None})
-        self.assertEqual(report["cleanup"], {"hdfs": "unknown", "s3_dxn": "passed", "cifs": "passed"})
+        self.assertEqual(report["cleanup"], {"nfs40": "passed", "hdfs": "unknown", "s3_dxn": "passed", "cifs": "passed"})
         self.assertNotIn("--delete-hdfs-run", [event[0] for event in events])
 
     def test_recovery_rechecks_dxn_versioning_before_any_mutation(self):
@@ -1197,7 +1222,7 @@ class MatrixRunnerTest(unittest.TestCase):
         self.assertEqual(retry.returncode, 0)
         self.assertEqual(report["phases"], {"execution": 143, "cleanup": None})
         self.assertEqual(report["status"], "cancelled")
-        self.assertEqual(report["cleanup"], {"hdfs": "passed", "s3_dxn": "passed", "cifs": "passed"})
+        self.assertEqual(report["cleanup"], {"nfs40": "passed", "hdfs": "passed", "s3_dxn": "passed", "cifs": "passed"})
         self.assertEqual(sum(event[0] == "--delete-hdfs-run" for event in events), 1)
 
     def test_missing_receipt_blocks_reconciliation_with_a_claim_in_evidence(self):
@@ -1317,20 +1342,84 @@ class MatrixRunnerTest(unittest.TestCase):
         self.assertEqual((transfer["status"], transfer["cause"], transfer["write_outcome"]), ("failed", "Cancelled", "unknown"))
         self.assertLess(events.index(["transfer-stopped"]), next(i for i, event in enumerate(events) if event[0] == "--delete-cifs-run"))
 
+    def test_cancel_before_first_nfs_write_leaves_foreign_run_untouched(self):
+        sentinel = self.root / "nfs" / self.run_id / "sentinel"
+        sentinel.parent.mkdir(parents=True)
+        sentinel.write_text("foreign")
+        with self.start("pause_preload") as producer:
+            self.stop_when_ready(producer, signal.SIGTERM)
+        with self.start("", reconcile=True, producer_outcome="cancelled") as retry:
+            report, events, _, stderr = self.finish(retry)
+        self.assertEqual(retry.returncode, 0, stderr)
+        self.assertFalse(any(event[0] in ("--claim-nfs40-run", "--delete-nfs40-run") for event in events))
+        self.assertEqual(report["cleanup"]["nfs40"], "not_attempted")
+        self.assertEqual(sentinel.read_text(), "foreign")
+
+    def test_nfs_collision_never_grants_cleanup_authority(self):
+        sentinel = self.root / "nfs" / self.run_id / "sentinel"
+        sentinel.parent.mkdir(parents=True)
+        sentinel.write_text("foreign")
+        process, report, events, _, stderr = self.run_mock("")
+        self.assertNotEqual(process.returncode, 0, stderr)
+        self.assertEqual(sum(event[0] == "--claim-nfs40-run" for event in events), 1)
+        self.assertFalse(any("nfs40" in event or event[0] == "--delete-nfs40-run" for event in events))
+        self.assertEqual(report["cleanup"]["nfs40"], "unknown")
+        self.assertTrue((self.state / "driver").exists())
+        self.assertEqual(sentinel.read_text(), "foreign")
+
+    def test_unconfirmed_nfs_claim_stays_blocked_on_retry(self):
+        self.run_mock("nfs_unknown", reconcile=False)
+        with self.start("", reconcile=True, producer_outcome="failure") as retry:
+            report, events, _, stderr = self.finish(retry)
+        self.assertNotEqual(retry.returncode, 0, stderr)
+        self.assertEqual(report["cleanup"]["nfs40"], "unknown")
+        self.assertNotIn("--delete-nfs40-run", [event[0] for event in events])
+        self.assertTrue((self.root / "nfs" / self.run_id).exists())
+        self.assertTrue((self.state / "driver").exists())
+
+    def test_nfs_cleanup_redacts_raw_output_and_records_failure(self):
+        with self.start("cancel") as producer:
+            self.stop_when_ready(producer, signal.SIGTERM)
+        with self.start("nfs_denied", reconcile=True, producer_outcome="cancelled") as retry:
+            report, _, _, stderr = self.finish(retry)
+        self.assertNotEqual(retry.returncode, 0)
+        self.assertIn("nfs40.delete failed: PermissionDenied", stderr)
+        self.assertEqual(report["cleanup"]["nfs40"], "failed")
+        attempt = next(op for op in report["operations"] if op["operation"] == "nfs40.delete")
+        self.assertEqual(attempt["diagnostics"][0]["phase"], "delete_data")
+        self.assertEqual(attempt["write_outcome"], "unknown")
+        self.assertTrue((self.state / "nfs40-receipt.json").exists())
+        with self.start("", reconcile=True) as retry:
+            report, _, _, stderr = self.finish(retry)
+        self.assertEqual(retry.returncode, 0, stderr)
+        self.assertEqual(report["cleanup"]["nfs40"], "passed")
+        self.assertFalse((self.state / "nfs40-receipt.json").exists())
+        attempts = [op for op in report["operations"] if op["operation"] == "nfs40.delete"]
+        self.assertEqual([op["write_outcome"] for op in attempts], ["unknown", "acknowledged"])
+
+    def test_legacy_nfs_mount_never_authorizes_the_saved_driver(self):
+        self.run_mock("inaccessible", reconcile=False)
+        (self.state / "nfs40.mount").write_text("legacy")
+        with self.start("", reconcile=True, producer_outcome="failure") as retry:
+            _, events, _, stderr = self.finish(retry)
+        self.assertNotEqual(retry.returncode, 0, stderr)
+        self.assertIn("cannot establish ownership", stderr)
+        self.assertNotIn("--delete-nfs40-run", [event[0] for event in events])
+        self.assertTrue((self.state / "driver").exists())
+
     def test_nfs_cancel_reaps_worker_and_preserves_receipt(self):
-        with self.start("inaccessible") as producer:
-            self.finish(producer)
-        receipt = self.state / "nfs40.mount"
-        subprocess.run(
-            ["bash", "-ec", 'source tests/lab/single-process-matrix-common.sh; matrix_paths "$1"; '
-             'printf "%s" "$nfs40_mount" >"$state_root/nfs40.mount"', "_", self.run_id],
-            cwd=ROOT, env=self.env, check=True,
-        )
+        with self.start("cancel") as producer:
+            self.stop_when_ready(producer, signal.SIGTERM)
+        (self.root / "ready").unlink()
+        receipt = self.state / "nfs40-receipt.json"
         with self.start("nfs_cleanup_worker", reconcile=True, producer_outcome="failure") as process:
             self.stop_when_ready(process, signal.SIGTERM)
         self.assertEqual(process.returncode, 143)
         self.assertFalse(pathlib.Path(f"/proc/{int((self.root / 'ready').read_text())}").exists())
         self.assertTrue(receipt.exists())
+        report = json.loads(self.report_path.read_text())
+        attempt = next(op for op in report["operations"] if op["operation"] == "nfs40.delete")
+        self.assertEqual((attempt["cause"], attempt["write_outcome"]), ("Cancelled", "unknown"))
         self.assertTrue((self.state / "driver").exists())
         subprocess.run(["flock", "--nonblock", str(self.state / "run.lock"), "true"], check=True)
 

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# TS-SINGLE matrix report v3
+# TS-SINGLE matrix report v4
 set -euo pipefail
 umask 077
 source "$(dirname "$0")/single-process-matrix-common.sh"
@@ -26,6 +26,7 @@ export LAB_DXN_S3_BUCKET LAB_DXN_S3_ENDPOINT LAB_DXN_S3_ACCESS_KEY LAB_DXN_S3_SE
 runtime_root="$lab_root/runtime"
 raw_log="$runtime_root/operation.log"
 hdfs_touched=false
+nfs40_claimed=false
 cell_status=0
 watch_matrix_cancellation
 
@@ -178,6 +179,15 @@ storage_url() {
 cell_transfer() {
   local operation="$1"
   shift
+  if [[ "$nfs40_claimed" == false && ( "$1" == nfs40 || "$4" == nfs40 ) ]]; then
+    check_cancelled
+    # 仅在排他创建确认后写入，创建结果未知时禁止重试。
+    record_operation nfs40.claim true 120s nfs40 -- \
+      "$binary" --claim-nfs40-run "$nfs40_mount" "$run_id" "$nfs40_uid" || exit "$?"
+    [[ -s "$TS_SINGLE_NFS40_RECEIPT" ]] || exit 1
+    nfs40_claimed=true
+    check_cancelled
+  fi
   record_operation "$operation" true 120s "$1:$2" "$4:$5" -- "$binary" "$@"
 }
 
@@ -198,9 +208,6 @@ PY
   expected="$(sha256sum "$fixture" | cut -d' ' -f1)"
   source_root="$(storage_url source "$source" "$cell")"
   destination_root="$(storage_url destination "$destination" "$cell")"
-  if [[ "$source" == nfs40 || "$destination" == nfs40 ]] && [[ ! -e "$state_root/nfs40.mount" ]]; then
-    printf '%s\n' "$nfs40_mount" >"$state_root/nfs40.mount"
-  fi
   if [[ "$hdfs_touched" == false && ( "$source" == hdfs || "$destination" == hdfs ) ]]; then
     evidence mark touched hdfs
     hdfs_touched=true

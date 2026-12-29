@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# TS-SINGLE matrix report v3
+# TS-SINGLE matrix report v4
 """Validate an independently produced deepsync single-process evidence report."""
 
 import json
@@ -76,6 +76,8 @@ def validate_operation_evidence(operations, profiles, deferred):
         ):
             raise ValueError(f"latest operation attempt for {name} must confirm success")
 
+    for name in ("nfs40.claim", "nfs40.delete"):
+        confirm(name, {"acknowledged"}, ["nfs40"])
     for name, outcomes in required.items():
         confirm(name, outcomes)
     for source in profiles:
@@ -91,8 +93,8 @@ def validate_operation_evidence(operations, profiles, deferred):
 
 
 def validate_report(report):
-    if report.get("schema_version") != 3:
-        raise ValueError("schema_version must be 3")
+    if report.get("schema_version") != 4:
+        raise ValueError("schema_version must be 4")
     if report.get("repository") != "JayTsu-sh/deepsync-rs":
         raise ValueError("repository must identify deepsync-rs")
     if report.get("mode") != "deepsync_single_process":
@@ -131,8 +133,8 @@ def validate_report(report):
     elif profiles != PROFILES:
         raise ValueError("non-default profile set requires an explicit deferred profile")
 
-    if report.get("cleanup") != {"hdfs": "passed", "s3_dxn": "passed", "cifs": "not_attempted" if deferred else "passed"}:
-        raise ValueError("HDFS, DXN and active CIFS cleanup must pass")
+    if report.get("cleanup") != {"nfs40": "passed", "hdfs": "passed", "s3_dxn": "passed", "cifs": "not_attempted" if deferred else "passed"}:
+        raise ValueError("NFSv4.0, HDFS, DXN and active CIFS cleanup must pass")
 
     cifs = report.get("cifs", {})
     if not isinstance(cifs, dict):

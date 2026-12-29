@@ -483,9 +483,21 @@ and private unversioned bucket `deepsync-rs-nightly-dxn` at `10.131.7.201:8184`.
 The runner must be authorized by the NFS export client allowlist. NFSv4.0
 uses the runner's numeric UID/GID and a separate `ci-<uid>/<run-id>/single-process-matrix`
 directory so root squashing does not change the local fixture owner's identity.
-Before the first NFSv4.0 cell the producer records the export and AUTH_SYS identity.
-Reconciliation checks that record, removes only `ci-<uid>/<run-id>`, and verifies
-that a fresh lookup returns NotFound. A changed export or identity blocks deletion.
+Immediately before the first transfer using NFSv4.0, the driver exclusively creates
+the run directory and its `single-process-matrix` child. The pinned NFS adapter
+accepts existing directories, so the driver uses the pinned nfs-rs MKDIR operation
+for these two claims. It saves both returned file handles, the run path, export
+and AUTH_SYS identity in the private `nfs40-receipt.json`. A collision or an
+unconfirmed create stops the run. Without a valid receipt, leave the directory
+for inspection. A legacy `nfs40.mount` alone grants no cleanup authority.
+
+Reconciliation verifies the receipt against the current mount and looks up each
+directory from the export root. A changed binding blocks deletion. Only the
+verified matrix child is deleted recursively. The run directory must be empty
+before removal, and a fresh lookup must confirm its absence. Keep the shared
+lab lock and exclude other writers during the run. A lookup cannot prevent
+a subsequent external rename. Claim and cleanup each have a 120-second deadline.
+Retain the receipt and driver after cleanup failure or cancellation for retry.
 The full `TS-SINGLE` matrix reads the dedicated CIFS identity from
 `LAB_CIFS_NIGHTLY_USERNAME` and `LAB_CIFS_NIGHTLY_PASSWORD`. Nightly and Release
 validation bind these Actions secrets to the matrix and its recovery step. The DXN profile
@@ -563,7 +575,7 @@ boundary.
 The HDFS connector currently does not expose a typed cause for every
 connection-stage failure, so cleanup reports `connection_unknown` when that
 cause is unavailable; operation-stage failures retain their typed class.
-Release checks that the selected ref includes the v2 tunnel, v7 lifecycle, v3 matrix
+Release checks that the selected ref includes the v2 tunnel, v7 lifecycle, v4 matrix
 runner, evidence writer and matching validator before preparing fixtures. Both workflows hold the same lock through
 matrix cleanup. Direct callers can set their own HDFS location, principal,
 configuration directory, keytab, `LAB_HDFS_BASE_PATH` and routing fingerprint.
@@ -645,7 +657,9 @@ protocol-neutral `Storage + run_local_transfer` path, verifies the copy with
 BLAKE3 and compares the fixture and destination readback SHA-256 digests.
 Nightly and Release require all 64 cells. The latest preload, copy and readback
 attempts must succeed for each cell with the expected endpoints. The latest
-attempts must also confirm CIFS setup and HDFS, CIFS and DXN cleanup.
+attempts must also confirm NFSv4.0 claim and deletion, CIFS setup and HDFS,
+CIFS and DXN cleanup. Matrix report v4 requires both NFSv4.0 operations even
+when CIFS is deferred.
 `TS_SINGLE_DEFER_CIFS=true` runs the 49 non-CIFS pairs as a diagnostic.
 
 Recovery reports retain the producer outcome, the initial finalizer outcome,
@@ -661,7 +675,8 @@ reconciliation; unknown outcomes are omitted and unconfirmed exit codes remain n
 
 Dispatch Release validation from `main`. It defaults to the dispatch commit.
 A supplied branch, commit or tag must resolve to a commit reachable from
-`main` and include `TS-SINGLE lifecycle contract v7`, `tests/lab/run-s3-complete.sh`
+`main` and include `TS-SINGLE lifecycle contract v7`, matrix report v4,
+`tests/lab/run-s3-complete.sh`
 and `tests/lab/s3_complete.py`. The job checks the
 selected checkout before starting lab checks or fixture setup. Version 7
 requires `target/release/deepsync` and the `deepsync-single-matrix` evidence
@@ -719,7 +734,11 @@ or prove that a directory appearing later belongs to the run. A collision
 leaves the scope for inspection. If either endpoint denies a cleanup check or
 reports an ownership conflict, including an unexpectedly missing marker, the
 reconciler stops CIFS cleanup on both endpoints. The block survives manual
-and automatic retries. Transport failures and timeouts still allow recovery.
+and automatic retries. A missing account, blank password or mismatched
+account and share yields `InvalidInput`. A valid pair for a different share
+fails receipt verification. In either case correct the configuration and
+retry with the original receipt.
+Transport failures and timeouts still allow recovery.
 Finalization without two-endpoint verification authorizes only non-recursive
 deletion of the private marker and empty scope.
 
@@ -742,7 +761,7 @@ data-mover CIFS connector formats SMB connect errors as text. The report
 identifies known SMB statuses and transport errors with `adapter_diagnostic`
 provenance and leaves other connect causes unclassified.
 
-Claim and peer verification each have a 20-second deadline. Cell operations
+CIFS claim and peer verification each have a 20-second deadline. Cell operations
 have 120 seconds, with four seconds after TERM before forced exit. CIFS cell
 preparation checks cancellation before directory creation and stops waiting
 when cancelled. The pinned API cannot withdraw a pending create, so an
@@ -802,7 +821,7 @@ under its own DXN prefix and records the configured endpoint and bucket in the e
 Each cleanup attempt rechecks bucket versioning before any DXN mutation.
 If a transfer cell fails, the matrix records that failure and continues to
 collect results. The validator requires every active cell and both run phases
-to pass. The v3 `matrix.json` records execution and initial cleanup exit codes
+to pass. The v4 `matrix.json` records execution and initial cleanup exit codes
 independently. The runner replaces it atomically at phase boundaries. A null
 exit code means the corresponding phase has no confirmed result. A backend
 marked `unknown` may have received writes or cleanup requests. Treat an
