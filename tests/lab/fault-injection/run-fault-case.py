@@ -241,6 +241,32 @@ NATIVE_PRECONDITIONS = {
 }
 
 
+def assertion_matches(case, check):
+    label = check.get("verify")
+    if check.get("kind") == "command":
+        builder = {"D1": "d1_tree", "D3": "d3_window"}.get(case.dataset)
+        command = check.get("command")
+        return (label == "dataset-identity" and builder and isinstance(command, list) and len(command) == 5
+                and command[:2] == ["python3", "${ENGINE_DIR}/fixtures/" + builder + "/build.py"]
+                and command[2] in ("verify", "count") and command[3:] == ["--dir", "${DATASET_DIR}"]
+                and isinstance(check.get("expect"), dict) and check["expect"].get("exit") == 0
+                and (command[2] == "verify" or check["expect"].get("stdout_contains")))
+    local = case.keywords["ch_deployment"] == "none"
+    hooks = {
+        "callback-payload": ("remote-callback",) if local else ("callback-payload",),
+        "callback-error-count": ("callback-report",),
+        "target-bytes": ("target-bytes",) if local else
+                        (("s3-target-bytes", "no-orphan-parts") if case.dataset == "D5" else ("remote-target-bytes",)),
+        "ch-rows": ("ch-incremental-rows",) if case.keywords["phase"] == "scan.incremental" else ("ch-rows",),
+        "dataset-identity": ("multipart",) if case.dataset == "D5" else (),
+        "resume-completeness": ("resume-convergence", "partial-kill") if local else ("scan-resume",),
+        "exit": ("fault-detection",), "no-skips": ("scan-paths",), "idempotent": ("ch-idempotent",),
+        "no-dup-events": ("no-dup-events",), "identity-stable": ("identity-stable",),
+        "interruption": ("interruption",),
+    }
+    return any(check.get("hook") == "verify-" + name for name in hooks.get(label, ()))
+
+
 def validate_structure(case: Case) -> List[str]:
     problems: List[str] = []
     if not re.fullmatch(r"(FT_STD|FI_(PRC|QUC|RPC|NET|DBW|CBH|PWR)|MT_(DSET|ENG)|PR_(LOAD|LAT))-[A-Z0-9_]+-[0-9]{4}", case.id):
@@ -264,6 +290,7 @@ def validate_structure(case: Case) -> List[str]:
     except (KeyError, IndexError, TypeError, ValueError, AttributeError):
         problems.append("invalid single-process callback or scan table binding")
     spawn_names = set()
+    waited = set()
     for position, step in enumerate(case.steps):
         name = step.get("name") or f"step-{position}"
         kind = step.get("kind")
@@ -282,8 +309,13 @@ def validate_structure(case: Case) -> List[str]:
         elif kind == "expect-exit":
             if step.get("spawn") not in spawn_names:
                 problems.append(f"step {name}: expect-exit 必须引用先前定义的 spawn(得到 {step.get('spawn')!r})")
-            if not isinstance(step.get("expect"), dict):
-                problems.append(f"step {name}: expect 必须是对象")
+            expect = step.get("expect")
+            if (not isinstance(expect, dict) or set(expect) not in ({"zero","within"}, {"nonzero","within"})
+                    or expect.get("zero", expect.get("nonzero")) is not True
+                    or not re.fullmatch(r"[1-9][0-9]*[smh]", str(expect.get("within")))
+                    or step.get("spawn") in waited):
+                problems.append(f"step {name}: 缺少唯一有效的退出断言")
+            waited.add(step.get("spawn"))
         elif kind == "interrupt":
             targets = step.get("targets", [])
             if len(targets) != 2 or len(set(targets)) != 2 or not set(targets) <= spawn_names:
@@ -314,8 +346,14 @@ def validate_structure(case: Case) -> List[str]:
                 problems.append(f"check {cid}: 未知 expect 键 {unknown}(仅允许 exit/stdout_contains/stdout_matches)")
         elif kind == "hook" and not check.get("hook"):
             problems.append(f"check {cid}: 缺少 hook 名称")
+        if not assertion_matches(case, check):
+            problems.append(f"check {cid}: 断言与校验目标不匹配")
     covered = {check.get("verify") for check in case.checks}
-    if any(step["kind"] == "expect-exit" or step.get("hook") == "run-deepsync-on-survivor" for step in case.steps):
+    if waited != spawn_names:
+        problems.append("每个 spawn 均须检查退出状态")
+    if any(s.get("hook") == "run-deepsync-on-survivor" or
+           (s["kind"] == "spawn" and (s.get("command") or [])[:1] == ["${DEEPSYNC_BIN}"])
+           for s in case.steps):
         covered.add("exit")
     for missing in sorted(set(case.keywords["verify"]) - covered):
         problems.append(f"缺少校验 {missing}")

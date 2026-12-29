@@ -81,3 +81,22 @@ else:
             for delta in invalid:
                 with self.subTest(case=c.id, delta=delta), self.assertRaisesRegex(ValueError,"hit|exit"):
                     n.verify({"manifest":c.raw}, dict(data, **delta))
+
+    def test_verify_label_cannot_substitute_for_a_workload_assertion(self):
+        from copy import deepcopy
+        case, = n.engine.select(n.engine.load_cases(), "FI_NET-FSYNC_LOC_LOC-0001")
+        wrong = deepcopy(case)
+        check = next(x for x in wrong.checks if x["verify"] == "callback-payload")
+        check.update(hook="verify-target-bytes", args=wrong.checks[0]["args"])
+        self.assertTrue(n.engine.validate_structure(wrong))
+        for wait in [s for s in case.steps if s["kind"] == "expect-exit"]:
+            for invalid in (None, {}, {"zero":True, "nonzero":True}, {"nonzero":1}):
+                wrong = deepcopy(case)
+                if invalid is None:
+                    wrong.steps.remove(wait)
+                else:
+                    wrong.steps[case.steps.index(wait)]["expect"] = invalid
+                self.assertTrue(n.engine.validate_structure(wrong))
+        meta, = n.engine.select(n.engine.load_cases(), "MT_DSET-ANY-0001")
+        meta.checks[0]["command"] = ["true"]
+        self.assertTrue(n.engine.validate_structure(meta))
