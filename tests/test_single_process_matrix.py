@@ -291,6 +291,50 @@ class SingleProcessMatrixTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "nfs40"):
             self.validator.validate_report(report)
 
+    def test_nfs40_delete_retries_must_be_ordered_and_settled(self):
+        report = self.report()
+        attempts = report["operations"]
+        delete = next(op for op in attempts if op["operation"] == "nfs40.delete")
+        previous = {**delete, "status": "failed", "exit_code": 124, "write_outcome": "unknown",
+                    "started_at": "2026-08-31T08:00:01+08:00"}
+        attempts.insert(0, previous)
+        self.validator.validate_report(report)
+        for change in ({"started_at": "2026-08-31T00:00:05Z"}, {"duration_ms": 1001},
+                       {"duration_ms": -1}, {"status": "running"}, {"exit_code": 0}):
+            with self.subTest(change=change):
+                attempts[0] = {**previous, **change}
+                with self.assertRaisesRegex(ValueError, "nfs40"):
+                    self.validator.validate_report(report)
+        attempts[0] = {**previous, "status": "interrupted", "exit_code": None}
+        del attempts[0]["duration_ms"]
+        self.validator.validate_report(report)
+        delete["duration_ms"] = -1
+        with self.assertRaisesRegex(ValueError, "nfs40"):
+            self.validator.validate_report(report)
+
+    def test_nfs40_success_cannot_contradict_diagnostics(self):
+        for name, phases in (("nfs40.claim", ["create_scope", "create_data"]),
+                             ("nfs40.delete", ["delete_data", "delete_scope"]),
+                             ("nfs40__cifs_fas2750.copy", ["create_cell"])):
+            report = self.report()
+            op = next(item for item in report["operations"] if item["operation"] == name)
+            op["diagnostics"] = [{"phase": phase, "class": None, "cause": None, "write_outcome": "acknowledged"}
+                                 for phase in phases]
+            self.validator.validate_report(report)
+            original = op.copy()
+            for fault in ({"class": "PermissionDenied"}, {"cause": "OutcomeUnknown"},
+                          {"write_outcome": "unknown"}, {"write_outcome": "changed_or_unknown"}):
+                with self.subTest(operation=name, fault=fault):
+                    op["diagnostics"] = [*original["diagnostics"][:-1], {**original["diagnostics"][-1], **fault}]
+                    with self.assertRaisesRegex(ValueError, name):
+                        self.validator.validate_report(report)
+            op["diagnostics"] = [dict(original["diagnostics"][0], phase="connect")]
+            with self.assertRaisesRegex(ValueError, name):
+                self.validator.validate_report(report)
+            op.update(original, cause="Timeout")
+            with self.assertRaisesRegex(ValueError, name):
+                self.validator.validate_report(report)
+
     def test_nfs40_rejects_replayed_transfers_and_hidden_endpoints(self):
         for operation in ("local__nfs40.copy", "nfs40__local.preload", "local__nfs40.readback",
                           "local__local.copy", "local__nfs40.preload", "nfs40.delete"):
@@ -342,6 +386,9 @@ class SingleProcessMatrixTest(unittest.TestCase):
                 report = self.report()
                 success = next(item for item in report["operations"] if item["operation"] == operation)
                 failed = {**success, "status": "failed", "exit_code": 1, "write_outcome": "unknown"}
+                if operation == "nfs40.delete":
+                    failed["started_at"] = "2026-08-31T00:00:03Z"
+                    success = {**success, "started_at": "2026-08-31T00:00:04Z"}
                 report["operations"].append(failed)
                 with self.assertRaisesRegex(ValueError, operation):
                     self.validator.validate_report(report)
@@ -943,11 +990,22 @@ class SingleProcessMatrixTest(unittest.TestCase):
                 self.validator.validate_report(report)
 
     def test_report_only_never_certifies_contradictory_evidence(self):
-        for change in ("duplicate_claim", "mixed_share", "duplicate_copy"):
+        for change in ("duplicate_claim", "mixed_share", "duplicate_copy", "late_timeout", "claim_denied"):
             with self.subTest(change=change), tempfile.TemporaryDirectory() as directory:
                 state = self.write_run_fixture(directory, "finished")
                 evidence = state / "evidence"
-                if change == "duplicate_copy":
+                if change == "late_timeout":
+                    delete = evidence / "nfs40.delete.0001.json"
+                    shutil.copy2(delete, evidence / "nfs40.delete.0002.json")
+                    data = json.loads(delete.read_text())
+                    data.update(started_at="2026-08-31T00:00:05Z", status="failed", exit_code=124, write_outcome="unknown")
+                    delete.write_text(json.dumps(data))
+                elif change == "claim_denied":
+                    claim = evidence / "nfs40.claim.0001.json"
+                    data = json.loads(claim.read_text())
+                    data["diagnostics"] = [{"phase": "create_data", "class": "PermissionDenied", "write_outcome": "unknown"}]
+                    claim.write_text(json.dumps(data))
+                elif change == "duplicate_copy":
                     copy = evidence / "local__nfs40.copy.0001.json"
                     shutil.copy2(copy, evidence / "local__nfs40.copy.0002.json")
                 elif change == "duplicate_claim":

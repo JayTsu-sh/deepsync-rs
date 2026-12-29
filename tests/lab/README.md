@@ -666,7 +666,10 @@ endpoint fingerprint must match the recorded server and export. File handles
 remain private. Validation uses each operation's timezone-aware `started_at`
 and elapsed `duration_ms` to require that the claim finished before the first
 NFSv4.0 transfer and that every such transfer finished before the first delete
-attempt. A local preload for an NFSv4.0 destination can precede the claim.
+attempt. Delete retries must follow the recorded attempt order without
+overlap. An interrupted attempt can lack a duration. Successful operations
+must agree with their diagnostic records, including acknowledged mutations.
+A local preload for an NFSv4.0 destination can precede the claim.
 `TS_SINGLE_DEFER_CIFS=true` runs the 49 non-CIFS pairs as a diagnostic.
 
 Recovery reports retain the producer outcome, the initial finalizer outcome,

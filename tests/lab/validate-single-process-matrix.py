@@ -55,6 +55,55 @@ def nfs40_end(attempt):
         raise ValueError("invalid nfs40 duration") from exc
 
 
+def first_nfs40_delete(operations):
+    # 同名操作按尝试编号发布，不能把时间较早的成功当成一次较晚失败的恢复。
+    first = previous_end = None
+    for attempt in operations:
+        if attempt["operation"] != "nfs40.delete":
+            continue
+        start = nfs40_start(attempt)
+        if previous_end is not None and start <= previous_end:
+            raise ValueError("nfs40.delete attempts must be chronological and non-overlapping")
+        if first is None:
+            first = start
+        status, code = attempt.get("status"), attempt.get("exit_code")
+        if status == "interrupted" and code is None:
+            # 监督进程退出后只能确认开始时间，恢复不会为中断尝试补写耗时。
+            previous_end = nfs40_end(attempt) if "duration_ms" in attempt else start
+        elif status in ("failed", "passed") and type(code) is int and (code == 0) == (status == "passed"):
+            previous_end = nfs40_end(attempt)
+        else:
+            raise ValueError("nfs40.delete attempt has inconsistent status or exit code")
+    if first is None:
+        raise ValueError("missing nfs40.delete")
+    return first
+
+
+def validate_nfs40_success(attempt):
+    name = attempt["operation"]
+    diagnostics = attempt.get("diagnostics", [])
+    if attempt.get("cause") is not None or attempt.get("write_outcome") != "acknowledged":
+        raise ValueError(f"{name} success contradicts nfs40 outcome")
+    if not isinstance(diagnostics, list):
+        raise ValueError(f"{name} diagnostics must be an array")
+    for item in diagnostics:
+        if (not isinstance(item, dict) or item.get("class") is not None or item.get("cause") is not None
+                or item.get("write_outcome") != "acknowledged"):
+            raise ValueError(f"{name} success contradicts nfs40 diagnostics")
+    # 旧记录可能没有明细。存在时只允许驱动实际输出的成功阶段序列。
+    if not diagnostics:
+        return
+    phases = [item.get("phase") for item in diagnostics]
+    if name == "nfs40.claim":
+        if phases not in (["create_scope", "create_data"], ["create_parent", "create_scope", "create_data"]):
+            raise ValueError("nfs40.claim has inconsistent creation evidence")
+    elif name == "nfs40.delete":
+        if phases not in (["delete_scope"], ["delete_data", "delete_scope"]):
+            raise ValueError("nfs40.delete has inconsistent deletion evidence")
+    elif phases != ["create_cell"] or not any(e.startswith("cifs_fas2750:") for e in attempt["endpoints"]):
+        raise ValueError(f"{name} has inconsistent nfs40 transfer evidence")
+
+
 def validate_nfs40(operations, identity, claim, transfers):
     if (
         not isinstance(identity, dict) or set(identity) != {"server", "export", "uid", "gid"}
@@ -66,7 +115,7 @@ def validate_nfs40(operations, identity, claim, transfers):
 
     # 文件名只能确定同名重试的顺序。按实际端点核对每次传输与最早的删除尝试。
     claimed = nfs40_end(claim)
-    first_delete = min(nfs40_start(op) for op in operations if op["operation"] == "nfs40.delete")
+    first_delete = first_nfs40_delete(operations)
     seen = set()
     for attempt in operations:
         name = attempt["operation"]
@@ -86,6 +135,8 @@ def validate_nfs40(operations, identity, claim, transfers):
             ):
                 raise ValueError("unexpected nfs40 operation or endpoint")
             continue
+        if attempt.get("status") == "passed":
+            validate_nfs40_success(attempt)
         if endpoints != expected:
             raise ValueError(f"{name} must match the nfs40 operation endpoints")
         endpoint = attempt.get("nfs40")
