@@ -595,9 +595,15 @@ SSH forwards use their existing runner configuration.
 The managed worker waits up to three hours for the shared lab lock, subject
 to the Nightly job timeout. It acquires the lock once and verifies that
 systemd retained a duplicate descriptor before sending `READY=1`. The
-`Type=notify` unit and controller allow 181 minutes for startup, including
-the lock wait and descriptor handoff. The controller renews the
-lease while the worker queues and times execution separately. The workflow
+`Type=notify` unit has a 181-minute startup timeout. The controller records
+its own 181-minute deadline when it claims the attempt, before submitting
+the start job. Job queueing, the lock wait and descriptor handoff all count.
+The worker must finish sending `READY=1` strictly before this deadline.
+The controller checks the recorded handoff time even if it first observes
+the service after exit. A late observation of an on-time handoff is valid.
+Pending attempts without a startup deadline or proof of readiness can be
+cleaned up but cannot earn certification. The controller renews the lease
+while the worker queues and times execution separately. The workflow
 allows 225 minutes for this step within the existing 240-minute job.
 Reinstall the managed worker and unit together before running this revision.
 Admission rejects the old `Type=exec` unit.
@@ -615,9 +621,12 @@ The worker checks that lease while queuing, before readiness and during
 execution. Before committing a heartbeat the controller rechecks the
 previous lease, so a delayed write cannot revive an expired attempt. Each heartbeat uses
 the latest recorded execution start and service state under the registry
-lock. A deactivating unit moves to cleanup, where the controller still
-requires a successful service exit, an empty cgroup and matching evidence
-before certification. The first process to close admission records a single
+lock. A deactivating unit or a worker whose unit has already failed or gone
+inactive moves to cleanup even if its cgroup is still populated. An inactive
+unit with a queued start job and no worker invocation is still starting.
+Cleanup waits for the job to finish and the cgroup to drain before removing
+files or releasing the lock. Certification also requires a successful
+service exit and matching evidence. The first process to close admission records a single
 80-second recovery deadline on the boot's monotonic clock. The launcher
 and cancellation requests share the remaining time for polling and
 systemctl calls. A heartbeat, retry or late observation cannot reset it.

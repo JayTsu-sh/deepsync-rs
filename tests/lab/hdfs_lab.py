@@ -204,8 +204,27 @@ def validate_service_commands(run_id, check_cancelled):
         )
 
 
+def unit_terminal(state):
+    return state.get("ActiveState") in {"inactive", "failed"}
+
+
+def service_in_progress(state, record):
+    if state.get("ActiveState") == "deactivating":
+        return False
+    if not unit_terminal(state):
+        return True
+    # 在 worker 登记前，inactive 也可能表示启动请求仍在排队或响应丢失。
+    if record.get("invocation"):
+        return False
+    return bool(state.get("Job")) or (
+        state.get("ActiveState") == "inactive"
+        and record["boot_id"] == BOOT
+        and time.time() - record["created"] < ADMISSION_LIMIT
+    )
+
+
 def quiescent(state, record):
-    if state.get("ActiveState") not in {"inactive", "failed"} or state.get("Job"):
+    if not unit_terminal(state) or state.get("Job"):
         return False
     if record["boot_id"] != BOOT:
         return not state.get("ControlGroup")
@@ -346,12 +365,14 @@ def claim(run_id):
         except (OSError, RuntimeError):
             shutil.rmtree(attempt)
             raise
+        claimed = time.monotonic()
         record = {
             "schema_version": 1,
             "run_id": run_id,
             "boot_id": BOOT,
             "created": time.time(),
-            "lease": time.monotonic(),
+            "lease": claimed,
+            "startup_deadline": claimed + STARTUP_LIMIT,
             **candidate,
             "binary_sha256": {
                 binary: receipt["binaries"][binary] for binary in RELEASE_BINARIES
@@ -414,9 +435,12 @@ def receive_lab_lock(run_id, read_admitted):
             record = read_admitted()
             if record is None:
                 return False
-            started = time.monotonic()
             if lib.sd_notify(0, b"READY=1") != 1:
                 raise RuntimeError("could not start the managed HDFS runtime budget")
+            # 发送调用本身也可能阻塞。只有按时完成交接才进入执行阶段。
+            started = time.monotonic()
+            if startup_expired(record, started):
+                return False
             record.update(stage="clickhouse_setup", execution_started=started)
             atomic_json(STATE / run_id / "state.json", record)
         return True
@@ -424,6 +448,13 @@ def receive_lab_lock(run_id, read_admitted):
 
 def lease_expired(record, now):
     return record["boot_id"] != BOOT or now - record["lease"] > LEASE
+
+
+def startup_expired(record, now, *, active=True):
+    # 按 READY 发生时刻判断，不能用观察时刻代替。旧记录缺少期限时只允许清理。
+    if not active and "execution_started" not in record:
+        return False
+    return record.get("execution_started", now) >= record.get("startup_deadline", 0)
 
 
 def close_admission(record):
@@ -447,7 +478,12 @@ def commit_while_leased(path, record, cancelled, **changes):
     # 持有注册锁。写盘可能跨过租约边界，替换前必须核对磁盘记录的原租约。
     def valid():
         now = time.monotonic()
-        return not cancelled() and not lease_expired(record, now) and now < recovery_deadline(record)
+        return (
+            not cancelled()
+            and not lease_expired(record, now)
+            and not startup_expired(record, now, active=record["admission"] == "open")
+            and now < recovery_deadline(record)
+        )
 
     if not atomic_json(path, {**record, **changes}, can_commit=valid):
         return False
@@ -477,7 +513,10 @@ def worker(run_id):
                 or lease_expired(current, before)
             ):
                 return None
-            if not lease_expired(current, time.monotonic()):
+            now = time.monotonic()
+            if startup_expired(current, now):
+                return None
+            if not lease_expired(current, now):
                 return current
             # 读取跨过到期点，旧描述符可能看不到期间原子替换的续租记录。
             # 重新打开核实，READY 路径已持有注册锁，不能在这里重复加锁。
@@ -491,10 +530,12 @@ def worker(run_id):
     with locked():
         record = read_json(state_path)
         invocation = os.environ["INVOCATION_ID"]
+        now = time.monotonic()
         if (
             record["admission"] != "open"
             or record.get("invocation")
-            or lease_expired(record, time.monotonic())
+            or lease_expired(record, now)
+            or startup_expired(record, now)
         ):
             return 1
         group = Path("/proc/self/cgroup").read_text().strip().removeprefix("0::")
@@ -634,9 +675,8 @@ def record_service_exit(run_id):
     return 0
 
 
-def reconcile(run_id, *, cancelled=lambda: False, launcher_deadline=None, wait_deadline=None):
-    # 只有成功 claim 的启动器携带启动截止时间。关闭准入不转移租约所有权。
-    launcher = launcher_deadline is not None
+def reconcile(run_id, *, cancelled=lambda: False, launcher=False, wait_deadline=None):
+    # 只有成功 claim 的启动器续租。所有观察者从同一份状态读取阶段期限。
     attempt = STATE / run_id
     path = attempt / "state.json"
     with locked():
@@ -671,33 +711,20 @@ def reconcile(run_id, *, cancelled=lambda: False, launcher_deadline=None, wait_d
         if wait_deadline is not None and time.monotonic() >= wait_deadline:
             return record
         observed = unit_state(run_id, deadline=wait_deadline)
-        unfinished_start = (
-            not record.get("invocation")
-            and record["boot_id"] == BOOT
-            and time.time() - record["created"] < ADMISSION_LIMIT
-        )
-        stopped = quiescent(observed, record)
-        stopping = observed.get("ActiveState") == "deactivating"
-        # 启动和执行时限只约束尚未停止的服务。租约则持续到本地清理提交。
+        # 服务一旦终止就进入收尾。cgroup 是否排空只决定能否清理资源。
+        active = record["admission"] == "open" and service_in_progress(observed, record)
         now = time.monotonic()
         cancel_requested = (
             record.get("cancel_requested")
             or cancelled()
             or lease_expired(record, now)
+            or startup_expired(record, now, active=active)
             or now >= end
         )
-        active = (
-            record["admission"] == "open"
-            and not stopping
-            and (not stopped or unfinished_start)
-        )
-        if launcher and active:
-            deadline = (
-                record["execution_started"] + ATTEMPT_LIMIT
-                if "execution_started" in record
-                else launcher_deadline
-            )
-            cancel_requested = cancel_requested or now >= deadline
+        # READY 与注册锁同步，服务退出则可能发生在心跳写盘期间。
+        # 仅在观察到服务仍在执行时判执行超时，不在提交时复用旧的服务状态。
+        if launcher and active and "execution_started" in record:
+            cancel_requested = cancel_requested or now >= record["execution_started"] + ATTEMPT_LIMIT
         # 首次关闭与心跳同时落盘，后续续租不改变恢复期限。
         renew = launcher and now - record["lease"] >= HEARTBEAT
         if active and not cancel_requested:
@@ -718,9 +745,11 @@ def reconcile(run_id, *, cancelled=lambda: False, launcher_deadline=None, wait_d
             atomic_json(path, record)
         if launcher:
             wait_deadline = recovery_deadline(record)
-        if not stopped:
+        if not quiescent(observed, record):
             # A late start checks the closed admission record before any child starts.
-            if not stopping:
+            if observed.get("ActiveState") != "deactivating" and (
+                not unit_terminal(observed) or observed.get("Job")
+            ):
                 systemctl("stop", "--no-block", unit(run_id), required=False, deadline=wait_deadline)
             return record
 
@@ -785,6 +814,7 @@ def reconcile(run_id, *, cancelled=lambda: False, launcher_deadline=None, wait_d
         contract = read_json(HERE / "evidence-matrix.json")
         certified = (
             record["test"] == "passed"
+            and "execution_started" in record
             and record["hdfs_cleanup"] == "passed"
             and build_verified(record)
             and gate is not None
@@ -923,7 +953,7 @@ def run(run_id, output):
         validate_installation(run_id, check_cancelled)
         check_cancelled()
         stage = "staging"
-        _, new = claim(run_id)
+        record, new = claim(run_id)
     except (
         OSError,
         RuntimeError,
@@ -939,29 +969,25 @@ def run(run_id, output):
     if not new:
         return publish(run_id, output)
 
-    if not interrupted:
+    if not interrupted and not startup_expired(record, time.monotonic()):
         # A timeout is ambiguous. Do not resubmit; observe this exact unit.
         try:
             systemctl("start", "--no-block", unit(run_id), required=False)
         except subprocess.TimeoutExpired:
             pass
-    wait_for_attempt(
-        run_id,
-        cancelled=lambda: interrupted,
-        launcher_deadline=time.monotonic() + STARTUP_LIMIT,
-    )
+    wait_for_attempt(run_id, cancelled=lambda: interrupted, launcher=True)
     result = publish(run_id, output, finalize=True, cancelled=lambda: interrupted)
     return 143 if result and interrupted else result
 
 
-def wait_for_attempt(run_id, *, cancelled, launcher_deadline=None):
+def wait_for_attempt(run_id, *, cancelled, launcher=False):
     # 独立观察者只检查一次，显式取消最多等待剩余的收尾时间。
-    manual = launcher_deadline is None
+    manual = not launcher
     deadline = time.monotonic() + RECOVERY_LIMIT if manual and cancelled() else None
     while True:
         try:
             record = reconcile(
-                run_id, cancelled=cancelled, launcher_deadline=launcher_deadline,
+                run_id, cancelled=cancelled, launcher=launcher,
                 wait_deadline=deadline,
             )
         except RecoveryTimeout:
