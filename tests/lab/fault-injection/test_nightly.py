@@ -217,6 +217,11 @@ class Contracts(unittest.TestCase):
         def verify(*reports):
             rc.verify(reports, "one", "two", True)
         verify(fault, final, fault, success, success)
+        verify(success, final, fault, fault)
+        for rows in ([dict(fault, diagnostics_complete=True), success],
+                     [dict(fault, diagnostics=dict(events=[event], omitted_count=1)), final, success]):
+            with self.assertRaises(ValueError):
+                verify(*rows)
         with n.tempfile.TemporaryDirectory() as work:
             path = n.Path(work)
             (path / "measurements.json").write_text('{"inject_epoch": 0}')

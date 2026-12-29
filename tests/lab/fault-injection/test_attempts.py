@@ -17,7 +17,7 @@ class Attempts(unittest.TestCase):
                      callback_identity=identity, task_error_count=0, detail=dict(error_count=0),
                      migration=dict(execution_id="one", phase="completed", generation=1),
                      generation_commit_result="committed")
-        progress = dict(final, callback_identity=dict(identity, sequence=1), is_final=False)
+        progress = dict(final, diagnostics_complete=False, callback_identity=dict(identity, sequence=1), is_final=False)
         def verify(rows):
             def sql(statement):
                 if "kind=1" in statement:
@@ -121,21 +121,23 @@ else:
             identity = dict(round_id=job+":7", attempt_id="fault")
             event = dict(identity, event_id="e", path="a", code="STATUS_ACCESS_DENIED", message="denied")
             final = dict(job_id=job, is_final=True, callback_identity=dict(identity, sequence=1),
-                         diagnostics_complete=True, diagnostics=dict(events=[event], batch_id="b", omitted_count=0),
+                         diagnostics_complete=False, diagnostics=dict(events=[event], batch_id="b", omitted_count=0),
                          generation_commit_result="not_committed", task_error_count=0, detail=dict(error_count=1))
             if copy:
                 final["migration"] = dict(execution_id="fault", generation=1, phase="failed")
+            summary = dict(final, diagnostics=None, diagnostics_complete=True,
+                           callback_identity=dict(identity, sequence=2))
             for premature in (True, False):
                 with self.subTest(job=job, premature=premature), tempfile.TemporaryDirectory() as folder:
                     out = Path(folder)
-                    (out/"report").write_text(json.dumps(final))
+                    (out/"report").write_text(json.dumps(final)+"\n"+json.dumps(summary))
                     rounds = []
                     def sql(query):
                         self.assertFalse((out/"retried").exists())
                         if query.startswith("EXISTS"):
                             return [dict(result=int((out/"ready").exists()))]
                         if "kind=2" in query:
-                            return [dict(payload_json=json.dumps(dict(payload_json=json.dumps(final))))]
+                            return [dict(payload_json=json.dumps(dict(payload_json=json.dumps(r)))) for r in (summary, final)]
                         if "kind=1" in query:
                             return [dict(payload_json=json.dumps(event))]
                         if ".generations_mig_result" in query:

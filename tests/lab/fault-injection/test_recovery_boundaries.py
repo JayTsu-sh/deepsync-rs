@@ -127,6 +127,10 @@ class RecoveryBoundaries(unittest.TestCase):
                                      {"file"}, self.work,sql,"db","job",1)
         with patch.object(driver.time,"sleep"):
             evaluate([last, first],[event])
+            for bad in ([dict(first, diagnostics_complete=True)],
+                        [dict(first, diagnostics=None, diagnostics_complete=True),last]):
+                with self.assertRaises(ValueError):
+                    evaluate(bad, [event], bad)
             for saved, journal in (([last],[event]),([first,last],[]),
                                    ([first,last],[dict(event,path="other")]),([first,last],[event,event])):
                 with self.assertRaises(ValueError):

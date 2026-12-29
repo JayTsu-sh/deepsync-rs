@@ -82,7 +82,7 @@ class AcceptanceChain(unittest.TestCase):
         last = dict(job_id="scan_result", is_final=True, callback_identity=dict(round_id="r", attempt_id="one", sequence=2),
                     generation_commit_result="committed", task_error_count=0, detail={"error_count":0},
                     diagnostics_complete=True)
-        progress = dict(last, is_final=False, callback_identity=dict(round_id="r", attempt_id="one", sequence=1))
+        progress = dict(last, is_final=False, diagnostics_complete=False, callback_identity=dict(round_id="r", attempt_id="one", sequence=1))
         def evaluate(rows, journal):
             def query(sql):
                 if "kind=1" in sql:

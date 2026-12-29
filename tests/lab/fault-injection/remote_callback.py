@@ -71,11 +71,27 @@ def index_deliveries(reports, jobs):
             continue
         if type(report["is_final"]) is not bool:
             raise ValueError("invalid final flag")
-        for event in (report.get("diagnostics") or {}).get("events", []):
+        batch = report.get("diagnostics")
+        if not report["is_final"] and report.get("diagnostics_complete"):
+            raise ValueError("progress marked complete")
+        for event in (batch or {}).get("events", []):
             if (event.get("round_id"), event.get("attempt_id")) != attempt:
                 raise ValueError("foreign diagnostic identity")
         batches[key] = report
     return identities, batches
+
+
+def complete_summary(finals):
+    # 交付可以乱序或重投。只有序号最大的无明细终报才代表交付完成。
+    if not finals:
+        raise ValueError("missing terminal callback")
+    last = max(finals)
+    for seq, row in finals.items():
+        if row.get("diagnostics_complete") is not (seq == last):
+            raise ValueError("incomplete or conflicting terminal callback")
+    if finals[last].get("diagnostics") is not None:
+        raise ValueError("missing summary after diagnostic batch")
+    return finals[last]
 
 
 def verify(reports, first, second, partition):
@@ -88,7 +104,10 @@ def verify(reports, first, second, partition):
             if report["task_error_count"] != expected or report["detail"]["error_count"] != 0:
                 raise ValueError("wrong terminal counts")
             finals.setdefault(job, []).append(sequence)
-        for event in (report.get("diagnostics") or {}).get("events", []):
+        batch = report.get("diagnostics") or {}
+        if batch.get("omitted_count", 0) != 0:
+            raise ValueError("omitted diagnostics")
+        for event in batch.get("events", []):
             if (job != first or not partition or event["code"] != "Copy"
                     or not QUIC_DISCONNECT.search(event["message"])
                     or not event["event_id"] or errors.setdefault(event["event_id"], event) != event):
@@ -97,10 +116,9 @@ def verify(reports, first, second, partition):
     for job in ([first, second] if partition else [second]):
         sequences = finals[job]
         last = max(sequences)
-        if (last != max(seq for owner, seq in batches if owner == job)
-                or batches[job, last]["diagnostics_complete"] is not True
-                or any(batches[job, seq]["diagnostics_complete"] for seq in sequences if seq != last)):
-            raise ValueError("incomplete or conflicting terminal callback")
+        if last != max(seq for owner, seq in batches if owner == job):
+            raise ValueError("progress after terminal callback")
+        complete_summary({seq: batches[job, seq] for seq in sequences})
     if partition:
         if len(errors) != 1 or identities[first] == identities[second]:
             raise ValueError("expected one QUIC diagnostic and distinct attempts")

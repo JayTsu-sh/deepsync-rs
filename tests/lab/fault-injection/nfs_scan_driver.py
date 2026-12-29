@@ -17,7 +17,7 @@ import time
 import tempfile
 import urllib.request
 
-from remote_callback import capture, index_deliveries
+from remote_callback import capture, complete_summary, index_deliveries
 from fixtures.smb_tree import same_size_updates
 from object_fixture import Objects
 from hdfs_fixture import HdfsTree
@@ -177,7 +177,7 @@ def match_reports(sql, db, job_id, deliveries, *, failed=False):
     for retry in range(6):
         saved = archived_finals(sql, db, job_id, attempt)
         if saved == received:
-            require(final.get("diagnostics_complete") is True, "incomplete diagnostics")
+            complete_summary(received)
             events, omitted = attempt_diagnostics(deliveries, attempt)
             require(not omitted, "omitted diagnostics")
             journal = archived_diagnostics(sql, db, job_id, attempt, events)

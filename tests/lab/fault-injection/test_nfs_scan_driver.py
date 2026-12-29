@@ -80,7 +80,7 @@ class ScanAdapter(unittest.TestCase):
         def terminal(seq):
             return dict(job_id="job", is_final=True, diagnostics_complete=True, callback_identity=dict(attempt_id="one", round_id="r", sequence=seq), task_error_count=0,
                         detail=dict(error_count=0), generation_commit_result="committed")
-        first, last = terminal(9), terminal(10)
+        first, last = dict(terminal(9), diagnostics_complete=False), terminal(10)
         def sql(query):
             if "kind=1" in query:
                 return []
