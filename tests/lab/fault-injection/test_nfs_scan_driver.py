@@ -64,7 +64,7 @@ class ScanAdapter(unittest.TestCase):
         def check():
             def sql(query):
                 return [state] if ".state_" in query else [fact]
-            return driver.check_copy(sql, "db", "baseline", final, tree, target, {"baseline": tree}, [])
+            return driver.check_copy(sql, "db", "baseline", final, tree, target, {"baseline": tree}, [], {})
 
         self.assertEqual(check(), ["file"])
         fact["copy_data_confirmed"] = False

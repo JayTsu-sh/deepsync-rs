@@ -110,14 +110,14 @@ class AcceptanceChain(unittest.TestCase):
         fixture = {s:dict(files={"x":dict(size=5, sha256=s)}) for s in ("baseline","after")}
         rows = [dict(stage=s, generation=str(i), epoch=i, source_versions={"x":i}, ch_versions={"x":i})
                 for i,s in enumerate(("baseline","after"),1)]
-        nightly.verify_scan_versions(fixture, rows)
+        nightly.verify_versions(fixture, rows)
         for change in (dict(ch_versions={"x":1}), dict(ch_versions={}, source_versions={}),
                        dict(ch_versions={"x":1}, source_versions={"x":1}), dict(generation="1")):
             with self.assertRaises(ValueError):
-                nightly.verify_scan_versions(fixture, [rows[0],dict(rows[1], **change)])
+                nightly.verify_versions(fixture, [rows[0],dict(rows[1], **change)])
         for wrong in (rows[::-1], rows[:1], rows+rows):
             with self.assertRaises(ValueError):
-                nightly.verify_scan_versions(fixture, wrong)
+                nightly.verify_versions(fixture, wrong)
 
     def test_incremental_driver_reads_distinct_source_and_ch_versions(self):
         import subprocess

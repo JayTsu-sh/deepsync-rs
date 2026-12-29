@@ -50,7 +50,21 @@ def nfs_endpoint(profile, mount):
     return f"nfs://{host}{export}:/{{name}}?version={version}&noresvport=true&uid={os.getuid()}&gid={os.getgid()}"
 
 
-def check_copy(sql, db, stage, final, expected, target, fixture, rounds):
+def record_failed_copy(sql, db, rounds, failed):
+    sequence = len(rounds) + 1
+    execution = failed["execution"]
+    require(failed["phase"] == "failed" and failed["generation"] == sequence
+            and execution not in {r["execution"] for r in rounds}, "failed copy identity")
+    generation, = sql(f"SELECT execution_id,JSONExtractString(descriptor,'phase') AS phase "
+                      f"FROM {db}.generations_mig_result FINAL WHERE sequence={sequence}")
+    state, = sql(f"SELECT copy_execution_id,baseline_committed FROM {db}.state_mig_result FINAL")
+    require(generation["phase"] == "failed" and generation["execution_id"] == execution
+            and state["copy_execution_id"] == execution and state["baseline_committed"] == 0,
+            "failed copy publication")
+    rounds.append(dict(stage="failed", generation=sequence, execution=execution))
+
+
+def check_copy(sql, db, stage, final, expected, target, fixture, rounds, source_versions):
     execution = final["migration"]["execution_id"]
     sequence = len(rounds) + 1
     require(final["migration"]["phase"] == "completed" and int(final["migration"]["generation"]) == sequence,
@@ -58,7 +72,8 @@ def check_copy(sql, db, stage, final, expected, target, fixture, rounds):
     state, = sql(f"SELECT scan_state,baseline_committed,copy_execution_id,copy_baseline_sequence FROM {db}.state_mig_result FINAL")
     require(state["baseline_committed"] and state["copy_execution_id"] == execution and
             int(state["copy_baseline_sequence"]) == 1, "migration state")
-    facts = sql(f"SELECT current_state,relative_path,copy_sequence,copy_execution_id,copy_path_confirmed,copy_data_confirmed "
+    facts = sql(f"SELECT current_state,relative_path,copy_sequence,copy_execution_id,copy_path_confirmed,copy_data_confirmed, "
+                f"toString(modified_unix_nanos) AS modified_ns "
                 f"FROM {db}.base_mig_result FINAL")
     old = set(fixture["baseline"]["files"]) - set(expected["files"])
     history = [r for r in facts if r["current_state"] != state["scan_state"]]
@@ -72,17 +87,29 @@ def check_copy(sql, db, stage, final, expected, target, fixture, rounds):
         require(sorted(r["relative_path"] for r in events) == sorted(old), "retention evidence")
     facts = [r for r in facts if r["current_state"] == state["scan_state"]]
     executions = [r["execution"] for r in rounds] + [execution]
-    require(execution not in executions[:-1], "execution reused")
+    require(len(set(executions)) == sequence and
+            all(r["generation"] == i for i, r in enumerate(rounds, 1)), "copy history")
+    baseline = fixture["baseline"]["files"]
+    ch_versions = {}
+    if stage == "after":
+        require(rounds and rounds[0]["stage"] == "baseline", "missing copy baseline")
     for fact in facts:
         seq = int(fact["copy_sequence"])
         require(0 < seq <= sequence and fact["copy_execution_id"] == executions[seq-1], "copy identity")
+        name = fact["relative_path"]
+        if stage == "after" and name in expected["files"] and expected["files"][name] != baseline.get(name):
+            require(seq > rounds[0]["generation"], "stale copy sequence")
+        if name in source_versions:
+            ch_versions[name] = int(fact["modified_ns"]) // 10**9
         require(fact["copy_path_confirmed"] and fact["copy_data_confirmed"], "copy facts")
+    require(ch_versions == source_versions, "copy version mismatch")
     paths = [r["relative_path"] for r in facts]
     require(sorted(paths) == sorted(expected["dirs"] + list(expected["files"])), "copy paths")
     # delete_target=false retains the original names of removed or renamed files.
     retained = {**fixture["baseline"]["files"], **expected["files"]}
     inventory(target, dict(dirs=expected["dirs"], files=retained))
     rounds.append(dict(stage=stage, execution=execution, generation=sequence, paths=len(paths),
+                       source_versions=source_versions, ch_versions=ch_versions,
                        files=len(expected["files"]), task_errors=final["task_error_count"],
                        entry_errors=final["detail"]["error_count"]))
     return paths
@@ -587,7 +614,7 @@ read_timeout = 30
         interrupted = restart["interrupted"] if restart else None
         previous = restart["previous"] if restart else None
         rounds = restart["rounds"] if restart else []
-        updates = same_size_updates(fixture) if not migration and "after" in fixture else []
+        updates = same_size_updates(fixture) if "after" in fixture else []
         for stage in ("baseline", "after") if "after" in fixture else ("baseline",):
             if restart:
                 if stage != restart["stage"]:
@@ -709,7 +736,7 @@ read_timeout = 30
                     dst.read_tree(dict(dirs=expected["dirs"], files=retained), target)
                     if isinstance(dst, Objects):
                         require(not dst.uploads(), "multipart leftovers")
-                paths = check_copy(sql, db, stage, final, expected, target, fixture, rounds)
+                paths = check_copy(sql, db, stage, final, expected, target, fixture, rounds, source_versions)
                 continue
             state, = sql(f"SELECT generation AS scan_state,epoch AS scan_epoch FROM {db}.state FINAL WHERE job_id='scan_result'")
             require(int(state["scan_epoch"]) > 0, "epoch")

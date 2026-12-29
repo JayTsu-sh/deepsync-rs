@@ -296,14 +296,16 @@ class Contracts(unittest.TestCase):
         errors = [dict(category="entry", reason="access-denied", path="dir015/file03")]
         fault = dict(execution="failed", errors=errors, task_error_count=0, error_count=1)
         recovery = dict(execution="retry", errors=[], task_error_count=0, error_count=0)
-        failed = dict(execution="failed", exit_code=101, committed=False, callback=fault, ch_report=fault)
+        failed = dict(execution="failed", generation=1, phase="failed", exit_code=101, committed=False, callback=fault, ch_report=fault)
         data = dict(case=case, client="smb-rs", smb_sessions=SESSIONS, execution="retry",
                     callback=recovery, ch_report=recovery, expected_errors=errors,
                     expected_rows=["file"], ch_rows=["file"], committed=True,
                     premature_commit=False, source_hashes={"file":"hash"}, target_hashes={"file":"hash"},
-                    partial_files=[], injected="access-denied", hits=1, progress=0.1, fault_round=failed)
+                    partial_files=[], injected="access-denied", hits=1, progress=0.1, fault_round=failed,
+                    rounds=[dict(stage="failed", generation=1, execution="failed"),
+                            dict(stage="baseline", generation=2, execution="retry")])
         n.verify(case, data)
-        for bad in [dict(execution="retry"), dict(committed=True), dict(exit_code=0),
+        for bad in [dict(generation=2), dict(phase="completed"), dict(execution="retry"), dict(committed=True), dict(exit_code=0),
                     dict(ch_report={}), dict(callback=dict(fault, task_error_count=1)),
                     dict(callback=dict(fault, errors=[]))]:
             with self.assertRaises(ValueError):

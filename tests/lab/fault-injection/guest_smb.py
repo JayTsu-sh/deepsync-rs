@@ -69,13 +69,16 @@ def failure(case, hit, paths, out, sql, db, job, rc):
         return dict(execution=row["callback_identity"]["attempt_id"], errors=details,
                     task_error_count=tasks, error_count=entries)
 
-    return dict(expected_errors=[expected], fault_round=dict(
+    failed = dict(
         execution=attempt, committed=False, exit_code=rc,
-        callback=decoded(final, events), ch_report=decoded(archived, saved)))
+        callback=decoded(final, events), ch_report=decoded(archived, saved))
+    if job == "mig_result":
+        failed.update(generation=final["migration"]["generation"], phase=final["migration"]["phase"])
+    return dict(expected_errors=[expected], fault_round=failed)
 
 
 def run(command, env, work, sql, db, case, expected, interrupted, rounds, prior, read_prefix, out, job):
-    from nfs_scan_driver import task_failure
+    from nfs_scan_driver import record_failed_copy, task_failure
     migration = case["phase"].startswith("migrate.")
     paths = set(expected["files"]) | set(expected["dirs"])
     flags = dict(env, DEEPSYNC_LAB_SCAN_CHECKPOINT_EVERY_MS="1",
@@ -124,7 +127,9 @@ def run(command, env, work, sql, db, case, expected, interrupted, rounds, prior,
                 trace.seek(0)
                 return sp.CompletedProcess(command,rc,stdout=trace.read()), evidence
             evidence.update(failure(case, proof["hit"], paths, out, sql, db, job, rc))
-            if not migration:
+            if migration:
+                record_failed_copy(sql, db, rounds, evidence["fault_round"])
+            else:
                 attempt = evidence["fault_round"]["execution"]
                 observed = [stamp for key, stamp in map(json.loads, (out/"error-times.jsonl").read_text().splitlines())
                             if key == attempt]

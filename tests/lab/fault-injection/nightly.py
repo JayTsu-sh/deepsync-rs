@@ -139,11 +139,11 @@ def verify_sessions(case, sessions):
                 and (not session["signing_required"] or session["signed"]), "SMB signing")
 
 
-def verify_scan_versions(fixture, rounds):
+def verify_versions(fixture, rounds, *, scan=True):
     names = same_size_updates(fixture)
     require(names and [r["stage"] for r in rounds] == ["baseline", "after"], "incremental version rounds")
     before, after = rounds
-    require(before["generation"] != after["generation"] and int(before["epoch"]) < int(after["epoch"]),
+    require(before["generation"] != after["generation"] and (not scan or int(before["epoch"]) < int(after["epoch"])),
             "incremental generation")
     for row in rounds:
         source, archived = row["source_versions"], row["ch_versions"]
@@ -202,7 +202,10 @@ def verify(case, data, fixture=None, *, budget=None):
         require(data["baseline_committed"] and data["delta_applied"], "delta")
         if phase == "scan.incremental":
             require(fixture is not None, "incremental fixture")
-            verify_scan_versions(fixture, data["rounds"])
+            verify_versions(fixture, data["rounds"])
+        elif fixture is not None:
+            verify_versions(fixture, [r for r in data["rounds"] if r["stage"] in ("baseline", "after")],
+                            scan=False)
     if phase.endswith("resume"):
         require(data["checkpoint_before"] > 0 and data["resume_started"], "resume")
         if phase == "migrate.resume":
@@ -254,6 +257,17 @@ def verify(case, data, fixture=None, *, budget=None):
                 and failed["exit_code"] != 0, "failed attempt")
         require(errors and all(e["reason"] == fault and e["path"] for e in errors), "cause")
         verify_report(failed, errors)
+        if phase.startswith("migrate."):
+            rounds = data["rounds"]
+            expected_stages = {"migrate.full": [], "migrate.incremental": ["baseline"],
+                               "migrate.resume": ["interrupted"]}[phase]
+            require([r["stage"] for r in rounds] == expected_stages + ["failed", "after" if
+                    phase == "migrate.incremental" else "baseline"]
+                    and all(r["generation"] == i for i, r in enumerate(rounds, 1))
+                    and len({r["execution"] for r in rounds}) == len(rounds)
+                    and failed["phase"] == "failed" and failed["generation"] == rounds[-2]["generation"]
+                    and failed["execution"] == rounds[-2]["execution"] and data["execution"] == rounds[-1]["execution"],
+                    "copy retry history")
         errors = []
     elif fault == "normal":
         require(not errors, "normal")
