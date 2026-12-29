@@ -86,20 +86,32 @@ def unit(run_id):
     return f"terrasync-hdfs-attempt@{run_id}.service"
 
 
-def systemctl(*arguments, required=True):
-    result = subprocess.run(
-        ["/usr/bin/systemctl", "--user", *arguments],
-        capture_output=True,
-        text=True,
-        timeout=8,
-        check=False,
-    )
+class RecoveryTimeout(TimeoutError):
+    """The foreground wait ended. A later sweep can still finish cleanup."""
+
+
+def systemctl(*arguments, required=True, deadline=None):
+    timeout = 8 if deadline is None else min(8, deadline - time.monotonic())
+    if timeout <= 0:
+        raise RecoveryTimeout
+    try:
+        result = subprocess.run(
+            ["/usr/bin/systemctl", "--user", *arguments],
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            check=False,
+        )
+    except subprocess.TimeoutExpired as error:
+        if deadline is not None and time.monotonic() >= deadline:
+            raise RecoveryTimeout from error
+        raise
     if required and result.returncode:
         raise RuntimeError(f"systemd {arguments[0]} failed: {result.stderr.strip()}")
     return result
 
 
-def unit_state(run_id):
+def unit_state(run_id, *, deadline=None):
     result = systemctl(
         "show",
         unit(run_id),
@@ -119,6 +131,7 @@ def unit_state(run_id):
         "ControlGroup",
         "-p",
         "InvocationID",
+        deadline=deadline,
     )
     return dict(
         line.split("=", 1) for line in result.stdout.splitlines() if "=" in line
@@ -413,10 +426,28 @@ def lease_expired(record, now):
     return record["boot_id"] != BOOT or now - record["lease"] > LEASE
 
 
+def close_admission(record):
+    if record["admission"] == "closed":
+        return False
+    record.update(admission="closed", recovery_deadline=time.monotonic() + RECOVERY_LIMIT)
+    return True
+
+
+def recovery_deadline(record):
+    # 未关闭准入时还没有收尾期限。跨启动的租约另由 lease_expired 拒绝。
+    if record["admission"] == "open":
+        return float("inf")
+    # 跨启动或旧版已关闭的记录没有可证明的剩余时间。仍可清理，不能重新授予认证。
+    if record["boot_id"] != BOOT:
+        return 0
+    return record.get("recovery_deadline", 0)
+
+
 def commit_while_leased(path, record, cancelled, **changes):
     # 持有注册锁。写盘可能跨过租约边界，替换前必须核对磁盘记录的原租约。
     def valid():
-        return not cancelled() and not lease_expired(record, time.monotonic())
+        now = time.monotonic()
+        return not cancelled() and not lease_expired(record, now) and now < recovery_deadline(record)
 
     if not atomic_json(path, {**record, **changes}, can_commit=valid):
         return False
@@ -603,7 +634,7 @@ def record_service_exit(run_id):
     return 0
 
 
-def reconcile(run_id, *, cancelled=lambda: False, launcher_deadline=None):
+def reconcile(run_id, *, cancelled=lambda: False, launcher_deadline=None, wait_deadline=None):
     # 只有成功 claim 的启动器携带启动截止时间。关闭准入不转移租约所有权。
     launcher = launcher_deadline is not None
     attempt = STATE / run_id
@@ -624,7 +655,22 @@ def reconcile(run_id, *, cancelled=lambda: False, launcher_deadline=None):
                 )
                 atomic_json(path, record)
             return record
-        observed = unit_state(run_id)
+        # 首次关闭准入的进程确定期限。后到的启动器不能从观察时刻重新计时。
+        # 独立清理器即使在等待期结束后也必须能回收资源。
+        end = recovery_deadline(record)
+        # 查询服务状态也可能耗尽剩余时间。先持久化已收到的取消，包括无输出的恢复。
+        if cancelled() and not record.get("cancel_requested"):
+            if close_admission(record):
+                end = record["recovery_deadline"]
+            record["cancel_requested"] = True
+            atomic_json(path, record)
+        if launcher:
+            wait_deadline = end
+        elif wait_deadline is not None:
+            wait_deadline = min(wait_deadline, end)
+        if wait_deadline is not None and time.monotonic() >= wait_deadline:
+            return record
+        observed = unit_state(run_id, deadline=wait_deadline)
         unfinished_start = (
             not record.get("invocation")
             and record["boot_id"] == BOOT
@@ -635,7 +681,10 @@ def reconcile(run_id, *, cancelled=lambda: False, launcher_deadline=None):
         # 启动和执行时限只约束尚未停止的服务。租约则持续到本地清理提交。
         now = time.monotonic()
         cancel_requested = (
-            record.get("cancel_requested") or cancelled() or lease_expired(record, now)
+            record.get("cancel_requested")
+            or cancelled()
+            or lease_expired(record, now)
+            or now >= end
         )
         active = (
             record["admission"] == "open"
@@ -649,24 +698,30 @@ def reconcile(run_id, *, cancelled=lambda: False, launcher_deadline=None):
                 else launcher_deadline
             )
             cancel_requested = cancel_requested or now >= deadline
-        # 收尾每秒轮询，仍按原心跳间隔写盘，不能复活已取消或过期的租约。
-        if launcher and not cancel_requested and now - record["lease"] >= HEARTBEAT:
-            cancel_requested = not commit_while_leased(
-                path, record, cancelled, lease=now, admission="open" if active else "closed"
-            )
+        # 首次关闭与心跳同时落盘，后续续租不改变恢复期限。
+        renew = launcher and now - record["lease"] >= HEARTBEAT
         if active and not cancel_requested:
-            return record
-        if record["admission"] == "open" or (
-            cancel_requested and not record.get("cancel_requested")
-        ):
-            record["admission"] = "closed"
-            if cancel_requested:
-                record["cancel_requested"] = True
+            if not renew or commit_while_leased(path, record, cancelled, lease=now):
+                return record
+            cancel_requested = True
+
+        changed = close_admission(record)
+        if renew and not cancel_requested:
+            if commit_while_leased(path, record, cancelled, lease=now):
+                changed = False
+            else:
+                cancel_requested = True
+        if cancel_requested and not record.get("cancel_requested"):
+            record["cancel_requested"] = True
+            changed = True
+        if changed:
             atomic_json(path, record)
+        if launcher:
+            wait_deadline = recovery_deadline(record)
         if not stopped:
             # A late start checks the closed admission record before any child starts.
             if not stopping:
-                systemctl("stop", "--no-block", unit(run_id), required=False)
+                systemctl("stop", "--no-block", unit(run_id), required=False, deadline=wait_deadline)
             return record
 
         if record["test"] == "passed" and (
@@ -717,13 +772,13 @@ def reconcile(run_id, *, cancelled=lambda: False, launcher_deadline=None):
         # Preserve the lock through main-process failure and dispose the private
         # directory before releasing the systemd copy, after proving quiescence.
         if observed["ActiveState"] == "failed":
-            systemctl("reset-failed", unit(run_id))
-        observed = unit_state(run_id)
+            systemctl("reset-failed", unit(run_id), deadline=wait_deadline)
+        observed = unit_state(run_id, deadline=wait_deadline)
         if not quiescent(observed, record):
             return record
         if observed.get("NFileDescriptorStore", "0") != "0":
-            systemctl("clean", "--what=fdstore", unit(run_id))
-            if unit_state(run_id).get("NFileDescriptorStore", "0") != "0":
+            systemctl("clean", "--what=fdstore", unit(run_id), deadline=wait_deadline)
+            if unit_state(run_id, deadline=wait_deadline).get("NFileDescriptorStore", "0") != "0":
                 raise RuntimeError("systemd retained the lab lock after cleanup")
 
         record["local_cleanup"] = "passed"
@@ -900,24 +955,28 @@ def run(run_id, output):
 
 
 def wait_for_attempt(run_id, *, cancelled, launcher_deadline=None):
-    # 独立观察者只检查一次，除非它请求取消。启动器跨阶段保留身份，收尾预算只算一次。
-    recovery_deadline = None
-    if launcher_deadline is None:
-        recovery_deadline = time.monotonic() + (RECOVERY_LIMIT if cancelled() else 0)
+    # 独立观察者只检查一次，显式取消最多等待剩余的收尾时间。
+    manual = launcher_deadline is None
+    deadline = time.monotonic() + RECOVERY_LIMIT if manual and cancelled() else None
     while True:
-        record = reconcile(
-            run_id, cancelled=cancelled, launcher_deadline=launcher_deadline
-        )
-        if not record or record["local_cleanup"] == "passed":
+        try:
+            record = reconcile(
+                run_id, cancelled=cancelled, launcher_deadline=launcher_deadline,
+                wait_deadline=deadline,
+            )
+        except RecoveryTimeout:
+            return read_optional(STATE / run_id / "state.json")
+        if not record or record["local_cleanup"] == "passed" or (manual and deadline is None):
             return record
-        if recovery_deadline is None:
-            if record["admission"] == "open":
-                time.sleep(HEARTBEAT)
-                continue
-            recovery_deadline = time.monotonic() + RECOVERY_LIMIT
-        if time.monotonic() >= recovery_deadline:
+        end = recovery_deadline(record)
+        deadline = end if deadline is None else min(deadline, end)
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
             return record
-        time.sleep(1)
+        interval = HEARTBEAT if record["admission"] == "open" else 1
+        time.sleep(min(interval, remaining))
+        if time.monotonic() >= deadline:
+            return record
 
 
 def main():

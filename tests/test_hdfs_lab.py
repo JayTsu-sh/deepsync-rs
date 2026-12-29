@@ -68,7 +68,7 @@ class FakeManager:
             self.lock_stream.close()
             self.lock_stream = None
 
-    def __call__(self, command, *arguments, required=True):
+    def __call__(self, command, *arguments, required=True, deadline=None):
         if command == "show":
             if arguments[0] != self.unit:
                 raise AssertionError(arguments)
@@ -104,6 +104,7 @@ class HdfsLabTest(unittest.TestCase):
         self.addCleanup(temporary.cleanup)
         self.root = Path(temporary.name)
         self.controller = load_controller()
+        self.systemctl = self.controller.systemctl
         self.state = self.root / "state"
         self.attempt = self.state / RUN_ID
         self.work = self.attempt / "work"
@@ -1003,15 +1004,189 @@ class HdfsLabTest(unittest.TestCase):
             self.assertEqual(self.controller.run(RUN_ID, self.output), 1)
         self.assertEqual(self.assert_withheld()["test"], "cancelled")
 
+    def check_slow_manager(self, delay):
+        closed = []
+        calls = []
+
+        def start():
+            self.worker_state(populated=True, test="running", execution_started=self.now)
+            signal.raise_signal(signal.SIGTERM)
+
+        def slow(command, *, timeout, **kwargs):
+            operation = command[2]
+            if not closed and (self.attempt / "state.json").exists() and self.record()["admission"] == "closed":
+                closed.append(self.now)
+            if closed:
+                calls.append((operation, self.now - closed[0], timeout))
+            if operation in ("show", "stop"):
+                self.advance(min(timeout, delay))
+                if timeout < delay:
+                    raise subprocess.TimeoutExpired(command, timeout)
+            return self.manager(*command[2:])
+
+        self.manager.on_start = start
+        with (
+            patch.object(self.controller, "systemctl", self.systemctl),
+            patch.object(self.controller.subprocess, "run", side_effect=slow),
+        ):
+            self.assertEqual(self.controller.run(RUN_ID, self.output), 143)
+        self.assertEqual(self.now - closed[0], 80)
+        self.assertTrue(all(offset + timeout <= 80 for _, offset, timeout in calls), calls)
+        self.assertEqual(read_json(self.diagnostics)["local_cleanup"], "pending")
+        self.assertTrue(self.record()["cancel_requested"])
+        self.assertFalse(self.certification.exists())
+
+    def test_cancel_stops_polling_at_the_recovery_deadline(self):
+        self.check_slow_manager(3)
+
+    def test_slow_manager_uses_only_remaining_recovery_time(self):
+        self.check_slow_manager(7)
+
+    def test_sweep_closure_is_shared_with_delayed_launcher_and_later_cleanup(self):
+        origin = self.now
+
+        def start():
+            self.manager.hold_lock()
+            self.worker_state(populated=True, test="running", execution_started=origin)
+
+        def tick(seconds):
+            if self.now == origin:
+                self.advance(1)
+                self.finish_worker()
+                self.worker_state(populated=True, active="deactivating")
+                self.assertEqual(self.cli("sweep"), 0)
+                self.assertEqual(self.record()["admission"], "closed")
+                self.advance(74)
+            else:
+                self.advance(seconds)
+                if self.now >= origin + 140:
+                    self.worker_state(populated=False, active="inactive")
+
+        self.manager.on_start = start
+        with patch.object(self.controller.time, "sleep", side_effect=tick):
+            self.assertEqual(self.controller.run(RUN_ID, self.output), 1)
+        self.assertEqual(self.now, origin + 81)
+        self.assertEqual(read_json(self.diagnostics)["local_cleanup"], "pending")
+        self.assertNotIn("clean", self.manager.commands)
+        heartbeat = self.record()["lease"]
+        self.worker_state(populated=False, active="inactive")
+        self.advance(1)
+        self.assertEqual(self.cli("sweep"), 0)
+        self.assertEqual(self.reconcile(), 0)
+        self.assertEqual(self.controller.run(RUN_ID, self.output), 1)
+        self.assertEqual(self.assert_withheld()["lease"], heartbeat)
+        self.assertEqual(self.manager.commands, ["start", "clean"])
+
+    def test_timeout_during_fdstore_cleanup_is_recoverable_without_certification(self):
+        self.controller.claim(RUN_ID)
+        self.manager.hold_lock()
+        self.finish_worker()
+        self.worker_state(populated=True, active="deactivating")
+        self.assertEqual(self.cli("sweep"), 0)
+        self.advance(79.75)
+        self.worker_state(populated=False, active="inactive")
+
+        def manager(command, *, timeout, **kwargs):
+            self.assertEqual(timeout, 0.25)
+            if command[2] == "clean":
+                self.advance(timeout)
+                raise subprocess.TimeoutExpired(command, timeout)
+            return self.manager(*command[2:])
+
+        with (
+            patch.object(self.controller, "systemctl", self.systemctl),
+            patch.object(self.controller.subprocess, "run", side_effect=manager),
+        ):
+            pending = self.controller.wait_for_attempt(
+                RUN_ID, cancelled=lambda: False, launcher_deadline=self.now + 100
+            )
+        self.assertEqual(pending["local_cleanup"], "pending")
+        self.assertEqual(pending["hdfs_cleanup"], "passed")
+        self.assertIsNotNone(self.manager.lock_stream)
+        self.assertFalse(self.work.exists())
+        # 超时后取消重试不能重新发起清理。无等待的独立恢复仍能接手。
+        with patch.object(self.controller, "unit_state") as observe:
+            self.assertEqual(self.reconcile("--cancel"), 1)
+            observe.assert_not_called()
+        self.assertEqual(self.reconcile(), 0)
+        self.assertEqual(self.cli("sweep"), 0)
+        self.assertEqual(self.manager.commands, ["clean"])
+        self.assertEqual(self.assert_withheld()["hdfs_cleanup"], "passed")
+
+    def test_cancel_and_retries_cannot_restart_a_closed_recovery_window(self):
+        self.controller.claim(RUN_ID)
+        self.finish_worker()
+        self.worker_state(populated=True, active="deactivating")
+        origin = self.now
+        self.assertEqual(self.cli("sweep"), 0)
+        self.advance(79.75)
+        self.assertEqual(self.reconcile("--cancel"), 1)
+        self.assertEqual(self.now - origin, 80)
+        self.assertTrue(self.record()["cancel_requested"])
+        with patch.object(self.controller, "unit_state") as observe:
+            self.assertEqual(self.reconcile("--cancel"), 1)
+            observe.assert_not_called()
+        self.assertEqual(self.now - origin, 80)
+        self.worker_state(populated=False, active="inactive")
+        self.assertEqual(self.reconcile(), 0)
+        self.assert_withheld()
+
+    def test_cancel_is_durable_before_the_last_manager_query_times_out(self):
+        self.controller.claim(RUN_ID)
+        self.finish_worker()
+        self.worker_state(populated=True, active="deactivating")
+        self.assertEqual(self.cli("sweep"), 0)
+        self.advance(79.75)
+
+        def timeout_show(command, *, timeout, **kwargs):
+            self.assertEqual((command[2], timeout), ("show", 0.25))
+            self.advance(timeout)
+            raise subprocess.TimeoutExpired(command, timeout)
+
+        with (
+            patch.object(self.controller, "systemctl", self.systemctl),
+            patch.object(self.controller.subprocess, "run", side_effect=timeout_show) as query,
+        ):
+            self.assertEqual(self.reconcile("--cancel"), 1)
+            query.assert_called_once()
+        self.assertTrue(self.record().get("cancel_requested"))
+        self.assertTrue(read_json(self.diagnostics).get("cancel_requested"))
+
+    def test_legacy_closed_record_can_be_cleaned_but_cannot_gain_eligibility(self):
+        self.controller.claim(RUN_ID)
+        self.finish_worker()
+        self.controller.note(RUN_ID, admission="closed")
+        self.assertEqual(self.reconcile(), 0)
+        self.assertEqual(self.assert_withheld()["hdfs_cleanup"], "passed")
+
+    def test_cancel_of_an_open_attempt_from_a_previous_boot_never_waits(self):
+        with patch.object(self.controller, "BOOT", "previous-boot"):
+            self.controller.claim(RUN_ID)
+        with patch.object(self.controller.time, "sleep", side_effect=AssertionError("stale wait")):
+            self.assertEqual(self.reconcile("--cancel"), 0)
+        self.assertEqual(self.assert_withheld()["test"], "cancelled")
+
+    def test_cleanup_commit_cannot_outlive_recovery_even_with_a_valid_lease(self):
+        self.controller.claim(RUN_ID)
+        self.finish_worker()
+        self.worker_state(populated=True, active="deactivating")
+        self.assertEqual(self.cli("sweep"), 0)
+        self.advance(79)
+        self.worker_state(populated=False, active="inactive")
+        with self.delay_state_commit(lambda data: data.get("certification") == "ready"):
+            self.assertEqual(self.reconcile(), 0)
+        self.assertEqual(self.now - self.record()["lease"], 81)
+        self.assertEqual(self.assert_withheld()["hdfs_cleanup"], "passed")
+
     def test_late_service_after_admission_closes_has_bounded_recovery(self):
         origin = self.now
         observe = self.controller.unit_state
 
-        def late_start(run_id):
+        def late_start(run_id, **kwargs):
             if (self.attempt / "state.json").is_file() and self.record()["admission"] == "closed":
                 # 首次确认静止后才出现启动任务，第二次确认不能通过。
                 self.manager.state.update(ActiveState="activating", Job="1")
-            return observe(run_id)
+            return observe(run_id, **kwargs)
 
         def advance_attempt(seconds):
             self.advance(seconds)
