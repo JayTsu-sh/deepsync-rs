@@ -167,6 +167,17 @@ def arm(work, db, roots, binding, objects, hdfs):
     raise RuntimeError("runner watchdog unavailable")
 
 
+def remove_private_files(work, marker):
+    failure = None
+    for name in ("config.toml", "observer.ccache", "task.ccache", marker):
+        try:
+            (work/name).unlink(missing_ok=True)
+        except OSError as exc:
+            failure = exc
+    if failure:
+        raise failure
+
+
 def cleanup(work, roots, binding, objects, hdfs):
     # The driver and watchdog can arrive together. Read and advance all
     # receipts under one lock, released by the kernel even on process exit.

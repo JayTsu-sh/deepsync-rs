@@ -12,6 +12,7 @@ from lab_session import RestoreFailed
 import guest_session
 import guest_storage
 import fault_steps
+import fixture_cleanup
 import importlib
 import shutil
 from fixtures.smb_tree import prepare, same_size_updates
@@ -429,14 +430,10 @@ def driver_work():
         # Never bypass a failed ownership check by deleting its parent.
         receipts = ("owned-nfs-path", "local-claims", "hdfs-receipt")
         if failed or any((work/name).exists() for name in receipts):
-            failure = None
-            for name in ("config.toml", "observer.ccache", "task.ccache", "guard-ready"):
-                try:
-                    (work/name).unlink(missing_ok=True)
-                except OSError as exc:
-                    failure = exc
-            if failure:
-                raise RestoreFailed("private work cleanup failed") from failure
+            try:
+                fixture_cleanup.remove_private_files(work, "guard-ready")
+            except OSError as exc:
+                raise RestoreFailed("private work cleanup failed") from exc
         else:
             try:
                 shutil.rmtree(work)

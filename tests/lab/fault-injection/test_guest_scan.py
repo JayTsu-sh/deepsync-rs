@@ -72,3 +72,30 @@ class GuestTest(unittest.TestCase):
                 patch("guest_scan.urllib.request.urlopen", side_effect=[TimeoutError(), pending, committed]) as send:
             guest.before_start(None, guest.db)
         self.assertEqual([c.args[0].data.split()[0] for c in send.call_args_list], [b"INSERT", b"SELECT", b"SELECT"])
+
+    def test_guest_removes_private_files_even_when_prepare_or_restore_fails(self):
+        import json
+        import os
+        from pathlib import Path
+        import tempfile
+        import guest_scan
+        db = "fi8_0123456789ab"
+        spec = dict(scenario=dict(path="local->local", phase="scan.full"), keywords=dict(dataset=["D1"]))
+        for mode in ("inject", "cleanup", "watchdog"):
+            with self.subTest(mode=mode), tempfile.TemporaryDirectory() as folder:
+                root = Path(folder)
+                work = root/db/"work"
+                work.mkdir(parents=True)
+                for name in ("config.toml", "observer.ccache", "task.ccache", "local-claims"):
+                    (work/name).touch()
+                if mode == "watchdog":
+                    (work/"session").touch()
+                data = dict(db=db, mode=mode, pod="10.42.1.3", password="dummy", manifest=spec, dataset_sha256="d")
+                with patch.dict(os.environ), patch("guest_scan.os.getuid", return_value=1000), \
+                        patch("sys.stdin", StringIO(json.dumps(data))), patch("guest_scan.Path", return_value=root) as path, \
+                        patch("guest_scan.guest_storage.configure"), patch("guest_scan.prepare", return_value="d"), \
+                        patch("guest_scan.run", side_effect=TimeoutError("driver")):
+                    path.cwd.return_value = work
+                    with self.assertRaises(TimeoutError):
+                        guest_scan.main()
+                self.assertEqual(list(work.iterdir()), [work/"local-claims"])

@@ -13,6 +13,7 @@ import urllib.error
 
 from fixtures.smb_tree import prepare
 import guest_storage
+import fixture_cleanup
 from nfs_scan_driver import attempt_diagnostics, diagnostic_markers, require, run, terminal_reports
 
 
@@ -64,7 +65,16 @@ def main():
     restarting = info["mode"] in ("restart", "cleanup")
     if info["mode"] != "watchdog":
         session.touch(mode=0o600, exist_ok=restarting)
-        session.write_text(db + "\n" + info["password"] + "\n")
+    try:
+        if info["mode"] != "watchdog":
+            session.write_text(db + "\n" + info["password"] + "\n")
+        response = execute(work, session, db, info, restarting)
+    finally:
+        fixture_cleanup.remove_private_files(work, "session")
+    print(json.dumps(response), flush=True)
+
+
+def execute(work, session, db, info, restarting):
     os.environ.update(FI_CH_SESSION=str(session), LAB_SCAN_CALLBACK_DRIVER=str(work.parent/"scan.sh"),
                       FI_NFS_ROOT="/mnt/fi8-nfs41", NO_PROXY="*", no_proxy="*")
     spec = info["manifest"]
@@ -85,9 +95,7 @@ def main():
     if info["mode"] in ("cleanup", "watchdog"):
         require(run("restore", work, info, guest=Guest(db, info["mode"], info["pod"]))["healthy"],
                 "storage cleanup")
-        session.unlink(missing_ok=True)
-        print(json.dumps({"clean": True}), flush=True)
-        return
+        return {"clean": True}
     require(prepare(work/"dataset", spec["keywords"]["dataset"]) == info["dataset_sha256"], "fixture")
     guest = Guest(db, info["mode"], info["pod"])
     guest.restart = json.loads((work/"restart.json").read_text()) if restarting else None
@@ -95,7 +103,7 @@ def main():
         run("prepare", work, info, guest=guest)
     try:
         result = run("run", work, info, guest=guest)
-        print(json.dumps(dict(result=result)), flush=True)
+        return dict(result=result)
     except (ValueError, OSError, subprocess.SubprocessError) as error:
         # Preserve the failure across SSH without copying paths, messages, config or credentials.
         stage = "restarted" if restarting else ("after" if (work/"after").exists() else "baseline")
@@ -139,8 +147,6 @@ def main():
                                              for e in events.values()))
         print(json.dumps(dict(failure=failure)), flush=True)
         sys.exit(1)
-    finally:
-        session.unlink(missing_ok=True)
 
 
 if __name__ == "__main__":
