@@ -44,3 +44,17 @@ class LocalScope(unittest.TestCase):
             steps.insert(1,dict(kind="expect-exit",spawn="sender",expect={"nonzero":True}))
             results = engine.execute_steps(SimpleNamespace(steps=steps), variables, root, time.monotonic()+4)
             self.assertEqual(results[3]["status"], "failed")
+
+    def test_repeated_namespace_pid_one_cannot_reuse_evidence(self):
+        import contextlib
+        import io
+        case, = engine.select(engine.load_cases(), "FI_NET-FSYNC_LOC_LOC-0001")
+        with tempfile.TemporaryDirectory() as d, patch.object(engine, "EVIDENCE_ROOT", Path(d)), \
+                patch.object(engine.os, "getpid", return_value=1), \
+                patch.dict(os.environ, FI_NET_002_PORT_R1="49323", FI_NET_002_PORT_R2="49324"), \
+                patch.object(engine.time, "strftime", return_value="same-second"), \
+                patch.object(engine, "preflight", return_value=([], ["missing"])), \
+                contextlib.redirect_stderr(io.StringIO()):
+            for _ in range(2):
+                self.assertEqual(engine.run_case(case, {}), 2)
+            self.assertEqual(len(list(Path(d).rglob("verdict.json"))), 2)

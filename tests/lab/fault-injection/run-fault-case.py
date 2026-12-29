@@ -46,6 +46,7 @@ import signal
 import subprocess
 import sys
 import time
+import uuid
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
@@ -587,9 +588,9 @@ def finish_verdict(verdict: Dict[str, Any], evidence_dir: Path, status: str) -> 
 
 
 def run_case(case: Case, overrides: Dict[str, str]) -> int:
-    run_id = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime()) + f"-{os.getpid()}"
+    run_id = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime()) + f"-{uuid.uuid4().hex}"
     evidence_dir = EVIDENCE_ROOT / run_id / case.id
-    evidence_dir.mkdir(parents=True, exist_ok=True)
+    evidence_dir.mkdir(parents=True, exist_ok=False)
     variables = build_variables(case, evidence_dir, run_id, overrides)
     verdict: Dict[str, Any] = {
         "case_id": case.id,
