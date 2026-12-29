@@ -15,6 +15,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from functools import partial
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -240,25 +241,32 @@ def quiescent(state, record):
 
 
 @contextlib.contextmanager
-def locked(on_busy=None):
+def locked(run_id, on_busy=None):
     STATE.mkdir(parents=True, mode=0o700, exist_ok=True)
     st = STATE.lstat()
     if not stat.S_ISDIR(st.st_mode) or st.st_uid != os.getuid() or st.st_mode & 0o077:
         raise RuntimeError(
             "expected a private, runner-owned persistent state directory"
         )
-    with (STATE / "registry.lock").open("a+") as stream:
+
+    def acquire(stream, mode):
         if on_busy is None:
-            fcntl.flock(stream, fcntl.LOCK_EX)
-        else:
-            # 启动子进程时，等待注册锁也必须响应取消和阶段期限。
-            while True:
-                try:
-                    fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                    break
-                except BlockingIOError:
-                    on_busy()
-        yield
+            fcntl.flock(stream, mode)
+            return
+        while True:
+            try:
+                fcntl.flock(stream, mode | fcntl.LOCK_NB)
+                return
+            except BlockingIOError:
+                on_busy()
+
+    # 锁文件独立于可被清理、重建的暂存目录。同一 ID 的所有操作始终锁同一 inode。
+    # 旧版 reconcile/sweep 仍会独占 registry.lock，新版之间只按运行 ID 互斥。
+    with (STATE / f".attempt-{run_id}.lock").open("a+") as attempt:
+        acquire(attempt, fcntl.LOCK_EX)
+        with (STATE / "registry.lock").open("a+") as registry:
+            acquire(registry, fcntl.LOCK_SH)
+            yield
 
 
 def source_identity():
@@ -337,7 +345,7 @@ def prepare_build():
 
 def claim(run_id):
     attempt = STATE / run_id
-    with locked():
+    with locked(run_id):
         record = read_optional(attempt / "state.json")
         if record is not None:
             return record, False
@@ -400,7 +408,7 @@ def claim(run_id):
 
 
 def note(run_id, **changes):
-    with locked():
+    with locked(run_id):
         path = STATE / run_id / "state.json"
         record = read_json(path)
         record.update(changes)
@@ -440,7 +448,7 @@ def receive_lab_lock(run_id, read_admitted):
         ):
             raise RuntimeError("systemd did not retain the lab lock")
         # READY 和执行起点对控制器同时可见。关闭本地副本即可，显式解锁会影响 systemd。
-        with locked():
+        with locked(run_id):
             record = read_admitted()
             if record is None:
                 return False
@@ -484,7 +492,7 @@ def recovery_deadline(record):
 
 
 def commit_while_leased(path, record, cancelled, **changes):
-    # 持有注册锁。写盘可能跨过租约边界，替换前必须核对磁盘记录的原租约。
+    # 持有本轮锁。写盘可能跨过租约边界，替换前必须核对磁盘记录的原租约。
     def valid():
         now = time.monotonic()
         return (
@@ -528,7 +536,7 @@ def worker(run_id):
             if not lease_expired(current, now):
                 return current
             # 读取跨过到期点，旧描述符可能看不到期间原子替换的续租记录。
-            # 重新打开核实，READY 路径已持有注册锁，不能在这里重复加锁。
+            # 重新打开核实，READY 路径已持有本轮锁，不能在这里重复加锁。
         return None
 
     def cancelled():
@@ -541,7 +549,7 @@ def worker(run_id):
 
     for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
         signal.signal(sig, cancel)
-    with locked():
+    with locked(run_id):
         record = read_json(state_path)
         invocation = os.environ["INVOCATION_ID"]
         now = time.monotonic()
@@ -584,7 +592,8 @@ def worker(run_id):
             )
         note(run_id, clickhouse_sha256=digest)
         server, database = start(
-            scratch / "clickhouse", CLICKHOUSE, cancelled, spawn_lock=locked
+            scratch / "clickhouse", CLICKHOUSE, cancelled,
+            spawn_lock=partial(locked, run_id),
         )
         if cancelled():
             note(run_id, test="cancelled")
@@ -605,9 +614,9 @@ def worker(run_id):
             DATA_MOVER_CANDIDATE=record["data_mover_candidate"],
         )
         note(run_id, stage="hdfs_gate", hdfs_cleanup="unknown")
-        # 与关闭准入共用注册锁。只保护最后一次读取和创建进程，等待和 note 必须在锁外。
+        # 与关闭准入共用本轮锁。只保护最后一次读取和创建进程，等待和 note 必须在锁外。
         gate = None
-        with (scratch / "gate.log").open("wb") as log, locked(wait_for_gate_lock):
+        with (scratch / "gate.log").open("wb") as log, locked(run_id, wait_for_gate_lock):
             if not cancelled():
                 gate = subprocess.Popen(
                     [
@@ -680,7 +689,7 @@ def build_verified(record):
 
 def record_service_exit(run_id):
     """Record the service manager's verdict before a stopped unit can be reset."""
-    with locked():
+    with locked(run_id):
         path = STATE / run_id / "state.json"
         record = read_optional(path)
         if record is None or record.get("invocation") != os.environ["INVOCATION_ID"]:
@@ -693,15 +702,23 @@ def record_service_exit(run_id):
     return 0
 
 
-def reconcile(run_id, *, cancelled=lambda: False, launcher=False, wait_deadline=None):
+class AttemptBusy(Exception):
+    """Leave this attempt for the next sweep without delaying other attempts."""
+
+
+def reconcile(run_id, *, cancelled=lambda: False, launcher=False, wait_deadline=None, sweep=False):
+    def defer():
+        raise AttemptBusy
+
+
     # 只有成功 claim 的启动器续租。所有观察者从同一份状态读取阶段期限。
     attempt = STATE / run_id
     path = attempt / "state.json"
-    with locked():
+    with locked(run_id, defer if sweep else None):
         record = read_optional(path)
         if record is None:
             if not launcher and attempt.is_dir():
-                # claim() holds the same registry lock until it publishes state.
+                # claim() holds the same attempt lock until it publishes state.
                 # An unpublished staging directory cannot have an admitted worker.
                 shutil.rmtree(attempt)
                 sync_directory(STATE)
@@ -869,7 +886,7 @@ def reconcile(run_id, *, cancelled=lambda: False, launcher=False, wait_deadline=
 
 
 def publish(run_id, output, *, finalize=False, cancelled=lambda: False):
-    with locked():
+    with locked(run_id):
         attempt = STATE / run_id
         record = read_optional(attempt / "state.json")
         if record is None:
@@ -1054,7 +1071,9 @@ def main():
             for entry in sorted(STATE.iterdir()):
                 if RUN_ID.fullmatch(entry.name) and entry.is_dir():
                     try:
-                        reconcile(entry.name)
+                        reconcile(entry.name, sweep=True)
+                    except AttemptBusy:
+                        continue
                     except (
                         OSError,
                         RuntimeError,

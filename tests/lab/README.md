@@ -618,19 +618,25 @@ the 90-second lease. It keeps the five-second heartbeat during shutdown,
 even though admission is closed and cleanup is polled every second.
 Manual reconciliation, duplicate launches and background sweeps cannot renew it.
 The worker checks that lease while queuing, before readiness and during
-execution. It holds the registry lock across the final admission check
+execution. The worker holds the attempt lock across the final admission check
 and process creation for both ClickHouse and the HDFS tunnel. Once a
 controller closes admission, neither child can be launched. If launch
 wins the lock, cancellation stops the existing process through the worker
 and its cgroup. Waiting for the lock counts against the ClickHouse setup
 deadline. Database setup and child waits run outside the lock. A slow
-process creation can delay cancellation before admission closes.
+process creation can delay cancellation of that attempt before admission
+closes. Other attempts can still renew their leases. All state changes
+use the same per-ID lock file `.attempt-<run-id>.lock` beside the attempt
+directory. Keep it in place even if staging fails or cleanup removes the
+directory. Controllers also take a shared lock on `registry.lock` to
+exclude older controllers that still take an exclusive lock there.
 Before committing a heartbeat the controller rechecks the
 previous lease, so a delayed write cannot revive an expired attempt. Each heartbeat uses
-the latest recorded execution start and service state under the registry
+the latest recorded execution start and service state under the attempt
 lock. If a service query starts before the execution deadline and returns
 an active snapshot at or after it, the launcher checks again immediately
-before stopping the unit for exceeding its runtime. A deactivating unit or a worker whose unit has already failed or gone
+before stopping the unit for exceeding its runtime. A deactivating unit
+or a worker whose unit has already failed or gone
 inactive moves to cleanup even if its cgroup is still populated. An inactive
 unit with a queued start job and no worker invocation is still starting.
 Cleanup waits for the job to finish and the cgroup to drain before removing
@@ -648,7 +654,9 @@ cannot grant certification. This also applies to older closed attempts
 without a recorded deadline.
 The independent timer stops abandoned attempts and reconciles local
 resources after verifying that the cgroup is empty. It checks the lease at
-30-second intervals. If it cannot prove quiescence, it leaves the private
+30-second intervals. A busy attempt is deferred to the next sweep so
+other attempts can still be recovered. If it cannot prove quiescence,
+it leaves the private
 files and any retained lock in place for a later check or operator action.
 
 Persistent records live at

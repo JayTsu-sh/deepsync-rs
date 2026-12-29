@@ -603,6 +603,52 @@ class HdfsLabTest(unittest.TestCase):
         sys.modules["hdfs_lab_clickhouse"].start = fixture.start
         return fixture
 
+    def check_queued_heartbeat_during_spawn(self, *, clickhouse):
+        other = "nightly-hdfs-queued"
+        origin = self.now
+        self.controller.claim(other)
+        self.controller.note(other, invocation="queued", stage="lab_lock", test="running")
+        manager = FakeManager(self.controller.unit(other), self.lab_lock)
+        manager.state.update(ActiveState="activating", Job="1")
+        popen = self.prepare_gate()
+        if clickhouse:
+            fixture = self.use_clickhouse_fixture()
+            fixture.time = self.controller.time
+            fixture._bootstrap = Mock()
+        child = popen.return_value
+        child.poll.return_value = child.returncode = 0
+        heartbeat = None
+
+        def spawn(*args, **kwargs):
+            nonlocal heartbeat
+            self.advance(5)
+            heartbeat = pool.submit(self.controller.reconcile, other, launcher=True)
+            try:
+                heartbeat.result(timeout=3)
+            finally:
+                # 创建子进程共耗时 91 秒。另一轮只要能在第 5 秒续租，就仍在有效期内。
+                self.advance(86)
+            return child
+
+        popen.side_effect = spawn
+        with (
+            ThreadPoolExecutor(max_workers=1) as pool,
+            patch.object(self.controller, "systemctl", manager),
+        ):
+            self.assertEqual(self.cli("worker", RUN_ID), 143)
+            popen.assert_called_once()
+            self.assertEqual(heartbeat.result(timeout=3)["lease"], origin + 5)
+            record = self.controller.reconcile(other, launcher=True)
+        self.assertEqual(record["admission"], "open")
+        self.assertEqual(record["lease"], origin + 91)
+        self.assertEqual(manager.commands, [])
+
+    def test_queued_heartbeat_during_gate_spawn(self):
+        self.check_queued_heartbeat_during_spawn(clickhouse=False)
+
+    def test_queued_heartbeat_during_clickhouse_spawn(self):
+        self.check_queued_heartbeat_during_spawn(clickhouse=True)
+
     def check_launch_race(self, *, clickhouse, point):
         popen = self.prepare_gate()
         child = popen.return_value
@@ -612,7 +658,7 @@ class HdfsLabTest(unittest.TestCase):
 
         def cancel():
             # 旧实现没有持锁，取消能在旧状态文件打开后、读取前提交。
-            with (self.state / "registry.lock").open("a+") as other:
+            with (self.state / f".attempt-{RUN_ID}.lock").open("a+") as other:
                 try:
                     fcntl.flock(other, fcntl.LOCK_EX | fcntl.LOCK_NB)
                 except BlockingIOError:
@@ -717,10 +763,10 @@ class HdfsLabTest(unittest.TestCase):
         self.assertEqual(self.assert_withheld()["test"], "failed")
         popen.assert_called_once()
 
-    def test_gate_spawn_failure_releases_registry_lock(self):
+    def test_gate_spawn_failure_releases_attempt_lock(self):
         self.check_spawn_failure(clickhouse=False)
 
-    def test_clickhouse_spawn_failure_releases_registry_lock(self):
+    def test_clickhouse_spawn_failure_releases_attempt_lock(self):
         self.check_spawn_failure(clickhouse=True)
 
     def test_clickhouse_lock_wait_counts_towards_setup_timeout(self):
@@ -758,22 +804,22 @@ class HdfsLabTest(unittest.TestCase):
             patch.object(fixture, "time", clock),
             patch.object(clock, "sleep", side_effect=tick),
             ThreadPoolExecutor(max_workers=1) as pool,
-            self.controller.locked(),
+            self.controller.locked(RUN_ID),
         ):
-            # 竞争者一直持锁。初始化必须在释放注册锁之前返回。
+            # 竞争者一直持锁。初始化必须在释放本轮锁之前返回。
             future = pool.submit(
                 fixture.start, self.root / "db", Path(sys.executable), cancelled,
-                spawn_lock=self.controller.locked,
+                spawn_lock=lambda on_busy: self.controller.locked(RUN_ID, on_busy),
             )
             with self.assertRaises(fixture.StartupCancelled if cancel else fixture.StartupTimeout):
                 future.result(timeout=3)
         popen.assert_not_called()
         self.assertAlmostEqual(self.now, 1000.1 if cancel else 1020)
 
-    def test_clickhouse_times_out_while_registry_is_still_locked(self):
+    def test_clickhouse_times_out_while_attempt_is_still_locked(self):
         self.check_contended_clickhouse(cancel=False)
 
-    def test_clickhouse_cancels_while_registry_is_still_locked(self):
+    def test_clickhouse_cancels_while_attempt_is_still_locked(self):
         self.check_contended_clickhouse(cancel=True)
 
     def test_expiry_during_gate_stage_commit_prevents_spawn(self):
@@ -832,6 +878,27 @@ class HdfsLabTest(unittest.TestCase):
         self.assertEqual(self.record()["test"], "cancelled")
         self.assertEqual(self.record()["stage"], "lab_lock")
         self.assertFalse(self.scratch.exists())
+
+    def test_sweep_defers_only_busy_attempt_and_retries_it_after_unlock(self):
+        self.controller.claim(RUN_ID)
+        self.finish_worker()
+        abandoned = self.state / "zzz-unpublished"
+        abandoned.mkdir()
+        with ThreadPoolExecutor(max_workers=1) as pool, self.controller.locked(RUN_ID):
+            self.assertEqual(pool.submit(self.cli, "sweep").result(timeout=3), 0)
+            self.assertFalse(abandoned.exists())
+            self.assertTrue(self.work.exists())
+        self.assertEqual(self.cli("sweep"), 0)
+        self.assertFalse(self.work.exists())
+        self.assertEqual(self.record()["certification"], "ready")
+
+    def test_registry_is_a_valid_attempt_id_without_colliding_with_legacy_lock(self):
+        with self.controller.locked("registry", self.fail):
+            with (self.state / "registry.lock").open("a+") as legacy:
+                with self.assertRaises(BlockingIOError):
+                    fcntl.flock(legacy, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            with self.controller.locked(RUN_ID, self.fail):
+                pass
 
     def test_sweep_recovers_abandoned_caller_after_lease_expires(self):
         self.controller.claim(RUN_ID)
@@ -1156,7 +1223,7 @@ class HdfsLabTest(unittest.TestCase):
 
         def exit_during_flush(data):
             if self.now == origin + 5 and data["lease"] == self.now:
-                # 主进程已退出，ExecStopPost 尚在等注册锁。
+                # 主进程已退出，ExecStopPost 尚在等本轮锁。
                 self.advance(0.5)
                 self.manager.state["ActiveState"] = "deactivating"
                 return True
