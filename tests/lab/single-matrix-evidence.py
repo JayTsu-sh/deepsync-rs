@@ -448,13 +448,16 @@ def publish(evidence):
             cleanup["nfs40"] = "unknown"
     cells = [read(path) for path in sorted(path for path in evidence.glob("*__*.json") if path.name.count(".") == 1)]
     report.update(status=overall or "completed", cleanup=cleanup, cells=cells, operations=operations)
-    if overall is None:
-        # 独立验收脚本也用于发布前校验。保留失败报告和全部尝试，避免误报成功。
+    # 初次验收失败后，包装脚本还会发布一次收尾结果。保留具体的证据错误。
+    if overall is None or (overall == "failed" and report["phases"] == {"execution": 0, "cleanup": 0}):
         validator = runpy.run_path(str(Path(__file__).with_name("validate-single-process-matrix.py")))
+        check = validator["validate_report" if overall is None else "validate_evidence"]
         try:
-            validator["validate_report"](report, version=report["schema_version"])
-        except (ValueError, TypeError):
+            check(report, version=report["schema_version"])
+        except (ValueError, TypeError) as error:
             report["status"] = "failed"
+            # 校验器的 ValueError 只使用固定文案和核对过的操作名、格子名。
+            report["validation_error"] = str(error) if isinstance(error, ValueError) else "invalid evidence type"
     durable_write(evidence / "matrix.json", report)
 
 

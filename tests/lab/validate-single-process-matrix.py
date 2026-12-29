@@ -184,6 +184,19 @@ def validate_endpoints(cell, cifs, nfs40):
 
 
 def validate_report(report, *, version=4):
+    # 重新生成失败原因，不回显外部报告中提供的诊断文本。
+    if report.get("status") == "completed" or "validation_error" in report:
+        validate_evidence(report, version=version)
+    if report.get("status") != "completed":
+        raise ValueError("matrix run must be completed")
+
+    if report.get("producer_outcome") != "success" or any(
+        report.get(field, "success") != "success" for field in ("lifecycle_outcome", "initial_finalizer_outcome")
+    ):
+        raise ValueError("completed report contradicts phase outcomes")
+
+
+def validate_evidence(report, *, version):
     # 仅恢复既有状态时由发布端指定 v3。独立验收始终要求 v4。
     if version not in (3, 4) or type(report.get("schema_version")) is not int or report["schema_version"] != version:
         raise ValueError(f"schema_version must be {version}")
@@ -195,19 +208,15 @@ def validate_report(report, *, version=4):
         raise ValueError("exact-commit evidence requires a clean source")
     if not SHA.fullmatch(str(report.get("exact_commit", ""))):
         raise ValueError("deepsync exact commit is required")
-    dependency = report.get("dependency_commits", {}).get("data-mover-rs", "")
+    dependencies = report.get("dependency_commits", {})
+    if not isinstance(dependencies, dict):
+        raise ValueError("dependency_commits must be an object")
+    dependency = dependencies.get("data-mover-rs", "")
     if not SHA.fullmatch(str(dependency)):
         raise ValueError("data-mover-rs exact commit is required")
     run_id = report.get("run_id")
     if not isinstance(run_id, str) or not RUN_ID.fullmatch(run_id) or (version == 4 and ".." in run_id):
         raise ValueError("valid run_id is required")
-    if report.get("status") != "completed":
-        raise ValueError("matrix run must be completed")
-
-    if report.get("producer_outcome") != "success" or any(
-        report.get(field, "success") != "success" for field in ("lifecycle_outcome", "initial_finalizer_outcome")
-    ):
-        raise ValueError("completed report contradicts phase outcomes")
     phases = report.get("phases")
     if not isinstance(phases, dict) or any(
         type(phases.get(name)) is not int or phases[name] != 0 for name in ("execution", "cleanup")
@@ -262,6 +271,8 @@ def validate_report(report, *, version=4):
     actual = set()
     artifact_identities = set()
     for index, cell in enumerate(cells):
+        if not isinstance(cell, dict):
+            raise ValueError(f"cell {index} must be an object")
         missing = [field for field in CELL_FIELDS if field not in cell]
         if missing:
             raise ValueError(f"cell {index} is missing fields: {', '.join(missing)}")

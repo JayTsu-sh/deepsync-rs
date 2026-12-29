@@ -873,6 +873,56 @@ class SingleProcessMatrixTest(unittest.TestCase):
             self.assertNotEqual(result.returncode, 0)
             self.assertEqual(json.loads((evidence / "matrix.json").read_text())["status"], "failed")
 
+    def test_invalid_dependency_metadata_does_not_prevent_cleanup(self):
+        with tempfile.TemporaryDirectory() as directory:
+            state = self.write_run_fixture(directory, "finished")
+            evidence = state / "evidence"
+            run = json.loads((state / "run.json").read_text())
+            run.update(dependency_commits=None, phases={"execution": 0, "cleanup": None})
+            (state / "run.json").write_text(json.dumps(run))
+            (evidence / "nfs40.delete.0001.json").unlink()
+            (state / "nfs40-receipt.json").write_text("{}")
+            driver = state / "driver"
+            driver.write_text('#!/bin/sh\ntest "$1" = --delete-nfs40-run\n')
+            driver.chmod(0o700)
+            result = subprocess.run(
+                [str(ROOT / "tests/lab/reconcile-single-process-matrix.sh"), state.name, "--direct", "success"],
+                env={**os.environ, "TS_SINGLE_STATE_ROOT": directory, "TS_SINGLE_INITIAL_CLEANUP": "true"},
+                capture_output=True, text=True, timeout=20,
+            )
+            self.assertNotEqual(result.returncode, 0)
+            self.assertNotIn("Traceback", result.stderr)
+            report = json.loads((evidence / "matrix.json").read_text())
+            self.assertEqual(report["status"], "failed")
+            self.assertEqual(report["cleanup"]["nfs40"], "passed")
+            self.assertEqual(report["phases"]["cleanup"], 0)
+            self.assertIn("dependency_commits", result.stderr)
+
+    def test_validation_error_identifies_endpoint_without_echoing_raw_values(self):
+        with tempfile.TemporaryDirectory() as directory:
+            state = self.write_run_fixture(directory, "finished")
+            evidence = state / "evidence"
+            path = evidence / "local__cifs_fas2750.json"
+            cell = json.loads(path.read_text())
+            cell["destination_cifs_share"] = "do-not-echo"
+            path.write_text(json.dumps(cell))
+            script = str(ROOT / "tests/lab/reconcile-single-process-matrix.sh")
+            env = {**os.environ, "TS_SINGLE_STATE_ROOT": directory}
+            result = subprocess.run([script, state.name, "--direct", "success"], env=env,
+                                    capture_output=True, text=True, timeout=20)
+            expected = "TS-SINGLE/local__cifs_fas2750 destination CIFS share must match the run receipt"
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn(expected, result.stderr)
+            self.assertNotIn("do-not-echo", result.stderr)
+            subprocess.run([script, state.name, "--report-only", "success", "", "failure"],
+                           env=env, check=True, capture_output=True, timeout=15)
+            report = json.loads((evidence / "matrix.json").read_text())
+            self.assertEqual(report["status"], "failed")
+            self.assertEqual(report["validation_error"], expected)
+            report["validation_error"] = "do-not-echo"
+            with self.assertRaisesRegex(ValueError, expected):
+                self.validator.validate_report(report)
+
     def test_report_only_never_certifies_contradictory_evidence(self):
         for change in ("duplicate_claim", "mixed_share", "duplicate_copy"):
             with self.subTest(change=change), tempfile.TemporaryDirectory() as directory:

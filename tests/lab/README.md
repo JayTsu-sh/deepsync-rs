@@ -825,7 +825,10 @@ Reconciliation can still locate an existing run such as `nightly-a..b`.
 It checks the saved repository, mode, run ID and schema (v3 or v4) under the
 run lock before updating evidence. Use `--report-only` to export diagnostics
 without contacting storage. Publication checks a potential success with the
-same rules as independent validation. Recovery uses the recorded schema so a
+same rules as independent validation. Invalid dependency metadata fails
+certification without blocking receipt-verified cleanup. A failed evidence
+check records a redacted `validation_error`. Independent validation recomputes
+the reason from the evidence. Recovery uses the recorded schema so a
 completed v3 run needs no v4 claim or share evidence. Only v4 can pass the
 current certification gate. Other backends retain their own cleanup checks.
 NFSv4.0 deletion requires v4 state, a valid new run ID and verified ownership.
