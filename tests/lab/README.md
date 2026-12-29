@@ -478,8 +478,33 @@ HTTP proxy. Rust 1.95.0 with Clippy and rustfmt must be preinstalled; nightly
 sets `RUSTUP_TOOLCHAIN=1.95.0` and verifies it instead of downloading tools at
 runtime.
 
-The DXN-1 matrix uses the dedicated NFSv4.0 export `/deepsync_nightly`
+The DXN matrix uses the NFSv4.0 export `10.128.135.141:/labenv-nfs`
 and private unversioned bucket `deepsync-rs-nightly-dxn` at `10.131.7.201:8184`.
+The runner must be authorized by the NFS export client allowlist. NFSv4.0
+uses the runner's numeric UID/GID and a separate `ci-<uid>/<run-id>/single-process-matrix`
+directory so root squashing does not change the local fixture owner's identity.
+Immediately before the first transfer using NFSv4.0, the driver exclusively creates
+the run directory and its `single-process-matrix` child. The pinned NFS adapter
+accepts existing directories, so the driver uses the pinned nfs-rs MKDIR operation
+for these two claims. It saves both returned file handles, the run path, export
+and AUTH_SYS identity in the private `nfs40-receipt.json`. A collision or an
+unconfirmed create stops the run. Without a valid receipt, leave the directory
+for inspection. A legacy `nfs40.mount` alone grants no cleanup authority.
+
+Under the run lock, reconciliation checks the claim, every transfer using
+this export and all delete attempts before invoking the driver. It matches the recorded server, export, UID and
+GID to the current run. The driver checks the receipt and looks up each
+directory from the export root. A changed binding blocks deletion. Only the
+verified matrix child is deleted recursively. The run directory must be empty
+before removal, and a fresh lookup must confirm its absence. Keep the shared
+lab lock and exclude other writers during the run. A lookup cannot prevent
+a subsequent external rename. Claim and cleanup each have a 120-second deadline.
+Reconciliation checks the updated history before discarding the receipt,
+including when an earlier process already recorded a successful deletion.
+Transfers must finish before the first delete attempt, even on cancellation.
+Inconsistent evidence blocks NFSv4.0 cleanup and preserves the driver and
+receipt for inspection. Other backends still run their own cleanup checks.
+
 The full `TS-SINGLE` matrix reads the dedicated CIFS identity from
 `LAB_CIFS_NIGHTLY_USERNAME` and `LAB_CIFS_NIGHTLY_PASSWORD`. Nightly and Release
 validation bind these Actions secrets to the matrix and its recovery step. The DXN profile
@@ -557,7 +582,7 @@ boundary.
 The HDFS connector currently does not expose a typed cause for every
 connection-stage failure, so cleanup reports `connection_unknown` when that
 cause is unavailable; operation-stage failures retain their typed class.
-Release checks that the selected ref includes the v2 tunnel, v7 lifecycle, v3 matrix
+Release checks that the selected ref includes the v2 tunnel, v7 lifecycle, v4 matrix
 runner, evidence writer and matching validator before preparing fixtures. Both workflows hold the same lock through
 matrix cleanup. Direct callers can set their own HDFS location, principal,
 configuration directory, keytab, `LAB_HDFS_BASE_PATH` and routing fingerprint.
@@ -637,9 +662,62 @@ matrix covers 64 ordered pairs of Local, NFSv3, NFSv4.0, NFSv4.1, FAS2750 CIFS,
 standard S3, DXN S3, and HDFS. Each cell preloads its source, uses the
 protocol-neutral `Storage + run_local_transfer` path, verifies the copy with
 BLAKE3 and compares the fixture and destination readback SHA-256 digests.
-Nightly and Release require all 64 cells. The latest preload, copy and readback
-attempts must succeed for each cell with the expected endpoints. The latest
-attempts must also confirm CIFS setup and HDFS, CIFS and DXN cleanup.
+Nightly and Release require all 64 cells. Each cell must finish preload,
+copy and readback successfully with the expected endpoints. The latest
+attempts must also confirm CIFS setup and NFSv4.0, HDFS, CIFS and DXN cleanup.
+
+In v4, recovery, publication and independent validation check every transfer
+attempt. Copy can start only after preload succeeds. Readback can start only
+after copy succeeds. Only failed or interrupted transfers can precede a retry,
+and transfers using NFSv4.0 cannot be retried. Check attempts in recorded
+order within each phase. Adjacent attempts can share an end and start time
+but must not overlap. Every finished transfer needs a diagnostics array,
+which can be empty. A later success cannot erase a contradictory record.
+
+Before NFSv4.0 or CIFS cleanup, check the history of each cell involving
+that backend, including its local phases. A stopped run can lack later
+phases. An attempted phase with a missing or unsuccessful prerequisite
+blocks cleanup for that cell's backends. Unrelated cells do not block
+cleanup. Only phases actually using a backend must fall within its
+ownership window.
+
+Matrix report v4 requires exactly one acknowledged NFSv4.0 claim, even when
+CIFS is deferred. Only deletion may be retried for NFSv4.0.
+The report records the NFSv4.0 server, export, UID and GID at startup and
+for each claim, transfer using that export and deletion attempt. Each NFSv4.0
+endpoint fingerprint must match the recorded server and export. File handles
+remain private. Validation uses each operation's timezone-aware `started_at`
+and elapsed `duration_ms` to require that the claim finished before the first
+NFSv4.0 transfer and that every such transfer finished before the first delete
+attempt. Delete retries must follow the recorded attempt order without
+overlap. A successful deletion is final. Only failed or interrupted attempts
+can precede another delete. An interrupted attempt can lack a duration. For each failed delete,
+the publisher and validator derive the cause and write outcome from that
+attempt's exit status and diagnostics. An uncertain write takes precedence
+over an earlier acknowledgement, even after a successful retry. A confirmed
+partial deletion can retain its acknowledgement if no write is uncertain.
+A later failure, including a timeout during unmount, cannot undo a recorded
+directory removal. Once the data directory has been removed, a retry can
+remove the empty run directory. Once the run directory has been removed,
+a retry can only check for absence. Reconciliation passes `--scope-only`
+or `--verify-absent` to the saved driver for these two cases. An older
+driver that rejects the option leaves the run pending for inspection.
+An absence check may fail when connecting to the backend. A native remount
+requires finding the run directory first and contradicts an absence-only retry.
+The driver records the first recursive delete error as it arrives, then
+the first higher-priority denial and any separate session failure. A timeout
+or cancellation retains the diagnostics already emitted. Each finished
+NFSv4.0 operation requires a diagnostics array. An interrupted operation
+can lack an exit code and duration. It retains any complete diagnostic
+events already written, including directory removals. Its overall write
+outcome stays unknown even when a removal was acknowledged. An empty array on a failed delete
+leaves its write outcome unknown. A successful delete can have an empty
+array when the run directory is already absent.
+The validator checks the operation, origin and order of each delete event.
+A successful claim must confirm both directory creations in order. A
+transfer between NFSv4.0 and CIFS must confirm the CIFS cell creation
+on the corresponding endpoint.
+A local preload for an NFSv4.0 destination can precede the claim.
 `TS_SINGLE_DEFER_CIFS=true` runs the 49 non-CIFS pairs as a diagnostic.
 
 Recovery reports retain the producer outcome, the initial finalizer outcome,
@@ -655,9 +733,17 @@ reconciliation; unknown outcomes are omitted and unconfirmed exit codes remain n
 
 Dispatch Release validation from `main`. It defaults to the dispatch commit.
 A supplied branch, commit or tag must resolve to a commit reachable from
-`main` and include `TS-SINGLE lifecycle contract v7`, `tests/lab/run-s3-complete.sh`
+`main` and include `TS-SINGLE lifecycle contract v7`,
+`TS-SINGLE matrix report v4, checks v9`,
+`tests/lab/run-s3-complete.sh`
 and `tests/lab/s3_complete.py`. The job checks the
-selected checkout before starting lab checks or fixture setup. Version 7
+selected checkout before starting lab checks or fixture setup. The producer,
+reconciler, shared operation script, publisher and validator must all carry
+the checks revision.
+This excludes earlier v4 refs that could certify inconsistent ownership,
+retry timing, repeated removals, reversed transfers, blocked cleanup or
+mismatched endpoints. Advance the checks revision together with the final
+implementation and its preflight tests. The JSON schema remains v4. Version 7
 requires `target/release/deepsync` and the `deepsync-single-matrix` evidence
 root. A v6 checkout can still produce the old binary and evidence paths.
 Release runs the slow Complete test with the default-feature CLI, then builds
@@ -677,7 +763,14 @@ HEAD and the resolved data-mover commit from the lockfile before building, then
 checks the source again after building and before finishing. A dirty source
 report has no exact commit and cannot pass validation.
 
-The CIFS profile pins the `deepsync_nightly` share at source `10.128.61.102`
+Upstream Nightly keeps `deepsync_nightly`. The `charkywj/deepsync-rs` fork sets `LAB_CIFS_NIGHTLY_SHARE=ds_fork_ci` in both the
+matrix and recovery steps. Its separate 2 GiB volume has no NFS export rules,
+disables symlinks on the share and grants access only to the configured test
+account. Keep the same share and identity for the entire run, including retries.
+The driver rejects other shares and mismatched identities. The DXN S3 endpoint
+and bucket come from the fork's Actions variables.
+
+With no share override, the CIFS profile pins the `deepsync_nightly` share at source `10.128.61.102`
 and destination `10.128.61.103`. Both LIFs serve the same private namespace.
 Keep the UNIX volume root owned by UID/GID 32001 with mode 0700, restrict the
 share ACL to `USMP_TEST\dsnightly`, and keep `unix_symlink` disabled. The client
@@ -686,7 +779,23 @@ through SMB, alternate exports and local access. Trusted CI uses the shared lab
 lock. Path-based ownership checks depend on this exclusive-writer property.
 
 Before the first CIFS mutation, the driver durably records a receipt with the
-run ID, a random share-relative scope and a private marker token. It records
+run ID, share, a random share-relative scope and a private marker token.
+The public report takes `cifs.share` from this receipt. Each CIFS endpoint's
+`source_cifs_share` or `destination_cifs_share` and its environment fingerprint
+must match that share. Each v4 prepare and claim attempt must identify the
+source endpoint, verification must identify the destination, and each
+delete or read-only confirmation must identify its own role. Diagnostic
+events must match that role and its server. Preparation, claim and
+verification must each occur once, in order. Only a failed or interrupted
+cleanup attempt can be retried on that endpoint. Recovery, publication and
+independent validation check status, exit code and timing for every cleanup
+attempt. Attempts on the same endpoint must follow their recorded order.
+Cleanup on the two endpoints must not overlap. Every transfer attempt using
+CIFS must run between the end of verification and the first cleanup attempt
+on either endpoint. A successful transfer must include one `create_cell`
+acknowledgement per CIFS endpoint in connection order, source first.
+Non-CIFS endpoints must omit CIFS share fields and
+fingerprints, including every endpoint in deferred runs. The driver records
 the create intent before sending the request and the acknowledged exclusive
 scope create before creating the marker. Cell writes require a record of the
 destination's marker verification.
@@ -706,7 +815,16 @@ or prove that a directory appearing later belongs to the run. A collision
 leaves the scope for inspection. If either endpoint denies a cleanup check or
 reports an ownership conflict, including an unexpectedly missing marker, the
 reconciler stops CIFS cleanup on both endpoints. The block survives manual
-and automatic retries. Transport failures and timeouts still allow recovery.
+and automatic retries. For v4, publication also rejects a blocked private
+receipt. Both publication and independent validation check all delete and
+read-only confirmation attempts for permanent refusals, even when the last
+attempt passed. The driver marks a local ownership mismatch with
+`OwnershipConflict` so an existing directory after a late write can still
+be retried. A missing account, blank password or mismatched
+account and share yields `InvalidInput`. A valid pair for a different share
+fails receipt verification. In either case correct the configuration and
+retry with the original receipt.
+Transport failures and timeouts still allow recovery.
 Finalization without two-endpoint verification authorizes only non-recursive
 deletion of the private marker and empty scope.
 
@@ -724,12 +842,24 @@ the shared lab lock from production through reconciliation. A bounded
 the `evidence/` subdirectory on failure and cancellation. It includes operation
 attempts, interrupted or unknown write outcomes, and allowlisted role, phase and
 cause fields. Acknowledged mutations are recorded alongside any later error in
-the same attempt. The private receipt and raw backend output stay on the runner. The pinned
+the same attempt. The private receipt and raw backend output stay on the runner.
+
+For NFSv4.0 and CIFS deletion and read-only confirmation, the supervisor
+writes output to a private `<attempt>.json.pending` file in the run directory,
+outside `evidence/`. After the operation ends, the publisher saves the
+allowlisted diagnostics before removing the private log. If the shell is
+killed, the next reconciliation (including `--report-only`) performs that
+step under the run lock. Preserve pending files until recovery. This protects
+against process termination after output reaches the file. A host power
+loss or a server action whose acknowledgement never reached the runner
+can still leave the result unknown.
+
+The pinned
 data-mover CIFS connector formats SMB connect errors as text. The report
 identifies known SMB statuses and transport errors with `adapter_diagnostic`
 provenance and leaves other connect causes unclassified.
 
-Claim and peer verification each have a 20-second deadline. Cell operations
+CIFS claim and peer verification each have a 20-second deadline. Cell operations
 have 120 seconds, with four seconds after TERM before forced exit. CIFS cell
 preparation checks cancellation before directory creation and stops waiting
 when cancelled. The pinned API cannot withdraw a pending create, so an
@@ -777,6 +907,26 @@ flock --no-fork --wait 60 /tmp/terrasync-lab-tests.lock \
   tests/lab/reconcile-single-process-matrix.sh "$RUN_ID" --direct "" failure ""
 ```
 
+New matrix run IDs and v4 acceptance reports reject consecutive dots.
+Reconciliation can still locate an existing run such as `nightly-a..b`.
+It checks the saved repository, mode, run ID and schema (v3 or v4) under the
+run lock before updating evidence. Use `--report-only` to export diagnostics
+without contacting storage. Publication checks a potential success with the
+same rules as independent validation. Invalid dependency metadata fails
+certification without blocking receipt-verified cleanup. A malformed operation
+record stays on disk and appears as a null entry in the report. It cannot
+authorize cleanup or certify success. Independent backends still apply
+their own ownership and recovery checks. A failed evidence
+check records a redacted `validation_error`. Independent validation recomputes
+the reason from the evidence. Recovery uses the recorded schema so a
+completed v3 run needs no v4 claim or share evidence. Only v4 can pass the
+current certification gate. Other backends retain their own cleanup checks.
+NFSv4.0 deletion requires v4 state, a valid new run ID and verified ownership.
+Number transfer attempts per cell and phase, NFSv4.0 claims and deletes
+per operation, and CIFS cleanup attempts per endpoint consecutively from
+`0001`. A gap blocks the affected backend's recovery and certification.
+New attempts never overwrite an existing record. The state filesystem must support hard links within a directory.
+
 These commands apply to Nightly and Release. Keep the private run state
 across retries and until the cleanup result has been verified.
 
@@ -789,7 +939,7 @@ under its own DXN prefix and records the configured endpoint and bucket in the e
 Each cleanup attempt rechecks bucket versioning before any DXN mutation.
 If a transfer cell fails, the matrix records that failure and continues to
 collect results. The validator requires every active cell and both run phases
-to pass. The v3 `matrix.json` records execution and initial cleanup exit codes
+to pass. The v4 `matrix.json` records execution and initial cleanup exit codes
 independently. The runner replaces it atomically at phase boundaries. A null
 exit code means the corresponding phase has no confirmed result. A backend
 marked `unknown` may have received writes or cleanup requests. Treat an

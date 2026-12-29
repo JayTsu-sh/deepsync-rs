@@ -43,6 +43,8 @@ tempfile      = "3"
 workspace = true
 
 [dev-dependencies]
+# 矩阵通过原生 MKDIR 排他创建并获取目录句柄，版本与 data-mover 保持一致。
+nfs-rs = { git = "https://github.com/JayTsu-sh/nfs-rs", rev = "a54be70a9b4f4b9c8aa11e973cb803a3fb3592a4" }
 tokio = { workspace = true, features = ["test-util"] }
 clickhouse = { version = "0.14.2", features = ["test-util"] }
 serial_test = "3.4.0"

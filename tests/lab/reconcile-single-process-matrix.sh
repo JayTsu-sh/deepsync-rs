@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
+# TS-SINGLE matrix report v4, checks v9
 set -euo pipefail
 umask 077
 source "$(dirname "$0")/single-process-matrix-common.sh"
-matrix_paths "${1:?run id required}"
+matrix_paths "${1:?run id required}" existing
 mode="${2:---direct}"
 producer_outcome="${3:-}"
 lifecycle_outcome="${4:-}"
@@ -38,6 +39,7 @@ lock_wait=130
 if [[ "$mode" == --report-only ]]; then lock_wait=20; fi
 flock --exclusive --wait "$lock_wait" 9
 [[ -f "$state_root/run.json" ]] || exit 0
+schema_version="$(evidence recovery-version "$run_id")"
 
 cleanup_runtime=""
 finish() {
@@ -71,7 +73,44 @@ check_cancelled
 cleanup_runtime="$(mktemp -d "${RUNNER_TEMP:-/tmp}/deepsync-matrix-cleanup.XXXXXXXX")"
 raw_log="$cleanup_runtime/operation.log"
 
+# 恢复和发布使用相同的历史判定。运行锁覆盖检查、执行、重新核验和回执移除。
+cleanup_nfs40() {
+  local action
+  local options=()
+  if [[ -e "$state_root/nfs40.mount" ]]; then
+    echo "Legacy NFSv4.0 mount record cannot establish ownership for $run_id" >&2
+    return 1
+  fi
+  action="$(evidence nfs40-recovery)" || return 1
+  case "$action" in
+    none)
+      [[ ! -e "$TS_SINGLE_NFS40_RECEIPT" ]]
+      return
+      ;;
+    done)
+      # 上次可能在写入成功记录后、移除私有回执前退出。
+      rm -f -- "$TS_SINGLE_NFS40_RECEIPT"
+      return
+      ;;
+    full) ;;
+    scope-only|verify-absent) options=("--$action") ;;
+    *) return 1 ;;
+  esac
+  [[ -s "$TS_SINGLE_NFS40_RECEIPT" ]] && validate_matrix_run_id "$run_id" || return 1
+  check_cancelled
+  record_operation nfs40.delete true 120s nfs40 -- \
+    "$binary" --delete-nfs40-run "$nfs40_mount" "$run_id" "$nfs40_uid" "${options[@]}" || return 1
+  [[ "$(evidence nfs40-recovery)" == done ]] || return 1
+  unlink "$TS_SINGLE_NFS40_RECEIPT" || return 1
+  echo "NFSv4.0 matrix run removed and absence verified"
+}
+
 status=0
+if ! cleanup_nfs40; then
+  echo "NFSv4.0 cleanup unconfirmed for $run_id. Retaining state for inspection." >&2
+  status=1
+fi
+check_cancelled
 if [[ -f "$TS_SINGLE_CIFS_RECEIPT" ]]; then
   cifs_failed=()
   cifs_confirmed=false
@@ -97,6 +136,8 @@ if [[ -f "$TS_SINGLE_CIFS_RECEIPT" ]]; then
     fi
     check_cancelled
   done
+  # 最后一次删除或只读确认也必须核对，不能先丢弃驱动再发现矛盾。
+  evidence cifs-cleanup-allowed || status=1
 elif [[ "$(evidence status cifs.claim.source)" != not_attempted ]]; then
   echo "CIFS reconciliation requires the private receipt for $run_id" >&2
   status=1
@@ -149,6 +190,6 @@ if ! evidence touched hdfs || [[ "$(evidence status hdfs.delete)" == passed ]]; 
 fi
 # 失败或取消继续保留证据，验收必须满足矩阵验证器。
 validation="$(evidence validation)"
-if [[ "$validation" == required ]]; then
+if [[ "$schema_version" == 4 && "$validation" == required ]]; then
   python3 "$repo_root/tests/lab/validate-single-process-matrix.py" "$aggregate"
 fi

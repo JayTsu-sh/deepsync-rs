@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# TS-SINGLE matrix report v3
+# TS-SINGLE matrix report v4, checks v9
 set -euo pipefail
 umask 077
 source "$(dirname "$0")/single-process-matrix-common.sh"
@@ -19,13 +19,14 @@ if [[ "${TS_SINGLE_DEFER_CIFS:-false}" == true ]]; then
   deferred_profiles=(cifs_fas2750)
   cifs_enabled=false
 fi
-export LAB_NFS40_DATA LAB_NFS40_EXPORT LAB_HDFS_FINGERPRINT
+export LAB_HDFS_FINGERPRINT
 export LAB_SOURCE_DATA LAB_DEST_DATA LAB_S3_BUCKET LAB_S3_ACCESS_KEY LAB_S3_SECRET_KEY
 export LAB_DXN_S3_BUCKET LAB_DXN_S3_ENDPOINT LAB_DXN_S3_ACCESS_KEY LAB_DXN_S3_SECRET_KEY
 
 runtime_root="$lab_root/runtime"
 raw_log="$runtime_root/operation.log"
 hdfs_touched=false
+nfs40_claimed=false
 cell_status=0
 watch_matrix_cancellation
 
@@ -145,7 +146,8 @@ profile_root_url() {
   case "$profile" in
     local) printf '%s' "$lab_root" ;;
     nfs3) printf 'nfs://%s%s:/%s?version=3&noresvport=true' "$host" "$LAB_NFS3_EXPORT" "$matrix_prefix" ;;
-    nfs40) printf 'nfs://%s%s:/%s?version=4.0&noresvport=true&uid=0&gid=0' "$LAB_NFS40_DATA" "$LAB_NFS40_EXPORT" "$matrix_prefix" ;;
+    nfs40) printf 'nfs://%s%s:/ci-%s/%s/single-process-matrix?version=4.0&noresvport=true&uid=%s&gid=%s' \
+      "$LAB_NFS40_DATA" "$LAB_NFS40_EXPORT" "$nfs40_uid" "$run_id" "$nfs40_uid" "$nfs40_gid" ;;
     nfs41) printf 'nfs://%s%s:/%s?version=4.1&noresvport=true' "$host" "$LAB_NFS41_EXPORT" "$matrix_prefix" ;;
     s3_standard|s3_dxn) printf '%s' "$matrix_prefix" ;;
     hdfs) printf '%s' "$hdfs_root" ;;
@@ -177,6 +179,15 @@ storage_url() {
 cell_transfer() {
   local operation="$1"
   shift
+  if [[ "$nfs40_claimed" == false && ( "$1" == nfs40 || "$4" == nfs40 ) ]]; then
+    check_cancelled
+    # 仅在排他创建确认后写入，创建结果未知时禁止重试。
+    record_operation nfs40.claim true 120s nfs40 -- \
+      "$binary" --claim-nfs40-run "$nfs40_mount" "$run_id" "$nfs40_uid" || exit "$?"
+    [[ -s "$TS_SINGLE_NFS40_RECEIPT" ]] || exit 1
+    nfs40_claimed=true
+    check_cancelled
+  fi
   record_operation "$operation" true 120s "$1:$2" "$4:$5" -- "$binary" "$@"
 }
 

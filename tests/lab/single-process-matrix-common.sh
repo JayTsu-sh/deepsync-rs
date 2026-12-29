@@ -1,9 +1,19 @@
 #!/usr/bin/env bash
+# TS-SINGLE matrix report v4, checks v9
 source "$(dirname "${BASH_SOURCE[0]}")/common.sh"
+
+validate_matrix_run_id() {
+  validate_run_id "$1" || return
+  # 仅允许按旧规则查找已有状态。矩阵新建和 NFS 删除须满足驱动的目录规则。
+  [[ "${2:-}" == existing || "$1" != *..* ]] || {
+    echo "unsafe matrix run id: $1" >&2
+    return 2
+  }
+}
 
 matrix_paths() {
   run_id="$1"
-  validate_run_id "$run_id"
+  validate_matrix_run_id "$run_id" "${2:-new}" || return
   repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
   lab_root="/tmp/deepsync-lab/$run_id/single-process-matrix"
   state_home="${TS_SINGLE_STATE_ROOT:-$HOME/.local/state/deepsync-single-matrix}"
@@ -11,6 +21,7 @@ matrix_paths() {
   results_root="$state_root/evidence"
   aggregate="$results_root/matrix.json"
   binary="$state_root/driver"
+  export TS_SINGLE_NFS40_RECEIPT="$state_root/nfs40-receipt.json"
   export TS_SINGLE_MATRIX_RUN_ID="$run_id" TS_SINGLE_CIFS_RECEIPT="$state_root/cifs-receipt.json"
   export LAB_CIFS_NIGHTLY_USERNAME LAB_CIFS_NIGHTLY_PASSWORD
   export LAB_HDFS_LOCATION LAB_HDFS_ADMIN_USER LAB_HDFS_CONFIG_DIR LAB_HDFS_KEYTAB
@@ -19,6 +30,10 @@ matrix_paths() {
     unset LAB_HDFS_NAMESPACE_ANCHOR LAB_HDFS_BLOCK_POOL_ID
   fi
   hdfs_scope="${run_id%%-*}-$(printf %s "$run_id" | sha256sum | cut -d' ' -f1)-matrix"
+  export LAB_NFS40_DATA LAB_NFS40_EXPORT
+  nfs40_uid="$(id -u)"
+  nfs40_gid="$(id -g)"
+  nfs40_mount="nfs://$LAB_NFS40_DATA$LAB_NFS40_EXPORT?version=4.0&noresvport=true&uid=$nfs40_uid&gid=$nfs40_gid"
   matrix_prefix="ci/$run_id/single-process-matrix"
 }
 
@@ -65,13 +80,17 @@ record_operation() {
   while [[ "$1" != -- ]]; do endpoints+=("$1"); shift; done
   shift
   attempt="$(evidence begin "$name" "$mutates" "${endpoints[@]}")" || return
-  # 下游原始输出只进入私有临时文件。公开证据仅保留允许列表中的诊断字段。
-  run_bounded "$deadline" "$@" >"$raw_log" 2>&1 || status=$?
+  # 删除确认会约束下一次重试。私有日志按尝试隔离，收尾被强杀后仍可在锁内读取。
+  local output="$raw_log"
+  case "$name" in
+    nfs40.delete|cifs.delete.*) output="$state_root/${attempt##*/}.pending" ;;
+  esac
+  run_bounded "$deadline" "$@" >"$output" 2>&1 || status=$?
   if (( status == 0 )) && [[ "${2:-}" == --delete-verified-hdfs-run ]] &&
-    ! grep -Fxq -- 'HDFS_CLEANUP_VERIFIED' "$raw_log"; then
+    ! grep -Fxq -- 'HDFS_CLEANUP_VERIFIED' "$output"; then
     status=1
   fi
-  evidence finish "$attempt" "$status" "$raw_log" || return
+  evidence finish "$attempt" "$status" "$output" || return
   return "$status"
 }
 

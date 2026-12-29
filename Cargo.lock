@@ -156,6 +156,7 @@ dependencies = [
  "futures",
  "indicatif",
  "licensing",
+ "nfs-rs",
  "reqwest 0.13.4",
  "rustc-hash",
  "rustix",

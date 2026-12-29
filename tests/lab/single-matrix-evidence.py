@@ -1,23 +1,22 @@
 #!/usr/bin/env python3
-# TS-SINGLE matrix report v3
+# TS-SINGLE matrix report v4, checks v9
 """Durable progress and redacted evidence for the single-process lab matrix."""
 
 import hashlib
 import json
 import os
 import re
+import runpy
 import sys
 import tempfile
 import time
 from datetime import UTC, datetime
+from functools import cache
 from pathlib import Path
 
 CIFS_SERVERS = ("10.128.61.102", "10.128.61.103")
 CIFS_SHARE = "deepsync_nightly"
-CLASSES = {
-    "Authentication", "PermissionDenied", "Connectivity", "Timeout", "InvalidInput", "Unsupported",
-    "NotFound", "Conflict", "Capacity", "Corruption", "Protocol", "Throttled", "Cancelled", "Internal",
-}
+CIFS_SHARES = (CIFS_SHARE, "ds_fork_ci")
 OPERATIONS = {
     "Connect", "Traverse", "Observe", "Read", "Prepare", "Write", "Verify", "Publish", "Namespace",
     "Metadata",
@@ -27,14 +26,13 @@ PHASES = {
     "create_scope", "create_marker", "observe_scope", "observe_marker", "observe_data", "check_ownership",
     "delete_data", "delete_marker", "delete_scope", "confirm_absence", "create_cell", "observe_source",
     "cleanup_stage", "Preflight", "Prepare", "Transfer", "Verify", "Publish", "Metadata", "Describe",
-    "Checkpoint",
+    "Checkpoint", "create_parent", "create_data", "disconnect",
 }
 CAUSES = {
     "TimedOut", "ConnectionLost", "SessionInvalidated", "OutcomeUnknown", "smb_logon_rejected",
     "smb_access_denied", "smb_io_timeout", "smb_session_lost", "smb_status", "smb_deadline",
-    "smb_transport",
+    "smb_transport", "OwnershipConflict",
 }
-OUTCOME_ORDER = ("not_indicated", "acknowledged", "published", "changed_or_unknown", "unknown")
 HDFS_GATEWAYS = {"10.128.135.164", "10.128.135.161"}
 HDFS_RETRYABLE = {"Connectivity", "Timeout", "Killed", "Cancelled"}
 HDFS_DELETE_ATTEMPTS = 3
@@ -45,7 +43,7 @@ def read(path):
         return json.load(handle)
 
 
-def durable_write(path, contents):
+def durable_write(path, contents, *, create=False):
     with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent, delete=False) as handle:
         tmp = Path(handle.name)
         try:
@@ -53,7 +51,11 @@ def durable_write(path, contents):
             handle.write("\n")
             handle.flush()
             os.fsync(handle.fileno())
-            os.replace(tmp, path)
+            if create:
+                # 同目录硬链接只发布完整的新记录，目标已存在时绝不覆盖。
+                os.link(tmp, path)
+            else:
+                os.replace(tmp, path)
             sync_directory(path.parent)
         finally:
             tmp.unlink(missing_ok=True)
@@ -67,9 +69,22 @@ def sync_directory(path):
         os.close(directory)
 
 
+def nfs40_route(env):
+    # 只发布挂载所用的公开字段。不得复制挂载 URL、私有回执或文件句柄。
+    server, export = env["LAB_NFS40_DATA"], env["LAB_NFS40_EXPORT"]
+    if not re.fullmatch(r"[a-zA-Z0-9.-]+", server) or not re.fullmatch(r"/[a-zA-Z0-9._/-]*", export):
+        raise ValueError("invalid nfs40 server or export")
+    return server, export
+
+
+def nfs40_identity(env):
+    server, export = nfs40_route(env)
+    return {"server": server, "export": export, "uid": os.geteuid(), "gid": os.getegid()}
+
+
 def init(evidence, run_id, commit, dependency, source_state, profiles, deferred):
-    durable_write(evidence.parent / "run.json", {
-        "schema_version": 3,
+    run = {
+        "schema_version": 4,
         "phases": {"execution": None, "cleanup": None},
         "repository": "JayTsu-sh/deepsync-rs",
         "exact_commit": commit or None,
@@ -81,7 +96,10 @@ def init(evidence, run_id, commit, dependency, source_state, profiles, deferred)
         "deferred_profiles": deferred.split(",") if deferred else [],
         "producer": "running",
         "touched": [],
-    })
+    }
+    if "nfs40" in run["profiles"]:
+        run["nfs40"] = nfs40_identity(os.environ)
+    durable_write(evidence.parent / "run.json", run)
     sync_directory(evidence.parent.parent)
     sync_directory(evidence.parent.parent.parent)
     publish(evidence)
@@ -140,7 +158,15 @@ def hdfs_recovery(evidence, run_id):
         return "blocked"
     deletes = []
     for path in attempt_paths(evidence):
-        attempt = read(path)
+        attempt = read_record(path)
+        if not valid_attempt_header(path, attempt):
+            # 只有文件名和端点都排除 HDFS 时，损坏的旁路证据才不影响恢复。
+            endpoints = attempt.get("endpoints")
+            if ("hdfs" in attempt_name(path) or "hdfs" in str(attempt.get("operation"))
+                    or not isinstance(endpoints, list) or not endpoints
+                    or any(not isinstance(ep, str) or ep.partition(":")[0] == "hdfs" for ep in endpoints)):
+                return "blocked"
+            continue
         if attempt["operation"] == "hdfs.delete":
             deletes.append(attempt)
         elif attempt["status"] != "passed" and any(
@@ -173,9 +199,93 @@ def match_hdfs(evidence, scope, base, anchor, block_pool, driver_sha):
         raise SystemExit("HDFS recovery target or driver differs from the recorded run")
 
 
+def numbered_attempts(evidence, operation):
+    paths = sorted(evidence.glob(f"{operation}.*.json"))
+    for index, path in enumerate(paths, 1):
+        if index > 9999 or path.name != f"{operation}.{index:04d}.json":
+            raise ValueError(f"{operation} requires consecutive attempt numbers starting at 0001")
+    return paths
+
+
+def read_attempts(evidence, version):
+    paths = attempt_paths(evidence)
+    if version == 3:
+        return {path: read_attempt(path) for path in paths}
+    # 先核对文件编号再聚合，避免首条记录丢失后把重试当成首次尝试。
+    transfers = validator()["TRANSFER_ENDPOINTS"]
+    counts = {}
+    records = {}
+    for path in sorted(set(paths).union(evidence.glob("*__*.*.json"))):
+        name = attempt_name(path)
+        if name in transfers:
+            counts[name] = counts.get(name, 0) + 1
+            if path.name != f"{name}.{counts[name]:04d}.json":
+                records[path] = None
+                continue
+        records[path] = read_attempt(path)
+    return records
+
+
+def backend_attempts(evidence, profile, records=None):
+    # 仅隔离无关后端的损坏记录。按文件名推导实际端点，不能让损坏的明细自行排除检查。
+    prefix = "cifs." if profile == "cifs_fas2750" else "nfs40."
+    uses = validator()["cell_uses_profile"]
+    if records is None:
+        records = read_attempts(evidence, 4)
+    operations = []
+    for path, attempt in records.items():
+        name = attempt_name(path)
+        relevant = name.startswith(prefix) or uses(name, profile)
+        if attempt is None:
+            if relevant:
+                raise ValueError(f"{profile} has invalid attempt evidence")
+            continue
+        operations.append(attempt)
+    return operations, validator()["transfer_history"](operations, profile)
+
+
+def nfs40_history(evidence, run, records=None):
+    claims = numbered_attempts(evidence, "nfs40.claim")
+    deletes = numbered_attempts(evidence, "nfs40.delete")
+    if not claims and not deletes:
+        return None
+    if run["schema_version"] != 4:
+        raise ValueError("nfs40 cleanup requires matrix v4")
+    operations, windows = backend_attempts(evidence, "nfs40", records)
+    return validator()["validate_nfs40"](operations, run.get("nfs40"), windows, complete=False)
+
+
+def nfs40_recovery(evidence):
+    run = read(evidence.parent / "run.json")
+    try:
+        history = nfs40_history(evidence, run)
+        if history is None:
+            return "none"
+        if history.action != "done":
+            if nfs40_identity(os.environ) != run["nfs40"]:
+                raise ValueError("nfs40 recovery identity differs from the recorded run")
+            if datetime.now(UTC) <= history.last_end:
+                raise ValueError("nfs40 recovery would overlap a recorded attempt")
+        return history.action
+    except ValueError as error:
+        print(error, file=sys.stderr)
+        return "blocked"
+
+
+def pending_log(path):
+    return path.parent.parent / (path.name + ".pending")
+
+
 def begin(evidence, operation, mutates, *endpoints):
-    files = sorted(evidence.glob(f"{operation}.*.json"))
+    try:
+        files = numbered_attempts(evidence, operation)
+    except ValueError as error:
+        raise SystemExit(str(error)) from None
+    if len(files) >= 9999:
+        raise SystemExit("matrix operation attempt limit reached")
     path = evidence / f"{operation}.{len(files) + 1:04d}.json"
+    if pending_log(path).exists():
+        raise SystemExit("cannot reuse a pending matrix operation")
     status = {
         "operation": operation,
         "endpoints": list(endpoints),
@@ -184,24 +294,36 @@ def begin(evidence, operation, mutates, *endpoints):
         "started_at": datetime.now(UTC).isoformat(),
         "started_ns": time.monotonic_ns(),
     }
-    durable_write(path, status)
+    if any(endpoint.partition(":")[0] == "nfs40" for endpoint in endpoints):
+        status["nfs40"] = nfs40_identity(os.environ)
+    durable_write(path, status, create=True)
     print(path)
 
 
-def redacted_diagnostics(log):
-    rules = {
+@cache
+def validator():
+    return runpy.run_path(str(Path(__file__).with_name("validate-single-process-matrix.py")))
+
+
+@cache
+def diagnostic_rules():
+    return {
         "phase": PHASES,
         "role": {"source", "destination", "orchestration"},
         "endpoint": {None, *CIFS_SERVERS},
-        "class": CLASSES | {None},
+        "class": validator()["FAILURE_CLASSES"] | {None},
         "operation": OPERATIONS | {None},
         "provenance": {"typed", "classified", "adapter_diagnostic", "unclassified"},
         "cause": CAUSES | {None},
-        "write_outcome": OUTCOME_ORDER,
+        "write_outcome": validator()["OUTCOME_ORDER"],
     }
+
+
+def redacted_diagnostics(log):
     with open(log, encoding="utf-8", errors="replace") as handle:
         for line in handle:
             if line.startswith("MATRIX_DIAGNOSTIC="):
+                rules = diagnostic_rules()
                 try:
                     item = json.loads(line.partition("=")[2])
                 except ValueError:
@@ -214,7 +336,7 @@ def redacted_diagnostics(log):
                     yield item
             elif line.startswith("HDFS_CLEANUP_FAILURE="):
                 reason = line.rstrip().partition("=")[2]
-                if reason in CLASSES or reason == "connection_unknown":
+                if reason in validator()["FAILURE_CLASSES"] or reason == "connection_unknown":
                     yield {"class": reason, "operation": "Namespace", "role": "destination"}
 
 
@@ -231,16 +353,21 @@ def finish(path, exit_code, log):
         if status["write_outcome"] == "unknown":
             status["write_outcome"] = "acknowledged"
     else:
-        cause = {124: "Timeout", 137: "Killed", 130: "Cancelled", 143: "Cancelled"}.get(exit_code)
-        cause = cause or next((item["class"] for item in diagnostics if item["class"]), "unclassified")
-        status.update(status="failed", cause=cause)
-        if diagnostics and exit_code not in (124, 130, 137, 143):
-            status["write_outcome"] = max(
-                (item.get("write_outcome", status["write_outcome"]) for item in diagnostics),
-                key=OUTCOME_ORDER.index,
-            )
+        cause, outcome = validator()["failure_summary"](
+            status["operation"], exit_code, diagnostics, status["write_outcome"]
+        )
+        status.update(status="failed", cause=cause, write_outcome=outcome)
         print(f"{status['operation']} failed: {cause} (exit {exit_code})", file=sys.stderr)
     durable_write(path, status)
+    if Path(log) == pending_log(path):
+        Path(log).unlink()
+
+
+def cifs_share(env):
+    share = env.get("LAB_CIFS_NIGHTLY_SHARE", CIFS_SHARE)
+    if share not in CIFS_SHARES:
+        raise ValueError("unknown CIFS matrix share")
+    return share
 
 
 def fingerprint(profile, env):
@@ -248,9 +375,10 @@ def fingerprint(profile, env):
     if profile == "local":
         return "vm102-data-mover-rs/local-filesystem"
     if profile == "nfs40":
-        return f"dxn-nfs40/{env['LAB_NFS40_DATA']}{env['LAB_NFS40_EXPORT']}"
+        server, export = nfs40_route(env)
+        return f"dxn-nfs40/{server}{export}"
     if profile == "cifs_fas2750":
-        return f"fas2750/{'+'.join(CIFS_SERVERS)}/{CIFS_SHARE}"
+        return f"fas2750/{'+'.join(CIFS_SERVERS)}/{cifs_share(env)}"
     if profile == "s3_dxn":
         return f"shared-real-dxn/{env['LAB_DXN_S3_ENDPOINT']}/{env['LAB_DXN_S3_BUCKET']}"
     if profile == "hdfs":
@@ -261,7 +389,7 @@ def fingerprint(profile, env):
 
 def cell(evidence, source, destination, outcome, started, completed, expected, actual):
     name = f"{source}__{destination}.json"
-    durable_write(evidence / name, {
+    entry = {
         "gate_id": f"TS-SINGLE/{source}__{destination}",
         "source_profile": source,
         "destination_profile": destination,
@@ -273,38 +401,74 @@ def cell(evidence, source, destination, outcome, started, completed, expected, a
         "artifact_links": [f"artifact:{name}"],
         "expected_sha256": expected,
         "readback_sha256": actual or None,
-    })
+    }
+    for role, profile in (("source", source), ("destination", destination)):
+        if profile == "cifs_fas2750":
+            entry[f"{role}_cifs_share"] = cifs_share(os.environ)
+    durable_write(evidence / name, entry)
+
+
+def attempt_name(path):
+    return path.name.rsplit(".", 2)[0]
+
+
+def read_record(path):
+    try:
+        record = read(path)
+    except ValueError:
+        return {}
+    return record if isinstance(record, dict) else {}
+
+
+def valid_attempt_header(path, attempt):
+    if attempt.get("operation") != attempt_name(path):
+        return False
+    if attempt.get("status") == "running":
+        # 只有完整的 begin 记录才能转为 interrupted，不能把坏记录修成可重试的中断。
+        return type(attempt.get("started_ns")) is int
+    return attempt.get("status") in ("interrupted", "passed", "failed")
+
+
+def read_attempt(path):
+    # 损坏的记录留在原处，报告保留空位使验收失败。
+    attempt = read_record(path)
+    return attempt if valid_attempt_header(path, attempt) else None
 
 
 def interrupt(evidence):
     for path in attempt_paths(evidence):
-        attempt = read(path)
+        attempt = read_attempt(path)
+        if attempt is None:
+            continue
+        pending = pending_log(path)
         if attempt["status"] == "running":
             attempt.pop("started_ns")
             attempt["status"] = "interrupted"
+            if pending.exists():
+                attempt["diagnostics"] = list(redacted_diagnostics(pending))
             durable_write(path, attempt)
+        # finish 或上一次 interrupt 可能在发布证据后、移除日志前退出。
+        if pending.exists():
+            pending.unlink()
 
 
 def attempt_paths(evidence):
     return sorted(evidence.glob("*.[0-9][0-9][0-9][0-9].json"))
 
 
-def cifs_cleanup_allowed(evidence):
-    if read(evidence.parent / "cifs-receipt.json").get("phase") == "Blocked":
+def cifs_cleanup_allowed(evidence, receipt, version, records=None):
+    if receipt.get("phase") == "Blocked":
         return False
-    # 两个端点共享目录。检查历次清理（含只读复核），不能用后一次成功覆盖拒绝证据。
-    for path in evidence.glob("cifs.delete.*.json"):
-        attempt = read(path)
-        for item in attempt.get("diagnostics", []):
-            if item["class"] in {"Authentication", "PermissionDenied"}:
-                return False
-            # 延迟创建导致的目录残留也会报告 Conflict，仍允许按回执恢复。
-            if item["class"] == "Conflict":
-                if item["phase"] in {"observe_scope", "observe_marker"}:
-                    return False
-                # 创建未确认时，驱动在连接前就拒绝删除，保留双端各自的未知结果。
-                if item["phase"] == "check_ownership" and item["cause"] != "OutcomeUnknown":
-                    return False
+    if version == 3:
+        blocked = validator()["cifs_cleanup_blocked"]
+        deletes = (read_attempt(path) for path in evidence.glob("cifs.delete.*.json"))
+        return not any(attempt is None or blocked(attempt) for attempt in deletes)
+    for role in ("source", "destination"):
+        numbered_attempts(evidence, f"cifs.delete.{role}")
+    operations, windows = backend_attempts(evidence, "cifs_fas2750", records)
+    last = validator()["validate_cifs_history"](operations, windows)
+    if records is None and last is not None and datetime.now(UTC) <= last:
+        raise ValueError("CIFS recovery would overlap a recorded attempt")
     return True
 
 
@@ -359,13 +523,14 @@ def publish(evidence):
     report = read(evidence.parent / "run.json")
     overall = phase_status(report)
     touched = report.pop("touched")
-    for field in ("producer", "workflow_outcome", "hdfs_target", "dxn_target", "hdfs_guard"):
+    for field in ("producer", "workflow_outcome", "hdfs_target", "dxn_target", "hdfs_guard", "validation_error"):
         report.pop(field, None)
-    operations = [read(path) for path in attempt_paths(evidence)]
-    latest = {op["operation"]: op for op in operations}
+    records = read_attempts(evidence, report["schema_version"])
+    operations = list(records.values())
+    latest = {attempt_name(path): item["status"] if item else "failed" for path, item in records.items()}
 
     def status(name):
-        return latest.get(name, {}).get("status", "not_attempted")
+        return latest.get(name, "not_attempted")
 
     def combined(names):
         statuses = {status(name) for name in names}
@@ -396,6 +561,9 @@ def publish(evidence):
         "cleanup": cifs_roles,
     }
 
+    if report["schema_version"] == 4 and ownership.get("share") in CIFS_SHARES:
+        report["cifs"]["share"] = ownership["share"]
+
     def cleanup_result(backend, *operations):
         if backend not in touched:
             return "not_attempted"
@@ -407,19 +575,33 @@ def publish(evidence):
         "s3_dxn": cleanup_result("dxn", "dxn.recheck", "dxn.abort", "dxn.delete", "dxn.verify"),
         "cifs": combined(("cifs.delete.source", "cifs.delete.destination")),
     }
+    history_error = None
+    if report["schema_version"] == 4:
+        try:
+            if not cifs_cleanup_allowed(evidence, ownership, 4, records):
+                cleanup["cifs"] = "failed"
+        except ValueError as error:
+            cleanup["cifs"] = "failed"
+            history_error = str(error)
+        try:
+            history = nfs40_history(evidence, report, records)
+            cleanup["nfs40"] = history.cleanup if history else "not_attempted"
+        except ValueError as error:
+            cleanup["nfs40"] = "unknown" if status("nfs40.delete") == "not_attempted" else "failed"
+            history_error = str(error)
     cells = [read(path) for path in sorted(path for path in evidence.glob("*__*.json") if path.name.count(".") == 1)]
-    required_cleanup = ("hdfs", "s3_dxn") if report["deferred_profiles"] else ("hdfs", "s3_dxn", "cifs")
-    if overall is None:
-        cifs_ready = report["deferred_profiles"] or (ownership and report["cifs"]["setup"] == "passed")
-        overall = "completed" if (
-            report["source_state"] == "clean"
-            and report["phases"] == {"execution": 0, "cleanup": 0}
-            and cifs_ready
-            and all(cleanup[name] == "passed" for name in required_cleanup)
-            and len(cells) == len(report["profiles"]) ** 2
-            and all(item["outcome"] == "passed" for item in cells)
-        ) else "failed"
-    report.update(status=overall, cleanup=cleanup, cells=cells, operations=operations)
+    report.update(status=overall or "completed", cleanup=cleanup, cells=cells, operations=operations)
+    # 初次验收失败后，包装脚本还会发布一次收尾结果。保留具体的证据错误。
+    if overall is None or (overall == "failed" and report["phases"] == {"execution": 0, "cleanup": 0}):
+        check = validator()["validate_report" if overall is None else "validate_evidence"]
+        try:
+            if history_error:
+                raise ValueError(history_error)
+            check(report, version=report["schema_version"])
+        except (ValueError, TypeError) as error:
+            report["status"] = "failed"
+            # 校验器的 ValueError 只使用固定文案和核对过的操作名、格子名。
+            report["validation_error"] = str(error) if isinstance(error, ValueError) else "invalid evidence type"
     durable_write(evidence / "matrix.json", report)
 
 
@@ -428,12 +610,21 @@ def main(args):
     evidence = Path(root)
     if command == "init":
         init(evidence, *values)
+    elif command == "recovery-version":
+        run = read(evidence.parent / "run.json")
+        version = run.get("schema_version")
+        if (type(version) is not int or version not in (3, 4) or run.get("run_id") != values[0]
+                or run.get("repository") != "JayTsu-sh/deepsync-rs" or run.get("mode") != "deepsync_single_process"):
+            raise SystemExit("matrix recovery requires a matching run and known schema")
+        print(version)
     elif command == "phase":
         record_phase(evidence, *values)
     elif command == "mark":
         mark(evidence, *values)
     elif command == "register-hdfs":
         register_hdfs(evidence, *values)
+    elif command == "nfs40-recovery":
+        print(nfs40_recovery(evidence))
     elif command == "hdfs-recovery":
         print(hdfs_recovery(evidence, *values))
     elif command == "match-hdfs":
@@ -450,14 +641,28 @@ def main(args):
         publish(evidence)
     elif command == "validation":
         run = read(evidence.parent / "run.json")
-        print("required" if phase_status(run) is None else "skipped")
+        required = phase_status(run) is None
+        # v3 只由发布端按原版本验收，直接恢复仍须返回验收失败。
+        if required and run["schema_version"] == 3 and read(evidence / "matrix.json").get("status") != "completed":
+            raise SystemExit("legacy matrix report failed validation")
+        print("required" if required else "skipped")
     elif command == "interrupt":
         interrupt(evidence)
     elif command == "cifs-cleanup-allowed":
-        sys.exit(not cifs_cleanup_allowed(evidence))
+        receipt = read(evidence.parent / "cifs-receipt.json")
+        version = read(evidence.parent / "run.json")["schema_version"]
+        try:
+            sys.exit(not cifs_cleanup_allowed(evidence, receipt, version))
+        except ValueError as error:
+            raise SystemExit(str(error)) from None
     elif command in {"status", "retryable"}:
         latest = sorted(evidence.glob(f"{values[0]}.*.json"))
-        attempt = read(latest[-1]) if latest else {}
+        attempt = read_attempt(latest[-1]) if latest else {}
+        if attempt is None:
+            if command == "retryable":
+                sys.exit(1)
+            print("invalid")
+            return
         if command == "status":
             print(attempt.get("status", "not_attempted"))
         else:
