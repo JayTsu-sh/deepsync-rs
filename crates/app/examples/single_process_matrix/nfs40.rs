@@ -54,7 +54,13 @@ impl Receipt {
     }
 }
 
-fn native_cause(error: &NfsError) -> Cause {
+fn native_cause(mut error: &NfsError) -> Cause {
+    // 复合请求可能已经创建目录，后续操作的拒绝原因与写入是否生效需分别保留。
+    let mut uncertain = false;
+    while let Some(outcome) = error.operation_outcome() {
+        uncertain |= outcome.outcome == OperationOutcome::Uncertain;
+        error = &outcome.source;
+    }
     let transport = error.transport_error_kind();
     let unreachable = matches!(
         transport,
@@ -81,10 +87,7 @@ fn native_cause(error: &NfsError) -> Cause {
         NfsError::InvalidInput(_) => FailureClass::InvalidInput,
         _ => FailureClass::Protocol,
     };
-    if error
-        .operation_outcome()
-        .is_some_and(|outcome| outcome.outcome == OperationOutcome::Uncertain)
-    {
+    if uncertain {
         Cause::unknown_outcome(class)
     } else {
         Cause::class(class)
@@ -360,7 +363,10 @@ mod tests {
     use data_mover::storage::{
         BackendConnectError, DeleteTreeCompletion, ListRequest, ListingStream, SourceDescriptor,
     };
-    use nfs_rs::{NFSVersion, RequestContext, RetryExhaustion, ServerBusyError};
+    use nfs_rs::{
+        NFSVersion, OperationClass, OperationOutcomeError, RecoveryAction, RequestContext, RetryExhaustion,
+        ServerBusyError,
+    };
     use tempfile::{TempDir, tempdir};
 
     use super::*;
@@ -417,6 +423,41 @@ mod tests {
             .filter_map(|line| line.strip_prefix("MATRIX_DIAGNOSTIC="))
             .map(serde_json::from_str)
             .collect::<Result<Vec<_>, _>>()?)
+    }
+
+    #[test]
+    fn compound_create_preserves_status_and_uncertain_outcome() -> TestResult {
+        let cases = [
+            (Nfs4ErrorCode::NFS4ERR_ACCESS, "PermissionDenied"),
+            (Nfs4ErrorCode::NFS4ERR_WRONGSEC, "Authentication"),
+            (Nfs4ErrorCode::NFS4ERR_DQUOT, "Capacity"),
+        ];
+        if env::var_os(CHILD).is_some() {
+            // CREATE 已成功，后续 GETFH 或 GETATTR 失败。客户端保留了失败状态。
+            for (code, _) in cases {
+                let error = NfsError::OperationOutcome(Box::new(OperationOutcomeError::new(
+                    OperationOutcome::Uncertain,
+                    OperationClass::ReplaySensitive,
+                    RecoveryAction::VerifyThenResume,
+                    RequestContext {
+                        operation: "mkdir".into(),
+                        protocol: NFSVersion::NFSv4p0,
+                        request_id: None,
+                    },
+                    NfsError::Nfs4(code),
+                )));
+                at::<(), _>("create_scope", Err(error)).unwrap_err();
+            }
+            return Ok(());
+        }
+        let events = diagnostics_from("nfs40::tests::compound_create_preserves_status_and_uncertain_outcome")?;
+        assert_eq!(events.len(), cases.len());
+        for (event, (_, class)) in events.iter().zip(cases) {
+            assert_eq!(event["class"], class);
+            assert_eq!(event["cause"], "OutcomeUnknown");
+            assert_eq!(event["write_outcome"], "unknown");
+        }
+        Ok(())
     }
 
     #[test]
