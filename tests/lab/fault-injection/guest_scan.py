@@ -7,6 +7,7 @@ import re
 import socket
 import subprocess
 import sys
+import time
 import urllib.request
 import urllib.error
 
@@ -34,15 +35,21 @@ class Guest:
             data=f"INSERT INTO {db}.fi_probe VALUES (1)".encode(),
             headers={"X-ClickHouse-User": db, "X-ClickHouse-Key": password})
         try:
-            with urllib.request.urlopen(req, timeout=12) as response:
+            with urllib.request.urlopen(req, timeout=25) as response:
                 require(response.status == 200, "probe write")
         except TimeoutError:
             # A Keeper election may delay the reply after commit. This table was
             # empty at lease creation. Never replay the insert or accept duplicates.
             print("probe write timed out, checking isolated table", file=sys.stderr)
-        req.data = f"SELECT count() FROM {db}.fi_probe".encode()
-        with urllib.request.urlopen(req, timeout=12) as response:
-            require(response.read().strip() == b"1", "probe read")
+        read = urllib.request.Request(self.url, data=f"SELECT count() FROM {db}.fi_probe".encode(),
+                                      headers=req.headers)
+        for attempt in range(4):
+            with urllib.request.urlopen(read, timeout=3) as response:
+                count = response.read().strip()
+            if count == b"1":
+                break
+            require(count == b"0" and attempt < 3, "probe read")
+            time.sleep(1)
         print(json.dumps(dict(probe=True)), flush=True)
         require(sys.stdin.readline().strip() == "start", "start barrier")
 

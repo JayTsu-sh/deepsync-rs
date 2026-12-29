@@ -51,10 +51,24 @@ class GuestTest(unittest.TestCase):
             with patch("sys.stdin", StringIO("inject\nstart\n")), patch("sys.stdout", StringIO()), \
                     patch.dict(os.environ, FI_CH_SESSION="fixture"), \
                     patch("guest_scan.Path.read_text", return_value="db\nfixture\n"), \
-                    patch("guest_scan.urllib.request.urlopen", side_effect=[TimeoutError(), reply]) as send:
+                    patch("time.sleep"), patch("guest_scan.urllib.request.urlopen", side_effect=[TimeoutError()] + [reply] * 4) as send:
                 if count == b"1":
                     guest.before_start(None, guest.db)
                 else:
                     with self.assertRaisesRegex(ValueError, "probe read"):
                         guest.before_start(None, guest.db)
-                self.assertEqual(send.call_count, 2)
+                self.assertEqual(send.call_count, 5 if count == b"0" else 2)
+
+    def test_delayed_insert_does_not_replay_after_zero_count(self):
+        import os
+        from unittest.mock import MagicMock
+        guest = Guest("fi8_0123456789ab", "inject", "10.42.1.3")
+        pending, committed = MagicMock(), MagicMock()
+        pending.__enter__.return_value.read.return_value = b"0"
+        committed.__enter__.return_value.read.return_value = b"1"
+        with patch("sys.stdin", StringIO("inject\nstart\n")), patch("sys.stdout", StringIO()), \
+                patch.dict(os.environ, FI_CH_SESSION="fixture"), patch("time.sleep"), \
+                patch("guest_scan.Path.read_text", return_value="db\nfixture\n"), \
+                patch("guest_scan.urllib.request.urlopen", side_effect=[TimeoutError(), pending, committed]) as send:
+            guest.before_start(None, guest.db)
+        self.assertEqual([c.args[0].data.split()[0] for c in send.call_args_list], [b"INSERT", b"SELECT", b"SELECT"])
