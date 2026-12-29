@@ -17,6 +17,11 @@ impl Cause {
         self.class
     }
 
+    pub(super) fn with_operation(mut self, operation: Operation) -> Self {
+        self.operation = Some(operation);
+        self
+    }
+
     pub(super) fn class(class: FailureClass) -> Self {
         Self {
             class: Some(class),

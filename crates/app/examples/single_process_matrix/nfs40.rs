@@ -1,4 +1,5 @@
 //! NFSv4.0 矩阵运行目录的排他创建、归属核验和清理。
+use std::error::Error;
 use std::fs::File;
 use std::io::ErrorKind;
 use std::num::NonZeroUsize;
@@ -69,6 +70,8 @@ fn native_cause(error: &NfsError) -> Cause {
         error if error.is_not_found() => FailureClass::NotFound,
         _ if transport == Some(ErrorKind::TimedOut) => FailureClass::Timeout,
         _ if unreachable || error.is_connection_lost() => FailureClass::Connectivity,
+        _ if transport == Some(ErrorKind::PermissionDenied) => FailureClass::PermissionDenied,
+        NfsError::Nfs4(Nfs4ErrorCode::NFS4ERR_WRONGSEC) => FailureClass::Authentication,
         NfsError::Nfs4(Nfs4ErrorCode::NFS4ERR_ACCESS | Nfs4ErrorCode::NFS4ERR_PERM | Nfs4ErrorCode::NFS4ERR_ROFS) => {
             FailureClass::PermissionDenied
         }
@@ -90,18 +93,30 @@ fn at<T, E: Into<MatrixError>>(phase: &'static str, result: Result<T, E>) -> Res
     result.map_err(Into::into).inspect_err(|error| {
         let cause = match error {
             MatrixError::NfsNative(error) => native_cause(error),
-            MatrixError::BackendConnect(error) => Cause::connect(error, false),
+            MatrixError::BackendConnect(error) => {
+                // 首次清理挂载经 data-mover。只细化兜底的 Protocol，保留其他已分类的会话错误。
+                if let Some(session) = error.session_failure()
+                    && session.class() == FailureClass::Protocol
+                    && let Some(native) = session.source().and_then(|source| source.downcast_ref::<NfsError>())
+                {
+                    native_cause(native).with_operation(session.operation())
+                } else {
+                    Cause::connect(error, false)
+                }
+            }
             MatrixError::Role(error) => Cause::role(error),
             MatrixError::DeleteTree(DeleteTreeTerminalFailure::Session(error)) => Cause::session(error),
             MatrixError::NfsOwnership => Cause::class(FailureClass::Conflict),
             MatrixError::Cancelled => Cause::class(FailureClass::Cancelled),
             _ => Cause::class(FailureClass::Internal),
         };
-        // 递归清理可能已删除部分条目。单次请求则由客户端区分确定失败与结果未知。
-        let outcome = if phase == "delete_data" {
-            "unknown"
-        } else {
-            "not_indicated"
+        // nfs-rs 的 mkdir 在 CREATE 后再做 SETATTR，失败时不返回补偿删除的结果。
+        // 明确的重名冲突未创建目录，其他创建错误不能排除已写入。
+        let outcome = match phase {
+            "create_parent" | "create_scope" | "create_data"
+                if !matches!(error, MatrixError::NfsNative(native) if native.is_exist()) => "unknown",
+            "delete_data" => "unknown",
+            _ => "not_indicated",
         };
         record(phase, "destination", None, cause, outcome);
     })
@@ -249,13 +264,16 @@ pub(super) async fn run(command: &str, mount: &str, run: &str, uid: u32, receipt
 
 #[cfg(all(test, unix))]
 mod tests {
+    use std::env;
     use std::fs;
     use std::path::PathBuf;
+    use std::process::Command;
     use std::sync::Arc;
     use std::time::Duration;
 
     use async_trait::async_trait;
-    use data_mover::storage::{ListRequest, ListingStream, SourceDescriptor};
+    use data_mover::model::{BackendKind, BackendSessionFailure, Operation, Transience};
+    use data_mover::storage::{BackendConnectError, ListRequest, ListingStream, SourceDescriptor};
     use nfs_rs::{NFSVersion, RequestContext, RetryExhaustion, ServerBusyError};
     use tempfile::{TempDir, tempdir};
 
@@ -278,6 +296,78 @@ mod tests {
         }
         let timeout = native_cause(&NfsError::Io(ErrorKind::TimedOut.into()));
         assert_eq!(timeout.failure_class(), Some(FailureClass::Timeout));
+    }
+
+    #[test]
+    fn native_denials_preserve_their_class() {
+        let denied = NfsError::Io(ErrorKind::PermissionDenied.into());
+        assert_eq!(
+            native_cause(&denied).failure_class(),
+            Some(FailureClass::PermissionDenied)
+        );
+        let wrong_security = NfsError::Nfs4(Nfs4ErrorCode::NFS4ERR_WRONGSEC);
+        assert_eq!(
+            native_cause(&wrong_security).failure_class(),
+            Some(FailureClass::Authentication)
+        );
+    }
+
+    #[derive(Debug, thiserror::Error)]
+    #[error("private mount detail")]
+    struct MountDiagnostic(#[source] NfsError);
+
+    #[test]
+    fn claim_and_cleanup_diagnostics_preserve_mutation_and_transport_evidence() -> TestResult {
+        const CHILD: &str = "MATRIX_NFS_DIAGNOSTIC_CHILD";
+        if env::var_os(CHILD).is_some() {
+            // MKDIR 已创建目录，SETATTR 被拒。客户端不返回补偿删除的结果。
+            for phase in ["create_parent", "create_scope", "create_data"] {
+                let denied = NfsError::Nfs4(Nfs4ErrorCode::NFS4ERR_ACCESS);
+                at::<(), _>(phase, Err(denied)).unwrap_err();
+            }
+            let collision = NfsError::Nfs4(Nfs4ErrorCode::NFS4ERR_EXIST);
+            at::<(), _>("create_scope", Err(collision)).unwrap_err();
+            acknowledged("create_scope");
+            at::<(), _>("create_data", Err(NfsError::Xdr("private response".into()))).unwrap_err();
+
+            // 锁定适配器在首次挂载时把不可达包装为 Protocol，原始类型仍在诊断链中。
+            let session = BackendSessionFailure::new(
+                Operation::Connect,
+                FailureClass::Protocol,
+                Transience::Unknown,
+                MountDiagnostic(NfsError::Io(ErrorKind::HostUnreachable.into())),
+            )?;
+            let mount = BackendConnectError::from_roles(BackendKind::Nfs, &session);
+            at::<(), _>("connect", Err(mount)).unwrap_err();
+            return Ok(());
+        }
+        let output = Command::new(env::current_exe()?)
+            .args([
+                "--exact",
+                "nfs40::tests::claim_and_cleanup_diagnostics_preserve_mutation_and_transport_evidence",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .output()?;
+        assert!(output.status.success());
+        let stderr = String::from_utf8(output.stderr)?;
+        assert!(!stderr.contains("private"));
+        let events = stderr
+            .lines()
+            .filter_map(|line| line.strip_prefix("MATRIX_DIAGNOSTIC="))
+            .map(serde_json::from_str::<serde_json::Value>)
+            .collect::<Result<Vec<_>, _>>()?;
+        assert_eq!(events.len(), 7);
+        for event in &events[..3] {
+            assert_eq!(event["class"], "PermissionDenied");
+            assert_eq!(event["write_outcome"], "unknown");
+        }
+        assert_eq!(events[3]["write_outcome"], "not_indicated");
+        assert_eq!(events[4]["write_outcome"], "acknowledged");
+        assert_eq!(events[5]["write_outcome"], "unknown");
+        assert_eq!(events[6]["class"], "Connectivity");
+        assert_eq!(events[6]["operation"], "Connect");
+        Ok(())
     }
 
     #[test]
