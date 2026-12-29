@@ -8,6 +8,7 @@ import socket
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -577,6 +578,7 @@ class HdfsLabTest(unittest.TestCase):
         self.manager.state.update(ActiveState="active")
         self.scratch_root.mkdir(mode=0o700)
         (self.root / "clickhouse.sha256").write_text("approved")
+        (self.root / "evidence-matrix.json").write_bytes((LAB / "evidence-matrix.json").read_bytes())
         binary = Mock()
         binary.stat.return_value = SimpleNamespace(st_uid=0, st_mode=0o755)
         server = Mock()
@@ -590,6 +592,189 @@ class HdfsLabTest(unittest.TestCase):
             sys.modules["hdfs_lab_clickhouse"], "start", return_value=(server, {})
         ))
         return self.enterContext(patch.object(self.controller.subprocess, "Popen"))
+
+    def use_clickhouse_fixture(self):
+        spec = importlib.util.spec_from_file_location(
+            "fixture", LAB / "hdfs_lab_clickhouse.py"
+        )
+        fixture = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(fixture)
+        self.controller.CLICKHOUSE.resolve.return_value = self.root / "clickhouse"
+        sys.modules["hdfs_lab_clickhouse"].start = fixture.start
+        return fixture
+
+    def check_launch_race(self, *, clickhouse, point):
+        popen = self.prepare_gate()
+        child = popen.return_value
+        order = []
+        pool = self.enterContext(ThreadPoolExecutor(max_workers=1))
+        contended = threading.Event()
+
+        def cancel():
+            # 旧实现没有持锁，取消能在旧状态文件打开后、读取前提交。
+            with (self.state / "registry.lock").open("a+") as other:
+                try:
+                    fcntl.flock(other, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    contended.set()
+            self.controller.reconcile(RUN_ID, cancelled=lambda: True)
+            order.append("closed")
+            contended.set()
+
+        def compete():
+            nonlocal future
+            future = pool.submit(cancel)
+            self.assertTrue(contended.wait(timeout=3))
+
+        future = None
+
+        def arm():
+            if point == "before_read":
+                compete()
+            elif point == "during_read":
+                self.during_next_state_read(compete)
+
+        def spawn(*args, **kwargs):
+            if point == "during_spawn":
+                compete()
+            order.append("spawn-" + self.record()["admission"])
+            return child
+
+        popen.side_effect = spawn
+        if clickhouse:
+            fixture = self.use_clickhouse_fixture()
+            configure = fixture._configure
+            bootstrap = fixture._bootstrap
+
+            def prepare(*args):
+                config = configure(*args)
+                arm()
+                return config
+
+            def after_spawn(*args):
+                future.result(timeout=3)
+                return bootstrap(*args)
+
+            self.enterContext(patch.object(fixture, "_configure", prepare))
+            self.enterContext(patch.object(fixture, "_bootstrap", after_spawn))
+        else:
+            original = Path.open
+
+            def open_log(path, *args, **kwargs):
+                stream = original(path, *args, **kwargs)
+                if path.name == "gate.log":
+                    arm()
+                return stream
+
+            def poll():
+                future.result(timeout=3)
+                child.returncode = -15 if child.terminate.called else None
+                return child.returncode
+
+            child.poll.side_effect = poll
+            self.enterContext(patch.object(Path, "open", open_log))
+
+        self.assertEqual(self.cli("worker", RUN_ID), 143)
+        future.result(timeout=3)
+        cancel_first = point == "before_read"
+        self.assertEqual(order, ["closed"] if cancel_first else ["spawn-open", "closed"])
+        self.assertEqual(child.terminate.call_count, int(not cancel_first))
+        self.assertTrue(self.record()["cancel_requested"])
+        self.assertEqual(self.record()["test"], "cancelled")
+        self.worker_state(populated=False, active="failed")
+        self.assertEqual(self.cli("sweep"), 0)
+        self.assertEqual(self.reconcile("--cancel"), 0)
+        self.assert_withheld()
+        self.assertEqual(popen.call_count, int(not cancel_first))
+
+    def test_gate_cancel_during_final_read_serializes_with_spawn(self):
+        self.check_launch_race(clickhouse=False, point="during_read")
+
+    def test_clickhouse_cancel_during_final_read_serializes_with_spawn(self):
+        self.check_launch_race(clickhouse=True, point="during_read")
+
+    def test_gate_cancel_before_final_read_prevents_spawn(self):
+        self.check_launch_race(clickhouse=False, point="before_read")
+
+    def test_clickhouse_cancel_before_final_read_prevents_spawn(self):
+        self.check_launch_race(clickhouse=True, point="before_read")
+
+    def test_gate_cancel_during_spawn_waits_for_dispatch(self):
+        self.check_launch_race(clickhouse=False, point="during_spawn")
+
+    def test_clickhouse_cancel_during_spawn_waits_for_dispatch(self):
+        self.check_launch_race(clickhouse=True, point="during_spawn")
+
+    def check_spawn_failure(self, *, clickhouse):
+        popen = self.prepare_gate()
+        if clickhouse:
+            self.use_clickhouse_fixture()
+        popen.side_effect = PermissionError("fixture")
+        self.assertEqual(self.cli("worker", RUN_ID), 1)
+        self.assertEqual(self.record()["reason"], "PermissionError")
+        self.worker_state(populated=False, active="failed")
+        self.assertEqual(self.reconcile(), 0)
+        self.assertEqual(self.assert_withheld()["test"], "failed")
+        popen.assert_called_once()
+
+    def test_gate_spawn_failure_releases_registry_lock(self):
+        self.check_spawn_failure(clickhouse=False)
+
+    def test_clickhouse_spawn_failure_releases_registry_lock(self):
+        self.check_spawn_failure(clickhouse=True)
+
+    def test_clickhouse_lock_wait_counts_towards_setup_timeout(self):
+        popen = self.prepare_gate()
+        fixture = self.use_clickhouse_fixture()
+        flock = fcntl.flock
+
+        def delay_after_config(fd, operation):
+            if (self.scratch / "clickhouse/config/config.xml").exists():
+                self.advance(21)
+            return flock(fd, operation)
+
+        with (
+            patch.object(fixture, "time", self.controller.time),
+            patch.object(fcntl, "flock", side_effect=delay_after_config),
+        ):
+            self.assertEqual(self.cli("worker", RUN_ID), 1)
+        self.assertEqual(self.record()["reason"], "StartupTimeout")
+        popen.assert_not_called()
+
+    def check_contended_clickhouse(self, *, cancel):
+        popen = self.prepare_gate()
+        fixture = self.use_clickhouse_fixture()
+        clock = self.controller.time
+        waited = threading.Event()
+
+        def tick(seconds):
+            self.advance(seconds)
+            waited.set()
+
+        def cancelled():
+            return cancel and waited.is_set()
+
+        with (
+            patch.object(fixture, "time", clock),
+            patch.object(clock, "sleep", side_effect=tick),
+            ThreadPoolExecutor(max_workers=1) as pool,
+            self.controller.locked(),
+        ):
+            # 竞争者一直持锁。初始化必须在释放注册锁之前返回。
+            future = pool.submit(
+                fixture.start, self.root / "db", Path(sys.executable), cancelled,
+                spawn_lock=self.controller.locked,
+            )
+            with self.assertRaises(fixture.StartupCancelled if cancel else fixture.StartupTimeout):
+                future.result(timeout=3)
+        popen.assert_not_called()
+        self.assertAlmostEqual(self.now, 1000.1 if cancel else 1020)
+
+    def test_clickhouse_times_out_while_registry_is_still_locked(self):
+        self.check_contended_clickhouse(cancel=False)
+
+    def test_clickhouse_cancels_while_registry_is_still_locked(self):
+        self.check_contended_clickhouse(cancel=True)
 
     def test_expiry_during_gate_stage_commit_prevents_spawn(self):
         popen = self.prepare_gate()

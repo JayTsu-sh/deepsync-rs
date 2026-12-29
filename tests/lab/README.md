@@ -618,7 +618,14 @@ the 90-second lease. It keeps the five-second heartbeat during shutdown,
 even though admission is closed and cleanup is polled every second.
 Manual reconciliation, duplicate launches and background sweeps cannot renew it.
 The worker checks that lease while queuing, before readiness and during
-execution. Before committing a heartbeat the controller rechecks the
+execution. It holds the registry lock across the final admission check
+and process creation for both ClickHouse and the HDFS tunnel. Once a
+controller closes admission, neither child can be launched. If launch
+wins the lock, cancellation stops the existing process through the worker
+and its cgroup. Waiting for the lock counts against the ClickHouse setup
+deadline. Database setup and child waits run outside the lock. A slow
+process creation can delay cancellation before admission closes.
+Before committing a heartbeat the controller rechecks the
 previous lease, so a delayed write cannot revive an expired attempt. Each heartbeat uses
 the latest recorded execution start and service state under the registry
 lock. A deactivating unit or a worker whose unit has already failed or gone

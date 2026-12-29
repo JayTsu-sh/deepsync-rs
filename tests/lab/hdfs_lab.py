@@ -240,7 +240,7 @@ def quiescent(state, record):
 
 
 @contextlib.contextmanager
-def locked():
+def locked(on_busy=None):
     STATE.mkdir(parents=True, mode=0o700, exist_ok=True)
     st = STATE.lstat()
     if not stat.S_ISDIR(st.st_mode) or st.st_uid != os.getuid() or st.st_mode & 0o077:
@@ -248,7 +248,16 @@ def locked():
             "expected a private, runner-owned persistent state directory"
         )
     with (STATE / "registry.lock").open("a+") as stream:
-        fcntl.flock(stream, fcntl.LOCK_EX)
+        if on_busy is None:
+            fcntl.flock(stream, fcntl.LOCK_EX)
+        else:
+            # 启动子进程时，等待注册锁也必须响应取消和阶段期限。
+            while True:
+                try:
+                    fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except BlockingIOError:
+                    on_busy()
         yield
 
 
@@ -525,6 +534,11 @@ def worker(run_id):
     def cancelled():
         return read_admitted() is None
 
+    def wait_for_gate_lock():
+        if cancelled():
+            raise InterruptedError("HDFS gate launch cancelled")
+        time.sleep(0.1)
+
     for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
         signal.signal(sig, cancel)
     with locked():
@@ -569,7 +583,9 @@ def worker(run_id):
                 "ClickHouse binary differs from the approved installation"
             )
         note(run_id, clickhouse_sha256=digest)
-        server, database = start(scratch / "clickhouse", CLICKHOUSE, cancelled)
+        server, database = start(
+            scratch / "clickhouse", CLICKHOUSE, cancelled, spawn_lock=locked
+        )
         if cancelled():
             note(run_id, test="cancelled")
             return 143
@@ -589,23 +605,25 @@ def worker(run_id):
             DATA_MOVER_CANDIDATE=record["data_mover_candidate"],
         )
         note(run_id, stage="hdfs_gate", hdfs_cleanup="unknown")
-        with (scratch / "gate.log").open("wb") as log:
-            # 阶段记录落盘和打开日志都可能阻塞，启动外部操作前重新核验。
-            if cancelled():
-                note(run_id, test="cancelled")
-                return 143
-            gate = subprocess.Popen(
-                [
-                    str(work / "with-hdfs-tunnel.sh"),
-                    str(work / "run-hdfs-e2e.sh"),
-                    run_id,
-                ],
-                env=env,
-                cwd=work,
-                stdin=subprocess.DEVNULL,
-                stdout=log,
-                stderr=log,
-            )
+        # 与关闭准入共用注册锁。只保护最后一次读取和创建进程，等待和 note 必须在锁外。
+        gate = None
+        with (scratch / "gate.log").open("wb") as log, locked(wait_for_gate_lock):
+            if not cancelled():
+                gate = subprocess.Popen(
+                    [
+                        str(work / "with-hdfs-tunnel.sh"),
+                        str(work / "run-hdfs-e2e.sh"),
+                        run_id,
+                    ],
+                    env=env,
+                    cwd=work,
+                    stdin=subprocess.DEVNULL,
+                    stdout=log,
+                    stderr=log,
+                )
+        if gate is None:
+            note(run_id, test="cancelled")
+            return 143
         stop_deadline = None
         while gate.poll() is None:
             if stop_deadline is None and (cancelled() or server.poll() is not None):
