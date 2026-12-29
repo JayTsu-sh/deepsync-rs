@@ -674,6 +674,123 @@ class HdfsLabTest(unittest.TestCase):
         self.assertEqual(self.manager.commands, ["start", "clean"])
         self.assertEqual(self.record()["certification"], "published")
 
+    def test_only_original_launcher_renews_during_long_drain(self):
+        origin = self.now
+
+        def start():
+            self.manager.hold_lock()
+            self.worker_state(populated=True, test="running", execution_started=origin)
+
+        def tick(seconds):
+            if self.now == origin:
+                self.advance(20)
+                self.worker_state(populated=True, active="deactivating", test="passed")
+                return
+            self.advance(seconds)
+            if self.now == origin + 65:
+                # 后台、手工恢复和重复启动都只能观察，不能代替原启动器续租。
+                before = self.record()
+                self.assertEqual(before["admission"], "closed")
+                self.assertEqual(self.cli("sweep"), 0)
+                self.assertEqual(self.reconcile(), 1)
+                self.assertEqual(self.controller.run(RUN_ID, self.output), 1)
+                self.assertEqual(self.record(), before)
+                self.assertFalse(self.certification.exists())
+            if self.now == origin + 92:
+                self.finish_worker()
+            self.assertLessEqual(self.now - origin, 92)
+
+        self.manager.on_start = start
+        with patch.object(self.controller.time, "sleep", side_effect=tick):
+            self.assertEqual(self.controller.run(RUN_ID, self.output), 0)
+        self.assertGreater(self.record()["lease"], origin + 20)
+        self.assertEqual(self.record()["certification"], "published")
+        self.assertEqual(self.manager.commands, ["start", "clean"])
+
+    def run_with_background_cleanup(self, clean_seconds):
+        origin = self.now
+
+        def start():
+            self.manager.hold_lock()
+            self.worker_state(populated=True, test="running", execution_started=origin)
+
+        def resume_after_sweep(seconds):
+            self.advance(89)
+            self.finish_worker()
+            self.assertEqual(self.cli("sweep"), 0)
+            self.assertEqual(self.record()["lease"], origin)
+            self.assertFalse(self.certification.exists())
+            self.advance(1)
+
+        self.manager.on_start = start
+        self.manager.before_clean = lambda: self.advance(clean_seconds)
+        with patch.object(self.controller.time, "sleep", side_effect=resume_after_sweep):
+            return self.controller.run(RUN_ID, self.output)
+
+    def test_sweep_crossing_lease_expiry_cleans_but_cannot_certify(self):
+        self.assertEqual(self.run_with_background_cleanup(3), 1)
+        self.assertEqual(self.cli("sweep"), 0)
+        self.assertEqual(self.reconcile(), 0)
+        self.assertEqual(self.controller.run(RUN_ID, self.output), 1)
+        diagnostic = self.assert_withheld()
+        self.assertTrue(diagnostic["cancel_requested"])
+        self.assertEqual(diagnostic["test"], "cancelled")
+        self.assertEqual(diagnostic["hdfs_cleanup"], "passed")
+        self.assertEqual(self.manager.commands, ["start", "clean"])
+
+    def test_cleanup_committed_at_lease_boundary_remains_publishable(self):
+        self.assertEqual(self.run_with_background_cleanup(1), 0)
+        self.assertEqual(self.record()["certification"], "published")
+        self.assertTrue(self.certification.exists())
+
+    def delay_state_commit(self, matches):
+        # 保留真实的临时文件写入和替换，只在 fsync 与提交检查之间推进时钟。
+        write = self.controller.atomic_json
+
+        def slow_write(path, data, *, can_commit=lambda: True):
+            def after_flush():
+                if path == self.attempt / "state.json" and matches(data):
+                    self.advance(2)
+                return can_commit()
+
+            return write(path, data, can_commit=after_flush)
+
+        return patch.object(self.controller, "atomic_json", side_effect=slow_write)
+
+    def test_manual_cleanup_losing_lease_during_state_write_cannot_grant_certification(self):
+        self.controller.claim(RUN_ID)
+        self.finish_worker()
+        self.advance(89)
+        with self.delay_state_commit(lambda data: data.get("certification") == "ready"):
+            self.assertEqual(self.reconcile(), 0)
+        self.assertEqual(self.now - self.record()["lease"], 91)
+        self.assertEqual(self.assert_withheld()["test"], "cancelled")
+        self.assertEqual(self.controller.run(RUN_ID, self.output), 1)
+
+    def test_delayed_drain_heartbeat_cannot_replace_an_expired_lease(self):
+        origin = self.now
+
+        def start():
+            self.worker_state(populated=True, test="running", execution_started=origin)
+
+        def tick(seconds):
+            if self.now == origin:
+                self.advance(89)
+                self.worker_state(populated=True, active="deactivating", test="passed")
+            else:
+                self.advance(seconds)
+                self.finish_worker()
+
+        self.manager.on_start = start
+        with (
+            self.delay_state_commit(lambda data: data.get("lease") == origin + 89),
+            patch.object(self.controller.time, "sleep", side_effect=tick),
+        ):
+            self.assertEqual(self.controller.run(RUN_ID, self.output), 1)
+        self.assertEqual(self.now - origin, 92)
+        self.assertEqual(self.record()["lease"], origin)
+        self.assertEqual(self.assert_withheld()["test"], "cancelled")
+
     def test_explicit_cancel_during_drain_overrides_successful_service_exit(self):
         self.controller.claim(RUN_ID)
         self.finish_worker()
@@ -711,6 +828,7 @@ class HdfsLabTest(unittest.TestCase):
         with patch.object(self.controller.time, "sleep", side_effect=advance_attempt):
             self.assertEqual(self.controller.run(RUN_ID, self.output), 143)
         self.assertTrue(read_json(self.diagnostics).get("cancel_requested"))
+        self.assertEqual(self.record()["lease"], origin)
         self.assertFalse(self.certification.exists())
         self.worker_state(populated=False, active="inactive")
         self.assertEqual(self.cli("sweep"), 0)

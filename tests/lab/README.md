@@ -607,15 +607,21 @@ The systemd unit owns the test processes, SSH and ClickHouse in one cgroup.
 It keeps a copy of the existing lab lock descriptor even if the main
 process is killed. After readiness the unit runs
 for up to 40 minutes, and stopping it allows up to 75 seconds before
-systemd signals remaining processes. The caller renews a 90-second lease.
+systemd signals remaining processes. Only the original launcher renews
+the 90-second lease. It keeps the five-second heartbeat during shutdown,
+even though admission is closed and cleanup is polled every second.
+Manual reconciliation, duplicate launches and background sweeps cannot renew it.
 The worker checks that lease while queuing, before readiness and during
-execution. The caller cannot renew an expired lease. Each heartbeat uses
+execution. Before committing a heartbeat the controller rechecks the
+previous lease, so a delayed write cannot revive an expired attempt. Each heartbeat uses
 the latest recorded execution start and service state under the registry
 lock. A deactivating unit moves to cleanup, where the controller still
 requires a successful service exit, an empty cgroup and matching evidence
 before certification. After admission closes, the caller waits up to 80
-seconds for recovery before reporting any pending cleanup. Cancellation
-or lease expiry before cleanup completes still prevents certification.
+seconds for recovery before reporting any pending cleanup. The controller
+rechecks cancellation and lease expiry just before committing eligibility
+for certification. If the lease expires during cleanup, the cleanup results
+are retained and certification is withheld.
 The independent timer stops abandoned attempts and reconciles local
 resources after verifying that the cgroup is empty. It checks the lease at
 30-second intervals. If it cannot prove quiescence, it leaves the private
