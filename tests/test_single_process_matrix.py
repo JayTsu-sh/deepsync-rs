@@ -1,5 +1,6 @@
 import hashlib
 import importlib.util
+import itertools
 import json
 import os
 import pathlib
@@ -433,11 +434,21 @@ class SingleProcessMatrixTest(unittest.TestCase):
                 LIFECYCLE_PATH.name, VALIDATOR_PATH.name, OPERATION_PATH.name,
             ):
                 shutil.copy2(ROOT / "tests/lab" / filename, lab)
-            unregistered = {"PATH": os.environ["PATH"], "REQUIRE_HDFS_PRINCIPALS": "false"}
+            unregistered = {"PATH": os.environ["PATH"], "REQUIRE_HDFS_PRINCIPALS": "false",
+                            "LEGACY_HDFS_REGISTERED": "false"}
             subprocess.run(["bash", "-ec", command], env=unregistered, cwd=directory, check=True)
             # 已登记时，旧 v7 即使包含所有文件也无法保证主体约束。
             self.assertIn("REQUIRE_HDFS_PRINCIPALS: ${{ secrets.LAB_HDFS_EXPECTED_NAMENODE_PRINCIPALS != '' }}",
                           release[start:end])
+            self.assertIn("LEGACY_HDFS_REGISTERED: ${{ secrets.LAB_HDFS_NAMESPACE_ANCHOR != '' || "
+                          "secrets.LAB_HDFS_BLOCK_POOL_ID != '' }}", release[start:end])
+            # 旧 v7 不认识新工作流的输入名，不能依赖检出版本拦截旧登记。
+            for old in ({"LEGACY_HDFS_REGISTERED": "true"}, {"LAB_HDFS_NAMESPACE_ANCHOR": "old"},
+                        {"LAB_HDFS_BLOCK_POOL_ID": "old"}):
+                result = subprocess.run(["bash", "-ec", command], env=unregistered | old,
+                                        cwd=directory, capture_output=True)
+                self.assertEqual(result.returncode, 2)
+                self.assertIn(b"legacy", result.stdout)
             registrations = [
                 dict(unregistered, REQUIRE_HDFS_PRINCIPALS="true"),
                 dict(unregistered, LAB_HDFS_EXPECTED_NAMENODE_PRINCIPALS="nn/fixture@EXAMPLE"),
@@ -702,19 +713,29 @@ class SingleProcessMatrixTest(unittest.TestCase):
                 matrix, later = workflow.split("id: single_matrix", 1)[1].split("      - name:", 1)
                 self.assertNotIn(f"secrets.{key}", later)
                 self.assertEqual(workflow.count(f"${{{{ secrets.{key} }}}}"), 1)
+                recovery = later.split("id: reconcile_matrix", 1)[1].split("      - name:", 1)[0]
+                for legacy in (anchor, pool):
+                    binding = f"TS_SINGLE_{legacy.removeprefix('LAB_')}: ${{{{ secrets.{legacy} }}}}"
+                    self.assertIn(binding, matrix)
+                    self.assertIn(binding, recovery)
                 command = textwrap.dedent(matrix.split("        run: |", 1)[1])
                 command = command.replace("/tmp/terrasync-lab-tests.lock", "fixture.lock")
-                for value, inherited, old_anchor, old_pool, expected in (
+                cases = (
                     (principals, None, "", "", principals), ("", None, "", "", "unset"),
                     ("", principals, "", "", principals), (principals, principals, "", "", principals),
                     ("nn/other@EXAMPLE", principals, "", "", None), ("", "", "", "", None),
                     ("  ", None, "", "", None), (principals, "nn/b@EXAMPLE,nn/a@EXAMPLE", "", "", None),
                     ("", None, "anchor", "", None), ("", None, "", "pool", None),
                     (principals, None, "anchor", "pool", None), ("", principals, "anchor", "", None),
-                ):
-                    with self.subTest(workflow=workflow_name, new=value, runner=inherited, anchor=old_anchor, pool=old_pool):
+                )
+                legacy_runner = ({}, {anchor: ""}, {pool: ""}, {anchor: "legacy-a"},
+                                 {pool: "legacy-b"}, {anchor: "legacy-a", pool: "legacy-b"})
+                for inputs, runner in itertools.product(cases, legacy_runner):
+                    value, inherited, old_anchor, old_pool, expected = inputs
+                    with self.subTest(workflow=workflow_name, new=value, runner=inherited,
+                                      anchor=old_anchor, pool=old_pool, legacy=runner):
                         env = {"HOME": directory, "RUN_ID": workflow_name.split("-")[0] + "-fixture",
-                               "LAB_DXN_S3_ENDPOINT": "fixture", "LAB_DXN_S3_BUCKET": "fixture"}
+                               "LAB_DXN_S3_ENDPOINT": "fixture", "LAB_DXN_S3_BUCKET": "fixture", **runner}
                         if inherited is not None:
                             env[key] = inherited
                         for secret, data in ((key, value), (anchor, old_anchor), (pool, old_pool)):
@@ -724,10 +745,13 @@ class SingleProcessMatrixTest(unittest.TestCase):
                             env[variable] = data
                         result = subprocess.run(["bash", "-eu", "-c", command], cwd=directory, env=env,
                                                 capture_output=True, text=True, timeout=10)
-                        if expected is None:
+                        if expected is None or any(runner.values()):
                             self.assertEqual(result.returncode, 2, result.stderr)
-                            self.assertIn("cannot verify HDFS namespace identity" if old_anchor or old_pool else "NameNode",
-                                          result.stderr)
+                            if expected is not None or old_anchor or old_pool:
+                                self.assertIn("cannot verify HDFS namespace identity", result.stderr)
+                            else:
+                                self.assertIn("NameNode", result.stderr)
+                            self.assertNotIn("legacy-", result.stderr)
                             self.assertNotIn("@EXAMPLE", result.stderr)
                             self.assertEqual(result.stdout, "")
                         else:

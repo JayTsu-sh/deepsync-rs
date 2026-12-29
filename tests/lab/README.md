@@ -771,8 +771,10 @@ The operation supervisor holds the locks through cancellation, the kill grace
 period and worker reaping.
 
 The matrix refuses to start if either `LAB_HDFS_NAMESPACE_ANCHOR` or
-`LAB_HDFS_BLOCK_POOL_ID` has a nonempty value. The runner treats two empty
-Actions secrets as unset. For Nightly and Release, an administrator can register
+`LAB_HDFS_BLOCK_POOL_ID` has a nonempty value in Actions or on the runner.
+Empty Actions secrets do not clear runner registrations. Release rejects
+legacy registrations before lab setup, including when selecting an older ref.
+For Nightly and Release, an administrator can register
 the comma-separated list of exact NameNode Kerberos service principals in the
 `LAB_HDFS_EXPECTED_NAMENODE_PRINCIPALS` Actions secret or the runner environment
 variable of the same name. An absent or empty secret leaves the runner setting
