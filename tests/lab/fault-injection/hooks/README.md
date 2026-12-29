@@ -51,3 +51,5 @@ python3 hooks/<name>.py --args '<json>'
 | `verify-remote-target-bytes` / `verify-s3-target-bytes` / `verify-no-orphan-parts` | 远端/S3 目标字节、孤儿 Part(`verify-target-bytes` 已实现) | `assert_dest_matches_src` 思路 + boto3 |
 | `verify-identity-stable` / `verify-ch-idempotent` | 身份稳定/幂等 | 各对应用例 notes |
 | `teardown-rustfs` | 清理 RustFS 容器与私有数据 | 现有容器夹具模式 |
+
+双进程用例从清单的 budget.detect 读取检测预算。强杀时 trigger_wait_ms 记录等待部分传输的时间，detection_ms 单独记录发出首个 SIGKILL 至确认两个子进程均退出的时间。

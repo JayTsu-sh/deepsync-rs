@@ -501,6 +501,8 @@ def execute_checks(case: Case, variables: Dict[str, str], evidence_dir: Path, de
         try:
             if check.get("kind") == "hook":
                 args = deep_resolve(check.get("args", {}), variables)
+                if check["hook"] in ("verify-partial-kill", "verify-fault-detection"):
+                    args["budget_detect_s"] = parse_duration(case.budget["detect"])
                 outcome = run_hook(check["hook"], args, evidence_dir, variables, budget_left(deadline), f"check-{cid}.log")
                 record["status"] = "pass" if outcome["status"] == "passed" else "fail"
                 record["detail"] = outcome.get("detail", "")

@@ -278,8 +278,7 @@
           "hook": "verify-fault-detection",
           "args": {
             "sender_log": "${EVIDENCE_DIR}/sender-round1.log",
-            "transport_log": "${EVIDENCE_DIR}/logs/${SYNC_ID_R1}/app.log",
-            "budget_detect_s": 30
+            "transport_log": "${EVIDENCE_DIR}/logs/${SYNC_ID_R1}/app.log"
           }
         },
         {

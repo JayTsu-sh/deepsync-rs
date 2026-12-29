@@ -29,6 +29,7 @@ def interrupt(processes, args, evidence, deadline):
             existed = {name: (root/name).exists() for name in args["final_names"]}
             if any(existed.values()):
                 return "already published"
+            injected = time.monotonic()
             for child in processes:
                 child.kill()
             codes = [p.wait(timeout=10) for p in processes]
@@ -37,7 +38,8 @@ def interrupt(processes, args, evidence, deadline):
             record = dict(killed_pids=[p.pid for p in processes], exit_codes=codes,
                           trigger_file=largest["path"], trigger_size=largest["size"],
                           watch_snapshot=snapshot, final_existed_at_kill=existed,
-                          detection_ms=int((time.monotonic()-started)*1000))
+                          trigger_wait_ms=round((injected-started)*1000, 3),
+                          detection_ms=round((time.monotonic()-injected)*1000, 3))
             (evidence/"measurements.json").write_text(json.dumps(record))
             return None
         time.sleep(min(args.get("poll_ms", 200)/1000, max(0, stop-time.monotonic())))

@@ -58,3 +58,27 @@ class LocalScope(unittest.TestCase):
             for _ in range(2):
                 self.assertEqual(engine.run_case(case, {}), 2)
             self.assertEqual(len(list(Path(d).rglob("verdict.json"))), 2)
+
+    def test_exit_budget_starts_with_signal_and_is_checked_independently(self):
+        from unittest.mock import Mock
+        import local_scope
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            (root/"partial").write_bytes(b"abc")
+            children = [Mock(pid=pid) for pid in (123,124)]
+            for child in children:
+                child.poll.return_value = None
+                child.wait.return_value = -9
+            args = dict(watch_dir=d, watch_min_bytes=2, timeout_s=300, final_names=["final"])
+            with patch.object(local_scope, "time") as clock:
+                clock.monotonic.side_effect = [0, 32, 32, 32.125]
+                self.assertIsNone(local_scope.interrupt(children, args, root, 900))
+            file = root/"measurements.json"
+            data = json.loads(file.read_text())
+            self.assertEqual(data["detection_ms"], 125)
+            self.assertEqual(data["trigger_wait_ms"], 32000)
+            for delay, expected in ((30000, "passed"), (30001, "failed"), (-1,"failed"), (None,"failed")):
+                file.write_text(json.dumps(dict(data, detection_ms=delay)))
+                result = engine.run_hook("verify-partial-kill", dict(total_bytes=4, final_name="final",
+                                         budget_detect_s=30), root, {}, 5, "out.log")
+                self.assertEqual(result["status"], expected)
