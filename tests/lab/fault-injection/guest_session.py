@@ -63,9 +63,17 @@ def verify_replicas(result):
         raise ValueError("replica health")
 
 
-def verify_restore(case, result):
+def verify_step(spec, name, response):
+    if (not isinstance(response, dict) or response.get("case_id") != spec["id"]
+            or response.get("action") != name):
+        raise ValueError("foreign step evidence")
+
+
+def verify_restore(case, result, *, stepped=False):
     spec = case.get("manifest", {})
     scenario = spec.get("scenario", case)
+    if stepped or "case_id" in result or "action" in result:
+        verify_step(spec, "restore", result)
     if result.get("healthy") is not True:
         raise ValueError("health")
     cluster_power = (scenario.get("fault") in ("node-power", "cluster-power")

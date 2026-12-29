@@ -13,11 +13,6 @@ def valid_id(value):
     return isinstance(value, str) and bool(value.strip())
 
 
-def verify_step(spec, name, response):
-    check(response.get("case_id") == spec["id"] and response.get("action") == name,
-          "foreign step evidence")
-
-
 def scan_epoch(point):
     epoch = str(point.get("epoch"))
     check(epoch.isascii() and epoch.isdecimal() and not epoch.startswith("0"), "invalid scan epoch")
@@ -90,7 +85,7 @@ def execute(spec, call, total):
         remaining = deadline - time.monotonic()
         check(remaining > 0, "fault budget exhausted")
         response = call(name, remaining)
-        verify_step(spec, name, response)
+        guest_session.verify_step(spec, name, response)
         return response
 
     placement = step("placement")

@@ -175,6 +175,8 @@ class Steps(unittest.TestCase):
         ready = dict(isolated=True, watchdog_armed=True, protocol="lisa-steps-v1", case_id=spec["id"], action="prepare")
         healthy = dict(healthy=True, case_id=spec["id"], action="restore")
         for change in (dict(case_id="wrong"), dict(action="other"), dict(case_id=None)):
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                nightly.verify_restore({"manifest":spec}, dict(healthy, **change))
             with self.subTest(change=change), tempfile.TemporaryDirectory() as d, patch("nightly.run_driver") as run:
                 run.side_effect = [nightly.subprocess.CompletedProcess([], 0, json.dumps(ready)),
                                    nightly.subprocess.TimeoutExpired([], 1),

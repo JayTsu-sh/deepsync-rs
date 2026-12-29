@@ -522,7 +522,7 @@ def run_window(driver, case, evidence, total):
             ready = call("prepare", 540)
             stepped = ready.get("protocol") == "lisa-steps-v1"
             if stepped:
-                fault_steps.verify_step(spec, "prepare", ready)
+                guest_session.verify_step(spec, "prepare", ready)
             require(ready["isolated"] is True and ready["watchdog_armed"] is True, "isolation")
             guest_session.check_dacl(spec, ready.get("checkpoint_dacl"))
             started = time.monotonic()
@@ -553,10 +553,7 @@ def run_window(driver, case, evidence, total):
             return result, elapsed
         finally:
             try:
-                restored = call("restore", 1200)
-                if stepped or "case_id" in restored or "action" in restored:
-                    fault_steps.verify_step(spec, "restore", restored)
-                verify_restore(case, restored)
+                verify_restore(case, call("restore", 1200), stepped=stepped)
             except Exception as exc:
                 raise RestoreFailed("restore failed, stop suite and recover lab") from exc
 
