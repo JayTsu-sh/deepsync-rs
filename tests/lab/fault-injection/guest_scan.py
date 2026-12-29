@@ -115,7 +115,10 @@ def main():
                    "invalid snapshot token", "checkpoint or published generation changed during outage",
                    "partial cursor after interruption", "no durable partial checkpoint", "CH paths",
                    "advance", "restarted instead of resuming", "round kind", "scan not completed")
-        if str(error) in reasons:
+        if str(error) in reasons + ("no SMB injection window", "server window not armed",
+                "unobserved SMB fault", "wrong fault reason or path", "no new SMB connection",
+                "fault path outside manifest", "unexpected fault count", "permanent failure not reported",
+                "wrong server errno", "fault archive mismatch", "unexpected publish", "incomplete diagnostics"):
             failure["reason"] = str(error)
         if rows:
             last = rows[-1]

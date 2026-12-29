@@ -11,10 +11,14 @@ class MissingStorage(Exception):
     pass
 
 
+SMB_RPC = {"access-denied", "share-unavailable", "disk-full", "rename-denied",
+           "sharing-violation", "session-reset"}
+
+
 def smb_window(spec):
     return ("protocol_code" not in spec
             and spec.get("path") in ("smb-rs->local", "local->smb-rs", "smb-rs->smb-rs")
-            and spec.get("fault") in ("normal", "node-power", "cluster-power", "management-loss", "business-loss"))
+            and spec.get("fault") in SMB_RPC | {"normal", "node-power", "cluster-power", "management-loss", "business-loss"})
 
 
 def supports(case):

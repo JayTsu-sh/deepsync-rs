@@ -9,8 +9,8 @@ class GuestSuite(unittest.TestCase):
     def test_smb_guest_routes_and_selection(self):
         cases = nightly.smb_inventory()
         supported = [c for c in cases if nightly.adapter_for(c) == "guest"]
-        self.assertEqual(102, len(supported))
-        self.assertEqual({c.id for c in supported}, {c.id for c in cases if not c.id.startswith("FI_RPC-")})
+        self.assertEqual(156, len(supported))
+        self.assertEqual(54, sum(c.id.startswith("FI_RPC-") for c in supported))
         self.assertEqual(nightly.select_ids(cases, "smb-lisa", cases[0].id), cases[:1])
         with self.assertRaises(ValueError):
             nightly.select_ids(cases, "smb-lisa", nightly.protocol_inventory()[0].id)

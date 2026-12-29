@@ -1,0 +1,38 @@
+from contextlib import redirect_stderr
+from io import StringIO
+import json
+from pathlib import Path
+import tempfile
+import unittest
+
+import guest_smb
+
+
+class SMBEvidence(unittest.TestCase):
+    def test_injection_path_and_errno(self):
+        case = {"fault": "disk-full"}
+        hit = {"path": "name", "errno": 28}
+        self.assertEqual(guest_smb.expected_error(case, hit, {"name"})["category"], "entry")
+        for wrong in (dict(hit, path="other"), dict(hit, errno=13)):
+            with self.assertRaises(ValueError):
+                guest_smb.expected_error(case, wrong, {"name"})
+
+    def test_error_evidence_is_not_inferred_from_the_plan(self):
+        def observe(path="name", code="STATUS_DISK_FULL", count=1, invalid_archive=False):
+            event = dict(attempt_id="one", event_id="event", path=path, code=code, message="redacted")
+            row = dict(is_final=True, callback_identity=dict(sequence=1, attempt_id="one"),
+                       diagnostics=dict(batch_id="a", events=[event], omitted_count=0),
+                       generation_commit_result="failed", task_error_count=0, detail={"error_count":count})
+            with tempfile.TemporaryDirectory() as folder, redirect_stderr(StringIO()):
+                out = Path(folder)
+                (out/"callback.jsonl").write_text((json.dumps(row)+"\n")*2)
+                if invalid_archive:
+                    row["detail"]["error_count"] = 0
+                saved = dict(payload_json=json.dumps(dict(payload_json=json.dumps(row))))
+                return guest_smb.failure({"fault":"disk-full"}, {"path":"name","errno":28},
+                                         {"name"},out,lambda _: [saved],"db","job",1)
+        result = observe()
+        self.assertEqual(result["fault_round"]["callback"]["errors"], result["expected_errors"])
+        for options in (dict(path="other"),dict(code="Timeout"),dict(count=2),dict(invalid_archive=True)):
+            with self.assertRaises(ValueError):
+                observe(**options)

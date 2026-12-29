@@ -369,6 +369,7 @@ def run(action, work, request, *, guest=None):
         power_copy = migration and (interrupt or case.get("role") == "peer")
     smb = guest is not None and guest_session.smb_window(case)
     relative = "SMB 专项/large file.bin" if smb else "transfer/large.bin"
+    rpc = smb and case["fault"] in guest_session.SMB_RPC and guest.mode == "inject"
     if smb:
         degraded = case.get("role") == "before-start"
         peer = not migration and case.get("role") == "peer"
@@ -514,6 +515,7 @@ read_timeout = 30
         with config.open("a") as handle:
             handle.write(hdfs.config())
     def workload(window):
+        rpc_evidence = {}
         job = work / "jobs" / job_id
         job.mkdir(parents=True, exist_ok=bool(restart))
         interrupted = restart["interrupted"] if restart else None
@@ -553,7 +555,7 @@ read_timeout = 30
                     env.update(LAB_COPY_RESULT_CONFIG=str(config), LAB_COPY_RESULT_JOB_DIR=str(job),
                                LAB_COPY_RESULT_SOURCE=source, LAB_COPY_RESULT_TARGET=target_url,
                                LAB_COPY_RESULT_CALLBACK=cb, LAB_COPY_RESULT_RESUME="1")
-                    if isinstance(dst, Objects) and case["phase"] != "migrate.resume":
+                    if (isinstance(dst, Objects) or destination_profile == "local") and case["phase"] != "migrate.resume":
                         env.pop("LAB_COPY_RESULT_RESUME", None)
                     test = "copy_generation_callback_entrypoint"
                 else:
@@ -569,7 +571,7 @@ read_timeout = 30
                     rounds.append(dict(stage="interrupted", execution=first["execution_id"], generation=1,
                                        checkpoint_before=before))
                 prior = read_prefix = None
-                if case["phase"] == "migrate.resume" and (power_copy or network_scan):
+                if case["phase"] == "migrate.resume" and (power_copy or network_scan or rpc):
                     env["LAB_COPY_RESULT_QOS"] = "4MiB/s"
                     prior = rounds[0]["execution"]
                     def read_prefix():
@@ -602,6 +604,10 @@ read_timeout = 30
                     import guest_checkpoint
                     total = len(expected["dirs"]) + len(expected["files"])
                     result = guest_checkpoint.peer_scan(command, env, work, sql, db, total, interrupted)
+                elif rpc and stage == ("after" if "after" in fixture else "baseline"):
+                    import guest_smb
+                    result, rpc_evidence = guest_smb.run(command, env, work, sql, db, case, expected,
+                                                        interrupted, rounds, prior, read_prefix, out, job_id)
                 elif network_scan and stage == ("after" if "after" in fixture else "baseline"):
                     import guest_network
                     total = len(expected["dirs"]) + len(expected["files"])
@@ -675,6 +681,7 @@ read_timeout = 30
         if interrupted:
             require(cursor["event_time"] == interrupted["event_time"], "restarted instead of resuming")
             evidence.update(checkpoint_before=int(interrupted["observed_entries"]), resume_started=True)
+        evidence.update(rpc_evidence)
         return evidence
 
     if runner_network:

@@ -1,0 +1,135 @@
+"""Trigger a real SMB server fault only while a durable operation is in flight."""
+import json
+import os
+from pathlib import PurePosixPath
+import re
+import signal
+import subprocess as sp
+import sys
+import tempfile
+import time
+
+from guest_checkpoint import active_snapshot, require
+from guest_network import migration_progress
+
+CAUSES = {
+    "access-denied": ("status_access_denied", "accessdenied", "permissiondenied", "permission denied"),
+    "disk-full": ("status_disk_full", "diskfull", "no space left"),
+    "rename-denied": ("status_access_denied", "accessdenied", "permissiondenied", "permission denied"),
+    "sharing-violation": ("sharingviolation", "status_sharing_violation", "sharing violation"),
+    "share-unavailable": ("bad_network_name", "badnetworkname", "network_name_deleted"),
+}
+
+
+def expected_error(case, hit, paths):
+    fault = case["fault"]
+    if fault == "share-unavailable":
+        # A share-level failure must identify the root of the tested endpoint.
+        return dict(path=".", category="task", reason=fault)
+    name = hit["path"]
+    artifact = PurePosixPath(name)
+    token = re.fullmatch(r"\.data-mover-([a-f0-9]{32})\.(stage|pointer)", artifact.name)
+    if name not in paths and token:
+        from nfs_scan_driver import b3
+        # Resolve a durable staging artifact using the independent dataset manifest.
+        for path in sorted(paths):
+            file = PurePosixPath(path)
+            if file.parent == artifact.parent:
+                value = file.name.encode()
+                if b3(b"data-mover/artifact-name/v1\0" + len(value).to_bytes(8, "little") + value)[:32] == token[1]:
+                    name = path
+                    break
+    require(name in paths, "fault path outside manifest")
+    if fault != "sharing-violation":
+        require(hit["errno"] == (28 if fault == "disk-full" else 13), "wrong server errno")
+    return dict(path=name, category="entry", reason=fault)
+
+
+def failure(case, hit, paths, out, sql, db, job, rc):
+    from nfs_scan_driver import attempt_diagnostics, failed_terminal
+    require(rc != 0, "permanent failure not reported")
+    observed = failed_terminal(out, sql, db, job)
+    print(observed, file=sys.stderr)
+    require("CH_final_equal=True" in observed, "fault archive mismatch")
+    expected = expected_error(case, hit, paths)
+    deliveries = [json.loads(line) for line in (out/"callback.jsonl").read_text().splitlines()]
+    final = [row for row in deliveries if row["is_final"]][-1]
+    attempt = final["callback_identity"]["attempt_id"]
+    require(re.fullmatch("[a-zA-Z0-9_-]+", attempt) and final["generation_commit_result"] != "committed",
+            "unexpected publish")
+    events, omitted = attempt_diagnostics(deliveries, attempt)
+    require(not omitted and events, "incomplete diagnostics")
+    fault = case["fault"]
+    def decoded(row):
+        tasks, entries = row["task_error_count"], row["detail"]["error_count"]
+        require((tasks, entries) in ((1, 0), (0, 1)), "unexpected fault count")
+        category = "task" if tasks else "entry"
+        details = set()
+        for event in events.values():
+            reason = (event["code"] + " " + event["message"]).lower()
+            if any(word in reason for word in CAUSES[fault]):
+                details.add(event.get("path"))
+        require(details == {expected["path"]}, "wrong fault reason or path")
+        return dict(execution=row["callback_identity"]["attempt_id"],
+                    errors=[dict(reason=fault, category=category, path=details.pop())],
+                    task_error_count=tasks, error_count=entries)
+    # The archive query is independent of the callback capture.
+    records = sql(f"SELECT payload_json FROM {db}.notifications_{job} FINAL WHERE kind=2 AND attempt_id='{attempt}'")
+    saved = [json.loads(json.loads(r["payload_json"])["payload_json"]) for r in records]
+    archive = [row for row in saved if row["callback_identity"] == final["callback_identity"]]
+    require(archive and all(row == final for row in archive), "different archived final")
+    return dict(expected_errors=[expected],fault_round=dict(execution=attempt, committed=False, exit_code=rc,
+                callback=decoded(final), ch_report=decoded(archive[0])))
+
+
+def run(command, env, work, sql, db, case, expected, interrupted, rounds, prior, read_prefix, out, job):
+    from nfs_scan_driver import task_failure
+    migration = case["phase"].startswith("migrate.")
+    paths = set(expected["files"]) | set(expected["dirs"])
+    flags = dict(env, DEEPSYNC_LAB_SCAN_CHECKPOINT_EVERY_MS="1",
+                 DEEPSYNC_LAB_SCAN_PAUSE_AFTER_CHECKPOINT_MS="250")
+    if not migration:
+        flags["LAB_SCAN_CALLBACK_RESUME"] = "1"
+    def progress():
+        if migration:
+            return migration_progress(sql, db, len(paths), len(rounds)+1, prior, read_prefix)
+        snapshot = active_snapshot(sql,db,len(paths))
+        if snapshot and (not interrupted or snapshot["checkpoint"] > int(interrupted["observed_entries"])):
+            return snapshot
+    with tempfile.TemporaryFile() as trace, sp.Popen(command, env=flags, cwd=work,
+                                                    stdout=trace, stderr=sp.STDOUT) as proc:
+        try:
+            deadline = time.monotonic()+220
+            while proc.poll() is None and time.monotonic()<deadline:
+                if progress():
+                    break
+                time.sleep(0.1)
+            else:
+                trace.seek(0)
+                if proc.poll() not in (None,0):
+                    raise task_failure(trace.read(), proc.returncode)
+                raise ValueError("no SMB injection window")
+            proc.send_signal(signal.SIGSTOP)
+            require(os.WIFSTOPPED(os.waitpid(proc.pid, os.WUNTRACED)[1]), "task already exited")
+            point = progress()
+            require(point and 0 < point["progress"] < 1,"finished before SMB fault")
+            print(json.dumps(dict(fault=case["fault"],progress=point["progress"])),flush=True)
+            require(sys.stdin.readline().strip()=="active","server window not armed")
+            proc.send_signal(signal.SIGCONT)
+            rc = proc.wait(timeout=120)
+            print(json.dumps(dict(finished=True)), flush=True)
+            proof = json.loads(sys.stdin.readline())
+            require(proof["restored"] and proof["hit"], "unobserved SMB fault")
+            evidence = dict(hits=1,injected=case["fault"],progress=point["progress"])
+            if case["fault"] == "session-reset":
+                require(proof["hit"]["reconnected"] is True,"no new SMB connection")
+                evidence["reconnected"] = True
+                trace.seek(0)
+                return sp.CompletedProcess(command,rc,stdout=trace.read()), evidence
+            evidence.update(failure(case, proof["hit"], paths, out, sql, db, job, rc))
+            (out/"callback.jsonl").rename(out/"fault.jsonl")
+            return sp.run(command, env=env, cwd=work, stdout=sp.PIPE, stderr=sp.STDOUT,timeout=500), evidence
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait()
