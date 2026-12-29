@@ -1,5 +1,8 @@
 """原始单进程清单以作业 ID 绑定单机表和每个进程独立的 HTTP 接收端。"""
-from remote_callback import capture, complete_summary, index_deliveries
+from remote_callback import (attempt_diagnostics, capture, complete_summary, error_events,
+                             index_deliveries, require, verify_counts)
+import nfs_rpc
+import re
 import copy
 import json
 
@@ -60,27 +63,74 @@ def read(observations):
             for name, path in observations.items()}
 
 
-def verify(spec, data):
+def fault_expectation(spec, data, fixture):
+    """Derive affected paths from the injector, never from the callback under test."""
+    hit = data.get("fault_observation")
+    require(isinstance(hit, dict) and isinstance(hit.get("paths"), list), "fault observation")
+    paths = hit["paths"]
+    task_error = hit.get("task_error", False)
+    require(type(task_error) is bool and (paths or task_error)
+            and not (task_error and nfs_rpc.applicable(spec)), "missing entry observations")
+    require(all(isinstance(path, str) and path.strip() for path in paths)
+            and len(set(paths)) == len(paths), "affected paths")
+    if nfs_rpc.applicable(spec):
+        nfs_rpc.verify_hits(spec, data, paths, fixture)
+        reason = r"connection reset|connectionreset|econnreset|reset by peer"
+    elif "interruption" in spec["keywords"]["verify"]:
+        reason = r"timed?\s*out|etimedout|deadline exceeded"
+    else:
+        reason = r"\b503\b|serviceunavailable|service unavailable"
+    return hit, re.compile(reason, re.I)
+
+
+def verify(spec, data, fixture=None):
     observed = data.get("http_callbacks")
+    archived = data.get("ch_attempts")
     processes = list(jobs(spec))
-    if not processes or not isinstance(observed, dict) or set(observed) != {s["name"] for s, _ in processes}:
-        raise ValueError("missing HTTP callbacks")
+    names = {s["name"] for s, _ in processes}
+    require(processes and isinstance(observed, dict) and set(observed) == names, "missing HTTP callbacks")
+    require(isinstance(archived, dict) and set(archived) == names, "missing CH attempts")
+    hit, reason = fault_expectation(spec, data, fixture)
     attempts = set()
+    delay = spec["keywords"]["fault_mode"] == ["delay"]
     for step, job in processes:
         name = step["name"]
         identities, batches = index_deliveries(observed[name], {job})
         finals = {seq: row for (_, seq), row in batches.items() if row["is_final"]}
         summary = complete_summary(finals)
-        attempt = identities[job][1]
-        if attempt in attempts or max(finals) != max(batches)[1]:
-            raise ValueError("reused attempt or progress after summary")
+        counts = verify_counts(batches, job)
+        round_id, attempt = identities[job]
+        require(attempt not in attempts, "reused attempt")
         attempts.add(attempt)
-        counts = summary["task_error_count"], summary["detail"]["error_count"]
-        if (any(type(v) is not int or v < 0 for v in counts)
-                or bool(sum(counts)) != bool(data["exits"][name])
-                or any((r.get("diagnostics") or {}).get("omitted_count", 0) for r in batches.values())):
-            raise ValueError("single callback counts")
+        if "scan" in step["command"]:
+            require(re.fullmatch(re.escape(job)+r":[1-9][0-9]*", round_id), "foreign scan round")
+        else:
+            require(all(r["migration"]["execution_id"] == attempt for r in finals.values()), "migration attempt")
+        events, omitted = attempt_diagnostics(batches.values(), attempt)
+        require(not omitted, "omitted diagnostic")
+        errors = error_events(summary, events)
+        identity = dict(job_id=job, round_id=round_id, attempt_id=attempt)
+        saved = archived[name]
+        require(isinstance(saved, dict) and all(saved.get(k) == v for k,v in identity.items())
+                and all(type(saved.get(k)) is int for k in ("task_error_count", "error_count"))
+                and (saved["task_error_count"], saved["error_count"]) == counts
+                and len(saved["events"]) == len(events)
+                and {event["event_id"]: event for event in saved["events"]} == events, "CH attempt mismatch")
+        failed = data["exits"][name] != 0
+        if failed or (delay and step == processes[-1][0]):
+            require(all(hit.get(k) == v for k,v in identity.items()), "foreign injection")
+        if failed:
+            paths = hit["paths"]
+            observed_paths = [e.get("path") for e in errors.values() if e.get("path") not in (None, "")]
+            require(counts == (int(hit.get("task_error", False)), len(paths))
+                    and len(errors) == sum(counts) and sorted(observed_paths) == sorted(paths),
+                    "fault paths or counts")
+            for event in errors.values():
+                text = event["code"] + " " + event["message"]
+                require(reason.search(text) and not re.search(r"permission denied|access.?denied|authenticat", text, re.I),
+                        "wrong fault reason")
+        else:
+            require(counts == (0,0) and not errors, "recovered fault counted as error")
         if "interruption" in spec["keywords"]["verify"]:
-            expected = data["interruption"] if data["exits"][name] else data
-            if expected["execution"] != attempt or expected["job_id"] != job:
-                raise ValueError("foreign interruption callback")
+            expected = data["interruption"] if failed else data
+            require(expected["execution"] == attempt and expected["job_id"] == job, "foreign interruption callback")

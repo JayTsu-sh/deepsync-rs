@@ -519,7 +519,7 @@
       },
       "dataset": "D1",
       "variables": {
-        "SCAN_SOURCE": "${DATASET_DIR}/source"
+        "SCAN_SOURCE": "${LAB_NFS3_SCAN_SOURCE}"
       },
       "workdir_files": {
         "config.toml": "[database]\nenabled = true\ntype = \"clickhouse\"\nbatch_size = 16\n[database.clickhouse]\ndsn = \"${LAB_CLICKHOUSE_DSN}\"\ndatabase = \"fi_scan_rpc_002\"\n[scan]\nconcurrency = 1\n"
@@ -591,8 +591,9 @@
           "args": {
             "action": "inject",
             "mode": "permanent",
+            "procedure": 17,
             "operations": [
-              "READ"
+              "READDIRPLUS"
             ],
             "mount": "${LAB_NFS3_MOUNT}"
           },
@@ -719,12 +720,11 @@
         "确认 NFS 故障规则已清除(nfs-fault-rpc hook 负责)"
       ],
       "uncovered": [
-        "瞬态(delay)变体:待 fault_mode 参数化后拆为独立用例",
         "认证/权限类错误与网络错误的分类边界(需专用夹具)"
       ],
       "notes": [
-        "nfs_fault_rpc.py 位于 data-mover-rs,经 LAB_DATA_MOVER_ROOT 复用",
-        "SCAN_SOURCE 缺省为本地 D1 树;真实 NFS 导出用环境变量覆盖,此时 RPC 故障注入才有意义",
+        "按 NFSv3 READDIRPLUS 过程号匹配目录遍历，分别验收瞬态延迟和永久断连",
+        "SCAN_SOURCE 必须是隔离的 NFSv3 源，禁用本地树回退",
         "瞬态故障只记日志不增 error_count;永久故障才计错并进 callback(故障约束口径)"
       ]
     }

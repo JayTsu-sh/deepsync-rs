@@ -7,6 +7,7 @@ from collections import Counter
 import lab_session
 import local_scope
 import single_callbacks
+import nfs_rpc
 from lab_session import RestoreFailed
 import guest_session
 import guest_storage
@@ -300,7 +301,7 @@ def verify(case, data, fixture=None, *, budget=None):
             require(len(data["offline"]) == 1 and data["offline"][0] in range(3), "offline node")
             verify_power(dict(role="before-start", node=data["offline"][0]), data)
         if "callback-error-count" in spec["keywords"]["verify"]:
-            single_callbacks.verify(spec, data)
+            single_callbacks.verify(spec, data, fixture)
         if "CIFS_S3" in spec["id"]:
             verify_uploads(data)
         return
@@ -469,6 +470,36 @@ def isolated(driver, case, evidence=None):
     spec = case.get("manifest", {})
     if evidence is None:
         evidence = engine.EVIDENCE_ROOT / uuid.uuid4().hex / spec.get("id", "driver")
+    total = engine.parse_duration(spec.get("budget", {}).get("total"), 1800)
+    if not nfs_rpc.applicable(spec) or len(spec["keywords"]["fault_mode"]) == 1:
+        run_window(driver, case, evidence, total)
+        return
+    evidence.mkdir(mode=0o700, parents=True)
+    summary = {"hits": 0, "rpc_variants": {m: {"status":"not_run"} for m in spec["keywords"]["fault_mode"]}}
+    attempts = set()
+    for mode in spec["keywords"]["fault_mode"]:
+        variant = nfs_rpc.variant(spec, mode)
+        summary["rpc_variants"][mode] = {"status": "failed"}
+        try:
+            result, used = run_window(driver, dict(case, manifest=variant), evidence/mode, total)
+            total -= used
+            ids = {v["attempt_id"] for v in result["ch_attempts"].values()}
+            require(not ids.intersection(attempts), "reused attempt across RPC variants")
+            attempts.update(ids)
+            summary["hits"] += result["hits"]
+            summary["rpc_variants"][mode] = dict(status="passed", **{
+                k:result[k] for k in ("hits", "injected_ms", "detected_ms", "recovered_or_stopped_ms") if k in result})
+        except BaseException:
+            # A reporting failure must not mask unconfirmed restoration or cancellation.
+            with contextlib.suppress(OSError):
+                (evidence/"run.json").write_text(json.dumps(summary))
+            raise
+        (evidence/"run.json").write_text(json.dumps(summary))
+
+
+def run_window(driver, case, evidence, total):
+    spec = case.get("manifest", {})
+    require(total > 0, "exhausted workload budget")
     evidence.mkdir(mode=0o700, parents=True)
     (evidence / "case.json").write_text(json.dumps(case))
     with driver_work() as work, contextlib.ExitStack() as listeners:
@@ -483,6 +514,7 @@ def isolated(driver, case, evidence=None):
             out = run_driver([driver, action, work], input=json.dumps(case), timeout=timeout)
             result = json.loads(out.stdout)
             if action == "run" and observations:
+                listeners.close()  # Drain in-flight HTTP handlers before taking the evidence snapshot.
                 result["http_callbacks"] = single_callbacks.read(observations)
             (evidence / (action + ".json")).write_text(json.dumps(result))
             return result
@@ -491,7 +523,7 @@ def isolated(driver, case, evidence=None):
             ready = call("prepare", 540)
             require(ready["isolated"] is True and ready["watchdog_armed"] is True, "isolation")
             guest_session.check_dacl(spec, ready.get("checkpoint_dacl"))
-            total = engine.parse_duration(spec.get("budget", {}).get("total"), 1800)
+            started = time.monotonic()
             if ready.get("protocol") == "lisa-steps-v1":
                 result = fault_steps.execute(spec, call, total)
                 (evidence / "run.json").write_text(json.dumps(result))
@@ -514,6 +546,9 @@ def isolated(driver, case, evidence=None):
                         require(result["source_hashes"] == {k: v["sha256"] for k, v in final["files"].items()},
                                 "fixture bytes")
             verify(case, result, fixture)
+            elapsed = time.monotonic() - started
+            require(elapsed <= total, "workload deadline exceeded")
+            return result, elapsed
         finally:
             try:
                 verify_restore(case, call("restore", 1200))

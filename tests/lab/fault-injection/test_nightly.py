@@ -95,13 +95,9 @@ class Contracts(unittest.TestCase):
     def test_multipart_inventory(self):
         spec = next(c.raw for c in n.engine.load_cases() if "CIFS_S3" in c.id)
         case = dict(manifest=spec)
-        data = dict(id=spec["id"], checks={k: True for k in spec["keywords"]["verify"]},
-                    exit_code=0, exits={"round1-sync":1,"round2-sync":0}, hits=1,
-                    size_mib=64, part_mib=8, CompleteMultipartUpload_503=1, list_operation="ListMultipartUploads",
-                    run_prefix="run/")
-        data["http_callbacks"] = {k: [dict(job_id="fi_pair_004", is_final=True,
-            callback_identity=dict(round_id=k, attempt_id=k, sequence=1), diagnostics_complete=True,
-            task_error_count=v, detail=dict(error_count=0))] for k,v in data["exits"].items()}
+        from test_rpc_contract import receipt
+        data = dict(receipt(spec), size_mib=64, part_mib=8, CompleteMultipartUpload_503=1,
+                    list_operation="ListMultipartUploads", run_prefix="run/")
         page = dict(Prefix="run/", Uploads=[], IsTruncated=False)
         first = dict(page, IsTruncated=True, NextKeyMarker="run/a", NextUploadIdMarker="id")
         last = dict(page, KeyMarker="run/a", UploadIdMarker="id")
@@ -202,9 +198,9 @@ class Contracts(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "timing"):
                 n.verify(dict(manifest=spec), data)
             if name.startswith("FI_RPC"):
-                data["http_callbacks"] = {k: [dict(job_id="fi_scan_rpc_002", is_final=True,
-                    callback_identity=dict(round_id="r", attempt_id=k, sequence=1), diagnostics_complete=True,
-                    task_error_count=v, detail=dict(error_count=0))] for k,v in data["exits"].items() if k!="build-d1"}
+                from test_rpc_contract import receipt
+                spec = n.nfs_rpc.variant(spec, "reset")
+                data = receipt(spec)
             data.update(injected_ms=0, detected_ms=30000, recovered_or_stopped_ms=33000)
             n.verify(dict(manifest=spec), data)
             with self.assertRaises(ValueError):

@@ -47,7 +47,8 @@ import subprocess
 import sys
 import time
 import uuid
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
+import nfs_rpc
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -193,6 +194,11 @@ def select(cases: List[Case], case_id: Optional[str] = None, filters: Optional[D
         selected = [case for case in selected if _matches(case.keywords.get(dim), wanted)]
     if not selected:
         raise Blocked("没有用例匹配选取条件")
+    if filters and "fault_mode" in filters:
+        for index, case in enumerate(selected):
+            if nfs_rpc.applicable(case.raw):
+                spec = nfs_rpc.variant(case.raw, filters["fault_mode"])
+                selected[index] = replace(case, keywords=spec["keywords"], steps=spec["steps"], raw=spec)
     return selected
 
 
@@ -287,6 +293,9 @@ def validate_structure(case: Case) -> List[str]:
     import single_callbacks
     try:
         single_callbacks.validate(case.raw)
+        if nfs_rpc.applicable(case.raw):
+            for mode in case.keywords["fault_mode"]:
+                nfs_rpc.validate(nfs_rpc.variant(case.raw, mode))
     except (KeyError, IndexError, TypeError, ValueError, AttributeError):
         problems.append("invalid single-process callback or scan table binding")
     spawn_names = set()
@@ -755,7 +764,10 @@ def run_case(case: Case, overrides: Dict[str, str]) -> int:
 def dry_run(case: Case, overrides: Dict[str, str]) -> None:
     from nightly import LOCAL, resolve_adapter
     if case.id not in LOCAL:
-        print(json.dumps(case.raw, ensure_ascii=False, indent=1))
+        plan = case.raw
+        if nfs_rpc.applicable(plan):
+            plan = [nfs_rpc.variant(plan, mode) for mode in case.keywords["fault_mode"]]
+        print(json.dumps(plan, ensure_ascii=False, indent=1))
         route, driver = resolve_adapter(case)
         print("adapter:", route)
         if route == "external" and not driver:

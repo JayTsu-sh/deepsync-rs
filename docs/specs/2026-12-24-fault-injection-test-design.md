@@ -179,7 +179,7 @@ tests/lab/fault-injection/
 
 | 语义类 | 有向对 | 故障钩子 | 钩子现状 |
 | --- | --- | --- | --- |
-| 身份/语义变化 | `nfs3->nfs40`、`nfs40->nfs3`、`cifs->nfs41` | `nfs_fault_rpc.py`(data-mover-rs,经 `LAB_DATA_MOVER_ROOT` 复用;READ/setattr/remove 注入) | 已有,需扩 delay/reset |
+| 身份/语义变化 | `nfs3->nfs40`、`nfs40->nfs3`、`cifs->nfs41` | 外部 NFSv3 代理按 [过程号](../../tests/lab/fault-injection/nfs_rpc.py) 识别 READ 和 READDIRPLUS | 仓内校验命中，实测依赖外驱 |
 | POSIX↔对象 | `s3_standard->nfs40`、`nfs40->s3_dxn`、`cifs->s3_standard` | RustFS 容器 + HTTP 代理(reset/503/节流/延迟) | 读代理已有,故障模式待扩 |
 | 版本语义 | `s3_dxn->s3_standard` 及反向 | 同上 + 版本槽夹具 | 夹具已有 |
 | 大数据/Kerberos | `hdfs->s3_standard`、`s3->hdfs` | `hdfs-client-fault-proxy.py`(NN/DN stall/block) | 已有 |
@@ -254,10 +254,10 @@ coverage.py 从同一清单统计设计覆盖。正常用例单列在 normal_cas
 
 - 场景类型:`phase=scan.incremental`,`fault_layer=storage-rpc`,`fault_point=mid-round`,
   `fault_mode=[reset, delay]`,`protocol_path=nfs3->local`,`ch_deployment=single`,`gate=nightly`
-- 测试目的:READ 级 RST/延迟注入下,瞬态故障重试恢复(只记日志、不增 `error_count`),
+- 测试目的:READDIRPLUS 级 RST/延迟注入下,瞬态故障重试恢复(只记日志、不增 `error_count`),
   永久故障准确计错并进 callback;增量事件不丢不重。
-- 前置条件:D1 基线全量扫描已完成;`nfs_fault_rpc.py` 可用(`LAB_DATA_MOVER_ROOT`);CH single。
-- 测试手段:基线全量 → 构造 D2 变更 → 启动增量扫描 → 对源挂载 READ 注入 RST(永久)或 2× 延迟
+- 前置条件:D1 基线全量扫描已完成;隔离代理可匹配 NFSv3 过程 17;CH single。
+- 测试手段:基线全量 → 构造 D2 变更 → 启动增量扫描 → 对源目录遍历 READDIRPLUS 注入 RST(永久)或 2× 延迟
   (瞬态)→ 恢复 → 核对。
 - 期望结果:瞬态轮次成功且 `error_count` 不增;永久轮次 callback 带 entry 路径与原因、计数一致;
   CH incremental 行与变更集一致;无重复事件。
@@ -297,7 +297,7 @@ coverage.py 从同一清单统计设计覆盖。正常用例单列在 normal_cas
   `fault_mode=[reset, delay]`,`protocol_path=nfs3->nfs40`,`ch_deployment=single`,`gate=nightly`
 - 测试目的:跨 NFS 版本迁移时源端 READ 故障的错误分类、重试计数、callback 明细与 CH 状态准确;
   AUTH_SYS→uid/gid 身份语义不因故障注入被破坏。
-- 前置条件:D1 基线 + D2 变更;nfs3 与 nfs40 两端可用;`nfs_fault_rpc.py`;CH single。
+- 前置条件:D1 基线 + D2 变更;nfs3 与 nfs40 两端可用;隔离代理可匹配 NFSv3 过程 6;CH single。
 - 测试手段:全量基线 → 增量轮注入源端 READ RST/延迟 → 恢复 → 增量完成 → 独立客户端核内容。
 - 期望结果:瞬态恢复只记日志;永久故障进 callback 带路径+原因;CH base/incremental 行与目标字节一致;
   目标端身份/元数据保持(`identity-stable`)。

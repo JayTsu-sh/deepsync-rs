@@ -62,6 +62,14 @@ runner 预置 LISA_FI_DRIVER 可执行文件路径。调用 DRIVER prepare|run|r
 
 原始单进程扫描和迁移有四条清单要求 HTTP 证据。调度器为每个标注 `capture_callback` 的 spawn 分配独立回环端口，写入该步骤的 `env.LAB_SINGLE_CALLBACK_PORT`，并将检查项的 `callback_capture` 指向合并记录。外驱须逐步传递 env，使用本次带 `lab-fault-injection` 的 CLI，并确保子进程可访问调度器的回环接收端和检查项指定的文件。跨主机或独立网络命名空间需要控制端提供相应转发。原始 POST 还按步骤分别保存。验收直接读接收记录，逐轮比对作业、尝试、退出码、错误计数和无明细最终汇总，驱动返回的 checks 不能替代实收记录。双进程仍单独使用 `LAB_REMOTE_CALLBACK_PORT`。
 
+单进程外驱须按步骤名提供 ch_attempts，每个值来自独立 CH 查询，包含 job_id、round_id、attempt_id、task_error_count、error_count 和 events（原始诊断列表）。fault_observation 由注入端记录同一组身份和去重的受影响 paths。仅任务级断电或目标端故障可另记 task_error=true，必须有对应无路径诊断。永久 NFS RPC 错误必须逐路径核对。成功轮不得有错误，保留和跳过事件按产品语义核对。按序号比较累计计数，完全相同的重投只计算一次，终报各批计数须一致。
+
+### NFSv3 增量故障
+
+两个 RPC 编号各自执行 reset 和 delay，共用工作预算。两次独立准备、采集和恢复，前一轮失败即停止该编号，恢复未确认还会停止套件。可用 `--keywords fault_mode=delay` 或 `--keywords fault_mode=reset` 单独选取。延迟模式只影响一个请求，保持原任务直至成功，禁止健康重跑替代。两轮的私有回执分别存放在 reset、delay 目录下，套件报告只输出白名单字段。
+
+扫描源使用 LAB_NFS3_SCAN_SOURCE，扫描匹配 READDIRPLUS（过程 17），迁移匹配 READ（过程 6）。外驱须使用隔离的 NFSv3 代理，在动作执行前按 nfs_rpc.matches 核对过程号。rpc_hits 按实际命中逐条记录 header（仅 RPC CALL 前 24 字节的 48 位十六进制，不含认证与业务参数）、path（扫描为相对目录，迁移为 D2 变更文件）和 effect（reset 或 delay）。delay 另报正整数 base_us 和实测 delayed_us，后者至少为前者两倍。不可使用旧版只识别 setattr/remove 的标签推断命中。代理和实际故障动作由 LISA_FI_DRIVER 提供。
+
 ## 数据集和驱动返回值
 
 D1 和 D3 命令行构建器在输出目录上串行发布。已有非空 source 必须有匹配的确定性清单，含未知文件或符号链接时拒绝构建，--force 只修复已登记的内容。标准 S3 和 DXN 都需要可确认从未启用版本化的桶，写入前以及清理前后都检查版本状态。开租回执缺失或身份不明时停止套件并保留失败裁决，需由控制端核查可能已创建的会话，不能直接再开一次。

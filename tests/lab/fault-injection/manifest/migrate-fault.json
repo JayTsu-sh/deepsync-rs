@@ -430,6 +430,7 @@
           "args": {
             "action": "inject",
             "mode": "permanent",
+            "procedure": 6,
             "operations": [
               "READ"
             ],
@@ -569,13 +570,12 @@
         "确认 NFS 故障规则已清除;清理 lab 迁移目录"
       ],
       "uncovered": [
-        "瞬态(delay)变体:待 fault_mode 参数化后拆为独立用例",
         "CIFS/SMB 源端",
         "任意时刻断电"
       ],
       "notes": [
         "MIG_SOURCE/MIG_TARGET 必须为真实 nfs3 与 nfs40 导出(环境提供,无本地缺省);本地 D1 仅用于数据集身份校验",
-        "nfs_fault_rpc.py 经 LAB_DATA_MOVER_ROOT 复用;AUTH_SYS→uid/gid 身份语义由 identity-stable 校验核对"
+        "按 NFSv3 READ 过程号匹配数据读取;AUTH_SYS→uid/gid 身份语义由 identity-stable 校验核对"
       ]
     },
     {

@@ -28,3 +28,15 @@ class ReportOrigin(unittest.TestCase):
                                                                   FI_SUITE_COMMIT=commit):
                 with self.assertRaises(ValueError):
                     SuiteReport(Path(d)/"summary.json", [])
+
+    def test_rpc_summary_retains_each_variant_without_raw_evidence(self):
+        case = SimpleNamespace(id="rpc")
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d)/"summary.json"
+            report = SuiteReport(path, [case])
+            report.update(case, "failed", dict(rpc_variants={
+                "reset": dict(status="passed", hits=2, path="private"),
+                "delay": dict(status="failed", detected_ms=13, injected_ms=True, raw="private"),
+                "private": dict(status="failed")}))
+            self.assertEqual(json.loads(path.read_text())["rpc"]["rpc_variants"],
+                             {"reset": {"status":"passed","hits":2}, "delay":{"status":"failed","detected_ms":13}})

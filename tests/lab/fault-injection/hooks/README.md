@@ -41,7 +41,7 @@ python3 hooks/<name>.py --args '<json>'
 | `verify-ch-cluster-quorum` | 校验一个集群节点已下线且 CH 集群降级仍可写(`system.cluster`/`system.replicas`/keeper 仲裁) | `hdfs_lab_clickhouse.py` 的 HTTP 查询口径 |
 | `stage-d1-on-source` | 将 D1 树落地到 lab NFS 源(三节点共同可见),幂等 | `fixtures/d1_tree/build.py` 清单 |
 | `pve-guest-stop` / `pve-guest-start` | PVE VM 停机/恢复(真实断电近似) | 回归指南中的 PVE SSH/qm 通道,`LAB_PVE_SSH_KEY` |
-| `nfs-fault-rpc` | NFS RPC 级 READ/setattr/remove 故障 | data-mover-rs `tests/lab/nfs_fault_rpc.py`(经 `LAB_DATA_MOVER_ROOT`) |
+| `nfs-fault-rpc` | 隔离 NFSv3 代理匹配扫描 READDIRPLUS 或迁移 READ，施加断连或单次延迟 | 外部驱动提供代理，按 [过程号](../nfs_rpc.py) 选择并返回 [命中记录](../README.md#nfsv3-增量故障) |
 | `s3-proxy-fault` | S3 CompleteMultipartUpload 等拒绝/断连 | RustFS 容器 + 现有只读代理扩展 |
 | `ch-dump` | 导出用例 CH 表为证据 | `scan_resume.rs` 的查询口径 |
 | `drop-lab-db` | 删除用例隔离数据库(幂等) | 同上 |

@@ -28,6 +28,14 @@ class SuiteReport:
                          "recovered_or_stopped_ms", "degraded_exit_code"):
                 if type(result.get(name)) is int:
                     row[name] = result[name]
+            if isinstance(result.get("rpc_variants"), dict):
+                row["rpc_variants"] = {}
+                for mode in ("delay", "reset"):
+                    part = result["rpc_variants"].get(mode)
+                    if isinstance(part, dict) and part.get("status") in ("passed", "failed", "not_run"):
+                        row["rpc_variants"][mode] = dict(status=part["status"], **{
+                            field: part[field] for field in ("hits","injected_ms","detected_ms","recovered_or_stopped_ms")
+                            if type(part.get(field)) is int})
             if isinstance(result.get("ch_rows"), list):
                 row["ch_rows"] = len(result["ch_rows"])
             reports = {key: result.get(key) for key in ("callback", "ch_report")}
