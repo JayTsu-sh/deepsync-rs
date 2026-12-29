@@ -3,6 +3,7 @@ import argparse
 import contextlib
 from collections import Counter
 import lab_session
+from lab_session import RestoreFailed
 import guest_session
 import guest_storage
 import fault_steps
@@ -242,11 +243,10 @@ def driver_work():
             if failure:
                 raise RestoreFailed("private work cleanup failed") from failure
         else:
-            shutil.rmtree(work)
-
-
-class RestoreFailed(RuntimeError):
-    pass
+            try:
+                shutil.rmtree(work)
+            except OSError as exc:
+                raise RestoreFailed("private work cleanup failed") from exc
 
 
 def isolated(driver, case, evidence=None):

@@ -7,6 +7,10 @@ import socket
 import tempfile
 
 
+class RestoreFailed(RuntimeError):
+    """A runner cleanup step could not confirm recovery. Stop the suite."""
+
+
 def request(action, **fields):
     with socket.socket(socket.AF_UNIX) as channel:
         channel.settimeout(150)
@@ -40,6 +44,18 @@ def hdfs_case(case):
 
 
 @contextmanager
+def _private_session():
+    folder = tempfile.TemporaryDirectory()
+    try:
+        yield Path(folder.name)/"session"
+    finally:
+        try:
+            folder.cleanup()
+        except OSError as exc:
+            raise RestoreFailed("session file cleanup failed") from exc
+
+
+@contextmanager
 def lease(case):
     source, target = case.raw["scenario"]["path"].split("->")
     config = {}
@@ -47,8 +63,7 @@ def lease(case):
         config["FI_NFS_ROOT"] = os.environ["FI_MOUNT_" + source.upper()]
     if target.startswith("nfs"):
         config["FI_NFS_TARGET"] = os.environ["FI_MOUNT_" + target.upper()]
-    with tempfile.TemporaryDirectory() as folder:
-        session = Path(folder)/"session"
+    with _private_session() as session:
         config["FI_CH_SESSION"] = str(session)
         saved = {key: os.getenv(key) for key in config}
         info = request("open")
@@ -67,4 +82,4 @@ def lease(case):
                 if request("close", key=info["key"]).get("released") is not True:
                     raise OSError("unconfirmed release")
             except Exception as exc:
-                raise RuntimeError("lab session cleanup failed, stopping suite") from exc
+                raise RestoreFailed("lab session cleanup failed, stopping suite") from exc

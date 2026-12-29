@@ -1,6 +1,7 @@
 """Negative controls at driver boundaries, without a live lab or credentials."""
 import contextlib
 import io
+import itertools
 import json
 import os
 from pathlib import Path
@@ -313,23 +314,32 @@ class RecoveryBoundaries(unittest.TestCase):
                  if c.id in ("FT_STD-FSCAN_NFS3-0101", "FT_STD-FSCAN_NFS40-0101")]
         self.assertEqual(len(cases), 2)
         for defect in ("none", "ch", "callback"):
-            for interrupted in (False, True):
-                with self.subTest(defect=defect, interrupted=interrupted), tempfile.TemporaryDirectory() as d:
+            for interrupted, release in itertools.product((False, True), ("ok", "refused", "timeout", "invalid")):
+                with self.subTest(defect=defect, interrupted=interrupted, release=release), tempfile.TemporaryDirectory() as d:
                     base = Path(d)
-                    session = base/"session"
-                    session.touch(mode=0o600)
                     db = "fi8_123456789abc"
-                    session.write_text(db+"\n"+"0"*48)
                     public = base/"summary.json"
-                    env = dict(FI_CH_SESSION=str(session), FI_NFS_ROOT=d, FI_SUITE_REPORT=str(public),
+                    env = dict(FI_MOUNT_NFS3=d, FI_MOUNT_NFS40=d, FI_SUITE_REPORT=str(public),
                                LAB_SCAN_CALLBACK_DRIVER=sys.executable)
+                    stopped = interrupted or release != "ok"
+                    calls, sessions = [], []
+                    def lease_request(action, **fields):
+                        calls.append(action)
+                        if action == "open":
+                            return dict(name=db, password="0"*48, key="stub")
+                        self.assertEqual(fields, {"key":"stub"})
+                        if release == "timeout":
+                            raise TimeoutError("private lease detail")
+                        return dict(released={"ok":True, "refused":False, "invalid":1}[release])
                     def sql(req, **kwargs):
                         return io.BytesIO(b'{"alive":1}\n' if req.data.startswith(b"SELECT") else b"")
                     original = subprocess.run
                     def invoke(cmd, **kwargs):
-                        if cmd[0] != "adapter":
+                        if Path(cmd[0]).name != "nfs_scan_driver.py":
                             return original(cmd, **kwargs)
                         _, action, folder = cmd
+                        sessions.append(Path(os.environ["FI_CH_SESSION"]))
+                        self.assertTrue(sessions[-1].is_file())
                         request = json.loads(kwargs["input"])
                         spec = request["manifest"]
                         if action != "run":
@@ -349,32 +359,35 @@ class RecoveryBoundaries(unittest.TestCase):
                         return subprocess.CompletedProcess(cmd, 0, json.dumps(result))
                     with patch.dict(os.environ, env), patch.object(nightly.engine, "EVIDENCE_ROOT", base), \
                             patch.object(nightly.engine, "acquire_lock", contextlib.nullcontext), \
-                            patch.object(nightly.lab_session, "lease", side_effect=lambda _: contextlib.nullcontext("adapter")), \
+                            patch.object(nightly.lab_session, "request", side_effect=lease_request), \
                             patch.object(nightly, "configured", return_value=True), \
                             patch.object(nightly, "prepare", side_effect=self.prepare), \
                             patch.object(driver, "nfs_endpoint", return_value="mock/{name}"), \
                             patch.object(driver.urllib.request, "urlopen", side_effect=sql), \
                             patch.object(fixtures, "arm"), patch.object(subprocess, "run", side_effect=invoke), \
-                            patch.object(nightly.tempfile, "mkdtemp", side_effect=[str(base/"one"),str(base/"two")]), \
+                            patch.object(tempfile, "tempdir", d), \
                             contextlib.redirect_stdout(io.StringIO()):
-                        (base/"one").mkdir()
-                        (base/"two").mkdir()
-                        if interrupted:
+                        if stopped:
                             with self.assertRaises(nightly.RestoreFailed):
                                 nightly.run_selected(cases, {})
                         else:
                             self.assertEqual(nightly.run_selected(cases, {}), int(defect != "none"))
+                    self.assertEqual(calls, ["open", "close"] * (1 if stopped else 2))
+                    self.assertTrue(sessions)
+                    self.assertFalse(any(path.exists() for path in sessions))
                     rows = json.loads(public.read_text())
                     first, second = [rows[c.id] for c in cases]
                     verdict, = base.glob("*/"+cases[0].id+"/verdict.json")
                     self.assertEqual(first["status"], json.loads(verdict.read_text())["status"])
-                    self.assertEqual(first["status"], "failed" if interrupted or defect != "none" else "passed")
+                    self.assertEqual(first["status"], "failed" if stopped or defect != "none" else "passed")
                     self.assertEqual(first["callback"]["error_count"], int(defect=="callback"))
-                    self.assertEqual(second["status"], "not_run" if interrupted else "passed")
+                    self.assertEqual(second["status"], "not_run" if stopped else "passed")
                     self.assertEqual((base/db/"unknown").exists(), interrupted)
-                    if interrupted:
+                    if stopped:
                         self.assertEqual(first["reason"], "restore_unconfirmed")
-                        self.assertTrue((base/"one"/"local-claims").exists())
+                        self.assertEqual(json.loads(verdict.read_text())["reason"], first["reason"])
+                    self.assertEqual(bool(list(base.glob("fi-driver-*/local-claims"))), interrupted)
+                    self.assertNotIn("private lease detail", public.read_text())
                     self.assertNotIn(str(base), public.read_text())
 
     def test_private_cleanup_failure_cannot_downgrade_stop_to_case_failure(self):
@@ -395,5 +408,116 @@ class RecoveryBoundaries(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "stable fixture identity"):
                 fixtures.claim_local(self.work, [root], "binding")
         self.assertFalse((root/"data").exists())
+        fixtures.cleanup(self.work, [root], "binding", [], None)
+        self.assertFalse(root.exists())
+
+    def test_drained_retry_checks_root_generation_even_with_reused_inode(self):
+        for step, index in itertools.product(("proof", "parent"), (0, 1)):
+            with self.subTest(step=step, index=index), tempfile.TemporaryDirectory() as d:
+                work = Path(d)
+                roots = [work/"src", work/"dst"]
+                fixtures.claim_local(work, roots, "binding")
+                root = roots[index]
+                old = fixtures.identity(root)
+                rmdir = Path.rmdir
+                def interrupt(path):
+                    rmdir(path)
+                    if ((step == "parent" and path == root)
+                            or (step == "proof" and path.parent == root and path.name.startswith(".owner-"))):
+                        raise InterruptedError(step)
+                with patch.object(Path, "rmdir", interrupt), self.assertRaises(RuntimeError):
+                    fixtures.cleanup(work, roots, "binding", [], None)
+                if root.exists():
+                    root.rename(work/"original")
+                root.mkdir()
+                identity = fixtures.identity
+                def reused(path):
+                    return old if path == root else identity(path)
+                with patch.object(fixtures, "identity", reused):
+                    for _ in range(2):
+                        with self.assertRaisesRegex(RuntimeError, "unconfirmed"):
+                            fixtures.cleanup(work, roots[::-1], "binding", [], None)
+                        self.assertTrue(root.is_dir())
+                        self.assertTrue((work/"local-claims").exists())
+                root.rename(work/"replacement")
+                if (work/"original").exists():
+                    (work/"original").rename(root)
+                fixtures.cleanup(work, roots, "binding", [], None)
+                self.assertTrue((work/"replacement").exists())
+                self.assertFalse(any(p.exists() for p in roots))
+
+    def test_overlapping_cleanup_serializes_remote_and_local_receipts(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from threading import Event
+        for fail_first in (False, True):
+            with self.subTest(fail_first=fail_first), tempfile.TemporaryDirectory() as d:
+                work = Path(d)
+                roots = [work/"src", work/"dst"]
+                fixtures.claim_local(work, roots, "binding")
+                (work/"owned-nfs-path").write_text("binding")
+                (work/"hdfs-receipt").touch()
+                entered, waiting, resume = Event(), Event(), Event()
+                hdfs, obj = Mock(), Mock()
+                def remote(action):
+                    self.assertEqual(action, "remove")
+                    entered.set()
+                    self.assertTrue(resume.wait(5))
+                hdfs.run.side_effect = remote
+                if fail_first:
+                    obj.cleanup.side_effect = [TimeoutError(), None]
+                flock = fixtures.fcntl.flock
+                def lock(fd, op):
+                    if entered.is_set():
+                        waiting.set()
+                    return flock(fd, op)
+                with patch.object(fixtures.fcntl, "flock", lock), ThreadPoolExecutor(2) as pool:
+                    first = pool.submit(fixtures.cleanup, work, roots, "binding", [obj], hdfs)
+                    self.assertTrue(entered.wait(5))
+                    second = pool.submit(fixtures.cleanup, work, roots[::-1], "binding", [obj], hdfs)
+                    try:
+                        self.assertTrue(waiting.wait(5))
+                        self.assertFalse(second.done())
+                    finally:
+                        resume.set()
+                    if fail_first:
+                        with self.assertRaises(RuntimeError):
+                            first.result(timeout=5)
+                    else:
+                        first.result(timeout=5)
+                    second.result(timeout=5)
+                fixtures.cleanup(work, roots, "binding", [obj], hdfs)
+                hdfs.run.assert_called_once_with("remove")
+                self.assertEqual(obj.cleanup.call_count, 2 if fail_first else 1)
+                self.assertEqual(list(work.iterdir()), [])
+
+    def test_session_teardown_preserves_driver_and_release_failure_chain(self):
+        case = next(c for c in nightly.nfs_inventory() if c.raw["scenario"]["phase"] == "scan.full")
+        original = tempfile.TemporaryDirectory.cleanup
+        def fail_after_cleanup(folder):
+            original(folder)
+            raise OSError("session cleanup")
+        lease = nightly.lab_session
+        with patch.dict(os.environ, FI_MOUNT_NFS3="/stub", FI_MOUNT_NFS40="/stub", FI_MOUNT_NFS41="/stub"), \
+                patch.object(lease, "request", side_effect=[dict(name="stub", password="stub", key="stub"),
+                                                           TimeoutError("release timeout")]), \
+                patch.object(tempfile.TemporaryDirectory, "cleanup", fail_after_cleanup):
+            with self.assertRaises(nightly.RestoreFailed) as failure:
+                with lease.lease(case):
+                    raise nightly.RestoreFailed("driver restore")
+        chain = []
+        error = failure.exception
+        while error:
+            chain.append(str(error))
+            error = error.__cause__ or error.__context__
+        for message in ("driver restore", "release timeout", "session cleanup"):
+            self.assertIn(message, chain)
+
+    def test_missing_identity_probe_is_not_a_missing_root(self):
+        root = self.work/"lease"
+        fixtures.claim_local(self.work, [root], "binding")
+        with patch.object(fixtures, "tree_identity", side_effect=FileNotFoundError("stat")):
+            with self.assertRaisesRegex(RuntimeError, "unconfirmed"):
+                fixtures.cleanup(self.work, [root], "binding", [], None)
+        self.assertTrue((self.work/"local-claims").exists())
         fixtures.cleanup(self.work, [root], "binding", [], None)
         self.assertFalse(root.exists())

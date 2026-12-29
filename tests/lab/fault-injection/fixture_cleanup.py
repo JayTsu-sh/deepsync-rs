@@ -55,6 +55,8 @@ def claim_local(work, roots, binding):
     # Persist intent first. A planned path never authorizes recursive removal.
     paths = {}
     for root in roots:
+        # Check filesystem support before creating anything requiring cleanup.
+        tree_identity(root.parent)
         token = secrets.token_hex(16)
         paths[str(root)] = {"token": token}
         record(work, "local-claims", dict(binding=binding, paths=paths))
@@ -64,11 +66,9 @@ def claim_local(work, roots, binding):
             del paths[str(root)]
             record(work, "local-claims", dict(binding=binding, paths=paths))
             raise
-        (root / (".owner-" + token)).mkdir(mode=0o700)
-        paths[str(root)]["identity"] = identity(root)
+        paths[str(root)]["identity"] = tree_identity(root)
         record(work, "local-claims", dict(binding=binding, paths=paths))
-        # Fail before creating any business data on unsupported mounts.
-        tree_identity(root)
+        (root / (".owner-" + token)).mkdir(mode=0o700)
         tree = root / "data"
         tree.mkdir(mode=0o755)
         paths[str(root)]["tree"] = tree_identity(tree)
@@ -82,7 +82,7 @@ def verify_local(work, roots, binding):
     for root in roots:
         claim = data["paths"][str(root)]
         proof = root / (".owner-" + claim["token"])
-        if (claim.get("drained") or identity(root) != claim.get("identity")
+        if (claim.get("drained") or tree_identity(root) != claim.get("identity")
                 or not proof.is_dir() or proof.is_symlink()
                 or tree_identity(root/"data") != claim.get("tree")):
             raise ValueError("unconfirmed fixture")
@@ -98,11 +98,14 @@ def remove_local(work, roots, binding):
     for key, claim in data["paths"].items():
         root = Path(key)
         try:
-            current = identity(root)
+            root.lstat()
         except FileNotFoundError:
             continue
+        current = tree_identity(root)
         proof = root / (".owner-" + claim["token"])
-        if current != claim.get("identity", current):
+        # An intent alone never authorizes cleanup. In particular a drained
+        # receipt cannot fall back to the inode after the proof is gone.
+        if current != claim.get("identity"):
             raise ValueError("replaced fixture")
         if not claim.get("drained"):
             if not proof.is_dir() or proof.is_symlink():
@@ -120,10 +123,12 @@ def remove_local(work, roots, binding):
                     raise ValueError("replaced retired data")
                 shutil.rmtree(retired)
             # After this durable transition a retry may only remove empty dirs.
-            claim.update(drained=True, identity=current)
+            claim["drained"] = True
             record(work, "local-claims", data)
         if proof.exists():
             proof.rmdir()
+        if tree_identity(root) != claim["identity"]:
+            raise ValueError("replaced fixture")
         root.rmdir()
         if root.exists():
             raise RuntimeError("fixture still present")
@@ -163,6 +168,17 @@ def arm(work, db, roots, binding, objects, hdfs):
 
 
 def cleanup(work, roots, binding, objects, hdfs):
+    # The driver and watchdog can arrive together. Read and advance all
+    # receipts under one lock, released by the kernel even on process exit.
+    fd = os.open(work, os.O_DIRECTORY | os.O_RDONLY)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        _cleanup_locked(work, roots, binding, objects, hdfs)
+    finally:
+        os.close(fd)
+
+
+def _cleanup_locked(work, roots, binding, objects, hdfs):
     marker = work / "owned-nfs-path"
     claimed = marker.exists()
     if claimed and marker.read_text() != binding:
