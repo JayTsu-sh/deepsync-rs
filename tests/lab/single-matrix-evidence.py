@@ -323,23 +323,9 @@ def attempt_paths(evidence):
     return sorted(evidence.glob("*.[0-9][0-9][0-9][0-9].json"))
 
 
-def cifs_cleanup_allowed(evidence):
-    if read(evidence.parent / "cifs-receipt.json").get("phase") == "Blocked":
-        return False
-    # 两个端点共享目录。检查历次清理（含只读复核），不能用后一次成功覆盖拒绝证据。
-    for path in evidence.glob("cifs.delete.*.json"):
-        attempt = read(path)
-        for item in attempt.get("diagnostics", []):
-            if item["class"] in {"Authentication", "PermissionDenied"}:
-                return False
-            # 延迟创建导致的目录残留也会报告 Conflict，仍允许按回执恢复。
-            if item["class"] == "Conflict":
-                if item["phase"] in {"observe_scope", "observe_marker"}:
-                    return False
-                # 创建未确认时，驱动在连接前就拒绝删除，保留双端各自的未知结果。
-                if item["phase"] == "check_ownership" and item["cause"] != "OutcomeUnknown":
-                    return False
-    return True
+def cifs_cleanup_allowed(receipt, attempts):
+    blocked = validator()["cifs_cleanup_blocked"]
+    return receipt.get("phase") != "Blocked" and not any(blocked(attempt) for attempt in attempts)
 
 
 def record_phase(evidence, name, code):
@@ -445,6 +431,9 @@ def publish(evidence):
         "cifs": combined(("cifs.delete.source", "cifs.delete.destination")),
     }
     if report["schema_version"] == 4:
+        deletes = (op for op in operations if op["operation"].startswith("cifs.delete."))
+        if not cifs_cleanup_allowed(ownership, deletes):
+            cleanup["cifs"] = "failed"
         cleanup["nfs40"] = status("nfs40.delete")
         if cleanup["nfs40"] == "not_attempted" and status("nfs40.claim") != "not_attempted":
             cleanup["nfs40"] = "unknown"
@@ -504,7 +493,9 @@ def main(args):
     elif command == "interrupt":
         interrupt(evidence)
     elif command == "cifs-cleanup-allowed":
-        sys.exit(not cifs_cleanup_allowed(evidence))
+        receipt = read(evidence.parent / "cifs-receipt.json")
+        deletes = (read(path) for path in evidence.glob("cifs.delete.*.json"))
+        sys.exit(not cifs_cleanup_allowed(receipt, deletes))
     elif command in {"status", "retryable"}:
         latest = sorted(evidence.glob(f"{values[0]}.*.json"))
         attempt = read(latest[-1]) if latest else {}

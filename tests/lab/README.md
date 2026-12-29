@@ -767,7 +767,10 @@ or prove that a directory appearing later belongs to the run. A collision
 leaves the scope for inspection. If either endpoint denies a cleanup check or
 reports an ownership conflict, including an unexpectedly missing marker, the
 reconciler stops CIFS cleanup on both endpoints. The block survives manual
-and automatic retries. A missing account, blank password or mismatched
+and automatic retries. For v4, publication also rejects a blocked private
+receipt. Both publication and independent validation check all delete and
+read-only confirmation attempts for permanent refusals, even when the last
+attempt passed. A missing account, blank password or mismatched
 account and share yields `InvalidInput`. A valid pair for a different share
 fails receipt verification. In either case correct the configuration and
 retry with the original receipt.

@@ -296,6 +296,31 @@ class SingleProcessMatrixTest(unittest.TestCase):
                         report["operations"].append(success)
                         self.validator.validate_report(report)
 
+    def test_cifs_confirmation_cannot_erase_a_permanent_refusal(self):
+        for role in ("source", "destination"):
+            report = self.report()
+            name = f"cifs.delete.{role}"
+            confirmed = next(item for item in report["operations"] if item["operation"] == name)
+            confirmed["write_outcome"] = "not_indicated"
+            for error, phase, cause, blocked in (
+                ("Authentication", "connect", None, True),
+                ("PermissionDenied", "observe_scope", None, True),
+                ("Conflict", "observe_marker", None, True),
+                ("Conflict", "check_ownership", None, True),
+                ("Conflict", "check_ownership", "OutcomeUnknown", False),
+                ("Timeout", "connect", "TimedOut", False),
+                ("InvalidInput", "load_receipt", None, False),
+            ):
+                with self.subTest(role=role, error=error, phase=phase, cause=cause):
+                    event = {"role": role, "phase": phase, "class": error, "cause": cause}
+                    failed = dict(confirmed, status="failed", exit_code=1, cause=error, diagnostics=[event])
+                    candidate = dict(report, operations=[failed, *report["operations"]])
+                    if blocked:
+                        with self.assertRaisesRegex(ValueError, "CIFS cleanup"):
+                            self.validator.validate_report(candidate)
+                    else:
+                        self.validator.validate_report(candidate)
+
     def test_nfs40_requires_one_confirmed_claim(self):
         report = self.report()
         operations = report["operations"]
@@ -1187,6 +1212,34 @@ class SingleProcessMatrixTest(unittest.TestCase):
             report["validation_error"] = "do-not-echo"
             with self.assertRaisesRegex(ValueError, expected):
                 self.validator.validate_report(report)
+
+    def test_recovery_never_certifies_blocked_cifs_cleanup(self):
+        for reason in ("receipt", "history"):
+            with tempfile.TemporaryDirectory() as directory:
+                state = self.write_run_fixture(directory, "finished")
+                evidence = state / "evidence"
+                if reason == "receipt":
+                    path = state / "cifs-receipt.json"
+                    path.write_text(json.dumps(dict(json.loads(path.read_text()), phase="Blocked")))
+                else:
+                    path = evidence / "cifs.delete.source.0001.json"
+                    shutil.copy2(path, evidence / "cifs.delete.source.0002.json")
+                    denied = dict(json.loads(path.read_text()), status="failed", exit_code=1,
+                                  write_outcome="not_indicated", cause="PermissionDenied",
+                                  diagnostics=[{"class": "PermissionDenied", "phase": "observe_scope"}])
+                    path.write_text(json.dumps(denied))
+                for mode in ("--direct", "--report-only"):
+                    with self.subTest(reason=reason, mode=mode):
+                        result = subprocess.run(
+                            [str(ROOT / "tests/lab/reconcile-single-process-matrix.sh"), state.name, mode, "success"],
+                            env={**os.environ, "TS_SINGLE_STATE_ROOT": directory}, capture_output=True, timeout=20,
+                        )
+                        self.assertEqual(result.returncode, 1 if mode == "--direct" else 0, result.stderr)
+                        report = json.loads((evidence / "matrix.json").read_text())
+                        self.assertEqual(report["status"], "failed")
+                        self.assertEqual(report["cleanup"]["cifs"], "failed")
+                        with self.assertRaises(ValueError):
+                            self.validator.validate_report(report)
 
     def test_recovery_revalidates_failed_nfs40_delete_without_rewriting_history(self):
         with tempfile.TemporaryDirectory() as directory:

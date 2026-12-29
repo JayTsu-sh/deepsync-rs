@@ -249,6 +249,25 @@ def validate_nfs40(operations, identity, claim, transfers):
             raise ValueError(f"{name} must run after nfs40.claim and before nfs40.delete")
 
 
+def cifs_cleanup_blocked(attempt):
+    """两端共享目录。后续删除或只读复核成功都不能覆盖明确拒绝。"""
+    diagnostics = attempt.get("diagnostics", [])
+    if not isinstance(diagnostics, list):
+        return True
+    for item in diagnostics:
+        if not isinstance(item, dict) or "class" not in item or not isinstance(item["class"], (str, type(None))):
+            return True
+        if item["class"] in DENIALS:
+            return True
+        # 延迟创建造成的残留允许恢复，归属冲突则必须保留现场。
+        if item["class"] == "Conflict":
+            if not isinstance(item.get("phase"), str) or item["phase"] in {"observe_scope", "observe_marker"}:
+                return True
+            if item.get("phase") == "check_ownership" and item.get("cause") != "OutcomeUnknown":
+                return True
+    return False
+
+
 def validate_operation_evidence(report, profiles, deferred):
     operations = report.get("operations")
     version = report["schema_version"]
@@ -264,6 +283,8 @@ def validate_operation_evidence(report, profiles, deferred):
             raise ValueError("deferred CIFS must have no operation attempts")
         if name == "nfs40.claim" and name in latest:
             raise ValueError("nfs40.claim must occur exactly once")
+        if version == 4 and name.startswith("cifs.delete.") and cifs_cleanup_blocked(attempt):
+            raise ValueError("CIFS cleanup blocked by a previous refusal")
         latest[name] = attempt
 
     required = {
