@@ -23,7 +23,7 @@ use super::diagnostic::{Cause, emit, record};
 const SHARE: &str = "deepsync_nightly";
 const USERNAME: &str = r"USMP_TEST\dsnightly";
 const FORK_SHARE: &str = "ds_fork_ci";
-// Pin the fork account without publishing its login in the test source.
+// 用摘要绑定 fork 账号，避免在测试源码中公开登录名。
 const FORK_USER_DIGEST: &str = "e65149404d9166ad0e2cd68f834d1a7feabe2629b95397afb82cf67e59324901";
 const MATRIX_DIR: &str = "single-process-matrix";
 
@@ -659,6 +659,7 @@ mod tests {
     use tempfile::tempdir;
 
     use super::*;
+    use crate::diagnostic::test_support::{CHILD, diagnostics_from};
 
     type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
     const RUN_ID: &str = "nightly-100-1";
@@ -1148,7 +1149,7 @@ mod tests {
     #[tokio::test]
     async fn cell_create_ack_survives_connection_failure() -> TestResult {
         // 单独捕获驱动的公开诊断，避免并行测试的 stderr 混入。
-        if env::var_os("MATRIX_CELL_DIAGNOSTIC_CHILD").is_some() {
+        if env::var_os(CHILD).is_some() {
             let (_temp, _receipt, share, _owned, storage) = fixture().await?;
             let marker = StoragePath::new(".owner-fixture")?;
             fs::create_dir(share.join(marker.as_str()))?;
@@ -1160,22 +1161,8 @@ mod tests {
             report_failure(role, &at::<(), _>("connect_cell", Err(error)));
             return Ok(());
         }
-        let output = Command::new(env::current_exe()?)
-            .args([
-                "--exact",
-                "cifs::tests::cell_create_ack_survives_connection_failure",
-                "--nocapture",
-            ])
-            .env("MATRIX_CELL_DIAGNOSTIC_CHILD", "1")
-            .output()?;
-        let stderr = String::from_utf8(output.stderr)?;
-        assert!(output.status.success(), "{stderr}");
-        let diagnostics: Vec<serde_json::Value> = stderr
-            .lines()
-            .filter_map(|line| line.strip_prefix("MATRIX_DIAGNOSTIC="))
-            .map(serde_json::from_str)
-            .collect::<Result<_, _>>()?;
-        assert_eq!(diagnostics.len(), 2, "{stderr}");
+        let diagnostics = diagnostics_from("cifs::tests::cell_create_ack_survives_connection_failure")?;
+        assert_eq!(diagnostics.len(), 2);
         assert_eq!(diagnostics[0]["phase"], "create_cell");
         assert_eq!(diagnostics[0]["role"], "destination");
         assert_eq!(diagnostics[0]["endpoint"], "10.128.61.103");
@@ -1188,26 +1175,13 @@ mod tests {
 
     #[test]
     fn ownership_and_remaining_directory_have_distinct_diagnostics() -> TestResult {
-        if env::var_os("MATRIX_OWNERSHIP_CHILD").is_some() {
+        if env::var_os(CHILD).is_some() {
             for error in [CifsError::Ownership, CifsError::ScopeRemaining] {
                 report_failure(Role::Source, &at::<(), _>("confirm_absence", Err(error)));
             }
             return Ok(());
         }
-        let output = Command::new(env::current_exe()?)
-            .args([
-                "--exact",
-                "cifs::tests::ownership_and_remaining_directory_have_distinct_diagnostics",
-                "--nocapture",
-            ])
-            .env("MATRIX_OWNERSHIP_CHILD", "1")
-            .output()?;
-        assert!(output.status.success());
-        let events: Vec<serde_json::Value> = String::from_utf8(output.stderr)?
-            .lines()
-            .filter_map(|line| line.strip_prefix("MATRIX_DIAGNOSTIC="))
-            .map(serde_json::from_str)
-            .collect::<Result<_, _>>()?;
+        let events = diagnostics_from("cifs::tests::ownership_and_remaining_directory_have_distinct_diagnostics")?;
         assert_eq!(events.len(), 2);
         assert!(events.iter().all(|e| e["class"] == "Conflict"));
         assert_eq!(events[0]["cause"], "OwnershipConflict");

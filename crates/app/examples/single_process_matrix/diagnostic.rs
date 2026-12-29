@@ -220,6 +220,32 @@ pub(super) fn record(phase: &str, role: &str, endpoint: Option<&str>, cause: Cau
 }
 
 #[cfg(test)]
+pub(crate) mod test_support {
+    use std::env;
+    use std::error::Error;
+    use std::process::Command;
+
+    use serde_json::Value;
+
+    pub(crate) const CHILD: &str = "MATRIX_DIAGNOSTIC_CHILD";
+
+    pub(crate) fn diagnostics_from(test: &str) -> Result<Vec<Value>, Box<dyn Error>> {
+        let output = Command::new(env::current_exe()?)
+            .args(["--exact", test, "--nocapture"])
+            .env(CHILD, "1")
+            .output()?;
+        assert!(output.status.success());
+        let stderr = String::from_utf8(output.stderr)?;
+        assert!(!stderr.contains("private"));
+        Ok(stderr
+            .lines()
+            .filter_map(|line| line.strip_prefix("MATRIX_DIAGNOSTIC="))
+            .map(serde_json::from_str)
+            .collect::<Result<Vec<_>, _>>()?)
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use data_mover::model::BackendKind;
 

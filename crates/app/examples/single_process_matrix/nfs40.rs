@@ -315,38 +315,43 @@ pub(super) async fn run(command: &str, mount: &str, run: &str, uid: u32, receipt
     cleanup(&storage, &root, &owned, remove_empty_run(&owned)).await
 }
 
-#[test]
-fn nfs_cleanup_preserves_the_failed_entry() {
+#[cfg(test)]
+mod deletion_tests {
     use data_mover::model::Transience;
     use data_mover::storage::DeleteTreeCompletion;
 
-    let denied = EntryOperationFailure::new(
-        StoragePath::new("child").unwrap(),
-        Operation::Namespace,
-        FailureClass::PermissionDenied,
-        Transience::Permanent,
-        "injected NFS child denial",
-    )
-    .unwrap();
-    let outcome = DeleteTreeOutcome::Completed(DeleteTreeCompletion {
-        deleted_entries: 1,
-        deleted_directories: 0,
-        entry_failures: 1,
-    });
-    let mut failures = DeleteFailures::default();
-    failures.observe(denied.clone());
-    assert!(matches!(
-        failures.finish(Ok(outcome)),
-        Err(MatrixError::Role(StorageRoleFailure::Entry(error))) if error == denied
-    ));
-    assert!(matches!(
-        DeleteFailures::default().finish(Ok(outcome)),
-        Err(MatrixError::NfsCleanup)
-    ));
-    assert!(matches!(
-        DeleteFailures::default().finish(Ok(DeleteTreeOutcome::Cancelled)),
-        Err(MatrixError::Cancelled)
-    ));
+    use super::*;
+
+    #[test]
+    fn nfs_cleanup_preserves_the_failed_entry() -> Result<(), Box<dyn Error>> {
+        let denied = EntryOperationFailure::new(
+            StoragePath::new("child")?,
+            Operation::Namespace,
+            FailureClass::PermissionDenied,
+            Transience::Permanent,
+            "injected NFS child denial",
+        )?;
+        let outcome = DeleteTreeOutcome::Completed(DeleteTreeCompletion {
+            deleted_entries: 1,
+            deleted_directories: 0,
+            entry_failures: 1,
+        });
+        let mut failures = DeleteFailures::default();
+        failures.observe(denied.clone());
+        assert!(matches!(
+            failures.finish(Ok(outcome)),
+            Err(MatrixError::Role(StorageRoleFailure::Entry(error))) if error == denied
+        ));
+        assert!(matches!(
+            DeleteFailures::default().finish(Ok(outcome)),
+            Err(MatrixError::NfsCleanup)
+        ));
+        assert!(matches!(
+            DeleteFailures::default().finish(Ok(DeleteTreeOutcome::Cancelled)),
+            Err(MatrixError::Cancelled)
+        ));
+        Ok(())
+    }
 }
 
 #[cfg(all(test, unix))]
@@ -354,7 +359,6 @@ mod tests {
     use std::env;
     use std::fs;
     use std::path::PathBuf;
-    use std::process::Command;
     use std::sync::Arc;
     use std::time::Duration;
 
@@ -371,6 +375,7 @@ mod tests {
 
     use super::*;
     use crate::connect;
+    use crate::diagnostic::test_support::{CHILD, diagnostics_from};
 
     type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 
@@ -407,23 +412,6 @@ mod tests {
     #[derive(Debug, thiserror::Error)]
     #[error("private mount detail")]
     struct MountDiagnostic(#[source] NfsError);
-
-    const CHILD: &str = "MATRIX_NFS_DIAGNOSTIC_CHILD";
-
-    fn diagnostics_from(test: &str) -> TestResult<Vec<serde_json::Value>> {
-        let output = Command::new(env::current_exe()?)
-            .args(["--exact", test, "--nocapture"])
-            .env(CHILD, "1")
-            .output()?;
-        assert!(output.status.success());
-        let stderr = String::from_utf8(output.stderr)?;
-        assert!(!stderr.contains("private"));
-        Ok(stderr
-            .lines()
-            .filter_map(|line| line.strip_prefix("MATRIX_DIAGNOSTIC="))
-            .map(serde_json::from_str)
-            .collect::<Result<Vec<_>, _>>()?)
-    }
 
     #[test]
     fn compound_create_preserves_status_and_uncertain_outcome() -> TestResult {
