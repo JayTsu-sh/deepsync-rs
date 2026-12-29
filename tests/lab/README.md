@@ -595,7 +595,8 @@ SSH forwards use their existing runner configuration.
 The managed worker waits up to three hours for the shared lab lock, subject
 to the Nightly job timeout. It acquires the lock once and verifies that
 systemd retained a duplicate descriptor before sending `READY=1`. The
-`Type=notify` unit allows 181 minutes for startup. The controller renews the
+`Type=notify` unit and controller allow 181 minutes for startup, including
+the lock wait and descriptor handoff. The controller renews the
 lease while the worker queues and times execution separately. The workflow
 allows 225 minutes for this step within the existing 240-minute job.
 Reinstall the managed worker and unit together before running this revision.
@@ -608,7 +609,13 @@ process is killed. After readiness the unit runs
 for up to 40 minutes, and stopping it allows up to 75 seconds before
 systemd signals remaining processes. The caller renews a 90-second lease.
 The worker checks that lease while queuing, before readiness and during
-execution, so an expired attempt need not wait for the next cleanup sweep.
+execution. The caller cannot renew an expired lease. Each heartbeat uses
+the latest recorded execution start and service state under the registry
+lock. A deactivating unit moves to cleanup, where the controller still
+requires a successful service exit, an empty cgroup and matching evidence
+before certification. After admission closes, the caller waits up to 80
+seconds for recovery before reporting any pending cleanup. Cancellation
+or lease expiry before cleanup completes still prevents certification.
 The independent timer stops abandoned attempts and reconciles local
 resources after verifying that the cgroup is empty. It checks the lease at
 30-second intervals. If it cannot prove quiescence, it leaves the private

@@ -553,6 +553,8 @@ class HdfsLabTest(unittest.TestCase):
             self.assertTrue(self.controller.receive_lab_lock(RUN_ID, lambda: False))
             retained.result()
         self.assertEqual(self.now - started, 183)
+        self.assertEqual(self.record()["execution_started"], self.now)
+        self.assertEqual(self.record()["stage"], "clickhouse_setup")
         assert_busy()
         self.manager.close()
         fcntl.flock(contender, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -586,6 +588,223 @@ class HdfsLabTest(unittest.TestCase):
             self.assertEqual(self.controller.run(RUN_ID, self.output), 0)
         self.assertEqual(self.manager.commands, ["start"])
 
+    def test_ready_during_last_queue_heartbeat_switches_to_execution_budget(self):
+        origin = self.now
+
+        def start():
+            self.manager.state.update(ActiveState="activating", Job="1")
+
+        def advance_attempt(seconds):
+            end = self.now + seconds
+            if "stop" in self.manager.commands:
+                self.manager.state["Job"] = ""
+                self.worker_state(populated=False, active="failed", test="cancelled")
+            elif end == origin + 30:
+                self.now = origin + 28
+                self.worker_state(populated=True, active="activating", test="running", stage="lab_lock")
+            elif end == origin + 70:
+                # 等待 39 秒获锁，托管确认跨过一次心跳，启动时限前 3 秒就绪。
+                self.now = origin + 67
+                self.manager.hold_lock()
+            elif end == origin + 75:
+                self.now = origin + 72
+                self.manager.state["Job"] = ""
+                self.worker_state(populated=True, stage="clickhouse_setup", execution_started=self.now)
+            elif end == origin + 80:
+                self.finish_worker()
+            self.now = end
+
+        self.manager.on_start = start
+        with (
+            patch.object(self.controller, "LOCK_LIMIT", 40),
+            patch.object(self.controller, "STARTUP_LIMIT", 75),
+            patch.object(self.controller.time, "sleep", side_effect=advance_attempt),
+        ):
+            self.assertEqual(self.controller.run(RUN_ID, self.output), 0)
+        self.assertEqual(self.manager.commands, ["start", "clean"])
+        self.assertEqual(self.record()["certification"], "published")
+        self.assertEqual(self.controller.run(RUN_ID, self.output), 0)
+        self.assertEqual(self.manager.commands, ["start", "clean"])
+
+    def test_successful_service_exit_before_last_runtime_poll_is_not_cancelled(self):
+        origin = self.now
+
+        def start():
+            self.worker_state(populated=True, test="running", stage="hdfs_gate", execution_started=origin)
+
+        def advance_attempt(seconds):
+            end = self.now + seconds
+            if end == origin + 10:
+                self.now = origin + 9
+                self.finish_worker()
+            self.now = end
+
+        self.manager.on_start = start
+        with (
+            patch.object(self.controller, "ATTEMPT_LIMIT", 10),
+            patch.object(self.controller.time, "sleep", side_effect=advance_attempt),
+        ):
+            self.assertEqual(self.controller.run(RUN_ID, self.output), 0)
+        self.assertEqual(self.manager.commands, ["start"])
+        self.assertEqual(self.record()["certification"], "published")
+
+    def test_deactivating_service_drains_after_runtime_without_losing_success(self):
+        origin = self.now
+
+        def start():
+            self.manager.hold_lock()
+            self.worker_state(populated=True, test="running", stage="hdfs_gate", execution_started=origin)
+
+        def advance_attempt(seconds):
+            self.advance(seconds)
+            if self.now == origin + 10:
+                self.finish_worker()
+                self.worker_state(populated=True, active="deactivating")
+            elif self.now > origin + 10:
+                self.assertFalse(self.certification.exists())
+                self.assertNotIn("clean", self.manager.commands)
+                self.worker_state(populated=False, active="inactive")
+
+        self.manager.on_start = start
+        with (
+            patch.object(self.controller, "ATTEMPT_LIMIT", 10),
+            patch.object(self.controller.time, "sleep", side_effect=advance_attempt),
+        ):
+            self.assertEqual(self.controller.run(RUN_ID, self.output), 0)
+        self.assertEqual(self.manager.commands, ["start", "clean"])
+        self.assertEqual(self.record()["certification"], "published")
+
+    def test_explicit_cancel_during_drain_overrides_successful_service_exit(self):
+        self.controller.claim(RUN_ID)
+        self.finish_worker()
+        self.worker_state(populated=True, active="deactivating")
+        self.assertEqual(self.cli("sweep"), 0)
+        self.assertEqual(self.record()["admission"], "closed")
+        self.assertTrue(self.work.exists())
+
+        def drain(seconds):
+            self.advance(seconds)
+            self.worker_state(populated=False, active="inactive")
+
+        with patch.object(self.controller.time, "sleep", side_effect=drain):
+            self.assertEqual(self.reconcile("--cancel"), 0)
+        self.assertEqual(self.assert_withheld()["test"], "cancelled")
+        self.assertEqual(self.controller.run(RUN_ID, self.output), 1)
+        self.assertEqual(self.manager.commands, [])
+
+    def test_launcher_signal_during_unfinished_cleanup_survives_later_sweep(self):
+        origin = self.now
+
+        def start():
+            self.finish_worker()
+            self.worker_state(populated=True, active="deactivating")
+
+        def advance_attempt(seconds):
+            self.advance(seconds)
+            if self.now == origin + 1:
+                signal.raise_signal(signal.SIGTERM)
+            if self.now == origin + 2:
+                self.assertTrue(self.record().get("cancel_requested"))
+            self.assertLessEqual(self.now - origin, 80)
+
+        self.manager.on_start = start
+        with patch.object(self.controller.time, "sleep", side_effect=advance_attempt):
+            self.assertEqual(self.controller.run(RUN_ID, self.output), 143)
+        self.assertTrue(read_json(self.diagnostics).get("cancel_requested"))
+        self.assertFalse(self.certification.exists())
+        self.worker_state(populated=False, active="inactive")
+        self.assertEqual(self.cli("sweep"), 0)
+        self.assertEqual(self.controller.run(RUN_ID, self.output), 1)
+        self.assertEqual(self.assert_withheld()["test"], "cancelled")
+
+    def test_sweep_during_drain_cannot_certify_after_launcher_lease_expires(self):
+        def start():
+            self.finish_worker()
+            self.worker_state(populated=True, active="deactivating")
+
+        def resume_after_sweep(seconds):
+            self.advance(93)
+            self.worker_state(populated=False, active="inactive")
+            self.assertEqual(self.cli("sweep"), 0)
+
+        self.manager.on_start = start
+        with patch.object(self.controller.time, "sleep", side_effect=resume_after_sweep):
+            self.assertEqual(self.controller.run(RUN_ID, self.output), 1)
+        self.assertEqual(self.assert_withheld()["test"], "cancelled")
+
+    def test_late_service_after_admission_closes_has_bounded_recovery(self):
+        origin = self.now
+        observe = self.controller.unit_state
+
+        def late_start(run_id):
+            if (self.attempt / "state.json").is_file() and self.record()["admission"] == "closed":
+                # 首次确认静止后才出现启动任务，第二次确认不能通过。
+                self.manager.state.update(ActiveState="activating", Job="1")
+            return observe(run_id)
+
+        def advance_attempt(seconds):
+            self.advance(seconds)
+            self.assertLessEqual(self.now - origin, 30 + 80)
+
+        self.manager.hold_lock()
+        with (
+            patch.object(self.controller, "unit_state", side_effect=late_start),
+            patch.object(self.controller.time, "sleep", side_effect=advance_attempt),
+        ):
+            self.assertEqual(self.controller.run(RUN_ID, self.output), 1)
+        self.assertIn("stop", self.manager.commands)
+        self.assertNotIn("clean", self.manager.commands)
+        self.assertEqual(read_json(self.diagnostics)["local_cleanup"], "pending")
+        self.assertFalse(self.certification.exists())
+        self.manager.state.update(ActiveState="inactive", Job="")
+        self.assertEqual(self.reconcile(), 0)
+        self.assertEqual(self.manager.commands.count("clean"), 1)
+        self.assert_withheld()
+
+    def test_queue_timeout_without_ready_stops_worker_and_keeps_cleanup_bounded(self):
+        origin = self.now
+
+        def start():
+            self.worker_state(populated=True, active="activating", test="running", stage="lab_lock")
+
+        def advance_attempt(seconds):
+            self.advance(seconds)
+            self.assertLessEqual(self.now - origin, 71)
+            if "stop" in self.manager.commands:
+                self.worker_state(populated=False, active="failed", test="cancelled")
+
+        self.manager.on_start = start
+        with (
+            patch.object(self.controller, "STARTUP_LIMIT", 70),
+            patch.object(self.controller.time, "sleep", side_effect=advance_attempt),
+        ):
+            self.assertEqual(self.controller.run(RUN_ID, self.output), 1)
+        self.assertEqual(self.now - origin, 71)
+        self.assertEqual(self.manager.commands, ["start", "stop", "reset-failed"])
+        self.assertEqual(self.assert_withheld()["test"], "cancelled")
+
+    def test_queued_launcher_cannot_renew_after_lease_expiry_before_sweep(self):
+        origin = self.now
+
+        def start():
+            self.worker_state(populated=True, active="activating", test="running", stage="lab_lock")
+
+        def advance_attempt(seconds):
+            if self.now == origin:
+                # 启动器恢复时，worker 和清理器都还没观察到过期。
+                self.advance(90.1)
+            elif "stop" in self.manager.commands:
+                self.advance(seconds)
+                self.worker_state(populated=False, active="failed", test="cancelled")
+            else:
+                self.fail("launcher renewed an expired lease")
+
+        self.manager.on_start = start
+        with patch.object(self.controller.time, "sleep", side_effect=advance_attempt):
+            self.assertEqual(self.controller.run(RUN_ID, self.output), 1)
+        self.assertEqual(self.assert_withheld()["test"], "cancelled")
+        self.assertEqual(self.record()["lease"], origin)
+
     def test_heartbeat_does_not_extend_execution_deadline(self):
         def start():
             self.worker_state(populated=True, test="running", stage="hdfs_gate",
@@ -615,6 +834,7 @@ class HdfsLabTest(unittest.TestCase):
         unit = (LAB / "hdfs-runner/systemd/terrasync-hdfs-attempt@.service").read_text().splitlines()
         self.assertIn("Type=notify", unit)
         self.assertIn("TimeoutStartSec=181min", unit)
+        self.assertEqual(self.controller.STARTUP_LIMIT, 181 * 60)
         self.assertIn("RuntimeMaxSec=40min", unit)
         self.manager.state["Type"] = "exec"
         with self.assertRaisesRegex(RuntimeError, "incompatible"):
