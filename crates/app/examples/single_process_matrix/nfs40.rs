@@ -195,30 +195,32 @@ struct DeleteFailures {
 
 impl DeleteFailures {
     fn observe(&mut self, error: EntryOperationFailure) {
+        if self.denial.is_some() {
+            return;
+        }
+        let cause = entry_cause(&error);
         if matches!(
-            entry_cause(&error).failure_class(),
+            cause.failure_class(),
             Some(FailureClass::Authentication | FailureClass::PermissionDenied)
         ) {
-            self.denial.get_or_insert(error);
+            self.denial = Some(error);
+        } else if self.first.is_none() {
+            self.first = Some(error);
         } else {
-            self.first.get_or_insert(error);
+            return;
         }
+        // 下一项可能一直阻塞到进程被终止。只即时记录首个错误及后来优先级更高的拒绝。
+        record("delete_data", "destination", None, cause, "unknown");
     }
 
     fn finish(self, result: Result<DeleteTreeOutcome, DeleteTreeTerminalFailure>) -> Result<(), MatrixError> {
-        let failure = self.denial.or(self.first);
-        // 正常结束时由外层 at 记录条目错误。中断时它只记录终态，需先保留条目证据。
-        if !matches!(result, Ok(DeleteTreeOutcome::Completed(_)))
-            && let Some(entry) = &failure
-        {
-            record("delete_data", "destination", None, entry_cause(entry), "unknown");
-        }
-        match result? {
-            DeleteTreeOutcome::Cancelled => Err(MatrixError::Cancelled),
-            DeleteTreeOutcome::Completed(done) => match failure {
+        // 条目已在 observe 中记录。此处只补充会话终态，不重复发布条目。
+        match at("delete_data", result)? {
+            DeleteTreeOutcome::Cancelled => at("delete_data", Err(MatrixError::Cancelled)),
+            DeleteTreeOutcome::Completed(done) => match self.denial.or(self.first) {
                 Some(error) => Err(StorageRoleFailure::Entry(error).into()),
                 None if done.entry_failures == 0 => Ok(()),
-                None => Err(MatrixError::NfsCleanup),
+                None => at("delete_data", Err(MatrixError::NfsCleanup)),
             },
         }
     }
@@ -226,16 +228,14 @@ impl DeleteFailures {
 
 async fn delete_data(storage: &Storage, root: StoragePath) -> Result<(), MatrixError> {
     let limit = NonZeroUsize::new(4).ok_or(MatrixError::Usage)?;
-    let mut session = delete_tree(
-        storage,
-        DeleteTreeRequest {
-            root,
-            delete_root: true,
-            max_inflight_operations: limit,
-            max_buffered_items: limit,
-            cancel: CancellationToken::new(),
-        },
-    )?;
+    let request = DeleteTreeRequest {
+        root,
+        delete_root: true,
+        max_inflight_operations: limit,
+        max_buffered_items: limit,
+        cancel: CancellationToken::new(),
+    };
+    let mut session = at("delete_data", delete_tree(storage, request))?;
     let mut failures = DeleteFailures::default();
     while let Some(item) = session.next_item().await {
         if let DeleteTreeItem::EntryFailure(error) = item {
@@ -280,7 +280,7 @@ async fn cleanup(
         "observe_data",
         owned_directory(namespace, &data, &owned.data_handle).await,
     )? {
-        at("delete_data", delete_data(storage, data).await)?;
+        delete_data(storage, data).await?;
         acknowledged("delete_data");
     }
     remove_empty.await?;
@@ -461,6 +461,46 @@ mod tests {
     }
 
     #[test]
+    fn delete_reports_entries_before_finish() -> TestResult {
+        if env::var_os(CHILD).is_some() {
+            // 模拟下一项尚未返回就被监督进程终止，不调用 finish。
+            for classes in [
+                [
+                    FailureClass::Protocol,
+                    FailureClass::Protocol,
+                    FailureClass::Authentication,
+                ],
+                [
+                    FailureClass::PermissionDenied,
+                    FailureClass::Timeout,
+                    FailureClass::PermissionDenied,
+                ],
+            ] {
+                let mut failures = DeleteFailures::default();
+                for class in classes {
+                    failures.observe(EntryOperationFailure::new(
+                        StoragePath::new("private-path")?,
+                        Operation::Namespace,
+                        class,
+                        Transience::Unknown,
+                        "private entry",
+                    )?);
+                }
+            }
+            return Ok(());
+        }
+        let events = diagnostics_from("nfs40::tests::delete_reports_entries_before_finish")?;
+        assert_eq!(
+            events
+                .iter()
+                .map(|event| event["class"].as_str().unwrap())
+                .collect::<Vec<_>>(),
+            ["Protocol", "Authentication", "PermissionDenied"],
+        );
+        Ok(())
+    }
+
+    #[test]
     fn delete_preserves_late_denial_and_terminal_cause() -> TestResult {
         if env::var_os(CHILD).is_some() {
             let lost = BackendSessionFailure::new(
@@ -492,7 +532,7 @@ mod tests {
                         "private entry",
                     )?);
                 }
-                at("delete_data", failures.finish(result)).unwrap_err();
+                failures.finish(result).unwrap_err();
             }
             return Ok(());
         }
@@ -503,9 +543,12 @@ mod tests {
                 .map(|event| event["class"].as_str().unwrap())
                 .collect::<Vec<_>>(),
             [
+                "Protocol",
                 "PermissionDenied",
+                "Protocol",
                 "PermissionDenied",
                 "Connectivity",
+                "Protocol",
                 "PermissionDenied",
                 "Cancelled"
             ],
