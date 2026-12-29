@@ -849,6 +849,7 @@ fi
                 result, calls, cleanup, certified = self.run_gate(
                     self.negative_checks.replace("Authentication, Permanent", wrong)
                 )
+                self.assertNotEqual(result.returncode, 0)
                 self.assertIn("did not produce the expected rejection (exit 1)", result.stderr)
                 self.assertEqual(calls, ["scan", "scan"])
                 self.assertEqual(cleanup["status"], "not_attempted")
@@ -858,6 +859,7 @@ fi
         result, calls, cleanup, certified = self.run_gate(
             self.negative_checks.replace("*/invalid.toml)", '*/invalid.toml) echo "$LAB_HDFS_ADMIN_USER" >&2')
         )
+        self.assertNotEqual(result.returncode, 0)
         self.assertIn("leaked credential details", result.stderr)
         self.assertEqual(calls, ["scan", "scan"])
         self.assertEqual(cleanup["status"], "not_attempted")
