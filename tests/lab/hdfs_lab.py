@@ -364,7 +364,7 @@ def note(run_id, **changes):
         atomic_json(path, record)
 
 
-def receive_lab_lock(run_id, cancelled):
+def receive_lab_lock(run_id, read_admitted):
     # Duplicate the flock FD into the service manager before any child starts.
     flags = os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC
     with os.fdopen(os.open(LAB_LOCK, flags, 0o600)) as stream:
@@ -373,7 +373,7 @@ def receive_lab_lock(run_id, cancelled):
             raise RuntimeError("the shared lab lock is not a runner-owned file")
         deadline = time.monotonic() + LOCK_LIMIT
         while True:
-            if cancelled():
+            if read_admitted() is None:
                 return False
             if time.monotonic() >= deadline:
                 raise RuntimeError(f"lab lock wait exceeded {LOCK_LIMIT} seconds")
@@ -398,15 +398,14 @@ def receive_lab_lock(run_id, cancelled):
             raise RuntimeError("systemd did not retain the lab lock")
         # READY 和执行起点对控制器同时可见。关闭本地副本即可，显式解锁会影响 systemd。
         with locked():
-            if cancelled():
+            record = read_admitted()
+            if record is None:
                 return False
-            path = STATE / run_id / "state.json"
-            record = read_json(path)
             started = time.monotonic()
             if lib.sd_notify(0, b"READY=1") != 1:
                 raise RuntimeError("could not start the managed HDFS runtime budget")
             record.update(stage="clickhouse_setup", execution_started=started)
-            atomic_json(path, record)
+            atomic_json(STATE / run_id / "state.json", record)
         return True
 
 
@@ -437,12 +436,24 @@ def worker(run_id):
         nonlocal interrupted
         interrupted = True
 
+    def read_admitted():
+        while not interrupted:
+            before = time.monotonic()
+            current = read_json(state_path)
+            if (
+                interrupted
+                or current["admission"] != "open"
+                or lease_expired(current, before)
+            ):
+                return None
+            if not lease_expired(current, time.monotonic()):
+                return current
+            # 读取跨过到期点，旧描述符可能看不到期间原子替换的续租记录。
+            # 重新打开核实，READY 路径已持有注册锁，不能在这里重复加锁。
+        return None
+
     def cancelled():
-        if interrupted:
-            return True
-        # 调用方可能在长排队期间退出，不能等下一轮定时清理才停止。
-        current = read_json(state_path)
-        return current["admission"] != "open" or lease_expired(current, time.monotonic())
+        return read_admitted() is None
 
     for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
         signal.signal(sig, cancel)
@@ -464,7 +475,7 @@ def worker(run_id):
         atomic_json(state_path, record)
 
     try:
-        if not receive_lab_lock(run_id, cancelled) or cancelled():
+        if not receive_lab_lock(run_id, read_admitted) or cancelled():
             note(run_id, test="cancelled")
             return 143
         scratch = SCRATCH / run_id
@@ -507,6 +518,10 @@ def worker(run_id):
         )
         note(run_id, stage="hdfs_gate", hdfs_cleanup="unknown")
         with (scratch / "gate.log").open("wb") as log:
+            # 阶段记录落盘和打开日志都可能阻塞，启动外部操作前重新核验。
+            if cancelled():
+                note(run_id, test="cancelled")
+                return 143
             gate = subprocess.Popen(
                 [
                     str(work / "with-hdfs-tunnel.sh"),

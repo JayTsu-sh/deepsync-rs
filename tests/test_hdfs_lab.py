@@ -12,7 +12,7 @@ import unittest
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 LAB = Path(__file__).resolve().parent / "lab"
 RUN_ID = "nightly-hdfs-test"
@@ -442,6 +442,157 @@ class HdfsLabTest(unittest.TestCase):
             acquire.assert_called_once()
         self.assertEqual(self.record()["invocation"], "invocation-1")
 
+    def during_next_state_read(self, action):
+        read_text = Path.read_text
+        pending = True
+
+        def read(path, *args, **kwargs):
+            nonlocal pending
+            if not pending or path != self.attempt / "state.json":
+                return read_text(path, *args, **kwargs)
+            pending = False
+            # 先打开旧文件，再让启动器原子替换路径，保留真实的旧描述符。
+            with path.open("r", *args, **kwargs) as stream:
+                action()
+                return stream.read()
+
+        self.enterContext(patch.object(Path, "read_text", read))
+
+    def test_queued_worker_survives_heartbeats_during_a_stalled_read(self):
+        self.prepare_worker()
+        self.manager.state.update(ActiveState="activating", Job="1")
+        owner = self.enterContext(self.lab_lock.open("a+"))
+        fcntl.flock(owner, fcntl.LOCK_EX)
+        origin = self.now
+
+        def heartbeats():
+            with ThreadPoolExecutor(max_workers=1) as launcher:
+                for _ in range(19):
+                    self.advance(5)
+                    launcher.submit(
+                        self.controller.reconcile, RUN_ID, launcher_deadline=origin + 10860
+                    ).result(timeout=3)
+
+        def abandon():
+            # 停止续租，下一次慢读跨过真实过期点，恰好有锁可取。
+            self.assertEqual(self.now, origin + 95)
+            self.assertEqual(self.record()["lease"], self.now)
+            self.advance(91)
+            fcntl.flock(owner, fcntl.LOCK_UN)
+
+        reads = iter((heartbeats, abandon))
+
+        def wait(seconds):
+            self.during_next_state_read(next(reads))
+
+        with (
+            patch.object(self.controller.time, "sleep", side_effect=wait),
+            patch.object(self.controller.ctypes, "CDLL") as notify,
+        ):
+            self.assertEqual(self.cli("worker", RUN_ID), 143)
+            notify.assert_not_called()
+        self.assertEqual(self.now, origin + 186)
+        self.assertEqual(self.record()["test"], "cancelled")
+
+    def test_signal_during_worker_read_stops_before_lock_handoff(self):
+        self.prepare_worker()
+        owner = self.enterContext(self.lab_lock.open("a+"))
+        fcntl.flock(owner, fcntl.LOCK_EX)
+
+        def interrupt():
+            signal.raise_signal(signal.SIGTERM)
+            fcntl.flock(owner, fcntl.LOCK_UN)
+
+        def wait(seconds):
+            self.during_next_state_read(interrupt)
+            self.advance(seconds)
+
+        with (
+            patch.object(self.controller.time, "sleep", side_effect=wait),
+            patch.object(self.controller.ctypes, "CDLL") as notify,
+        ):
+            self.assertEqual(self.cli("worker", RUN_ID), 143)
+            notify.assert_not_called()
+        self.assertEqual(self.record()["test"], "cancelled")
+
+    def test_ready_uses_the_admitted_snapshot_without_a_second_slow_read(self):
+        self.prepare_worker()
+        self.manager.state["NFileDescriptorStore"] = "1"
+        origin = self.now
+        read = self.controller.read_json
+
+        def slow_read(path):
+            if lib.sd_notify_barrier.called and not lib.sd_notify.called:
+                self.advance(46)
+            return read(path)
+
+        def ready(*args):
+            self.assertLessEqual(self.now - origin, 90)
+            signal.raise_signal(signal.SIGTERM)
+            return 1
+
+        with (
+            patch.object(self.controller.ctypes, "CDLL") as library,
+            patch.object(self.controller, "read_json", side_effect=slow_read),
+        ):
+            lib = library.return_value
+            lib.sd_pid_notify_with_fds.return_value = lib.sd_notify_barrier.return_value = 1
+            lib.sd_notify.side_effect = ready
+            self.assertEqual(self.cli("worker", RUN_ID), 143)
+            lib.sd_notify.assert_called_once_with(0, b"READY=1")
+        self.assertEqual(self.record()["execution_started"], origin + 46)
+
+    def prepare_gate(self):
+        self.prepare_worker()
+        self.manager.state.update(ActiveState="active")
+        self.scratch_root.mkdir(mode=0o700)
+        (self.root / "clickhouse.sha256").write_text("approved")
+        binary = Mock()
+        binary.stat.return_value = SimpleNamespace(st_uid=0, st_mode=0o755)
+        server = Mock()
+        server.poll.return_value = None
+        self.enterContext(patch.object(self.controller, "receive_lab_lock", return_value=True))
+        self.enterContext(patch.object(Path, "is_mount", return_value=True))
+        self.enterContext(patch.multiple(
+            self.controller, HERE=self.root, CLICKHOUSE=binary, sha256=lambda _: "approved"
+        ))
+        self.enterContext(patch.object(
+            sys.modules["hdfs_lab_clickhouse"], "start", return_value=(server, {})
+        ))
+        return self.enterContext(patch.object(self.controller.subprocess, "Popen"))
+
+    def test_expiry_during_gate_stage_commit_prevents_spawn(self):
+        popen = self.prepare_gate()
+        popen.return_value.poll.return_value = popen.return_value.returncode = 0
+        self.advance(89)
+        with self.delay_state_commit(lambda data: data.get("stage") == "hdfs_gate"):
+            self.assertEqual(self.cli("worker", RUN_ID), 143)
+        popen.assert_not_called()
+        self.assertEqual(self.record()["test"], "cancelled")
+
+    def test_gate_survives_renewal_while_reading_at_lease_boundary(self):
+        gate = self.prepare_gate().return_value
+        gate.poll.return_value = None
+        origin = self.now
+
+        def renew():
+            self.controller.reconcile(RUN_ID, launcher_deadline=origin + 10860)
+            self.advance(0.02)
+
+        def tick(seconds):
+            if self.now == origin:
+                self.advance(89.99)
+                self.during_next_state_read(renew)
+            else:
+                gate.returncode = -15 if gate.terminate.called else 0
+                gate.poll.return_value = gate.returncode
+
+        with patch.object(self.controller.time, "sleep", side_effect=tick):
+            self.assertEqual(self.cli("worker", RUN_ID), 0)
+            gate.terminate.assert_not_called()
+        self.assertAlmostEqual(self.now - self.record()["lease"], 0.02)
+        self.assertEqual(self.record()["test"], "passed")
+
     def test_expired_lease_while_queued_stops_worker_before_next_sweep(self):
         self.prepare_worker()
         owner = self.enterContext(self.lab_lock.open("a+"))
@@ -550,7 +701,7 @@ class HdfsLabTest(unittest.TestCase):
             ThreadPoolExecutor(max_workers=1) as executor,
         ):
             retained = executor.submit(retain_lock)
-            self.assertTrue(self.controller.receive_lab_lock(RUN_ID, lambda: False))
+            self.assertTrue(self.controller.receive_lab_lock(RUN_ID, self.record))
             retained.result()
         self.assertEqual(self.now - started, 183)
         self.assertEqual(self.record()["execution_started"], self.now)
@@ -563,11 +714,13 @@ class HdfsLabTest(unittest.TestCase):
         with self.lab_lock.open("a+") as owner:
             fcntl.flock(owner, fcntl.LOCK_EX)
             start = self.now
-            self.assertFalse(self.controller.receive_lab_lock(RUN_ID, lambda: self.now > start))
+            self.assertFalse(self.controller.receive_lab_lock(
+                RUN_ID, lambda: {} if self.now == start else None
+            ))
             self.assertLessEqual(self.now - start, 1)
             start = self.now
             with self.assertRaisesRegex(RuntimeError, "lab lock wait"):
-                self.controller.receive_lab_lock(RUN_ID, lambda: False)
+                self.controller.receive_lab_lock(RUN_ID, dict)
             self.assertEqual(self.now - start, 10800)
 
     def test_queue_does_not_consume_execution_budget(self):
