@@ -76,7 +76,7 @@ python3 -m fixtures.smb_tree verify --dir /tmp/fi-example/dataset --datasets D1 
 - 涉及 SMB 的阶段都使用产品内置 smb-rs，记录实际 backend，禁止内核挂载替代。原 SMB 专项的源树包含空文件、空目录、中文、空格、深目录、大文件。迁移增加 SMB 目标及双端组合。增量必须先提交基线，再增删改名、同尺寸覆写。续跑先中断形成非零 checkpoint，随后对恢复轮注入。
 - 普通场景不注入。业务网和管理网分别隔离，保留另一路探针和带外通道。单节点逐台覆盖启动前下电、执行节点中途下电、非执行节点中途下电，核对实际角色。整集群须同时离线，再恢复至健康后复跑。启动前下电用例必须记录降级启动轮的 degraded_execution 和 degraded_exit_code。该轮须退出成功，execution、callback 和 CH 终报须对应同一轮。恢复后重跑只用于排查，不能覆盖降级启动失败。硬断电以带外电源状态为准。进程突然消失时由外部观察者取证，不要求死进程发送回调。
 - SMB 故障由服务端测试共享或隔离代理制造。临时断连恢复不计错，永久权限、共享、配额、发布失败按指定路径和原因计错。永久故障的 fault_round 独立提供 execution、exit_code、committed、callback 和 ch_report。失败轮对照 expected_errors，恢复轮须用不同的执行身份且两类错误均为零。
-- run 返回字段以 nightly.verify 为准。expected_errors 来自注入计划与独立观察，按执行 ID 和批次去掉重投，callback 来自 HTTP 捕获，ch_report 和 ch_rows 独立查询 CH，expected_rows 根据数据集清单和增量变更生成唯一规范记录，含路径、状态、版本和代次。源目标散列由独立客户端读取。禁用从实际结果反推期望。双进程本地测试不接 CH。
+- run 返回字段以 nightly.verify 为准。expected_errors 来自注入计划与独立观察，按执行 ID 和批次去掉重投，callback 来自 HTTP 捕获，ch_report 和 ch_rows 独立查询 CH，expected_rows 由数据集独立生成活动路径集合。驱动另查 CH 活动状态和代次，增量扫描在 rounds 记录两轮 generation、epoch、source_versions 和 ch_versions。对清单中同名、同尺寸且散列改变的文件，对比源端修改时间与 CH modified_unix_nanos，按整秒对齐。为覆盖仅有秒精度的对象存储，增量扫描在写入 D2 前等待 1.01 秒，两轮时间相同则不予通过。源目标散列由独立客户端读取。禁用从实际结果反推期望。双进程本地测试不接 CH。
 
 ## 真实任务入口
 
@@ -91,6 +91,13 @@ Nightly 从本次 checkout 构建两个测试入口，校验精确测试名，�
 双进程使用 cargo build --locked --features lab-fault-injection --bin deepsync。runner 临时监听回环地址，仅向 Sender 设置 LAB_REMOTE_CALLBACK_PORT，实收请求保存为 callback.jsonl。普通构建不读取该变量。缺失恢复终报时验收失败。
 
 ## 证据完整性
+
+本地故障清理与远端 restore 使用同一停跑规则。清理钩子缺失、失败、超时或阻塞时，单案和汇总都写入 failed 和 restore_unconfirmed。同一分片后续用例保留 not_run。普通业务失败且清理成功时仍可执行下一条。
+
+扫描故障按每条清单的 detect 和 scan_recovery_window 分别验收，时间戳为同一观察者的非负单调毫秒。断网扫描只接受 source 或 clickhouse。断电计时从控制器发出请求到带外确认离线，再到观察到执行退出或降级读写探针成功，不计机器启动时长。SMB 会话重置由服务端记录重启请求、原会话消失和首次观察到新连接。永久 SMB 故障记录来宾发出注入请求、首次收到该尝试的错误回调及进程停止。这些观察时间包含采样和通信延迟，不能当作客户端内部耗时。
+
+成功轮和失败轮都核对 HTTP 各批次和 CH 原始诊断、终报。相同投递去重，冲突、遗漏或末批不完整均失败。target_preserved 和 copy_skipped 按产品定义单独核验，不能把合法的保留或跳过事件当作错误。HDFS 观察程序须支持 mtime，控制器及 SMB 服务端脚本须与上述时间字段配套更新。
+
 
 - 所有扫描 manifest 都必须给出注入、识别和恢复或停止时间。恢复前后的 execution 均为非空字符串。首次扫描确实没有代次时，只有两次独立查询都确认不存在，才允许两个代次字段为 null，同时提供 confirmed_absent_before 和 confirmed_absent_at_snapshot 为 true。查询失败不能声明不存在。
 - LiSA 电源场景由带外观察者记录 power_windows，每个受影响节点提供 node、off_ms、on_ms。三节点断电区间必须有共同交集，全部上电后才能复跑。单节点提供 executor_node、probe_ms 和 degraded_write_ok，启动前关机另给 task_started_ms。写入探针和降级启动须落在下电区间。restore 按实际副本检查结果返回 healthy_replica_nodes，要求覆盖 0、1、2。

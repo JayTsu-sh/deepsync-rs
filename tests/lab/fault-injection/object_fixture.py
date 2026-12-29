@@ -51,6 +51,10 @@ class Objects:
                     or "Status" in reply or "MFADelete" in reply):
                 raise RuntimeError("DXN bucket must be confirmed unversioned")
 
+    def modified_seconds(self, name):
+        head = self.client.head_object(Bucket=self.bucket, Key=self.prefix + name)
+        return int(head["LastModified"].timestamp())
+
     def stage(self, root, fixture, stage):
         self.check_versioning()
         files = fixture[stage]["files"]

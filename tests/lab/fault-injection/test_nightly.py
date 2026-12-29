@@ -55,7 +55,7 @@ class Contracts(unittest.TestCase):
         data = dict(case=case, client="smb-rs", smb_sessions=SESSIONS, execution="new", job_id="job",
                     callback=report, ch_report=report, expected_errors=[], expected_rows=["a"],
                     ch_rows=["a"], committed=True, premature_commit=False, premature_delete=False,
-                    checkpoint=1, injected="cluster-power", hits=1, progress=0.4, offline=[0,1,2],
+                    checkpoint=1, injected_ms=0, detected_ms=0, recovered_or_stopped_ms=1, injected="cluster-power", hits=1, progress=0.4, offline=[0,1,2],
                     rerun=True, power_windows=[dict(node=i, off_ms=0, on_ms=2) for i in range(3)], resume_ms=3, interruption=before)
         n.verify(case, data)
         for change in [dict(execution="new"), dict(delete_detection_started=True),
@@ -74,7 +74,7 @@ class Contracts(unittest.TestCase):
                     degraded_exit_code=0, callback=report, ch_report=report, expected_errors=[],
                     expected_rows=["file"], ch_rows=["file"], committed=True,
                     premature_commit=False, premature_delete=False, checkpoint=1,
-                    injected="node-power", hits=1, offline=[2], role="before-start",
+                    injected_ms=0, detected_ms=1, recovered_or_stopped_ms=3, injected="node-power", hits=1, offline=[2], role="before-start",
                     power_windows=[dict(node=2, off_ms=1, on_ms=10)], task_started_ms=2,
                     executor_node=0, probe_ms=3, degraded_write_ok=True)
         n.verify(case, data)
@@ -157,7 +157,8 @@ class Contracts(unittest.TestCase):
              patch.object(n.engine, "execute_steps", return_value=[]), \
              patch.object(n.engine, "execute_checks", return_value=[]), \
              patch.object(n.engine, "run_cleanup", return_value=[dict(status="failed")]):
-            self.assertEqual(n.engine.run_case(case, {}), 1)
+            with self.assertRaises(n.RestoreFailed):
+                n.engine.run_case(case, {})
             verdict = n.json.loads(next(n.Path(work).rglob("verdict.json")).read_text())
             self.assertEqual(verdict["status"], "failed")
             self.assertEqual(verdict["cleanup"], [dict(status="failed")])
@@ -191,7 +192,7 @@ class Contracts(unittest.TestCase):
         for name in ("FI_NET-FSCAN_NFS3-0001", "FI_RPC-ISCAN_NFS3-0001"):
             spec = next(c.raw for c in n.engine.load_cases() if c.id == name)
             data = dict(id=name, checks=dict.fromkeys(spec["keywords"]["verify"], True))
-            with self.assertRaises(KeyError):
+            with self.assertRaisesRegex(ValueError, "timing"):
                 n.verify(dict(manifest=spec), data)
             data.update(injected_ms=0, detected_ms=30000, recovered_or_stopped_ms=33000)
             n.verify(dict(manifest=spec), data)

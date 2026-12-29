@@ -9,7 +9,7 @@ import guest_storage
 import fault_steps
 import importlib
 import shutil
-from fixtures.smb_tree import prepare
+from fixtures.smb_tree import prepare, same_size_updates
 from smb_cases import PHASES, checkpoint_minimum, profiles
 from suite_report import SuiteReport
 import json
@@ -50,6 +50,10 @@ def verify_interruption(data, scan):
 
 
 def verify_timing(data, detect_ms, recovery_ms):
+    keys = ["injected_ms", "detected_ms"]
+    if recovery_ms is not None:
+        keys.append("recovered_or_stopped_ms")
+    require(all(type(data.get(k)) is int and data[k] >= 0 for k in keys), "missing or invalid fault timing")
     detected = data["detected_ms"]
     require(0 <= detected - data["injected_ms"] <= detect_ms, "detection")
     if recovery_ms is not None:
@@ -131,12 +135,27 @@ def verify_sessions(case, sessions):
                 and (not session["signing_required"] or session["signed"]), "SMB signing")
 
 
-def verify(case, data, fixture=None):
+def verify_scan_versions(fixture, rounds):
+    names = same_size_updates(fixture)
+    require(names and [r["stage"] for r in rounds] == ["baseline", "after"], "incremental version rounds")
+    before, after = rounds
+    require(before["generation"] != after["generation"] and int(before["epoch"]) < int(after["epoch"]),
+            "incremental generation")
+    for row in rounds:
+        source, archived = row["source_versions"], row["ch_versions"]
+        require(sorted(source) == names and source == archived
+                and all(type(v) is int and v > 0 for v in [*source.values(), *archived.values()]),
+                "incremental version evidence")
+    require(all(before["source_versions"][name] != after["source_versions"][name] for name in names),
+            "indistinguishable source versions")
+
+
+def verify(case, data, fixture=None, *, budget=None):
     if "manifest" in case:
         spec = case["manifest"]
         if "scenario" in spec:
             require(data["id"] == spec["id"] and data["exit_code"] == 0, "case outcome")
-            return verify(spec["scenario"], data, fixture)
+            return verify(spec["scenario"], data, fixture, budget=spec.get("budget", {}))
         require(data["id"] == spec["id"], "manifest")
         for check in spec["keywords"]["verify"]:
             require(data["checks"][check] is True, check)
@@ -161,6 +180,9 @@ def verify(case, data, fixture=None):
         require(data["client"] == "smb-rs", "SMB client")
     if phase.endswith("incremental"):
         require(data["baseline_committed"] and data["delta_applied"], "delta")
+        if phase == "scan.incremental":
+            require(fixture is not None, "incremental fixture")
+            verify_scan_versions(fixture, data["rounds"])
     if phase.endswith("resume"):
         require(data["checkpoint_before"] > 0 and data["resume_started"], "resume")
         if phase == "migrate.resume":
@@ -189,8 +211,20 @@ def verify(case, data, fixture=None):
             verify_interruption(data, phase.startswith("scan"))
         if fault.endswith("loss"):
             require(data["other_network_up"] is True, "network")
-            bounded = phase.startswith("scan") and data["dependency"] in ("source", "clickhouse")
-            verify_timing(data, 30000, 3000 if bounded else None)
+            allowed = ("source", "clickhouse") if phase.startswith("scan.") else ("source", "target", "clickhouse")
+            require(data.get("dependency") in allowed, "network dependency")
+        scan = phase.startswith("scan.")
+        if scan or fault.endswith("-loss"):
+            limits = budget if budget is not None else {"detect":"30s", "scan_recovery_window":"3s"}
+            require("detect" in limits and (not scan or "scan_recovery_window" in limits), "missing timing budget")
+            verify_timing(data, engine.parse_duration(limits["detect"]) * 1000,
+                          engine.parse_duration(limits["scan_recovery_window"]) * 1000 if scan else None)
+            if scan and fault in ("node-power", "cluster-power"):
+                stopped = fault == "cluster-power" or case.get("role") == "executor"
+                require(data["detected_ms"] == max(w["off_ms"] for w in data["power_windows"])
+                        and data["recovered_or_stopped_ms"] == (data["interruption"]["exit_ms"]
+                                                               if stopped else data["probe_ms"]),
+                        "power timing mismatch")
     verify_sessions(case, data.get("smb_sessions", {}))
     errors = data["expected_errors"]
     if fault in ("access-denied", "share-unavailable", "disk-full", "rename-denied", "sharing-violation"):
@@ -389,7 +423,12 @@ def run_selected(cases, overrides):
         if summary:
             summary.update(c, "running")
         if c.id in LOCAL:
-            result = engine.run_case(c, overrides)
+            try:
+                result = engine.run_case(c, overrides)
+            except RestoreFailed:
+                if summary:
+                    summary.update(c, "failed", restore_failed=True)
+                raise
             if summary:
                 summary.update(c, {0: "passed", 2: "blocked"}.get(result, "failed"))
         else:

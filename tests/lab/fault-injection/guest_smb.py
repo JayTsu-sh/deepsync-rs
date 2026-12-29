@@ -46,25 +46,13 @@ def expected_error(case, hit, paths):
 
 
 def failure(case, hit, paths, out, sql, db, job, rc):
-    from nfs_scan_driver import attempt_diagnostics, match_reports
+    from nfs_scan_driver import match_reports
     require(rc != 0, "permanent failure not reported")
     expected = expected_error(case, hit, paths)
     deliveries = [json.loads(line) for line in (out/"callback.jsonl").read_text().splitlines()]
-    finals = [row for row in deliveries if row["is_final"]]
-    final, archived = match_reports(sql, db, job, finals, failed=True)
+    final, archived, events, saved = match_reports(sql, db, job, deliveries, failed=True)
     attempt = final["callback_identity"]["attempt_id"]
-    require(final.get("diagnostics_complete") is True, "incomplete diagnostics")
-    events, omitted = attempt_diagnostics(deliveries, attempt)
-    require(not omitted and events, "incomplete diagnostics")
-    # kind=1 is the original diagnostic event, not a copy of the HTTP final.
-    records = sql(f"SELECT payload_json FROM {db}.notifications_{job} FINAL WHERE kind=1 AND attempt_id='{attempt}'")
-    saved = {}
-    for record in records:
-        event = json.loads(record["payload_json"])
-        require(event["attempt_id"] == attempt and event["event_id"] not in saved,
-                "duplicate or foreign archived diagnostic")
-        saved[event["event_id"]] = event
-    require(saved == events, "fault archive mismatch")
+    require(events, "incomplete diagnostics")
     fault = case["fault"]
 
     def decoded(row, diagnostics):
@@ -117,10 +105,12 @@ def run(command, env, work, sql, db, case, expected, interrupted, rounds, prior,
             require(os.WIFSTOPPED(os.waitpid(proc.pid, os.WUNTRACED)[1]), "task already exited")
             point = progress()
             require(point and 0 < point["progress"] < 1,"finished before SMB fault")
+            injected = time.monotonic_ns() // 1000000
             print(json.dumps(dict(fault=case["fault"],progress=point["progress"])),flush=True)
             require(sys.stdin.readline().strip()=="active","server window not armed")
             proc.send_signal(signal.SIGCONT)
             rc = proc.wait(timeout=120)
+            stopped = time.monotonic_ns() // 1000000
             print(json.dumps(dict(finished=True)), flush=True)
             proof = json.loads(sys.stdin.readline())
             require(proof["restored"] and proof["hit"], "unobserved SMB fault")
@@ -128,9 +118,18 @@ def run(command, env, work, sql, db, case, expected, interrupted, rounds, prior,
             if case["fault"] == "session-reset":
                 require(proof["hit"]["reconnected"] is True,"no new SMB connection")
                 evidence["reconnected"] = True
+                if not migration:
+                    for key in ("injected_ms", "detected_ms", "recovered_or_stopped_ms"):
+                        evidence[key] = proof["hit"][key]
                 trace.seek(0)
                 return sp.CompletedProcess(command,rc,stdout=trace.read()), evidence
             evidence.update(failure(case, proof["hit"], paths, out, sql, db, job, rc))
+            if not migration:
+                attempt = evidence["fault_round"]["execution"]
+                observed = [stamp for key, stamp in map(json.loads, (out/"error-times.jsonl").read_text().splitlines())
+                            if key == attempt]
+                require(observed, "missing failure callback timestamp")
+                evidence.update(injected_ms=injected, detected_ms=min(observed), recovered_or_stopped_ms=stopped)
             (out/"callback.jsonl").rename(out/"fault.jsonl")
             return sp.run(command, env=env, cwd=work, stdout=sp.PIPE, stderr=sp.STDOUT,timeout=500), evidence
         finally:

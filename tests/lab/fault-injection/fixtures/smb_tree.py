@@ -25,6 +25,14 @@ def delta(files):
             for op, path in changes]
 
 
+def same_size_updates(fixture):
+    before = fixture["baseline"]["files"]
+    after = fixture["after"]["files"]
+    return sorted(name for name in before.keys() & after.keys()
+                  if before[name]["size"] == after[name]["size"]
+                  and before[name]["sha256"] != after[name]["sha256"])
+
+
 def plan(datasets):
     if datasets[0] == "D1":
         dirs, names = d1.plan()

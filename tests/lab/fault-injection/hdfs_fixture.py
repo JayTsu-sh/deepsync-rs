@@ -36,6 +36,10 @@ class HdfsTree:
                         input=json.dumps(changes), text=True, capture_output=True, timeout=850 if self.prefix else 450)
         if result.returncode:
             raise RuntimeError("HDFS fixture " + operation + " failed")
+        return result.stdout
+
+    def modified_seconds(self, name):
+        return int(self.run("mtime", changes=name))
 
     def config(self):
         role = "source" if self.side == "src" else "destination"

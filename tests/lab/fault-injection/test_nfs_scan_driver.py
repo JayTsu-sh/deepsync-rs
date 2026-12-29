@@ -78,12 +78,14 @@ class ScanAdapter(unittest.TestCase):
     def test_terminal_sequences_and_redelivery(self):
         import json
         def terminal(seq):
-            return dict(callback_identity=dict(attempt_id="one", sequence=seq), task_error_count=0,
+            return dict(is_final=True, diagnostics_complete=True, callback_identity=dict(attempt_id="one", sequence=seq), task_error_count=0,
                         detail=dict(error_count=0), generation_commit_result="committed")
         first, last = terminal(9), terminal(10)
-        def sql(_):
+        def sql(query):
+            if "kind=1" in query:
+                return []
             return [dict(payload_json=json.dumps(dict(payload_json=json.dumps(r)))) for r in (last, first)]
-        self.assertEqual(driver.match_reports(sql, "db", "job", [first, last, first]), (last, last))
+        self.assertEqual(driver.match_reports(sql, "db", "job", [first, last, first]), (last, last, {}, {}))
         with self.assertRaisesRegex(ValueError, "conflicting delivery"):
             driver.match_reports(sql, "db", "job", [first, dict(first, extra=True)])
         with patch.object(driver.time, "sleep"):

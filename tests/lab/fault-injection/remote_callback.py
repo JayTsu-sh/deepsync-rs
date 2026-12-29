@@ -4,6 +4,7 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 import json
 from pathlib import Path
 import sys
+import time
 from threading import Thread
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
@@ -23,6 +24,10 @@ def capture(directory):
                 self.send_error(404)
                 return
             report = json.loads(request_body(self))
+            if report.get("task_error_count") or (report.get("detail") or {}).get("error_count") or report.get("diagnostics"):
+                with (directory / "error-times.jsonl").open("a") as observations:
+                    print(json.dumps([report["callback_identity"]["attempt_id"], time.monotonic_ns() // 1000000]),
+                          file=observations)
             with (directory / "callback.jsonl").open("a") as output:
                 print(json.dumps(report), file=output)
             self.send_response(204)

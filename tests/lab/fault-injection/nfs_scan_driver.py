@@ -17,6 +17,7 @@ import tempfile
 import urllib.request
 
 from remote_callback import capture
+from fixtures.smb_tree import same_size_updates
 from object_fixture import Objects
 from hdfs_fixture import HdfsTree
 
@@ -87,17 +88,43 @@ def check_copy(sql, db, stage, final, expected, target, fixture, rounds):
     return paths
 
 
-def match_reports(sql, db, job_id, finals, *, failed=False):
+def error_events(row, events):
+    # Mirror consumer/stats/consumer.rs. The journal also stores informational
+    # retention and skip events, which are not task or entry failures.
+    errors = {}
+    retained = skipped = 0
+    for key, event in events.items():
+        kind = (event.get("origin"), event.get("code"))
+        if kind == ("target", "target_preserved"):
+            scope = event["retention"]["scope"]
+            require(scope in ("entry", "source_range"), "retention scope")
+            retained += int(scope == "entry")
+        elif kind == ("copy", "copy_skipped"):
+            skipped += 1
+        else:
+            errors[key] = event
+    # Integrity skips can also increment skipped_count without a copy diagnostic.
+    preserved, total_skips = row.get("target_preserved_count", 0), row.get("skipped_count", 0)
+    require(type(preserved) is int and preserved == retained
+            and type(total_skips) is int and total_skips >= skipped, "diagnostic counters")
+    return errors
+
+
+def match_reports(sql, db, job_id, deliveries, *, failed=False):
+    finals = [row for row in deliveries if row["is_final"] is True]
     require(finals, "missing HTTP final")
     attempt = finals[0]["callback_identity"]["attempt_id"]
     require(re.fullmatch("[a-zA-Z0-9_-]+", attempt), "attempt")
     received = {}
+    for row in deliveries:
+        if not failed and row["callback_identity"]["attempt_id"] == attempt:
+            counts = (row["task_error_count"], row["detail"]["error_count"])
+            require(all(type(n) is int and n == 0 for n in counts), "unexpected error count")
     for row in finals:
         ident = row["callback_identity"]
         outcome = "not_committed" if failed else "committed"
         require(ident["attempt_id"] == attempt and row["generation_commit_result"] == outcome, "attempt")
-        if not failed:
-            require(not row["task_error_count"] and not row["detail"]["error_count"], "terminal errors")
+        require(type(ident["sequence"]) is int, "sequence")
         require(received.setdefault(ident["sequence"], row) == row, "conflicting delivery")
     for retry in range(6):
         records = sql(f"SELECT payload_json FROM {db}.notifications_{job_id} FINAL WHERE kind=2 AND attempt_id='{attempt}'")
@@ -108,7 +135,14 @@ def match_reports(sql, db, job_id, finals, *, failed=False):
             require(saved.setdefault(seq, decoded) == decoded, "conflicting archive")
         if saved == received:
             latest = max(received)
-            return received[latest], saved[latest]
+            final = received[latest]
+            require(final.get("diagnostics_complete") is True, "incomplete diagnostics")
+            events, omitted = attempt_diagnostics(deliveries, attempt)
+            require(not omitted, "omitted diagnostics")
+            journal = archived_diagnostics(sql, db, job_id, attempt, events)
+            errors = error_events(final, events)
+            require(failed or not errors, "unexpected diagnostics")
+            return final, saved[latest], errors, error_events(saved[latest], journal)
         if retry < 5:
             time.sleep(1)
     missing = sorted(received.keys() - saved.keys())
@@ -116,6 +150,19 @@ def match_reports(sql, db, job_id, finals, *, failed=False):
     changed = sorted(seq for seq in received.keys() & saved.keys() if received[seq] != saved[seq])
     raise ValueError(f"HTTP and CH terminal reports differ: missing_in_ch={missing}, "
                      f"extra_in_ch={extra}, changed={changed}")
+
+
+def archived_diagnostics(sql, db, job_id, attempt, events):
+    # kind=1 is the original diagnostic event, not a copy of the HTTP final.
+    records = sql(f"SELECT payload_json FROM {db}.notifications_{job_id} FINAL WHERE kind=1 AND attempt_id='{attempt}'")
+    saved = {}
+    for record in records:
+        event = json.loads(record["payload_json"])
+        require(event["attempt_id"] == attempt and event["event_id"] not in saved,
+                "duplicate or foreign archived diagnostic")
+        saved[event["event_id"]] = event
+    require(saved == events, "fault archive mismatch")
+    return saved
 
 
 def read_checkpoint(sql, statement):
@@ -191,6 +238,7 @@ def attempt_diagnostics(deliveries, attempt):
         batch = row.get("diagnostics")
         if not batch:
             continue
+        require(type(batch["omitted_count"]) is int and batch["omitted_count"] >= 0, "omitted count")
         require(batches.setdefault(batch["batch_id"], batch) == batch, "conflicting diagnostic batch")
         for event in batch["events"]:
             require(event["attempt_id"] == attempt, "foreign diagnostic event")
@@ -536,6 +584,7 @@ read_timeout = 30
         interrupted = restart["interrupted"] if restart else None
         previous = restart["previous"] if restart else None
         rounds = restart["rounds"] if restart else []
+        updates = same_size_updates(fixture) if not migration and "after" in fixture else []
         for stage in ("baseline", "after") if "after" in fixture else ("baseline",):
             if restart:
                 if stage != restart["stage"]:
@@ -547,6 +596,9 @@ read_timeout = 30
                 with ThreadPoolExecutor(16) as pool:
                     list(pool.map(lambda f: shutil.copyfile(data / stage / f, root / f), fixture["baseline"]["files"]))
             else:
+                if updates:
+                    # S3 LastModified can have whole-second precision.
+                    time.sleep(1.01)
                 for change in fixture["changes"]:
                     path = root / change["path"]
                     if change["operation"] == "delete":
@@ -562,6 +614,8 @@ read_timeout = 30
                     src.stage(root, fixture, stage)
                 src.read_tree(expected)
             out = work / ("restarted" if restart else stage)
+            source_versions = {name: src.modified_seconds(name) if src else (root/name).stat().st_mtime_ns // 10**9
+                               for name in updates}
             out.mkdir()
             with capture(out) as port:
                 env = dict(os.environ, CARGO_MANIFEST_DIR=str(out/"fixture"), RUST_MIN_STACK="8388608")
@@ -634,8 +688,8 @@ read_timeout = 30
                 if result.returncode:
                     print(failed_terminal(out, sql, db, job_id), file=sys.stderr)
                     raise task_failure(result.stdout, result.returncode)
-            finals = [r for r in map(json.loads, (out/"callback.jsonl").read_text().splitlines()) if r["is_final"]]
-            final, archived = match_reports(sql, db, job_id, finals)
+            deliveries = list(map(json.loads, (out/"callback.jsonl").read_text().splitlines()))
+            final, archived, events, journal = match_reports(sql, db, job_id, deliveries)
             attempt = final["callback_identity"]["attempt_id"]
             require(not final["task_error_count"] and not final["detail"]["error_count"], "unexpected errors")
             if migration:
@@ -650,7 +704,8 @@ read_timeout = 30
             require(int(state["scan_epoch"]) > 0, "epoch")
             if previous:
                 require(int(state["scan_epoch"]) > int(previous["scan_epoch"]) and state["scan_state"] != previous["scan_state"], "advance")
-            rows = sql(f"SELECT relative_path,size,is_regular_file,current_state FROM {db}.base FINAL WHERE job_id='scan_result' AND is_deleted=0")
+            version_column = ",toString(modified_unix_nanos) AS modified_ns" if updates else ""
+            rows = sql(f"SELECT relative_path,size,is_regular_file,current_state{version_column} FROM {db}.base FINAL WHERE job_id='scan_result' AND is_deleted=0")
             require(all(r["current_state"] == state["scan_state"] for r in rows), "generation")
             files = {r["relative_path"]: int(r["size"]) for r in rows if r["is_regular_file"]}
             require(files == {p: f["size"] for p, f in expected["files"].items()}, "CH files")
@@ -661,18 +716,22 @@ read_timeout = 30
             paths = [r["relative_path"] for r in rows]
             require(sorted(paths) == sorted(expected["dirs"] + list(expected["files"])), "CH paths")
             require(int(cursor["observed_entries"]) == len(paths), "cursor count")
-            rounds.append(dict(stage=stage, attempt=attempt, epoch=state["scan_epoch"], generation=state["scan_state"],
+            ch_versions = {row["relative_path"]: int(row["modified_ns"]) // 10**9
+                           for row in rows if row["relative_path"] in source_versions}
+            require(ch_versions == source_versions, "CH version mismatch")
+            rounds.append(dict(stage=stage, attempt=attempt, source_versions=source_versions,
+                               ch_versions=ch_versions, epoch=state["scan_epoch"], generation=state["scan_state"],
                                paths=len(paths), files=len(files), observed=int(cursor["observed_entries"]),
                                archive_equal=archived == final, task_errors=final["task_error_count"],
                                entry_errors=final["detail"]["error_count"]))
             previous = state
-        def report(r):
+        def report(r, diagnostics):
             return dict(execution=r["callback_identity"]["attempt_id"], task_error_count=r["task_error_count"],
-                        error_count=r["detail"]["error_count"], errors=[])
+                        error_count=r["detail"]["error_count"], errors=list(diagnostics.values()))
         evidence = dict(id=manifest["id"], rounds=rounds, case=case, execution=attempt, exit_code=result.returncode,
                     dataset_sha256=hashlib.sha256(payload).hexdigest(), observed_profiles=observed,
                     observed_paths=src.read_tree(expected) if src else inventory(root, expected), baseline_committed=bool(rounds), delta_applied=stage=="after",
-                    callback=report(final), ch_report=report(archived), expected_errors=[],
+                    callback=report(final, events), ch_report=report(archived, journal), expected_errors=[],
                     expected_rows=expected["dirs"] + list(expected["files"]), ch_rows=paths,
                     committed=final["generation_commit_result"] == "committed")
         if migration:

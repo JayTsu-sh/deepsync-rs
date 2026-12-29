@@ -104,6 +104,12 @@ async fn main() -> Result<()> {
                 })
                 .await?;
         }
+        "mtime" => {
+            let name: String = serde_json::from_reader(std::io::stdin())?;
+            check_name(&name)?;
+            let info = client.get_file_info(&format!("{root}/{name}")).await?;
+            println!("{}", info.modification_time / 1000);
+        }
         "pointer" => {
             let name: String = serde_json::from_reader(std::io::stdin())?;
             check_name(&name)?;

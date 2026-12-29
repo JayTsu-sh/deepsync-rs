@@ -33,6 +33,7 @@ trigger 条件原样传给 hook,由 hook 自行评估(必须事件触发,禁止 
 
 from __future__ import annotations
 
+from lab_session import RestoreFailed
 import argparse
 import fcntl
 import json
@@ -620,6 +621,7 @@ def run_case(case: Case, overrides: Dict[str, str]) -> int:
             target = workdir / name
             target.parent.mkdir(parents=True, exist_ok=True)
             target.write_text(deep_resolve(content, variables), encoding="utf-8")
+        step_results, check_results = [], []
         try:
             if any(check.get("hook") == "verify-remote-callback" for check in case.checks):
                 from remote_callback import capture
@@ -640,8 +642,22 @@ def run_case(case: Case, overrides: Dict[str, str]) -> int:
             verdict["steps"] = step_results
             verdict["checks"] = check_results
         finally:
-            verdict["cleanup"] = run_cleanup(case, variables, evidence_dir, time.monotonic() + 1200)
-        failed = any(item.get("status") in ("failed", "error", "blocked", "fail") for item in step_results + check_results + verdict["cleanup"])
+            try:
+                verdict["cleanup"] = run_cleanup(case, variables, evidence_dir, time.monotonic() + 1200)
+                expected = [entry["hook"] for entry in case.cleanup
+                            if isinstance(entry, dict) and entry.get("kind") == "hook"]
+                actual = [row["hook"] for row in verdict["cleanup"] if "hook" in row]
+                if actual != expected or any(row.get("status") != "passed" for row in verdict["cleanup"]
+                                             if "note" not in row or "status" in row):
+                    raise RestoreFailed("cleanup hook did not confirm recovery")
+            except Exception as exc:
+                verdict.update(steps=step_results, checks=check_results, reason="restore_unconfirmed")
+                try:
+                    finish_verdict(verdict, evidence_dir, "failed")
+                except OSError as write_error:
+                    raise RestoreFailed("cleanup and verdict persistence failed") from write_error
+                raise RestoreFailed("local cleanup failed, stopping suite") from exc
+        failed = any(item.get("status") in ("failed", "error", "blocked", "fail") for item in step_results + check_results)
         finish_verdict(verdict, evidence_dir, "failed" if failed else "passed")
         print(f"[{verdict['status']}] {case.label}  run={run_id}")
         for item in step_results:
@@ -650,6 +666,8 @@ def run_case(case: Case, overrides: Dict[str, str]) -> int:
             print(f"  check {item['id']}: {item['status']}" + (f" - {item.get('detail', '')}" if item.get("detail") else ""))
         print(f"  evidence: {evidence_dir}")
         return 1 if failed else 0
+    except RestoreFailed:
+        raise
     except Blocked as exc:
         finish_verdict(verdict, evidence_dir, "blocked")
         print(f"[blocked] {case.label}: {exc}", file=sys.stderr)
