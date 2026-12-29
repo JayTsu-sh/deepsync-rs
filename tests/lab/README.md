@@ -662,11 +662,25 @@ matrix covers 64 ordered pairs of Local, NFSv3, NFSv4.0, NFSv4.1, FAS2750 CIFS,
 standard S3, DXN S3, and HDFS. Each cell preloads its source, uses the
 protocol-neutral `Storage + run_local_transfer` path, verifies the copy with
 BLAKE3 and compares the fixture and destination readback SHA-256 digests.
-Nightly and Release require all 64 cells. The latest preload, copy and readback
-attempts must succeed for each cell with the expected endpoints. In v4,
-each cell must finish preload before copy starts and finish copy before
-readback starts, including phases that do not use NFSv4.0. The latest
+Nightly and Release require all 64 cells. Each cell must finish preload,
+copy and readback successfully with the expected endpoints. The latest
 attempts must also confirm CIFS setup and NFSv4.0, HDFS, CIFS and DXN cleanup.
+
+In v4, recovery, publication and independent validation check every transfer
+attempt. Copy can start only after preload succeeds. Readback can start only
+after copy succeeds. Only failed or interrupted transfers can precede a retry,
+and transfers using NFSv4.0 cannot be retried. Check attempts in recorded
+order within each phase. Adjacent attempts can share an end and start time
+but must not overlap. Every finished transfer needs a diagnostics array,
+which can be empty. A later success cannot erase a contradictory record.
+
+Before NFSv4.0 or CIFS cleanup, check the history of each cell involving
+that backend, including its local phases. A stopped run can lack later
+phases. An attempted phase with a missing or unsuccessful prerequisite
+blocks cleanup for that cell's backends. Unrelated cells do not block
+cleanup. Only phases actually using a backend must fall within its
+ownership window.
+
 Matrix report v4 requires exactly one acknowledged NFSv4.0 claim, even when
 CIFS is deferred. Only deletion may be retried for NFSv4.0.
 The report records the NFSv4.0 server, export, UID and GID at startup and
@@ -720,7 +734,7 @@ reconciliation; unknown outcomes are omitted and unconfirmed exit codes remain n
 Dispatch Release validation from `main`. It defaults to the dispatch commit.
 A supplied branch, commit or tag must resolve to a commit reachable from
 `main` and include `TS-SINGLE lifecycle contract v7`,
-`TS-SINGLE matrix report v4, checks v8`,
+`TS-SINGLE matrix report v4, checks v9`,
 `tests/lab/run-s3-complete.sh`
 and `tests/lab/s3_complete.py`. The job checks the
 selected checkout before starting lab checks or fixture setup. The producer,
@@ -908,10 +922,10 @@ the reason from the evidence. Recovery uses the recorded schema so a
 completed v3 run needs no v4 claim or share evidence. Only v4 can pass the
 current certification gate. Other backends retain their own cleanup checks.
 NFSv4.0 deletion requires v4 state, a valid new run ID and verified ownership.
-NFSv4.0 claim and delete attempts and CIFS cleanup attempts on each
-endpoint must each be numbered consecutively from `0001`.
-A gap blocks recovery and certification. New attempts never overwrite an
-existing record. The state filesystem must support hard links within a directory.
+Number transfer attempts per cell and phase, NFSv4.0 claims and deletes
+per operation, and CIFS cleanup attempts per endpoint consecutively from
+`0001`. A gap blocks the affected backend's recovery and certification.
+New attempts never overwrite an existing record. The state filesystem must support hard links within a directory.
 
 These commands apply to Nightly and Release. Keep the private run state
 across retries and until the cleanup result has been verified.

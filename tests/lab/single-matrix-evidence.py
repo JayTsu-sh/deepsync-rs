@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# TS-SINGLE matrix report v4, checks v8
+# TS-SINGLE matrix report v4, checks v9
 """Durable progress and redacted evidence for the single-process lab matrix."""
 
 import hashlib
@@ -207,22 +207,41 @@ def numbered_attempts(evidence, operation):
     return paths
 
 
+def read_attempts(evidence, version):
+    paths = attempt_paths(evidence)
+    if version == 3:
+        return {path: read_attempt(path) for path in paths}
+    # 先核对文件编号再聚合，避免首条记录丢失后把重试当成首次尝试。
+    transfers = validator()["TRANSFER_ENDPOINTS"]
+    counts = {}
+    records = {}
+    for path in sorted(set(paths).union(evidence.glob("*__*.*.json"))):
+        name = attempt_name(path)
+        if name in transfers:
+            counts[name] = counts.get(name, 0) + 1
+            if path.name != f"{name}.{counts[name]:04d}.json":
+                records[path] = None
+                continue
+        records[path] = read_attempt(path)
+    return records
+
+
 def backend_attempts(evidence, profile, records=None):
     # 仅隔离无关后端的损坏记录。按文件名推导实际端点，不能让损坏的明细自行排除检查。
     prefix = "cifs." if profile == "cifs_fas2750" else "nfs40."
-    uses = validator()["uses_profile"]
-    paths = records if records is not None else attempt_paths(evidence)
+    uses = validator()["cell_uses_profile"]
+    if records is None:
+        records = read_attempts(evidence, 4)
     operations = []
-    for path in paths:
+    for path, attempt in records.items():
         name = attempt_name(path)
         relevant = name.startswith(prefix) or uses(name, profile)
-        attempt = records[path] if records is not None else read_attempt(path)
         if attempt is None:
             if relevant:
                 raise ValueError(f"{profile} has invalid attempt evidence")
             continue
         operations.append(attempt)
-    return operations
+    return operations, validator()["transfer_history"](operations, profile)
 
 
 def nfs40_history(evidence, run, records=None):
@@ -232,8 +251,8 @@ def nfs40_history(evidence, run, records=None):
         return None
     if run["schema_version"] != 4:
         raise ValueError("nfs40 cleanup requires matrix v4")
-    operations = backend_attempts(evidence, "nfs40", records)
-    return validator()["validate_nfs40"](operations, run.get("nfs40"), complete=False)
+    operations, windows = backend_attempts(evidence, "nfs40", records)
+    return validator()["validate_nfs40"](operations, run.get("nfs40"), windows, complete=False)
 
 
 def nfs40_recovery(evidence):
@@ -446,8 +465,8 @@ def cifs_cleanup_allowed(evidence, receipt, version, records=None):
         return not any(attempt is None or blocked(attempt) for attempt in deletes)
     for role in ("source", "destination"):
         numbered_attempts(evidence, f"cifs.delete.{role}")
-    operations = backend_attempts(evidence, "cifs_fas2750", records)
-    last = validator()["validate_cifs_history"](operations)
+    operations, windows = backend_attempts(evidence, "cifs_fas2750", records)
+    last = validator()["validate_cifs_history"](operations, windows)
     if records is None and last is not None and datetime.now(UTC) <= last:
         raise ValueError("CIFS recovery would overlap a recorded attempt")
     return True
@@ -506,7 +525,7 @@ def publish(evidence):
     touched = report.pop("touched")
     for field in ("producer", "workflow_outcome", "hdfs_target", "dxn_target", "hdfs_guard", "validation_error"):
         report.pop(field, None)
-    records = {path: read_attempt(path) for path in attempt_paths(evidence)}
+    records = read_attempts(evidence, report["schema_version"])
     operations = list(records.values())
     latest = {attempt_name(path): item["status"] if item else "failed" for path, item in records.items()}
 

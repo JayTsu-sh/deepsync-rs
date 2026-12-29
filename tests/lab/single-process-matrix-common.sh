@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# TS-SINGLE matrix report v4, checks v8
+# TS-SINGLE matrix report v4, checks v9
 source "$(dirname "${BASH_SOURCE[0]}")/common.sh"
 
 validate_matrix_run_id() {
