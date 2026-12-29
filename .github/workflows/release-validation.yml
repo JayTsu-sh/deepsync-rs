@@ -43,8 +43,16 @@ jobs:
             exit 2
           fi
       - name: Verify release ref supports the matrix lifecycle
+        env:
+          LEGACY_HDFS_REGISTERED: ${{ secrets.LAB_HDFS_NAMESPACE_ANCHOR != '' || secrets.LAB_HDFS_BLOCK_POOL_ID != '' }}
+          REQUIRE_HDFS_PRINCIPALS: ${{ secrets.LAB_HDFS_EXPECTED_NAMENODE_PRINCIPALS != '' }}
         shell: bash
         run: |
+          # 旧 v7 只识别 runner 变量，不能让检出版本忽略工作流的旧登记。
+          if [[ "$LEGACY_HDFS_REGISTERED" == true || -n "${LAB_HDFS_NAMESPACE_ANCHOR:-}" || -n "${LAB_HDFS_BLOCK_POOL_ID:-}" ]]; then
+            echo '::error::Cannot verify legacy HDFS namespace identity. Migrate the registration before release validation.'
+            exit 2
+          fi
           if [[ ! -r tests/lab/run-s3-complete.sh || ! -r tests/lab/s3_complete.py ]]; then
             echo '::error::Select a release ref containing the S3 slow Complete regression.'
             exit 2
@@ -61,6 +69,13 @@ jobs:
              ! grep -Fxq '# TS-SINGLE matrix report v3' tests/lab/single-matrix-evidence.py ||
              ! grep -Fxq '# TS-SINGLE lifecycle contract v7' "$lifecycle"; then
             echo '::error::The selected release ref does not support TS-SINGLE lifecycle contract v7. Select a ref containing the current matrix producer and reconciler.'
+            exit 2
+          fi
+          # 旧 v7 可能只支持普通清理。预检只接收是否已登记，不传主体列表。
+          if [[ "${REQUIRE_HDFS_PRINCIPALS:-false}" == true || -v LAB_HDFS_EXPECTED_NAMENODE_PRINCIPALS ]] &&
+             { ! grep -Fxq '# TS-SINGLE NameNode principals v2' "$lifecycle" ||
+               ! grep -Fq 'env::var_os("LAB_HDFS_EXPECTED_NAMENODE_PRINCIPALS")' crates/app/examples/single_process_matrix.rs; }; then
+            echo '::error::Select a release ref supporting registered NameNode principals for the matrix producer.'
             exit 2
           fi
       - uses: dtolnay/rust-toolchain@stable
@@ -90,8 +105,9 @@ jobs:
         if: ${{ success() && !cancelled() }}
         env:
           TS_SINGLE_DEFER_CIFS: "false"
-          LAB_HDFS_NAMESPACE_ANCHOR: ${{ secrets.LAB_HDFS_NAMESPACE_ANCHOR }}
-          LAB_HDFS_BLOCK_POOL_ID: ${{ secrets.LAB_HDFS_BLOCK_POOL_ID }}
+          TS_SINGLE_HDFS_PRINCIPALS: ${{ secrets.LAB_HDFS_EXPECTED_NAMENODE_PRINCIPALS }}
+          TS_SINGLE_HDFS_NAMESPACE_ANCHOR: ${{ secrets.LAB_HDFS_NAMESPACE_ANCHOR }}
+          TS_SINGLE_HDFS_BLOCK_POOL_ID: ${{ secrets.LAB_HDFS_BLOCK_POOL_ID }}
           LAB_CIFS_NIGHTLY_USERNAME: ${{ secrets.LAB_CIFS_NIGHTLY_USERNAME }}
           LAB_CIFS_NIGHTLY_PASSWORD: ${{ secrets.LAB_CIFS_NIGHTLY_PASSWORD }}
           LAB_DXN_S3_ENDPOINT: ${{ vars.LAB_DXN_NIGHTLY_ENDPOINT }}
@@ -111,8 +127,8 @@ jobs:
           LIFECYCLE_OUTCOME: ${{ steps.single_matrix.outcome }}
           TS_SINGLE_WORKFLOW_CANCELLED: ${{ job.status == 'cancelled' }}
           FINALIZER_OUTCOME: ${{ steps.single_matrix.outputs.finalizer_outcome }}
-          LAB_HDFS_NAMESPACE_ANCHOR: ${{ secrets.LAB_HDFS_NAMESPACE_ANCHOR }}
-          LAB_HDFS_BLOCK_POOL_ID: ${{ secrets.LAB_HDFS_BLOCK_POOL_ID }}
+          TS_SINGLE_HDFS_NAMESPACE_ANCHOR: ${{ secrets.LAB_HDFS_NAMESPACE_ANCHOR }}
+          TS_SINGLE_HDFS_BLOCK_POOL_ID: ${{ secrets.LAB_HDFS_BLOCK_POOL_ID }}
           LAB_CIFS_NIGHTLY_USERNAME: ${{ secrets.LAB_CIFS_NIGHTLY_USERNAME }}
           LAB_CIFS_NIGHTLY_PASSWORD: ${{ secrets.LAB_CIFS_NIGHTLY_PASSWORD }}
           LAB_DXN_S3_ENDPOINT: ${{ vars.LAB_DXN_NIGHTLY_ENDPOINT }}

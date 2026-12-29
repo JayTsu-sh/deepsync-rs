@@ -15,6 +15,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from functools import partial
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -29,8 +30,10 @@ BOOT = Path("/proc/sys/kernel/random/boot_id").read_text().strip()
 HEARTBEAT = 5
 LEASE = 90
 ADMISSION_LIMIT = 30
-LOCK_LIMIT = 120
+LOCK_LIMIT = 10800
+STARTUP_LIMIT = 181 * 60  # 与单元的 TimeoutStartSec 一致，包含启动、等待锁和托管确认。
 ATTEMPT_LIMIT = 2400
+RECOVERY_LIMIT = 80
 TERMINAL = {"passed", "failed", "cancelled", "unknown"}
 RELEASE_BINARIES = ("deepsync", "examples/single_process_matrix")
 BUILD_RECEIPT = "deepsync-lab-build.json"
@@ -84,20 +87,32 @@ def unit(run_id):
     return f"terrasync-hdfs-attempt@{run_id}.service"
 
 
-def systemctl(*arguments, required=True):
-    result = subprocess.run(
-        ["/usr/bin/systemctl", "--user", *arguments],
-        capture_output=True,
-        text=True,
-        timeout=8,
-        check=False,
-    )
+class RecoveryTimeout(TimeoutError):
+    """前台等待已结束，后续清理仍可继续。"""
+
+
+def systemctl(*arguments, required=True, deadline=None):
+    timeout = 8 if deadline is None else min(8, deadline - time.monotonic())
+    if timeout <= 0:
+        raise RecoveryTimeout
+    try:
+        result = subprocess.run(
+            ["/usr/bin/systemctl", "--user", *arguments],
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            check=False,
+        )
+    except subprocess.TimeoutExpired as error:
+        if deadline is not None and time.monotonic() >= deadline:
+            raise RecoveryTimeout from error
+        raise
     if required and result.returncode:
         raise RuntimeError(f"systemd {arguments[0]} failed: {result.stderr.strip()}")
     return result
 
 
-def unit_state(run_id):
+def unit_state(run_id, *, deadline=None):
     result = systemctl(
         "show",
         unit(run_id),
@@ -105,6 +120,8 @@ def unit_state(run_id):
         "ActiveState",
         "-p",
         "LoadState",
+        "-p",
+        "Type",
         "-p",
         "Job",
         "-p",
@@ -115,6 +132,7 @@ def unit_state(run_id):
         "ControlGroup",
         "-p",
         "InvocationID",
+        deadline=deadline,
     )
     return dict(
         line.split("=", 1) for line in result.stdout.splitlines() if "=" in line
@@ -187,8 +205,27 @@ def validate_service_commands(run_id, check_cancelled):
         )
 
 
+def unit_terminal(state):
+    return state.get("ActiveState") in {"inactive", "failed"}
+
+
+def service_in_progress(state, record):
+    if state.get("ActiveState") == "deactivating":
+        return False
+    if not unit_terminal(state):
+        return True
+    # 在 worker 登记前，inactive 也可能表示启动请求仍在排队或响应丢失。
+    if record.get("invocation"):
+        return False
+    return bool(state.get("Job")) or (
+        state.get("ActiveState") == "inactive"
+        and record["boot_id"] == BOOT
+        and time.time() - record["created"] < ADMISSION_LIMIT
+    )
+
+
 def quiescent(state, record):
-    if state.get("ActiveState") not in {"inactive", "failed"} or state.get("Job"):
+    if not unit_terminal(state) or state.get("Job"):
         return False
     if record["boot_id"] != BOOT:
         return not state.get("ControlGroup")
@@ -204,15 +241,26 @@ def quiescent(state, record):
 
 
 @contextlib.contextmanager
-def locked():
+def locked(run_id, on_busy=None):
     STATE.mkdir(parents=True, mode=0o700, exist_ok=True)
     st = STATE.lstat()
     if not stat.S_ISDIR(st.st_mode) or st.st_uid != os.getuid() or st.st_mode & 0o077:
         raise RuntimeError(
             "expected a private, runner-owned persistent state directory"
         )
-    with (STATE / "registry.lock").open("a+") as stream:
-        fcntl.flock(stream, fcntl.LOCK_EX)
+
+    # 锁文件独立于可被清理、重建的暂存目录。同一 ID 的所有操作始终锁同一 inode。
+    with (STATE / f".attempt-{run_id}.lock").open("a+") as stream:
+        if on_busy is None:
+            fcntl.flock(stream, fcntl.LOCK_EX)
+        else:
+            # 启动时检查取消和期限，后台清理则跳过忙碌实例。
+            while True:
+                try:
+                    fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except BlockingIOError:
+                    on_busy()
         yield
 
 
@@ -292,7 +340,7 @@ def prepare_build():
 
 def claim(run_id):
     attempt = STATE / run_id
-    with locked():
+    with locked(run_id):
         record = read_optional(attempt / "state.json")
         if record is not None:
             return record, False
@@ -329,12 +377,14 @@ def claim(run_id):
         except (OSError, RuntimeError):
             shutil.rmtree(attempt)
             raise
+        claimed = time.monotonic()
         record = {
             "schema_version": 1,
             "run_id": run_id,
             "boot_id": BOOT,
             "created": time.time(),
-            "lease": time.monotonic(),
+            "lease": claimed,
+            "startup_deadline": claimed + STARTUP_LIMIT,
             **candidate,
             "binary_sha256": {
                 binary: receipt["binaries"][binary] for binary in RELEASE_BINARIES
@@ -353,14 +403,14 @@ def claim(run_id):
 
 
 def note(run_id, **changes):
-    with locked():
+    with locked(run_id):
         path = STATE / run_id / "state.json"
         record = read_json(path)
         record.update(changes)
         atomic_json(path, record)
 
 
-def receive_lab_lock(run_id, cancelled):
+def receive_lab_lock(run_id, read_admitted):
     # Duplicate the flock FD into the service manager before any child starts.
     flags = os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC
     with os.fdopen(os.open(LAB_LOCK, flags, 0o600)) as stream:
@@ -369,14 +419,14 @@ def receive_lab_lock(run_id, cancelled):
             raise RuntimeError("the shared lab lock is not a runner-owned file")
         deadline = time.monotonic() + LOCK_LIMIT
         while True:
-            if cancelled():
+            if read_admitted() is None:
                 return False
+            if time.monotonic() >= deadline:
+                raise RuntimeError(f"lab lock wait exceeded {LOCK_LIMIT} seconds")
             try:
                 fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
                 break
             except BlockingIOError:
-                if time.monotonic() >= deadline:
-                    raise RuntimeError("lab lock wait exceeded 120 seconds")
                 time.sleep(0.25)
         lib = ctypes.CDLL("libsystemd.so.0")
         fd = ctypes.c_int(stream.fileno())
@@ -392,8 +442,65 @@ def receive_lab_lock(run_id, cancelled):
             or retained.get("NFileDescriptorStore") != "1"
         ):
             raise RuntimeError("systemd did not retain the lab lock")
-        # Close only this copy. LOCK_UN would unlock the shared description.
+        # READY 和执行起点对控制器同时可见。关闭本地副本即可，显式解锁会影响 systemd。
+        with locked(run_id):
+            record = read_admitted()
+            if record is None:
+                return False
+            if lib.sd_notify(0, b"READY=1") != 1:
+                raise RuntimeError("could not start the managed HDFS runtime budget")
+            # 发送调用本身也可能阻塞。只有按时完成交接才进入执行阶段。
+            started = time.monotonic()
+            if startup_expired(record, started):
+                return False
+            record.update(stage="clickhouse_setup", execution_started=started)
+            atomic_json(STATE / run_id / "state.json", record)
         return True
+
+
+def lease_expired(record, now):
+    return record["boot_id"] != BOOT or now - record["lease"] > LEASE
+
+
+def startup_expired(record, now, *, active=True):
+    # 按 READY 发生时刻判断，不能用观察时刻代替。旧记录缺少期限时只允许清理。
+    if not active and "execution_started" not in record:
+        return False
+    return record.get("execution_started", now) >= record.get("startup_deadline", 0)
+
+
+def close_admission(record):
+    if record["admission"] == "closed":
+        return False
+    record.update(admission="closed", recovery_deadline=time.monotonic() + RECOVERY_LIMIT)
+    return True
+
+
+def recovery_deadline(record):
+    # 未关闭准入时还没有收尾期限。跨启动的租约另由 lease_expired 拒绝。
+    if record["admission"] == "open":
+        return float("inf")
+    # 跨启动或旧版已关闭的记录没有可证明的剩余时间。仍可清理，不能重新授予认证。
+    if record["boot_id"] != BOOT:
+        return 0
+    return record.get("recovery_deadline", 0)
+
+
+def commit_while_leased(path, record, cancelled, **changes):
+    # 持有本轮锁。写盘可能跨过租约边界，替换前必须核对磁盘记录的原租约。
+    def valid():
+        now = time.monotonic()
+        return (
+            not cancelled()
+            and not lease_expired(record, now)
+            and not startup_expired(record, now, active=record["admission"] == "open")
+            and now < recovery_deadline(record)
+        )
+
+    if not atomic_json(path, {**record, **changes}, can_commit=valid):
+        return False
+    record.update(changes)
+    return True
 
 
 def worker(run_id):
@@ -408,21 +515,45 @@ def worker(run_id):
         nonlocal interrupted
         interrupted = True
 
+    def read_admitted():
+        while not interrupted:
+            before = time.monotonic()
+            current = read_json(state_path)
+            if (
+                interrupted
+                or current["admission"] != "open"
+                or lease_expired(current, before)
+            ):
+                return None
+            now = time.monotonic()
+            if startup_expired(current, now):
+                return None
+            if not lease_expired(current, now):
+                return current
+            # 读取跨过到期点，旧描述符可能看不到期间原子替换的续租记录。
+            # 重新打开核实，READY 路径已持有本轮锁，不能在这里重复加锁。
+        return None
+
     def cancelled():
-        return interrupted or read_json(state_path)["admission"] != "open"
+        return read_admitted() is None
+
+    def wait_for_gate_lock():
+        if cancelled():
+            raise InterruptedError("HDFS gate launch cancelled")
+        time.sleep(0.1)
 
     for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
         signal.signal(sig, cancel)
-    with locked():
+    with locked(run_id):
         record = read_json(state_path)
         invocation = os.environ["INVOCATION_ID"]
+        now = time.monotonic()
         if (
-            record["boot_id"] != BOOT
-            or record["admission"] != "open"
+            record["admission"] != "open"
             or record.get("invocation")
+            or lease_expired(record, now)
+            or startup_expired(record, now)
         ):
-            return 1
-        if time.monotonic() - record["lease"] > LEASE:
             return 1
         group = Path("/proc/self/cgroup").read_text().strip().removeprefix("0::")
         if not group.startswith("/") or Path(group).name != unit(run_id):
@@ -433,10 +564,9 @@ def worker(run_id):
         atomic_json(state_path, record)
 
     try:
-        if not receive_lab_lock(run_id, cancelled) or cancelled():
+        if not receive_lab_lock(run_id, read_admitted) or cancelled():
             note(run_id, test="cancelled")
             return 143
-        note(run_id, stage="clickhouse_setup")
         scratch = SCRATCH / run_id
         root_stat = SCRATCH.lstat()
         if (
@@ -456,7 +586,10 @@ def worker(run_id):
                 "ClickHouse binary differs from the approved installation"
             )
         note(run_id, clickhouse_sha256=digest)
-        server, database = start(scratch / "clickhouse", CLICKHOUSE, cancelled)
+        server, database = start(
+            scratch / "clickhouse", CLICKHOUSE, cancelled,
+            spawn_lock=partial(locked, run_id),
+        )
         if cancelled():
             note(run_id, test="cancelled")
             return 143
@@ -476,19 +609,25 @@ def worker(run_id):
             DATA_MOVER_CANDIDATE=record["data_mover_candidate"],
         )
         note(run_id, stage="hdfs_gate", hdfs_cleanup="unknown")
-        with (scratch / "gate.log").open("wb") as log:
-            gate = subprocess.Popen(
-                [
-                    str(work / "with-hdfs-tunnel.sh"),
-                    str(work / "run-hdfs-e2e.sh"),
-                    run_id,
-                ],
-                env=env,
-                cwd=work,
-                stdin=subprocess.DEVNULL,
-                stdout=log,
-                stderr=log,
-            )
+        # 与关闭准入共用本轮锁。只保护最后一次读取和创建进程，等待和 note 必须在锁外。
+        gate = None
+        with (scratch / "gate.log").open("wb") as log, locked(run_id, wait_for_gate_lock):
+            if not cancelled():
+                gate = subprocess.Popen(
+                    [
+                        str(work / "with-hdfs-tunnel.sh"),
+                        str(work / "run-hdfs-e2e.sh"),
+                        run_id,
+                    ],
+                    env=env,
+                    cwd=work,
+                    stdin=subprocess.DEVNULL,
+                    stdout=log,
+                    stderr=log,
+                )
+        if gate is None:
+            note(run_id, test="cancelled")
+            return 143
         stop_deadline = None
         while gate.poll() is None:
             if stop_deadline is None and (cancelled() or server.poll() is not None):
@@ -545,7 +684,7 @@ def build_verified(record):
 
 def record_service_exit(run_id):
     """Record the service manager's verdict before a stopped unit can be reset."""
-    with locked():
+    with locked(run_id):
         path = STATE / run_id / "state.json"
         record = read_optional(path)
         if record is None or record.get("invocation") != os.environ["INVOCATION_ID"]:
@@ -558,46 +697,99 @@ def record_service_exit(run_id):
     return 0
 
 
-def reconcile(run_id, cancel_requested=False, background=False):
+class AttemptBusy(Exception):
+    """本轮正忙，推迟到下一次清理，避免阻塞其他运行。"""
+
+
+def reconcile(run_id, *, cancelled=lambda: False, launcher=False, sweep=False):
+    def defer():
+        raise AttemptBusy
+
+    # 只有成功 claim 的启动器续租。所有观察者从同一份状态读取阶段期限。
     attempt = STATE / run_id
     path = attempt / "state.json"
-    with locked():
+    with locked(run_id, defer if sweep else None):
         record = read_optional(path)
         if record is None:
-            if background and attempt.is_dir():
-                # claim() holds the same registry lock until it publishes state.
-                # An unpublished staging directory cannot have an admitted worker.
+            if not launcher and attempt.is_dir():
+                # claim() 发布状态前持有同一把锁。未发布的暂存目录不可能已有获准的 worker。
                 shutil.rmtree(attempt)
                 sync_directory(STATE)
             return None
         if record["local_cleanup"] == "passed":
-            if cancel_requested and record["certification"] == "ready":
+            if cancelled() and record["certification"] == "ready":
                 record.update(
                     test="cancelled", certification="withheld", cancel_requested=True
                 )
                 atomic_json(path, record)
             return record
-        observed = unit_state(run_id)
-        expired = (
-            record["boot_id"] != BOOT or time.monotonic() - record["lease"] > LEASE
-        )
-        unfinished_start = (
-            not record.get("invocation")
-            and record["boot_id"] == BOOT
-            and time.time() - record["created"] < ADMISSION_LIMIT
-        )
-        stopped = quiescent(observed, record)
-        if record["admission"] == "open":
-            if cancel_requested or (background and expired):
-                record["cancel_requested"] = True
-            elif not stopped or unfinished_start:
-                return record
-            record["admission"] = "closed"
+        # 首次关闭准入的进程确定期限。后到的启动器不能从观察时刻重新计时。
+        # 独立清理器即使在等待期结束后也必须能回收资源。
+        end = recovery_deadline(record)
+        # 查询服务状态也可能耗尽剩余时间。先持久化已收到的取消，包括无输出的恢复。
+        cancelling = cancelled()
+        if cancelling and not record.get("cancel_requested"):
+            if close_admission(record):
+                end = record["recovery_deadline"]
+            record["cancel_requested"] = True
             atomic_json(path, record)
-        if not stopped:
+        # 首次取消可能要等正在创建的子进程。等待锁不应消耗尚未开始的收尾预算。
+        wait_deadline = end if launcher or cancelling else None
+        execution_end = (
+            record["execution_started"] + ATTEMPT_LIMIT
+            if launcher and "execution_started" in record else float("inf")
+        )
+        query_started = time.monotonic()
+        if wait_deadline is not None and query_started >= wait_deadline:
+            return record
+        observed = unit_state(run_id, deadline=wait_deadline)
+        now = time.monotonic()
+        # 跨过执行期限的 active 快照不能证明超时。立即复查一次，不多等一个心跳。
+        if (
+            query_started < execution_end <= now
+            and record["admission"] == "open"
+            and service_in_progress(observed, record)
+            and not cancelled()
+            and not lease_expired(record, now)
+        ):
+            observed = unit_state(run_id, deadline=wait_deadline)
+            now = time.monotonic()
+        # 服务一旦终止就进入收尾。cgroup 是否排空只决定能否清理资源。
+        active = record["admission"] == "open" and service_in_progress(observed, record)
+        cancel_requested = (
+            record.get("cancel_requested")
+            or cancelled()
+            or lease_expired(record, now)
+            or startup_expired(record, now, active=active)
+            or now >= end
+            or (active and now >= execution_end)
+        )
+        # 首次关闭与心跳同时落盘，后续续租不改变恢复期限。
+        renew = launcher and now - record["lease"] >= HEARTBEAT
+        if active and not cancel_requested:
+            if not renew or commit_while_leased(path, record, cancelled, lease=now):
+                return record
+            cancel_requested = True
+
+        changed = close_admission(record)
+        if renew and not cancel_requested:
+            if commit_while_leased(path, record, cancelled, lease=now):
+                changed = False
+            else:
+                cancel_requested = True
+        if cancel_requested and not record.get("cancel_requested"):
+            record["cancel_requested"] = True
+            changed = True
+        if changed:
+            atomic_json(path, record)
+        if launcher:
+            wait_deadline = recovery_deadline(record)
+        if not quiescent(observed, record):
             # A late start checks the closed admission record before any child starts.
-            if observed.get("ActiveState") != "deactivating":
-                systemctl("stop", "--no-block", unit(run_id), required=False)
+            if observed.get("ActiveState") != "deactivating" and (
+                not unit_terminal(observed) or observed.get("Job")
+            ):
+                systemctl("stop", "--no-block", unit(run_id), required=False, deadline=wait_deadline)
             return record
 
         if record["test"] == "passed" and (
@@ -648,19 +840,20 @@ def reconcile(run_id, cancel_requested=False, background=False):
         # Preserve the lock through main-process failure and dispose the private
         # directory before releasing the systemd copy, after proving quiescence.
         if observed["ActiveState"] == "failed":
-            systemctl("reset-failed", unit(run_id))
-        observed = unit_state(run_id)
+            systemctl("reset-failed", unit(run_id), deadline=wait_deadline)
+        observed = unit_state(run_id, deadline=wait_deadline)
         if not quiescent(observed, record):
             return record
         if observed.get("NFileDescriptorStore", "0") != "0":
-            systemctl("clean", "--what=fdstore", unit(run_id))
-            if unit_state(run_id).get("NFileDescriptorStore", "0") != "0":
+            systemctl("clean", "--what=fdstore", unit(run_id), deadline=wait_deadline)
+            if unit_state(run_id, deadline=wait_deadline).get("NFileDescriptorStore", "0") != "0":
                 raise RuntimeError("systemd retained the lab lock after cleanup")
 
         record["local_cleanup"] = "passed"
         contract = read_json(HERE / "evidence-matrix.json")
         certified = (
             record["test"] == "passed"
+            and "execution_started" in record
             and record["hdfs_cleanup"] == "passed"
             and build_verified(record)
             and gate is not None
@@ -674,22 +867,26 @@ def reconcile(run_id, cancel_requested=False, background=False):
             and gate.get("deepsync_candidate") == record["deepsync_candidate"]
             and gate.get("data_mover_candidate") == record["data_mover_candidate"]
         )
-        record["certification"] = "ready" if certified else "withheld"
         record["finished"] = time.time()
+        if certified:
+            if commit_while_leased(path, record, cancelled, certification="ready"):
+                return record
+            record.update(test="cancelled", cancel_requested=True)
+        record["certification"] = "withheld"
         atomic_json(path, record)
         return record
 
 
 def publish(run_id, output, *, finalize=False, cancelled=lambda: False):
-    with locked():
+    with locked(run_id):
         attempt = STATE / run_id
         record = read_optional(attempt / "state.json")
         if record is None:
             return 1
-        if cancelled() and record["certification"] == "ready":
-            record.update(
-                test="cancelled", certification="withheld", cancel_requested=True
-            )
+        if cancelled() and record["certification"] in {"pending", "ready"}:
+            record["cancel_requested"] = True
+            if record["certification"] == "ready":
+                record.update(test="cancelled", certification="withheld")
             atomic_json(attempt / "state.json", record)
         if record["certification"] in {"ready", "published"} and not service_passed(
             record
@@ -739,11 +936,12 @@ def validate_installation(run_id, check_cancelled):
     check_cancelled()
     if (
         observed.get("LoadState") != "loaded"
+        or observed.get("Type") != "notify"
         or observed.get("FileDescriptorStorePreserve") != "yes"
     ):
         raise AdmissionError(
             "incompatible_service_unit",
-            "the runner needs terrasync-hdfs-attempt@.service with FD preservation",
+            "incompatible terrasync-hdfs-attempt@.service: require Type=notify and FD preservation",
         )
     validate_service_commands(run_id, check_cancelled)
     for file in ("hdfs_lab.py", "hdfs_lab_clickhouse.py", "evidence-matrix.json"):
@@ -794,7 +992,7 @@ def run(run_id, output):
         validate_installation(run_id, check_cancelled)
         check_cancelled()
         stage = "staging"
-        _, new = claim(run_id)
+        record, new = claim(run_id)
     except (
         OSError,
         RuntimeError,
@@ -810,44 +1008,35 @@ def run(run_id, output):
     if not new:
         return publish(run_id, output)
 
-    if not interrupted:
+    if not interrupted and not startup_expired(record, time.monotonic()):
         # A timeout is ambiguous. Do not resubmit; observe this exact unit.
         try:
             systemctl("start", "--no-block", unit(run_id), required=False)
         except subprocess.TimeoutExpired:
             pass
-    deadline = time.monotonic() + ATTEMPT_LIMIT
-    while True:
-        if interrupted or time.monotonic() >= deadline:
-            wait_for_recovery(run_id, cancel_requested=True)
-            publish(run_id, output)
-            return 143 if interrupted else 1
-        record = reconcile(run_id)
-        if record["local_cleanup"] == "passed":
-            result = publish(
-                run_id, output, finalize=True, cancelled=lambda: interrupted
-            )
-            return 143 if result and interrupted else result
-        with locked():
-            path = STATE / run_id / "state.json"
-            record = read_json(path)
-            if record["admission"] == "open":
-                record["lease"] = time.monotonic()
-                atomic_json(path, record)
-        time.sleep(HEARTBEAT)
+    wait_for_attempt(run_id, cancelled=lambda: interrupted, launcher=True)
+    result = publish(run_id, output, finalize=True, cancelled=lambda: interrupted)
+    return 143 if result and interrupted else result
 
 
-def wait_for_recovery(run_id, cancel_requested=False):
-    deadline = time.monotonic() + (80 if cancel_requested else 0)
+def wait_for_attempt(run_id, *, cancelled, launcher=False):
+    # 独立观察者只检查一次，显式取消最多等待剩余的收尾时间。
+    wait = launcher or cancelled()
     while True:
-        record = reconcile(run_id, cancel_requested=cancel_requested, background=True)
-        if (
-            not record
-            or record["local_cleanup"] == "passed"
-            or time.monotonic() >= deadline
-        ):
+        try:
+            record = reconcile(run_id, cancelled=cancelled, launcher=launcher)
+        except RecoveryTimeout:
+            return read_optional(STATE / run_id / "state.json")
+        if not wait or not record or record["local_cleanup"] == "passed":
             return record
-        time.sleep(1)
+        deadline = recovery_deadline(record)
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return record
+        interval = HEARTBEAT if record["admission"] == "open" else 1
+        time.sleep(min(interval, remaining))
+        if time.monotonic() >= deadline:
+            return record
 
 
 def main():
@@ -869,7 +1058,9 @@ def main():
             for entry in sorted(STATE.iterdir()):
                 if RUN_ID.fullmatch(entry.name) and entry.is_dir():
                     try:
-                        reconcile(entry.name, background=True)
+                        reconcile(entry.name, sweep=True)
+                    except AttemptBusy:
+                        continue
                     except (
                         OSError,
                         RuntimeError,
@@ -892,7 +1083,7 @@ def main():
         if args.output is None:
             parser.error("run requires --output")
         return run(args.run_id, args.output)
-    record = wait_for_recovery(args.run_id, cancel_requested=args.cancel)
+    record = wait_for_attempt(args.run_id, cancelled=lambda: args.cancel)
     if args.output:
         if record is not None:
             publish(args.run_id, args.output)

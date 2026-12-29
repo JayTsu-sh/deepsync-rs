@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 set -euo pipefail
 umask 077
+# 恢复和只读报告也可能由工作流或管理员单独启动。
+unset TS_SINGLE_HDFS_PRINCIPALS LAB_HDFS_EXPECTED_NAMENODE_PRINCIPALS
 source "$(dirname "$0")/single-process-matrix-common.sh"
 matrix_paths "${1:?run id required}"
 mode="${2:---direct}"

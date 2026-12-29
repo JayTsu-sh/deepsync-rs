@@ -23,7 +23,6 @@ class WriteGate:
         self.release = threading.Event()
         self.finished = threading.Event()
         self.status = None
-        self.payload = None
 
 
 def sql(query, port=8123):
@@ -103,6 +102,10 @@ def check_route(database, job, shards, selected, expected):
 def check_completed(database, job, sequence, mode):
     current = generations(database, job)[-1]
     assert (current["sequence"], current["phase"], current["plan"]["mode"]) == (sequence, "completed", mode), current
+    if mode == "incremental":
+        # 接管后两轮都要独立验证清理授权和对账完成，零删除也不能跳过。
+        assert current["request"]["delete_target"] is True, current
+        assert current["target_reconciliation_completed"] is True, current
     execution_id = current["request"]["execution_id"]
     report = archive(database, job, execution_id)
     assert report["generation_commit_result"] == "committed", report
@@ -155,8 +158,11 @@ dial_timeout = 5
 read_timeout = 60
 """)
 
-        def launch(name, retain, directory=work, subcommand="sync"):
+        def launch(name, retain, directory=work, subcommand="sync", *, reconcile=False):
             command = [str(binary), "-c", str(fixture / f"retain-{retain}.toml"), subcommand, "--id", job]
+            if reconcile:
+                # 旧写入进程已退出，本测试独占临时目标目录。
+                command.extend(["--delete-target", "--exclusive-target"])
             if checkpoint:
                 command.append("--resume")
             operands = [str(source), str(target)] if subcommand == "sync" else [str(source)]
@@ -184,8 +190,6 @@ read_timeout = 60
         old = launch("old", False)
         try:
             assert gate.received.wait(30), f"no old database write intercepted. See {case_logs}"
-            if not hold_state:
-                assert b"\x07changed" in gate.payload and b"\x05added" in gate.payload, case_logs
             wait_for(lambda: {path.name for path in source.iterdir()} == {"unchanged"},
                      f"ready files were not cleaned before receipt. See {case_logs}")
             assert record_contents(target) == {"changed": changed, "added": added, "unchanged": b"stable"}
@@ -250,11 +254,17 @@ read_timeout = 60
                 by_path = {row["relative_path"]: row for row in base(database, job)}
                 assert by_path["changed"]["copy_execution_id"] == successor_id, by_path
                 assert by_path["added"]["copy_execution_id"] == previous_id, by_path
+                # RowBinary 请求可能压缩。放行后在每个副本核对旧批次的两条事实及接管版本。
                 for table, port in storage:
-                    physical = rows(f"SELECT copy_execution_id FROM {table} WHERE relative_path='changed'", port)
-                    assert {row["copy_execution_id"] for row in physical} == {previous_id, successor_id}, physical
+                    physical = rows(
+                        f"SELECT relative_path,copy_execution_id FROM {table} WHERE relative_path IN ('changed','added')",
+                        port,
+                    )
+                    assert {(row["relative_path"], row["copy_execution_id"]) for row in physical} == {
+                        ("changed", previous_id), ("added", previous_id), ("changed", successor_id)
+                    }, (job, table, port, physical)
 
-            assert finish(launch("next_incremental", True, contender_dir), "next incremental") == 0, case_logs
+            assert finish(launch("next_incremental", True, contender_dir, reconcile=True), "next incremental") == 0, case_logs
             _, detail = check_completed(database, job, 4, "incremental")
             assert (target / "changed").read_bytes() == fresh
             late_target_retained = (target / "added").exists()
@@ -270,7 +280,7 @@ read_timeout = 60
             # An incremental after another restart must remember the last full boundary
             # and still reconcile a real deletion based on the retained catalogue.
             (source / "changed").unlink()
-            assert finish(launch("real_deletion", True, contender_dir), "real deletion") == 0, case_logs
+            assert finish(launch("real_deletion", True, contender_dir, reconcile=True), "real deletion") == 0, case_logs
             _, detail = check_completed(database, job, 5, "incremental")
             assert detail["deleted_count"] == 1 and detail["transferred_bytes"] == 0, detail
             assert record_contents(target) == {"unchanged": b"stable", "added": added}
@@ -319,7 +329,6 @@ def run(shards):
                     else:
                         held = f"BASE_{gate.job}".upper().encode() in query and b"FORMAT ROWBINARY" in query
                 if held:
-                    gate.payload = body
                     gate.received.set()
             if held and not gate.release.wait(120):
                 self.send_error(504, "owned fixture did not release the held write")

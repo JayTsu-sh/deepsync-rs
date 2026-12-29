@@ -16,7 +16,7 @@ import socket
 import subprocess
 import time
 from collections.abc import Callable
-from contextlib import closing, suppress
+from contextlib import AbstractContextManager, closing, suppress
 from xml.sax.saxutils import escape
 
 _HOST = "127.0.0.1"
@@ -251,7 +251,11 @@ def _bootstrap(
 
 
 def start(
-    directory: pathlib.Path, binary: pathlib.Path, cancelled: Callable[[], bool]
+    directory: pathlib.Path,
+    binary: pathlib.Path,
+    cancelled: Callable[[], bool],
+    *,
+    spawn_lock: Callable[[Callable[[], None]], AbstractContextManager[None]],
 ) -> tuple[subprocess.Popen, dict[str, str]]:
     """Start ClickHouse in the caller's cgroup using an empty, caller-owned directory."""
     deadline = time.monotonic() + _SETUP_SECONDS
@@ -274,22 +278,27 @@ def start(
     owner = secrets.token_hex(32)
     config = _configure(directory, port, password, owner)
 
-    _remaining(deadline, cancelled)
-    process = subprocess.Popen(
-        [str(binary), "server", "--config-file", str(config)],
-        cwd=directory,
-        env={
-            "HOME": str(directory),
-            "TMPDIR": str(directory / "data" / "tmp"),
-            "LANG": "C",
-            # 让 Popen 直接管理前台服务进程。
-            "CLICKHOUSE_WATCHDOG_ENABLE": "0",
-        },
-        stdin=subprocess.DEVNULL,
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-        umask=0o077,
-    )
+    # 等锁的时间也计入启动预算。连接、建库和回收子进程都在锁外。
+    def wait_for_lock():
+        time.sleep(min(_POLL_SECONDS, _remaining(deadline, cancelled)))
+
+    with spawn_lock(wait_for_lock):
+        _remaining(deadline, cancelled)
+        process = subprocess.Popen(
+            [str(binary), "server", "--config-file", str(config)],
+            cwd=directory,
+            env={
+                "HOME": str(directory),
+                "TMPDIR": str(directory / "data" / "tmp"),
+                "LANG": "C",
+                # 让 Popen 直接管理前台服务进程。
+                "CLICKHOUSE_WATCHDOG_ENABLE": "0",
+            },
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            umask=0o077,
+        )
     try:
         _bootstrap(process, port, password, owner, deadline, cancelled)
         _remaining(deadline, cancelled)

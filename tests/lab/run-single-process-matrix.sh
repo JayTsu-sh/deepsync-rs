@@ -5,7 +5,8 @@ umask 077
 source "$(dirname "$0")/single-process-matrix-common.sh"
 matrix_paths "${1:?run id required}"
 if [[ -v LAB_HDFS_NAMESPACE_ANCHOR || -v LAB_HDFS_BLOCK_POOL_ID ]]; then
-  echo "The current driver cannot verify HDFS namespace identity. Refusing the guarded matrix before setup." >&2
+  echo "The current driver cannot verify HDFS namespace identity from the legacy anchor or Block Pool ID." >&2
+  echo "Migrate to administrator-verified LAB_HDFS_EXPECTED_NAMENODE_PRINCIPALS before running the matrix." >&2
   exit 2
 fi
 cd "$repo_root"
@@ -124,7 +125,7 @@ export LAB_HDFS_SOURCE_CCACHE="FILE:$runtime_root/source.ccache"
 export LAB_HDFS_DESTINATION_CCACHE="FILE:$runtime_root/destination.ccache"
 # 用当前锁定源码构建，并为下一步保留同一个可执行文件。
 env -u LAB_DXN_S3_ACCESS_KEY -u LAB_DXN_S3_SECRET_KEY -u LAB_S3_ACCESS_KEY -u LAB_S3_SECRET_KEY \
-  -u LAB_CIFS_USERNAME -u LAB_CIFS_PASSWORD -u LAB_HDFS_KEYTAB \
+  -u LAB_CIFS_USERNAME -u LAB_CIFS_PASSWORD -u LAB_HDFS_KEYTAB -u LAB_HDFS_EXPECTED_NAMENODE_PRINCIPALS \
   -u LAB_CIFS_NIGHTLY_USERNAME -u LAB_CIFS_NIGHTLY_PASSWORD \
   cargo build --release --locked --manifest-path "$repo_root/Cargo.toml" -p app --example single_process_matrix
 if ! clean_source; then

@@ -168,10 +168,11 @@ class Scenario:
         self.sequence = 0
         self.callback_driver = callback_driver
         self.attempts = set()
-        self.configs = {}
-        for retain in (True, False):
-            config = work / f"retain-{retain}.toml"
-            config.write_text(f"""
+        self.configs = {retain: self.write_config(f"retain-{retain}", retain=retain) for retain in (True, False)}
+
+    def write_config(self, name, *, retain, batch_size=20):
+        config = self.work / f"{name}.toml"
+        config.write_text(f"""
 [log]
 level = "info"
 [sync]
@@ -182,17 +183,17 @@ concurrency = 2
 concurrency = 2
 [database]
 enabled = true
-batch_size = 20
+batch_size = {batch_size}
 [database.clickhouse]
-mode = "{'cluster' if cluster else 'single'}"
-{('cluster = "notification_cluster"' if cluster else '')}
-dsn = "http://127.0.0.1:{relay.server_port}"
-database = "{database}"
+mode = "{'cluster' if self.cluster else 'single'}"
+{('cluster = "notification_cluster"' if self.cluster else '')}
+dsn = "http://127.0.0.1:{self.relay.server_port}"
+database = "{self.database}"
 username = "default"
 dial_timeout = 3
 read_timeout = 2
 """)
-            self.configs[retain] = config
+        return config
 
     def write(self, path, value, mode=0o640):
         entry = self.source / path

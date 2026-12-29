@@ -157,7 +157,8 @@ python3 tests/lab/run-notification-archive-local.py --copy-generation-result
 
 同一 runner 的 `--copy-independent-failures --multi-shard` 覆盖增量比较阶段并发失败。
 代理等两个 worker 都发出比较请求，再让真实 ClickHouse 返回不同的查询错误。
-验证两个根因各计一次、目标保留、基线未发布；设置回调驱动时再验证 HTTP 重放沿用同一事件身份及累计值。
+每个场景独占新建的目标目录。CLI 和回调驱动的故障轮都显式启用目标清理，验证两个根因各计一次、目标保留、基线未发布。
+无故障重跑沿用相同清理策略，验证删除一项且目标内容与源端一致。设置回调驱动时还验证 HTTP 重放沿用同一事件身份及累计值。
 
 ## Direct 取消回归
 
@@ -591,15 +592,74 @@ and the copies it stages for the worker. The runner UID shares the existing
 trust boundary across repositories. Docker, shared ClickHouse, and the HDFS
 SSH forwards use their existing runner configuration.
 
+The managed worker waits up to three hours for the shared lab lock, subject
+to the Nightly job timeout. It acquires the lock once and verifies that
+systemd retained a duplicate descriptor before sending `READY=1`. The
+`Type=notify` unit has a 181-minute startup timeout. The controller records
+its own 181-minute deadline when it claims the attempt, before submitting
+the start job. Job queueing, the lock wait and descriptor handoff all count.
+The worker must finish sending `READY=1` strictly before this deadline.
+The controller checks the recorded handoff time even if it first observes
+the service after exit. A late observation of an on-time handoff is valid.
+Pending attempts without a startup deadline or proof of readiness can be
+cleaned up but cannot earn certification. The controller renews the lease
+while the worker queues and times execution separately. The workflow
+allows 225 minutes for this step within the existing 240-minute job.
+Drain existing attempts and stop old controllers and sweeps before updating
+the managed worker and unit together. Use the same revision for launch,
+reconciliation and the reaper. Different locking protocols cannot safely
+manage one attempt concurrently.
+Admission rejects the old `Type=exec` unit.
+
 Each attempt gets a private loopback ClickHouse server and data directory.
 The systemd unit owns the test processes, SSH and ClickHouse in one cgroup.
 It keeps a copy of the existing lab lock descriptor even if the main
-process is killed. Setup waits up to 120 seconds for the lock, the unit runs
+process is killed. After readiness the unit runs
 for up to 40 minutes, and stopping it allows up to 75 seconds before
-systemd signals remaining processes. The caller renews a 90-second lease.
+systemd signals remaining processes. Only the original launcher renews
+the 90-second lease. It keeps the five-second heartbeat during shutdown,
+even though admission is closed and cleanup is polled every second.
+Manual reconciliation, duplicate launches and background sweeps cannot renew it.
+The worker checks that lease while queuing, before readiness and during
+execution. The worker holds the attempt lock across the final admission check
+and process creation for both ClickHouse and the HDFS tunnel. Once a
+controller closes admission, neither child can be launched. If launch
+wins the lock, cancellation stops the existing process through the worker
+and its cgroup. Waiting for the lock counts against the ClickHouse setup
+deadline. Database setup and child waits run outside the lock. A slow
+process creation can delay cancellation of that attempt before admission
+closes. Other attempts can still renew their leases. All state changes
+use the same per-ID lock file `.attempt-<run-id>.lock` beside the attempt
+directory. Keep it in place even if staging fails or cleanup removes the
+directory.
+Before committing a heartbeat the controller rechecks the
+previous lease, so a delayed write cannot revive an expired attempt. Each heartbeat uses
+the latest recorded execution start and service state under the attempt
+lock. If a service query starts before the execution deadline and returns
+an active snapshot at or after it, the launcher checks again immediately
+before stopping the unit for exceeding its runtime. A deactivating unit
+or a worker whose unit has already failed or gone
+inactive moves to cleanup even if its cgroup is still populated. An inactive
+unit with a queued start job and no worker invocation is still starting.
+Cleanup waits for the job to finish and the cgroup to drain before removing
+files or releasing the lock. Certification also requires a successful
+service exit and matching evidence. The first process to close admission records a single
+80-second recovery deadline on the boot's monotonic clock. The launcher
+and cancellation requests share the remaining time for polling and
+systemctl calls. If the first cancellation waits for an in-progress
+launch, the recovery window starts when admission closes. A heartbeat, retry or late observation cannot reset it.
+After timeout, `--cancel` records cancellation without starting another
+systemctl call. A sweep or a separate `reconcile` without `--cancel` can still
+finish pending cleanup. Filesystem operations already in progress can delay
+the return. Cancellation, lease expiry and the recovery deadline are checked
+again before committing eligibility. Late cleanup keeps its results but
+cannot grant certification. This also applies to older closed attempts
+without a recorded deadline.
 The independent timer stops abandoned attempts and reconciles local
 resources after verifying that the cgroup is empty. It checks the lease at
-30-second intervals. If it cannot prove quiescence, it leaves the private
+30-second intervals. A busy attempt is deferred to the next sweep so
+other attempts can still be recovered. If it cannot prove quiescence,
+it leaves the private
 files and any retained lock in place for a later check or operator action.
 
 Persistent records live at
@@ -657,7 +717,10 @@ Dispatch Release validation from `main`. It defaults to the dispatch commit.
 A supplied branch, commit or tag must resolve to a commit reachable from
 `main` and include `TS-SINGLE lifecycle contract v7`, `tests/lab/run-s3-complete.sh`
 and `tests/lab/s3_complete.py`. The job checks the
-selected checkout before starting lab checks or fixture setup. Version 7
+selected checkout before starting lab checks or fixture setup. When NameNode
+principals are registered, it also requires the producer's
+`TS-SINGLE NameNode principals v2` contract and a driver that reads the list.
+An earlier v7 ref remains eligible only without this registration. Version 7
 requires `target/release/deepsync` and the `deepsync-single-matrix` evidence
 root. A v6 checkout can still produce the old binary and evidence paths.
 Release runs the slow Complete test with the default-feature CLI, then builds
@@ -743,10 +806,26 @@ The operation supervisor holds the locks through cancellation, the kill grace
 period and worker reaping.
 
 The matrix refuses to start if either `LAB_HDFS_NAMESPACE_ANCHOR` or
-`LAB_HDFS_BLOCK_POOL_ID` has a nonempty value. The runner treats two empty
-Actions secrets as unset. Keep identity requirements in place for guarded
-deployments. Those deployments require a new independently registered service-principal identity and scope ownership
-contract before they can resume certification. Test admission locally with
+`LAB_HDFS_BLOCK_POOL_ID` has a nonempty value in Actions or on the runner.
+Empty Actions secrets do not clear runner registrations. Release rejects
+legacy registrations before lab setup, including when selecting an older ref.
+For Nightly and Release, an administrator can register
+the comma-separated list of exact NameNode Kerberos service principals in the
+`LAB_HDFS_EXPECTED_NAMENODE_PRINCIPALS` Actions secret or the runner environment
+variable of the same name. An absent or empty secret leaves the runner setting
+in effect. If both sources are configured, the lists must match exactly,
+including order. Conflicting lists and explicitly blank runner settings stop
+the producer before tunnel setup. Release checks the selected ref for support
+when either source is configured. Confirm the identities
+and exclusive scope independently before retiring the legacy settings. Both
+forms together still fail closed. Before retiring shared values, check the
+effective secrets for both jobs, including overrides in the `release` environment.
+Deploy the updated workflows and choose a compatible Release ref first. Both
+jobs pass the secret only to the matrix producer through the shared lifecycle
+script. Independent reconciliation and reporting discard both inputs.
+The registration applies to this run on the original tunnel only.
+It never authorizes cross-gateway recovery or cleanup
+of older scopes. Test admission locally with
 `python3 -m unittest discover -s tests/lab -p test_matrix_guard.py`.
 
 Runs without a requested identity check retain the producer's one-time cleanup

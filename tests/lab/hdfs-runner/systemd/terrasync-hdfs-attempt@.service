@@ -2,7 +2,8 @@
 Description=TerraSync HDFS certification attempt %i
 
 [Service]
-Type=exec
+Type=notify
+TimeoutStartSec=181min
 ExecStart=/usr/bin/python3 -E -s -B /opt/terrasync-hdfs-managed/hdfs_lab.py worker %i
 ExecStopPost=/usr/bin/python3 -E -s -B /opt/terrasync-hdfs-managed/hdfs_lab.py worker-exit %i
 NotifyAccess=main

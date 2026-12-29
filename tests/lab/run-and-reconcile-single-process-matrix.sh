@@ -36,8 +36,25 @@ run_phase() {
 TS_SINGLE_CLAIM_FILE="$(mktemp "${RUNNER_TEMP:-/tmp}/deepsync-matrix-claim.XXXXXXXX")"
 export TS_SINGLE_CLAIM_FILE
 trap 'rm -f -- "$TS_SINGLE_CLAIM_FILE"' EXIT
+# TS-SINGLE NameNode principals v2
+# 空 Actions secret 不撤销 runner 已登记的约束。两处登记必须完全一致。
+if [[ -n "${TS_SINGLE_HDFS_PRINCIPALS:-}" ]]; then
+  if [[ -v LAB_HDFS_EXPECTED_NAMENODE_PRINCIPALS &&
+        "$LAB_HDFS_EXPECTED_NAMENODE_PRINCIPALS" != "$TS_SINGLE_HDFS_PRINCIPALS" ]]; then
+    echo 'Conflicting runner and workflow NameNode principals.' >&2
+    exit 2
+  fi
+  export LAB_HDFS_EXPECTED_NAMENODE_PRINCIPALS="$TS_SINGLE_HDFS_PRINCIPALS"
+fi
+unset TS_SINGLE_HDFS_PRINCIPALS
+if [[ -v LAB_HDFS_EXPECTED_NAMENODE_PRINCIPALS && -z "${LAB_HDFS_EXPECTED_NAMENODE_PRINCIPALS//[[:space:]]/}" ]]; then
+  echo 'Explicit NameNode principals must not be blank.' >&2
+  exit 2
+fi
 producer_status=0
 run_phase "${producer[@]}" || producer_status=$?
+# NameNode 主体登记仅用于原隧道中的本轮生产和清理。
+unset LAB_HDFS_EXPECTED_NAMENODE_PRINCIPALS
 case "$producer_status" in
   0) outcome=success ;;
   130|143) outcome=cancelled ;;
