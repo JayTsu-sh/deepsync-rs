@@ -70,7 +70,7 @@ def verify_restore(case, result):
             raise ValueError("replica health")
 
 
-def execute(case):
+def execute(case, evidence=None):
     if not supports(case):
         raise ValueError("unsupported guest test")
     with socket.socket(socket.AF_UNIX) as channel:
@@ -82,6 +82,17 @@ def execute(case):
             channel.sendall(payload)
             with channel.makefile("rb") as stream:
                 data = json.loads(stream.readline(4*1024*1024))
+            # 原始结果只留在私有目录。控制器拒绝、恢复失败和后续验收失败都要保留观测值。
+            if evidence is not None:
+                if isinstance(data.get("restoration"), dict):
+                    (evidence/"restore.json").write_text(json.dumps(data["restoration"]))
+                if data.get("failed") is True:
+                    (evidence/"controller.json").write_text(json.dumps(data))
+                if isinstance(data.get("result"), dict):
+                    result = dict(data["result"], restoration=data.get("restoration"))
+                    pending = evidence/"run.tmp"
+                    pending.write_text(json.dumps(result))
+                    pending.replace(evidence/"run.json")
             if data.get("restored") is not True:
                 raise ValueError("missing restoration acknowledgement")
             if not (data.get("missing_storage") is True and data.get("not_started") is True):

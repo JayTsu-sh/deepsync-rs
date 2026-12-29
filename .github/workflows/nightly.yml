@@ -270,8 +270,6 @@ jobs:
     runs-on: [self-hosted, linux, x64, deepsync-isolated-lab]
     timeout-minutes: 350
     env:
-      FI_LEASE_SOCKET: /run/deepsync-fi/lease.sock
-      FI_GUEST_SOCKET: /run/deepsync-fi/guest.sock
       FI_MOUNT_NFS3: /mnt/fi8-nfs3
       FI_MOUNT_NFS40: /mnt/fi8-nfs40
       FI_MOUNT_NFS41: /mnt/fi8-nfs41
@@ -324,6 +322,8 @@ jobs:
           echo "FI_HDFS_HELPER=$CARGO_TARGET_DIR/debug/examples/lab_hdfs_tree" >> "$GITHUB_ENV"
       - name: Run selected fault and recovery cases
         env:
+          FI_GUEST_SOCKET: /run/deepsync-fi/guest.sock
+          FI_LEASE_SOCKET: /run/deepsync-fi/lease.sock
           LAB_DXN_S3_ENDPOINT: ${{ vars.LAB_DXN_NIGHTLY_ENDPOINT }}
           LAB_DXN_S3_BUCKET: ${{ vars.LAB_DXN_NIGHTLY_BUCKET }}
           LAB_DXN_S3_ACCESS_KEY: ${{ secrets.LAB_DXN_NIGHTLY_ACCESS_KEY }}

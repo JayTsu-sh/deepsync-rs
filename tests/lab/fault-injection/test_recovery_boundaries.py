@@ -524,3 +524,29 @@ class RecoveryBoundaries(unittest.TestCase):
         self.assertTrue((self.work/"local-claims").exists())
         fixtures.cleanup(self.work, [root], "binding", [], None)
         self.assertFalse(root.exists())
+
+    def test_guest_failure_keeps_observations_before_acceptance(self):
+        case = next(c for c in nightly.smb_inventory() if c.id == "FI_NET-FSCAN_CIFS-0001")
+        result = dict(id=case.id, case=case.raw["scenario"], dataset_sha256="digest", observed_paths=["real"],
+                      injected="business-loss", hits=1, progress=.5, injected_ms=0, detected_ms=5,
+                      recovered_or_stopped_ms=3006, dependency="source", other_network_up=True,
+                      exit_code=0, client="smb-rs")
+        for failed in (True, False):
+            receipt = dict(restored=True, restoration=dict(case=case.id, healthy=True), failed=failed,
+                           result=result, reason="private detail")
+            with self.subTest(failed=failed), tempfile.TemporaryDirectory() as d, \
+                    patch.object(nightly.engine, "EVIDENCE_ROOT", Path(d)), \
+                    patch.object(nightly, "configured", return_value=True), \
+                    patch.dict(os.environ, FI_GUEST_SOCKET="unused", FI_LOCK_FILE=d+"/lock", FI_SUITE_REPORT=d+"/report"), \
+                    patch.object(guest_session, "ticket", return_value="stub"), \
+                    patch.object(guest_session.socket, "socket") as socket, \
+                    patch.object(nightly, "prepare", side_effect=self.prepare), patch("builtins.print"):
+                channel = socket.return_value.__enter__.return_value
+                channel.makefile.return_value.__enter__.return_value.readline.return_value = json.dumps(receipt).encode()
+                self.assertEqual(nightly.run_selected([case], {}), 1)
+                report = Path(d,"report").read_text()
+                row = json.loads(report)[case.id]
+                self.assertEqual(row["status"], "failed")
+                self.assertEqual((row["hits"],row["recovered_or_stopped_ms"]), (1,3006))
+                self.assertNotIn("private detail",report)
+                self.assertEqual(json.loads(next(Path(d).rglob("restore.json")).read_text()),receipt["restoration"])

@@ -66,7 +66,13 @@ def lease(case):
     with _private_session() as session:
         config["FI_CH_SESSION"] = str(session)
         saved = {key: os.getenv(key) for key in config}
-        info = request("open")
+        # 回执丢失时服务端可能已建库。没有有效租约标识，不能猜测释放或重试开租。
+        try:
+            info = request("open")
+            if not isinstance(info, dict) or not isinstance(info.get("key"), str) or not info["key"].strip():
+                raise ValueError("missing lease identity")
+        except (OSError, ValueError, TypeError) as exc:
+            raise RestoreFailed("lease acquisition unconfirmed, stopping suite") from exc
         try:
             session.touch(mode=0o600, exist_ok=False)
             session.write_text(info["name"] + "\n" + info["password"] + "\n")

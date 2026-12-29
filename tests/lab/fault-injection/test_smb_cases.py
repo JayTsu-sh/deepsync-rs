@@ -120,7 +120,7 @@ else:
 ''')
             driver.chmod(0o700)
             with patch.object(nightly.engine, "EVIDENCE_ROOT", Path(work)/"evidence"), \
-                 patch.dict("os.environ", {"LISA_FI_DRIVER":str(driver)}), patch("builtins.print"):
+                 patch.dict("os.environ", {"FI_GUEST_SOCKET":"", "FI_LEASE_SOCKET":"", "LISA_FI_DRIVER":str(driver)}), patch("builtins.print"):
                 self.assertEqual(nightly.run_selected([case], {}), 0)
             verdict = next(Path(work).rglob("verdict.json"))
             self.assertEqual(json.loads(verdict.read_text())["case_id"], case.id)
@@ -128,7 +128,7 @@ else:
 
     def test_missing_driver_blocks(self):
         case, = nightly.engine.select(nightly.engine.load_cases(), "FT_STD-FSCAN_CIFS-0001")
-        with tempfile.TemporaryDirectory() as work, patch.dict("os.environ", {"LISA_FI_DRIVER":""}), \
+        with tempfile.TemporaryDirectory() as work, patch.dict("os.environ", {"FI_GUEST_SOCKET":"", "FI_LEASE_SOCKET":"", "LISA_FI_DRIVER":""}), \
              patch.object(nightly.engine, "EVIDENCE_ROOT", Path(work)), patch("builtins.print"):
             self.assertEqual(nightly.run_selected([case], {}), 2)
             self.assertEqual(json.loads(next(Path(work).rglob("verdict.json")).read_text())["status"], "blocked")

@@ -466,7 +466,7 @@ def verified_guest(case, evidence):
         digest = prepare(root, case.keywords["dataset"])
         fixture = json.loads((root/"manifest.json").read_text())
         final = fixture.get("after", fixture["baseline"])
-        result = guest_session.execute(case)
+        result = guest_session.execute(case, evidence)
         try:
             verify_restore({"manifest": case.raw}, result["restoration"])
         except (KeyError, ValueError, TypeError, AttributeError) as exc:
@@ -478,7 +478,6 @@ def verified_guest(case, evidence):
             require(result["source_hashes"] == {k: v["sha256"] for k, v in final["files"].items()},
                     "guest source bytes")
         verify({"manifest": case.raw}, result, fixture)
-        (evidence/"run.json").write_text(json.dumps(result))
 
 
 def adapter_for(case):
@@ -527,6 +526,7 @@ def run_isolated(c, summary=None):
         verdict["status"] = "passed"
         return 0
     except RestoreFailed:
+        evidence.mkdir(mode=0o700, parents=True, exist_ok=True)
         verdict["reason"] = "restore_unconfirmed"
         raise
     except guest_session.MissingStorage:

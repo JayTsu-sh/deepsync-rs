@@ -306,7 +306,7 @@ class Contracts(unittest.TestCase):
     def test_missing_driver_summary_includes_only_selected_cases(self):
         cases = n.smb_inventory()[:2]
         with n.tempfile.TemporaryDirectory() as work, patch.object(n.engine, "EVIDENCE_ROOT", n.Path(work)), \
-             patch.dict(n.os.environ, {"LISA_FI_DRIVER": "", "FI_SUITE_REPORT": work+"/report.json"}), \
+             patch.dict(n.os.environ, {"FI_GUEST_SOCKET":"", "FI_LEASE_SOCKET":"", "LISA_FI_DRIVER": "", "FI_SUITE_REPORT": work+"/report.json"}), \
              patch("builtins.print"):
             self.assertEqual(n.run_selected(cases, {}), 2)
             self.assertEqual(n.json.loads((n.Path(work)/"report.json").read_text()),
