@@ -34,7 +34,7 @@
 
 ## 逐项运行记录
 
-Nightly 通过 FI_SUITE_REPORT 指定本次运行独占的 JSON 文件。执行前记录所有已选编号，逐例原子更新 not_run、running、passed、blocked 或 failed。中断留下的 running 和 not_run 均不算通过。CI 只上传编号、状态、计数、时间和提交标志等白名单字段。原始 HTTP、CH、恢复记录及驱动输出保留在隔离环境，不上传共享路径、账号或连接串。
+Nightly 通过 FI_SUITE_REPORT 指定本次运行独占的 JSON 文件。Nightly 同时设置 FI_SUITE_RUN_ID 和 FI_SUITE_COMMIT。逐条记录运行编号 run_id 和测试提交 tested_commit，控制机归档时也应提供数字运行编号及对应的 40 位小写提交散列。执行前记录所有已选编号，逐例原子更新 not_run、running、passed、blocked 或 failed。中断留下的 running 和 not_run 均不算通过。CI 只上传编号、状态、计数、时间和提交标志等白名单字段。原始 HTTP、CH、恢复记录及驱动输出保留在隔离环境，不上传共享路径、账号或连接串。
 
 ## 查询和运行
 

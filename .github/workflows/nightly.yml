@@ -330,6 +330,8 @@ jobs:
           LAB_DXN_S3_SECRET_KEY: ${{ secrets.LAB_DXN_NIGHTLY_SECRET_KEY }}
           FI_CASE_IDS: ${{ inputs.case_ids }}
           FI_SHARD: ${{ matrix.shard }}
+          FI_SUITE_RUN_ID: ${{ github.run_id }}
+          FI_SUITE_COMMIT: ${{ github.sha }}
           FI_SUITE_REPORT: ${{ runner.temp }}/fault-${{ github.run_id }}-${{ github.run_attempt }}-${{ strategy.job-index }}.json
           FI_SUITE: ${{ inputs.suite || 'all' }}
         run: |

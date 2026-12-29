@@ -1,16 +1,25 @@
 """Write a public, allowlisted snapshot after every case, including interrupted suites."""
 import json
+import os
+import re
 from pathlib import Path
 
 
 class SuiteReport:
     def __init__(self, path, cases):
         self.path = Path(path)
-        self.rows = {case.id: {"status": "not_run"} for case in cases}
+        run_id = os.environ.get("FI_SUITE_RUN_ID", "")
+        commit = os.environ.get("FI_SUITE_COMMIT", "")
+        self.origin = {}
+        if run_id or commit:
+            if not re.fullmatch(r"[1-9][0-9]{0,19}", run_id) or not re.fullmatch("[0-9a-f]{40}", commit):
+                raise ValueError("invalid report origin")
+            self.origin = dict(run_id=run_id, tested_commit=commit)
+        self.rows = {case.id: dict(self.origin, status="not_run") for case in cases}
         self.save()
 
     def update(self, case, status, result=None, *, restore_failed=False):
-        row = {"status": status}
+        row = dict(self.origin, status=status)
         if restore_failed:
             row.update(status="failed", reason="restore_unconfirmed")
         if result:
