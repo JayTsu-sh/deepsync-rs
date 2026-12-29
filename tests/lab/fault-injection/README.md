@@ -77,8 +77,8 @@ python3 -m fixtures.smb_tree verify --dir /tmp/fi-example/dataset --datasets D1 
 - callback 和 ch_report 分别从 HTTP 与归档提取 execution、errors、task_error_count、error_count。每条错误按 category 标为 task 或 entry，分别核对任务累计数与条目累计数。expected_errors 使用同样的分类。
 - 涉及 SMB 的阶段都使用产品内置 smb-rs，记录实际 backend，禁止内核挂载替代。原 SMB 专项的源树包含空文件、空目录、中文、空格、深目录、大文件。迁移增加 SMB 目标及双端组合。增量必须先提交基线，再增删改名、同尺寸覆写。续跑先中断形成非零 checkpoint，随后对恢复轮注入。
 - 普通场景不注入。业务网和管理网分别隔离，保留另一路探针和带外通道。单节点逐台覆盖启动前下电、执行节点中途下电、非执行节点中途下电，核对实际角色。整集群须同时离线，再恢复至健康后复跑。启动前下电用例必须记录降级启动轮的 degraded_execution 和 degraded_exit_code。该轮须退出成功，execution、callback 和 CH 终报须对应同一轮。恢复后重跑只用于排查，不能覆盖降级启动失败。硬断电以带外电源状态为准。进程突然消失时由外部观察者取证，不要求死进程发送回调。
-- SMB 故障由服务端测试共享或隔离代理制造。临时断连恢复不计错，永久权限、共享、配额、发布失败按指定路径和原因计错。永久故障的 fault_round 独立提供 execution、exit_code、committed、callback 和 ch_report。失败轮对照 expected_errors，恢复轮须用不同的执行身份且两类错误均为零。
-- run 返回字段以 nightly.verify 为准。expected_errors 来自注入计划与独立观察，按执行 ID 和批次去掉重投，callback 来自 HTTP 捕获，ch_report 和 ch_rows 独立查询 CH，expected_rows 由数据集独立生成活动路径集合。驱动另查 CH 活动状态和代次，增量扫描在 rounds 记录两轮 generation、epoch、source_versions 和 ch_versions。对清单中同名、同尺寸且散列改变的文件，对比源端修改时间与 CH modified_unix_nanos，按整秒对齐。为覆盖仅有秒精度的对象存储，增量扫描在写入 D2 前等待 1.01 秒，两轮时间相同则不予通过。源目标散列由独立客户端读取。禁用从实际结果反推期望。双进程本地测试不接 CH。
+- SMB 故障由服务端测试共享或隔离代理制造。临时断连恢复不计错，永久权限、共享、配额、发布失败按指定路径和原因计错。永久故障的 fault_round 独立提供 execution、exit_code、committed、callback 和 ch_report。迁移还需提供 generation 与 phase，重试前核对对应 ClickHouse 代次为 failed、状态未提交。rounds 按代次记录全部执行，含中断和失败。扫描在重试前保存 fault_round.snapshot 和 round_id。失败轮对照 expected_errors，恢复轮须用不同的执行身份且两类错误均为零。
+- run 返回字段以 nightly.verify 为准。expected_errors 来自注入计划与独立观察，按执行 ID 和批次去掉重投，callback 来自 HTTP 捕获，ch_report 和 ch_rows 独立查询 CH，expected_rows 由数据集独立生成活动路径集合。驱动另查 CH 活动状态和代次，增量扫描和迁移都在 rounds 记录基线和变更轮的 generation、source_versions 和 ch_versions。扫描另存 epoch。迁移在 after 轮的 changed_sequences 记录新增及变更文件的路径与 copy_sequence，代次须晚于基线且与该次执行匹配，允许复用失败轮已确认的新版本。对清单中同名、同尺寸且散列改变的文件，对比源端修改时间与 CH modified_unix_nanos，按整秒对齐。为覆盖仅有秒精度的对象存储，增量扫描和迁移在写入 D2 前等待 1.01 秒，两轮时间相同则不予通过。源目标散列由独立客户端读取。禁用从实际结果反推期望。双进程本地测试不接 CH。
 
 ## 真实任务入口
 
@@ -87,6 +87,8 @@ python3 -m fixtures.smb_tree verify --dir /tmp/fi-example/dataset --datasets D1 
 Nightly 从本次 checkout 构建两个测试入口，校验精确测试名，通过 LAB_SCAN_CALLBACK_DRIVER 和 LAB_COPY_RESULT_CALLBACK_DRIVER 向隔离驱动传递路径。驱动启动测试进程时应继承 RUST_MIN_STACK。扫描入口为 scan_generation_callback_entrypoint，仅续扫轮设置 LAB_SCAN_CALLBACK_RESUME。迁移入口为 copy_generation_callback_entrypoint，按 start.transfer_mode 显式选择传输方式。checkpoint 设置 LAB_COPY_RESULT_RESUME=1，direct 应移除此变量。增量基线使用和 start 相同的配置。CIFS 续迁需在专属临时目录预检 READ_CONTROL、WRITE_DAC 以及受保护 DACL 写入和读回一致性，不能保持时报告环境不支持。CIFS、NFS 和 HDFS 目标在本矩阵中统一使用 Checkpoint。是否执行增量由同一作业是否存在已提交基线决定。只有断点续迁用例要求先形成中断证据。使用每个用例独占的 ClickHouse 数据库和工作目录，禁止跨用例混用固定作业 ID。
 
 ## 恢复证据与超时
+
+续扫首次中断后返回 interrupted_snapshot。断电重启前返回 restart_snapshot。分步驱动分别通过 checkpoint.snapshot 和 snapshot 步骤提供。每份快照需记录 epoch、checkpoint、durable_rows、generation_before、generation_at_snapshot、delete_detection_started。首次全量无已提交代次时，须明确提供 confirmed_absent_before 和 confirmed_absent_at_snapshot。未完成轮次须处于运行阶段，已发布代次与基线一致，且该轮没有删除记录。独立验收核对恢复轮的 epoch，无序扫描须重启新轮，续扫须沿用原轮。
 
 驱动使用同一观察者的单调时钟，时间字段单位为毫秒。网络故障及断电扫描记录 injected_ms、detected_ms、recovered_or_stopped_ms，后两段分别判定。执行节点断电、整集群断电及 FI_PWR-FSCAN 返回 job_id、execution、resume_ms 和 interruption 对象。对象中 job_id 与恢复轮相同，execution 必须不同，记录 progress、exit_observed、exit_ms、snapshot_ms。扫描另存 delete_detection_started、generation_before、generation_at_snapshot、checkpoint、durable_rows。整集群离线时由外部记录退出，服务恢复后、任务重启前采集快照。S3 驱动返回 run_prefix、list_operation、upload_pages（逐页保留 Prefix、Uploads、IsTruncated、请求及下一页的 KeyMarker 和 UploadIdMarker，空列表显式写 []），必须遍历本轮前缀所有 ListMultipartUploads 页。
 
@@ -119,7 +121,7 @@ LISA_FI_DRIVER="$PWD/nfs_scan_driver.py" python3 run-fault-case.py --run --case 
 
 驱动通过独立内核挂载部署及复核数据，产品使用 nfs:// 地址。每轮核对 HTTP 终报与同一 attempt 的 CH 归档、两类错误数、基线文件大小、目录和文件清单、状态代次及扫描游标。增量轮另检查代次切换。最终快照无法证明中途从未短暂发布或删除，故障时序仍需独立观察。
 
-续扫只在首次执行设置实验室检查点间隔与暂停钩子。确认 CH 有非空游标后终止该测试进程，恢复轮必须保持原 event_time。续迁在独立目标观察挂载设置 lookupcache=none,actimeo=0，避免负缓存遮蔽短时指针。续迁依赖 b3sum，先校验目标端 DMDPTR02 指针、校验和与持久前缀，再检查最终散列及残留文件。恢复轮传输量作为观测值记录，允许后端整文件重传。增量迁移按当前代次核对活动路径，删除及改名的旧路径须具备 absent/preserved 事件和保留的目标字节。同一执行的多个终报按序号逐一比对，重复投递内容须一致。
+续扫首次中断和需要观测故障窗口的执行才设置实验室检查点间隔与暂停钩子。确认 CH 有非空游标后终止该测试进程，恢复轮必须保持原 event_time。续迁在独立目标观察挂载设置 lookupcache=none,actimeo=0，避免负缓存遮蔽短时指针。续迁依赖 b3sum，先校验目标端 DMDPTR02 指针、校验和与持久前缀，再检查最终散列及残留文件。恢复轮传输量作为观测值记录，允许后端整文件重传。增量迁移按当前代次核对活动路径，删除及改名的旧路径须具备 absent/preserved 事件和保留的目标字节。同一执行的多个终报按序号逐一比对，重复投递内容须一致。
 
 ### 受控故障执行
 
@@ -142,7 +144,7 @@ HDFS 断电场景使用专用 Kerberos 主体 `deepsync-fi-lisa@HDFS.INTERNAL` �
 1. placement 返回实际执行节点。网络用例另由 network-baseline 确认两网连通、实际依赖与承载链路。增量任务先 baseline、delta，断点任务先 checkpoint。
 2. 启动前断电先 inject 再 start，其他场景先 start、progress，再 inject。单节点必须 degraded-write，启动前断电还必须 degraded-finish。网络用例要求 detect 同时给出另一路可用证据。
 3. 执行节点或整集群下电后先确认 exit。recover 结束窗口。电源用例在 replicas 证实三节点健康后才允许取 snapshot 和 restart。collect 返回 result，调度器将其与步骤中的作业、执行、时间和故障证据交叉核对，随后执行原有数据集、HTTP、ClickHouse 和目标内容断言。
-4. restore 独立于 recover，在准备响应成功后即使步骤异常也必须执行。恢复失败会停止套件。prepare 未能返回时，驱动自行回滚并依赖带外定时器兜底。
+4. 每个驱动动作独占进程组，结束或超时后收束同组子进程。跨步骤任务由控制端持有。调度器在 prepare 尝试后执行 restore，包括准备超时的情况。断电恢复回执须给出匹配的 case 及全部健康副本节点。恢复未确认时停止套件，带外定时器兜底。
 
 字段和调用顺序见 [fault_steps.py](fault_steps.py)。[离线测试](test_fault_steps.py) 使用模拟响应，不计入真实环境的通过数。只有实现这些动作的环境驱动才可声明分步协议。
 
@@ -156,7 +158,7 @@ guest_scan.py 由可信控制端启动，只允许非 root 账号和本轮隔离
 
 ### 整集群断电扫描
 
-本地、NFSv3、NFSv4.0、NFSv4.1 的全量、增量和续扫由 guest_checkpoint.py 记录真实持久断点。全量从空库启用可恢复遍历，增量先完成基线再施加 D2，续扫先中断一次并等待恢复轮超过原断点。注入前核对物理快照表中当前代次未删除行数、已发布代次和读取进度。断电由带外控制端执行。只有三台同时离线且来宾机启动标识发生变化，才允许将本次运行记为整集群断电。重启后复查快照、代次和扫描轮次，再执行内容与终报比对。未使用 --inject 的预演只停止进程。
+guest_checkpoint.py 按清单的 start.resume 选择观测方式。全量从空库开始，增量先完成基线再施加 D2。两者保持无序遍历，按当前 epoch 的未删除行数确认部分写入，checkpoint 必须为 0。实验构建支持 DEEPSYNC_LAB_SCAN_PAUSE_AFTER_BATCH_MS，首批写入后暂停一次，最多 15 秒。续扫先中断一次并等待恢复轮超过原断点，用封存快照复核持久游标。断电由带外控制端执行。只有三台同时离线且来宾机启动标识发生变化，才允许将本次运行记为整集群断电。重启后复查快照、代次和扫描轮次，再执行内容与终报比对。未使用 --inject 的预演只停止进程。
 
 ### SMB 来宾机执行入口
 

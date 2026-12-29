@@ -9,7 +9,7 @@ import sys
 import threading
 import time
 
-from guest_checkpoint import active_snapshot, require
+from guest_checkpoint import active_snapshot, observation_env, require
 
 
 HOSTS = {"business-loss": "10.20.2.20", "management-loss": "10.131.5.2"}
@@ -104,7 +104,7 @@ def migration_progress(sql, db, total, sequence, prior=None, read_prefix=None):
         return dict(progress=count/total, checkpoint=count)
 
 
-def run(command, env, work, sql, db, total, fault, interrupted, sequence=None, window=None, prior=None, read_prefix=None):
+def run(command, env, work, sql, db, total, fault, interrupted, sequence=None, window=None, prior=None, read_prefix=None, previous=None):
     def exchange(event):
         if window is not None:
             window.send(event)
@@ -116,9 +116,9 @@ def run(command, env, work, sql, db, total, fault, interrupted, sequence=None, w
     other, = [host for host in HOSTS.values() if host != target]
     require(ping(target) and ping(other), "missing network baseline")
     events = queue.Queue()
-    env = dict(env, DEEPSYNC_LAB_SCAN_CHECKPOINT_EVERY_MS="1", LAB_SCAN_CALLBACK_RESUME="1",
-               DEEPSYNC_LAB_SCAN_PAUSE_AFTER_CHECKPOINT_MS="1800",
-               DEEPSYNC_LAB_TRACE_RECOVERY="1", RUST_LOG="db::execution::recovery=info")
+    env = dict(env, DEEPSYNC_LAB_TRACE_RECOVERY="1", RUST_LOG="db::execution::recovery=info")
+    if not sequence:
+        env = observation_env(env, 1800)
     with sp.Popen(command, cwd=work, env=env, stdout=sp.PIPE, stderr=sp.STDOUT) as task:
         thread = threading.Thread(target=recovery_events, args=(task.stdout, events), daemon=True)
         thread.start()
@@ -126,7 +126,7 @@ def run(command, env, work, sql, db, total, fault, interrupted, sequence=None, w
             deadline = time.monotonic() + 180
             while task.poll() is None and time.monotonic() < deadline:
                 point = (migration_progress(sql, db, total, sequence, prior, read_prefix) if sequence
-                         else active_snapshot(sql, db, total))
+                         else active_snapshot(sql, db, total, resume=bool(interrupted), previous=previous))
                 if point and (not interrupted or point["checkpoint"] > int(interrupted["observed_entries"])):
                     break
                 time.sleep(0.15)

@@ -14,12 +14,19 @@ def require(condition, message):
         raise ValueError(message)
 
 
-def active_snapshot(sql, db, total):
+def observation_env(env, milliseconds):
+    if "LAB_SCAN_CALLBACK_RESUME" in env:
+        return dict(env, DEEPSYNC_LAB_SCAN_CHECKPOINT_EVERY_MS="1",
+                    DEEPSYNC_LAB_SCAN_PAUSE_AFTER_CHECKPOINT_MS=str(milliseconds))
+    return dict(env, DEEPSYNC_LAB_SCAN_PAUSE_AFTER_BATCH_MS=str(milliseconds))
+
+
+def active_snapshot(sql, db, total, **mode):
     # A distributed table may still be appearing while the task creates its
     # schema. Retry the read only. Never inject without a validated snapshot.
     for attempt in range(5):
         try:
-            return snapshot(sql, db, total)
+            return snapshot(sql, db, total, **mode)
         except urllib.error.HTTPError as error:
             error.close()
             if (error.code != 404 or error.headers.get("X-ClickHouse-Exception-Code") != "60"
@@ -28,44 +35,64 @@ def active_snapshot(sql, db, total):
             time.sleep(0.1)
 
 
-def snapshot(sql, db, total):
+def snapshot(sql, db, total, *, resume=True, previous=None):
     if not sql(f"EXISTS TABLE {db}.scan_resume")[0]["result"]:
         return None
-    cursors = sql(f"SELECT phase,generation,observed_entries,event_time,checkpoint_snapshot,notEmpty(checkpoint) AS saved "
+    cursors = sql(f"SELECT phase,generation,incremental,observed_entries,event_time,checkpoint_snapshot,notEmpty(checkpoint) AS saved "
                   f"FROM {db}.scan_resume FINAL WHERE job_id='scan_result'")
     if not cursors:
         return None
     cursor, = cursors
     count = int(cursor["observed_entries"])
-    if cursor["phase"] != 0 or not cursor["saved"] or not 0 < count < total:
+    if cursor["phase"] != 0:
         return None
-    token = cursor["checkpoint_snapshot"]
-    require(re.fullmatch("[0-9a-f]{32}", token), "invalid snapshot token")
-    table, = sql(f"SELECT name FROM system.tables WHERE database='{db}' "
-                 f"AND endsWith(name,'_{token}_base_local')")
-    name = table["name"]
-    require(re.fullmatch("[a-zA-Z0-9_]+", name), "snapshot table")
+    epoch = int(cursor["event_time"])
     generation = cursor["generation"]
-    require(type(generation) is int and 0 <= generation <= 255, "invalid generation")
-    rows, = sql(f"SELECT count() AS n FROM cluster('clickhouse','{db}','{name}') FINAL "
-                f"WHERE current_state={generation} AND is_deleted=0")
-    require(int(rows["n"]) == count, "inconsistent checkpoint rows")
-    state = sql(f"SELECT generation FROM {db}.state FINAL WHERE job_id='scan_result'")
-    require(len(state) <= 1, "ambiguous published generation")
-    return dict(checkpoint=count, durable_rows=int(rows["n"]), token=token, epoch=cursor["event_time"],
-                generation=state[0]["generation"] if state else None, progress=count/total)
+    require(type(generation) is int and 0 <= generation <= 255 and epoch > 0, "invalid generation")
+    require(bool(cursor["incremental"]) == bool(previous), "wrong scan baseline")
+    if resume:
+        if not cursor["saved"] or not 0 < count < total:
+            return None
+        token = cursor["checkpoint_snapshot"]
+        require(re.fullmatch("[0-9a-f]{32}", token), "invalid snapshot token")
+        table, = sql(f"SELECT name FROM system.tables WHERE database='{db}' "
+                     f"AND endsWith(name,'_{token}_base_local')")
+        name = table["name"]
+        require(re.fullmatch("[a-zA-Z0-9_]+", name), "snapshot table")
+        rows, = sql(f"SELECT count() AS n FROM cluster('clickhouse','{db}','{name}') FINAL "
+                    f"WHERE current_state={generation} AND is_deleted=0")
+        require(int(rows["n"]) == count, "inconsistent checkpoint rows")
+        durable = count
+    else:
+        require(not cursor["saved"] and count == 0, "unexpected resumable cursor")
+        token = None
+        rows, = sql(f"SELECT countIf(is_deleted=0) AS n,countIf(is_deleted!=0) AS tombstones "
+                    f"FROM {db}.base FINAL WHERE job_id='scan_result' AND epoch={epoch}")
+        require(int(rows["tombstones"]) == 0, "premature delete")
+        durable = int(rows["n"])
+        if not 0 < durable < total:
+            return None
+    state = sql(f"SELECT generation,epoch FROM {db}.state FINAL WHERE job_id='scan_result'")
+    before = (previous or {}).get("scan_state")
+    expected = [dict(generation=before, epoch=previous["scan_epoch"])] if previous else []
+    require(state == expected, "premature commit or changed baseline")
+    deleted, = sql(f"SELECT count() AS n FROM {db}.incremental FINAL WHERE job_id='scan_result' "
+                   f"AND epoch={epoch} AND operation_type='deleted'")
+    require(int(deleted["n"]) == 0, "premature delete")
+    return dict(checkpoint=count, durable_rows=durable, token=token, epoch=cursor["event_time"],
+                generation=before, generation_before=before, generation_at_snapshot=state[0]["generation"] if state else None,
+                confirmed_absent_before=previous is None, confirmed_absent_at_snapshot=not state,
+                delete_detection_started=bool(int(deleted["n"])), progress=durable/total)
 
 
 def barrier(command, env, work, sql, db, total, out, previous, rounds, interrupted):
-    env = dict(env, DEEPSYNC_LAB_SCAN_CHECKPOINT_EVERY_MS="1",
-               DEEPSYNC_LAB_SCAN_PAUSE_AFTER_CHECKPOINT_MS="15000")
+    env = observation_env(env, 15000)
     deadline = time.monotonic() + 150
     with sp.Popen(command, cwd=work, env=env, stdout=sp.DEVNULL, stderr=sp.DEVNULL) as task:
         try:
             while task.poll() is None and time.monotonic() < deadline:
-                point = active_snapshot(sql, db, total)
+                point = active_snapshot(sql, db, total, resume=bool(interrupted), previous=previous)
                 if point and (not interrupted or point["checkpoint"] > int(interrupted["observed_entries"])):
-                    require(point["generation"] == (previous or {}).get("scan_state"), "premature commit")
                     info = dict(previous=previous, rounds=rounds, interrupted=interrupted,
                                 stage=out.name, point=point, boot=Path("/proc/sys/kernel/random/boot_id").read_text().strip(),
                                 pid=task.pid)
@@ -90,11 +117,11 @@ def barrier(command, env, work, sql, db, total, out, previous, rounds, interrupt
                 task.wait()
 
 
-def restored_snapshot(sql, db, total):
+def restored_snapshot(sql, db, total, **mode):
     # Retry only observation, before authorizing a new product attempt.
     for attempt in range(4):
         try:
-            return snapshot(sql, db, total)
+            return snapshot(sql, db, total, **mode)
         except urllib.error.HTTPError as error:
             code = error.headers.get("X-ClickHouse-Exception-Code", "")
             error.close()
@@ -106,23 +133,22 @@ def restored_snapshot(sql, db, total):
 
 
 def check_restored(state, sql, db, total):
-    current = restored_snapshot(sql, db, total)
+    current = restored_snapshot(sql, db, total, resume=bool(state["interrupted"]), previous=state["previous"])
     require(current and current == state["point"], "checkpoint or published generation changed during outage")
     print(json.dumps(dict(snapshot=current, boot=Path("/proc/sys/kernel/random/boot_id").read_text().strip())),
           flush=True)
     require(sys.stdin.readline().strip() == "resume", "resume not authorized")
 
 
-def peer_scan(command, env, work, sql, db, total, interrupted):
-    env = dict(env, DEEPSYNC_LAB_SCAN_CHECKPOINT_EVERY_MS="1", LAB_SCAN_CALLBACK_RESUME="1",
-               DEEPSYNC_LAB_SCAN_PAUSE_AFTER_CHECKPOINT_MS="3000")
+def peer_scan(command, env, work, sql, db, total, interrupted, previous):
+    env = observation_env(env, 3000)
     import tempfile
     with tempfile.TemporaryFile() as output, sp.Popen(command, cwd=work, env=env,
                                                      stdout=output, stderr=sp.STDOUT) as task:
         try:
             deadline = time.monotonic() + 180
             while task.poll() is None and time.monotonic() < deadline:
-                point = active_snapshot(sql, db, total)
+                point = active_snapshot(sql, db, total, resume=bool(interrupted), previous=previous)
                 if point and (not interrupted or point["checkpoint"] > int(interrupted["observed_entries"])):
                     break
                 time.sleep(0.15)

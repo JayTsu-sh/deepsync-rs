@@ -204,6 +204,40 @@ mod outcome_tests {
     use clickhouse::error::Error as ClickHouseError;
     use db::DatabaseError;
 
+    #[cfg(feature = "lab-fault-injection")]
+    #[tokio::test(start_paused = true)]
+    async fn lab_window_waits_for_ack_once_and_can_be_cancelled() {
+        let cancel = ScanCancellation::new(tokio_util::sync::CancellationToken::new());
+        let mut forwarder = ObservedForwarder::new();
+        let mut writer = forwarder.subscribe("writer", 1);
+        let mut pause = Some(1500);
+        let started = tokio::time::Instant::now();
+        let acknowledge = async {
+            let Some(Delivery::Barrier(ack)) = writer.recv().await else {
+                panic!("missing batch barrier")
+            };
+            sleep(Duration::from_millis(500)).await;
+            ack.send(()).unwrap();
+        };
+        let (result, ()) = tokio::join!(pause_first_batch(&forwarder, &cancel, &mut pause), acknowledge);
+        result.unwrap();
+        pause_first_batch(&forwarder, &cancel, &mut pause).await.unwrap();
+        assert!(writer.try_recv().is_err());
+        assert_eq!(started.elapsed(), Duration::from_secs(2));
+
+        pause = Some(15000);
+        let stop = async {
+            let Some(Delivery::Barrier(ack)) = writer.recv().await else {
+                panic!("missing cancellation barrier")
+            };
+            ack.send(()).unwrap();
+            sleep(Duration::from_millis(1)).await;
+            cancel.cancel();
+        };
+        let (result, ()) = tokio::join!(pause_first_batch(&forwarder, &cancel, &mut pause), stop);
+        assert!(matches!(result, Err(AppError::ObservationScanCancelled)));
+    }
+
     #[test]
     fn prefetch_budget_does_not_multiply_with_writer_count_or_checkpoint_windows() {
         assert_eq!(prefetch_budget(100_000, false), 100_000);
@@ -327,6 +361,17 @@ async fn produce(
     }
 }
 
+#[cfg(feature = "lab-fault-injection")]
+async fn pause_first_batch(
+    forwarder: &ObservedForwarder<Entries>, cancel: &ScanCancellation, pause: &mut Option<u64>,
+) -> Result<()> {
+    if let Some(ms) = pause.take() {
+        cancel.interrupt(forwarder.barrier()).await??;
+        cancel.interrupt(sleep(Duration::from_millis(ms))).await?;
+    }
+    Ok(())
+}
+
 async fn produce_items(
     source: &mut ScanInput, state: &mut ScanResumeState, statistics: &TaskStatistics,
     forwarder: ObservedForwarder<Entries>, control: mpsc::Sender<SaveState>, cancel: ScanCancellation,
@@ -334,6 +379,12 @@ async fn produce_items(
 ) -> Result<()> {
     let mut pending = Vec::with_capacity(DISPATCH_BATCH);
     let mut path_bytes = 0usize;
+    // 无序扫描没有目录断点。实验只在首批写入后留出观测窗口，不发布游标。
+    #[cfg(feature = "lab-fault-injection")]
+    let mut batch_pause = std::env::var("DEEPSYNC_LAB_SCAN_PAUSE_AFTER_BATCH_MS")
+        .ok()
+        .and_then(|value| value.parse::<u64>().ok())
+        .filter(|ms| (1..=15_000).contains(ms));
     let mut checkpoints = Checkpoints::new(state, control, statistics, &cancel);
     let mut tick = interval(Duration::from_millis(100));
     tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
@@ -343,7 +394,10 @@ async fn produce_items(
             ()=cancel.cancelled()=>return Err(AppError::ObservationScanCancelled),
             item=source.next_batch(DISPATCH_BATCH)=>item,
             _=tick.tick(),if !pending.is_empty()=>{
-                cancel.interrupt(deliver(&forwarder,&mut pending)).await??;continue;
+                cancel.interrupt(deliver(&forwarder,&mut pending)).await??;
+                #[cfg(feature = "lab-fault-injection")]
+                pause_first_batch(&forwarder, &cancel, &mut batch_pause).await?;
+                continue;
             }
         };
         let Some(batch) = item else { break };
@@ -365,6 +419,8 @@ async fn produce_items(
                     pending.push(Arc::from(entry));
                     if pending.len() >= DISPATCH_BATCH || path_bytes >= path_limit {
                         cancel.interrupt(deliver(&forwarder, &mut pending)).await??;
+                        #[cfg(feature = "lab-fault-injection")]
+                        pause_first_batch(&forwarder, &cancel, &mut batch_pause).await?;
                     }
                     if path_bytes >= path_limit {
                         // 跨分发队列和并行写入者共用预算。仅冲刷，不推进目录检查点。

@@ -7,7 +7,7 @@ def check(ok, message):
         raise ValueError(message)
 
 
-def verify_scan_snapshot(before):
+def verify_scan_snapshot(before, phase=None):
     generation = before["generation_before"]
     # A fresh scan may have no published generation. Require explicit read evidence.
     check((type(generation) is int and generation >= 0) or (isinstance(generation, str) and generation.strip())
@@ -16,7 +16,13 @@ def verify_scan_snapshot(before):
     check(before["delete_detection_started"] is False
             and type(generation) is type(before["generation_at_snapshot"])
             and before["generation_before"] == before["generation_at_snapshot"]
+            and type(before["checkpoint"]) is int and type(before["durable_rows"]) is int
             and 0 <= before["checkpoint"] <= before["durable_rows"], "scan snapshot")
+    if phase is not None:
+        check(before["durable_rows"] > 0 and int(before["epoch"]) > 0, "empty scan window")
+        check((generation is not None) == (phase == "scan.incremental"), "wrong scan baseline")
+        expected = before["durable_rows"] if phase == "scan.resume" else 0
+        check(before["checkpoint"] == expected, "wrong scan mode")
 
 
 def execute(spec, call, total):
@@ -54,6 +60,9 @@ def execute(spec, call, total):
     if phase.endswith(".resume"):
         checkpoint = step("checkpoint")
         check(checkpoint["exit_observed"] is True and checkpoint["durable"] > 0, "checkpoint")
+        if phase == "scan.resume":
+            verify_scan_snapshot(checkpoint["snapshot"], phase)
+            check(checkpoint["snapshot"]["checkpoint"] == checkpoint["durable"], "foreign checkpoint")
     before = role == "before-start"
     def start():
         task = step("start")
@@ -95,7 +104,7 @@ def execute(spec, call, total):
               "foreign snapshot")
         check(stopped["exit_ms"] <= snapshot["snapshot_ms"], "snapshot before exit")
         if phase.startswith("scan."):
-            verify_scan_snapshot(snapshot)
+            verify_scan_snapshot(snapshot, phase)
         rerun = step("restart")
         check(rerun["job_id"] == started["job_id"] and rerun["execution"] != started["execution"],
               "invalid restart")
@@ -103,6 +112,8 @@ def execute(spec, call, total):
     check(result["execution"] == (rerun if interrupted else started)["execution"]
           and result["job_id"] == started["job_id"], "foreign terminal result")
     facts = dict(injected=window["injected"], hits=window["hits"])
+    if phase == "scan.resume":
+        facts.update(interrupted_snapshot=checkpoint["snapshot"], checkpoint_before=checkpoint["durable"])
     if not before:
         facts["progress"] = progress["progress"]
     if power:
@@ -121,6 +132,8 @@ def execute(spec, call, total):
         facts.update(task_started_ms=started["task_started_ms"], degraded_execution=degraded["execution"],
                      degraded_exit_code=degraded["exit_code"])
     if interrupted:
+        if phase.startswith("scan."):
+            facts["restart_snapshot"] = snapshot
         facts.update(interruption=dict(snapshot, exit_observed=stopped["exit_observed"],
                                        exit_ms=stopped["exit_ms"], progress=progress["progress"]),
                      resume_ms=rerun["resume_ms"], rerun=True)

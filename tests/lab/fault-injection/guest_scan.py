@@ -13,7 +13,7 @@ import urllib.error
 
 from fixtures.smb_tree import prepare
 import guest_storage
-from nfs_scan_driver import attempt_diagnostics, diagnostic_markers, require, run
+from nfs_scan_driver import attempt_diagnostics, diagnostic_markers, require, run, terminal_reports
 
 
 class Guest:
@@ -100,9 +100,15 @@ def main():
         # Preserve the failure across SSH without copying paths, messages, config or credentials.
         stage = "restarted" if restarting else ("after" if (work/"after").exists() else "baseline")
         path = work / stage / "callback.jsonl"
-        deliveries = list(map(json.loads, path.read_text().splitlines())) if path.exists() else []
-        rows = [row for row in deliveries if row["is_final"]]
-        failure = {"error": type(error).__name__, "terminal_count": len(rows)}
+        job = "mig_result" if spec["scenario"]["phase"].startswith("migrate.") else "scan_result"
+        failure = {"error": type(error).__name__}
+        try:
+            deliveries = list(map(json.loads, path.read_text().splitlines())) if path.exists() else []
+            rows = terminal_reports(deliveries, job)
+        except (ValueError, KeyError, TypeError, AttributeError):
+            rows = {}
+            failure["invalid_delivery"] = True
+        failure["terminal_count"] = len(rows)
         if isinstance(error, urllib.error.HTTPError):
             failure["http_status"] = error.code
             code = error.headers.get("X-ClickHouse-Exception-Code", "")
@@ -120,7 +126,7 @@ def main():
                 "wrong server errno", "fault archive mismatch", "unexpected publish", "incomplete diagnostics"):
             failure["reason"] = str(error)
         if rows:
-            last = rows[-1]
+            last = rows[max(rows)]
             events, omitted = attempt_diagnostics(deliveries, last["callback_identity"]["attempt_id"])
             failure["omitted_count"] = omitted
             known = {"Scan", "journal_unavailable"}

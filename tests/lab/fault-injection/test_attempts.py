@@ -73,3 +73,130 @@ class Attempts(unittest.TestCase):
                     check(*bad)
             self.assertEqual(check(2,"fault",2), ["x"])
             self.assertEqual(check(3,"retry",2), ["x"])
+
+    def test_failed_scan_snapshot_precedes_healthy_rerun(self):
+        import nightly
+        case = dict(phase="scan.full", path="smb-rs->local", fault="access-denied")
+        errors = [dict(category="entry", reason=case["fault"], path="file")]
+        fault = dict(execution="failed", errors=errors, task_error_count=0, error_count=1)
+        retry = dict(execution="retry", errors=[], task_error_count=0, error_count=0)
+        point = dict(generation_before=None, generation_at_snapshot=None, confirmed_absent_before=True,
+                     confirmed_absent_at_snapshot=True, delete_detection_started=False, epoch="7",
+                     checkpoint=0, durable_rows=1)
+        failed = dict(execution="failed", exit_code=101, committed=False, callback=fault, ch_report=fault,
+                      snapshot=point, round_id="scan_result:7")
+        data = dict(case=case, client="smb-rs", execution="retry", expected_errors=errors,
+                    smb_sessions={"source":dict(dialect="3.1.1", signing_required=True, signed=True)},
+                    callback=retry, ch_report=retry, expected_rows=["file","b"], ch_rows=["file","b"],
+                    committed=True, checkpoint=2, premature_delete=False, premature_commit=False,
+                    injected="access-denied", injected_ms=0, detected_ms=1, recovered_or_stopped_ms=2,
+                    hits=1, progress=.5, fault_round=failed,
+                    rounds=[dict(stage="baseline", attempt="retry", epoch="8", generation=0)])
+        nightly.verify(case, data)
+        for change in (dict(delete_detection_started=True), dict(generation_at_snapshot=0),
+                       dict(epoch="8"), dict(checkpoint=1), dict(durable_rows=0)):
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                nightly.verify(case, dict(data, fault_round=dict(failed, snapshot=dict(point, **change))))
+
+    def test_smb_worker_cannot_retry_before_failed_state_is_checked(self):
+        import io
+        import os
+        import sys
+        worker = """
+import os,time
+from pathlib import Path
+if Path('active').exists():
+    Path('retried').touch()
+else:
+    Path('ready').touch()
+    while not Path('active').exists():
+        time.sleep(.01)
+    Path('callback.jsonl').write_text(Path('report').read_text())
+    Path('error-times.jsonl').write_text('["fault", 1]')
+    raise SystemExit(101)
+"""
+        for job in ("mig_result", "scan_result"):
+            copy = job == "mig_result"
+            case = dict(phase="migrate.full" if copy else "scan.full", fault="access-denied")
+            identity = dict(round_id=job+":7", attempt_id="fault")
+            event = dict(identity, event_id="e", path="a", code="STATUS_ACCESS_DENIED", message="denied")
+            final = dict(job_id=job, is_final=True, callback_identity=dict(identity, sequence=1),
+                         diagnostics_complete=True, diagnostics=dict(events=[event], batch_id="b", omitted_count=0),
+                         generation_commit_result="not_committed", task_error_count=0, detail=dict(error_count=1))
+            if copy:
+                final["migration"] = dict(execution_id="fault", generation=1, phase="failed")
+            for premature in (True, False):
+                with self.subTest(job=job, premature=premature), tempfile.TemporaryDirectory() as folder:
+                    out = Path(folder)
+                    (out/"report").write_text(json.dumps(final))
+                    rounds = []
+                    def sql(query):
+                        self.assertFalse((out/"retried").exists())
+                        if query.startswith("EXISTS"):
+                            return [dict(result=int((out/"ready").exists()))]
+                        if "kind=2" in query:
+                            return [dict(payload_json=json.dumps(dict(payload_json=json.dumps(final))))]
+                        if "kind=1" in query:
+                            return [dict(payload_json=json.dumps(event))]
+                        if ".generations_mig_result" in query:
+                            return [dict(execution_id="fault", phase="failed")]
+                        if ".state_mig_result" in query:
+                            return [dict(copy_execution_id="fault", baseline_committed=int(premature))]
+                        if ".scan_resume" in query:
+                            return [dict(phase=0, incremental=0, observed_entries="0", generation=1,
+                                         saved=0, event_time="7")]
+                        if ".state " in query:
+                            return []
+                        if ".incremental " in query:
+                            return [dict(n=int(premature and (out/"active").exists()))]
+                        return [dict(n=1, tombstones=0)]
+                    def answer():
+                        if not (out/"active").exists():
+                            (out/"active").touch()
+                            return "active"
+                        return json.dumps(dict(restored=True, hit=dict(path="a", errno=13)))
+                    def run():
+                        return guest_smb.run([sys.executable, "-c", worker], os.environ, out, sql, "db", case,
+                                             dict(files={"a":{},"b":{}}, dirs=[]), None, rounds, None, None,
+                                             out, job, None)
+                    with patch("sys.stdin", Mock(readline=answer)), patch("sys.stdout", io.StringIO()):
+                        if premature:
+                            with self.assertRaisesRegex(ValueError, "publication|premature delete"):
+                                run()
+                        else:
+                            result, evidence = run()
+                            self.assertEqual(result.returncode, 0)
+                            self.assertEqual(evidence["fault_round"]["exit_code"], 101)
+                            self.assertTrue((out/"fault.jsonl").exists())
+                            if copy:
+                                self.assertEqual(rounds[0]["stage"], "failed")
+                            else:
+                                self.assertEqual(evidence["fault_round"]["snapshot"]["epoch"], "7")
+                    self.assertEqual((out/"retried").exists(), not premature)
+
+    def test_failure_summary_uses_terminal_sequence_and_checks_complete_archive(self):
+        identity = dict(round_id="round", attempt_id="a")
+        first = dict(job_id="job", is_final=True, task_error_count=0, detail=dict(error_count=0),
+                     callback_identity=dict(identity, sequence=1))
+        last = dict(first, callback_identity=dict(identity, sequence=2), task_error_count=1)
+        with tempfile.TemporaryDirectory() as d, patch.object(driver, "time"):
+            out = Path(d)
+            def check(rows, archive):
+                (out/"callback.jsonl").write_text("".join(json.dumps(r)+"\n" for r in rows))
+                def sql(_):
+                    return [dict(payload_json=json.dumps(dict(payload_json=json.dumps(r)))) for r in archive]
+                return driver.failed_terminal(out, sql, "db", "job")
+            self.assertIn("task_errors=1", check([last, first, first], [last, first]))
+            self.assertIn("CH_final_equal=False", check([first,last], [last]))
+            self.assertIn("CH_final_equal=False", check([first,last], [dict(first, job_id="other"),last]))
+            self.assertNotIn("CH_final_equal=True", check([dict(last, job_id="other")], [dict(last, job_id="other")]))
+
+    def test_independent_version_check_rejects_old_generation_despite_new_timestamp(self):
+        import nightly
+        fixture = {s:dict(files={"x":dict(size=1, sha256=s)}) for s in ("baseline","after")}
+        rows = [dict(stage=s, generation=i, source_versions={"x":i}, ch_versions={"x":i})
+                for i,s in enumerate(("baseline","after"),1)]
+        for sequences in ({"x":1}, {"x":3}, {}, {"other":2}):
+            with self.assertRaises(ValueError):
+                nightly.verify_versions(fixture, [rows[0], dict(rows[1], changed_sequences=sequences)], scan=False)
+        nightly.verify_versions(fixture, [rows[0], dict(rows[1], changed_sequences={"x":2})], scan=False)

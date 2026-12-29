@@ -21,13 +21,16 @@ class Steps(unittest.TestCase):
         cluster = fault == "cluster-power"
         nodes = [0, 1, 2] if cluster else [node]
         stopped = cluster or role == "executor"
+        baseline = 3 if case["phase"] == "scan.incremental" else None
         result = dict(job_id="job", execution="new" if stopped else "old")
         replies = {
             "placement": dict(executor_node=executor),
             "network-baseline": dict(business_up=True, management_up=True, dependency="source",
                                      active_network=fault.removesuffix("-loss")),
             "baseline": dict(committed=True), "delta": dict(verified=True),
-            "checkpoint": dict(exit_observed=True, durable=42),
+            "checkpoint": dict(exit_observed=True, durable=2, snapshot=dict(epoch=1, checkpoint=2, durable_rows=2,
+                               generation_before=None, generation_at_snapshot=None, confirmed_absent_before=True,
+                               confirmed_absent_at_snapshot=True, delete_detection_started=False)),
             "start": dict(executor_node=executor, execution="old", job_id="job", task_started_ms=11),
             "progress": dict(execution="old", progress=0.2),
             "inject": dict(injected=fault, hits=1, offline=nodes, injected_ms=10),
@@ -37,8 +40,10 @@ class Steps(unittest.TestCase):
             "exit": dict(execution="old", exit_observed=True, exit_ms=14),
             "recover": dict(restored=True, power_windows=[dict(node=n, off_ms=10, on_ms=20) for n in nodes]),
             "replicas": dict(healthy_replica_nodes=[0, 1, 2]),
-            "snapshot": dict(job_id="job", execution="old", snapshot_ms=22, generation_before=3,
-                             generation_at_snapshot=3, delete_detection_started=False, checkpoint=2, durable_rows=5),
+            "snapshot": dict(job_id="job", execution="old", snapshot_ms=22, generation_before=baseline,
+                             confirmed_absent_before=baseline is None, confirmed_absent_at_snapshot=baseline is None,
+                             generation_at_snapshot=baseline, delete_detection_started=False, epoch=1,
+                             checkpoint=5 if case["phase"] == "scan.resume" else 0, durable_rows=5),
             "restart": dict(job_id="job", execution="new", resume_ms=23),
             "collect": dict(result=result),
         }
@@ -69,6 +74,12 @@ class Steps(unittest.TestCase):
                 else:
                     self.assertLess(pos("detect"), pos("recover"))
                     nightly.verify_timing(data, 30000, None)
+
+    def test_invalid_resume_checkpoint_cannot_authorize_fault(self):
+        spec = next(s for s in self.specs if s["scenario"]["phase"] == "scan.resume")
+        with self.assertRaisesRegex(ValueError, "foreign checkpoint"):
+            self.drive(spec, {"checkpoint": {"durable": 1}})
+        self.assertNotIn("start", self.actions)
 
     def test_refuse_inactive_network_and_foreign_steps(self):
         spec = next(s for s in self.specs if s["scenario"]["fault"] == "business-loss")

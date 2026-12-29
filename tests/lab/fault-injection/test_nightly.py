@@ -50,12 +50,13 @@ class Contracts(unittest.TestCase):
         case = dict(phase="scan.full", path="smb-rs->local", fault="cluster-power")
         report = dict(execution="new", errors=[], error_count=0, task_error_count=0)
         before = dict(job_id="job", execution="old", progress=0.4, exit_observed=True,
-                      exit_ms=1, snapshot_ms=2, generation_before=5, generation_at_snapshot=5,
-                      delete_detection_started=False, checkpoint=1, durable_rows=1)
+                      exit_ms=1, snapshot_ms=2, generation_before=None, generation_at_snapshot=None,
+                      confirmed_absent_before=True, confirmed_absent_at_snapshot=True, epoch="4",
+                      delete_detection_started=False, checkpoint=0, durable_rows=1)
         data = dict(case=case, client="smb-rs", smb_sessions=SESSIONS, execution="new", job_id="job",
-                    callback=report, ch_report=report, expected_errors=[], expected_rows=["a"],
-                    ch_rows=["a"], committed=True, premature_commit=False, premature_delete=False,
-                    checkpoint=1, injected_ms=0, detected_ms=0, recovered_or_stopped_ms=1, injected="cluster-power", hits=1, progress=0.4, offline=[0,1,2],
+                    callback=report, ch_report=report, expected_errors=[], expected_rows=["a","b"],
+                    ch_rows=["a","b"], committed=True, premature_commit=False, premature_delete=False,
+                    checkpoint=2, rounds=[dict(epoch="5", attempt="new")], restart_snapshot=before, injected_ms=0, detected_ms=0, recovered_or_stopped_ms=1, injected="cluster-power", hits=1, progress=0.4, offline=[0,1,2],
                     rerun=True, power_windows=[dict(node=i, off_ms=0, on_ms=2) for i in range(3)], resume_ms=3, interruption=before)
         n.verify(case, data)
         for change in [dict(execution="new"), dict(delete_detection_started=True),

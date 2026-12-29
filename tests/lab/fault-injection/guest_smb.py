@@ -9,7 +9,7 @@ import sys
 import tempfile
 import time
 
-from guest_checkpoint import active_snapshot, require
+from guest_checkpoint import active_snapshot, observation_env, require
 from guest_network import migration_progress
 
 CAUSES = {
@@ -72,23 +72,23 @@ def failure(case, hit, paths, out, sql, db, job, rc):
     failed = dict(
         execution=attempt, committed=False, exit_code=rc,
         callback=decoded(final, events), ch_report=decoded(archived, saved))
+    if job == "scan_result":
+        failed["round_id"] = final["callback_identity"]["round_id"]
     if job == "mig_result":
         failed.update(generation=final["migration"]["generation"], phase=final["migration"]["phase"])
     return dict(expected_errors=[expected], fault_round=failed)
 
 
-def run(command, env, work, sql, db, case, expected, interrupted, rounds, prior, read_prefix, out, job):
+def run(command, env, work, sql, db, case, expected, interrupted, rounds, prior, read_prefix, out, job, previous):
     from nfs_scan_driver import record_failed_copy, task_failure
     migration = case["phase"].startswith("migrate.")
     paths = set(expected["files"]) | set(expected["dirs"])
-    flags = dict(env, DEEPSYNC_LAB_SCAN_CHECKPOINT_EVERY_MS="1",
-                 DEEPSYNC_LAB_SCAN_PAUSE_AFTER_CHECKPOINT_MS="250")
-    if not migration:
-        flags["LAB_SCAN_CALLBACK_RESUME"] = "1"
+    flags = env if migration else observation_env(env, 250 if interrupted else 3000)
+
     def progress():
         if migration:
             return migration_progress(sql, db, len(paths), len(rounds)+1, prior, read_prefix)
-        snapshot = active_snapshot(sql,db,len(paths))
+        snapshot = active_snapshot(sql, db, len(paths), resume=bool(interrupted), previous=previous)
         if snapshot and (not interrupted or snapshot["checkpoint"] > int(interrupted["observed_entries"])):
             return snapshot
     with tempfile.TemporaryFile() as trace, sp.Popen(command, env=flags, cwd=work,
@@ -130,6 +130,11 @@ def run(command, env, work, sql, db, case, expected, interrupted, rounds, prior,
             if migration:
                 record_failed_copy(sql, db, rounds, evidence["fault_round"])
             else:
+                stopped_point = progress()
+                require(stopped_point and stopped_point["epoch"] == point["epoch"]
+                        and evidence["fault_round"]["round_id"] == f"scan_result:{point['epoch']}",
+                        "missing failed scan snapshot")
+                evidence["fault_round"]["snapshot"] = stopped_point
                 attempt = evidence["fault_round"]["execution"]
                 observed = [stamp for key, stamp in map(json.loads, (out/"error-times.jsonl").read_text().splitlines())
                             if key == attempt]

@@ -145,6 +145,13 @@ def verify_versions(fixture, rounds, *, scan=True):
     before, after = rounds
     require(before["generation"] != after["generation"] and (not scan or int(before["epoch"]) < int(after["epoch"])),
             "incremental generation")
+    if not scan:
+        baseline = fixture["baseline"]["files"]
+        changed = {path for path, value in fixture["after"]["files"].items() if value != baseline.get(path)}
+        sequences = after["changed_sequences"]
+        require(set(sequences) == changed and all(type(seq) is int and
+                before["generation"] < seq <= after["generation"] for seq in sequences.values()),
+                "stale copy version")
     for row in rounds:
         source, archived = row["source_versions"], row["ch_versions"]
         require(sorted(source) == names and source == archived
@@ -152,6 +159,22 @@ def verify_versions(fixture, rounds, *, scan=True):
                 "incremental version evidence")
     require(all(before["source_versions"][name] != after["source_versions"][name] for name in names),
             "indistinguishable source versions")
+
+
+def verify_unfinished_scan(phase, data, point):
+    fault_steps.verify_scan_snapshot(point, phase)
+    rounds = data["rounds"]
+    current = rounds[-1]
+    epoch = int(point["epoch"])
+    require(current["attempt"] == data["execution"] and epoch > 0
+            and 0 < point["durable_rows"] < len(data["expected_rows"]), "partial scan")
+    if phase == "scan.incremental":
+        require(point["generation_before"] == rounds[0]["generation"]
+                and int(rounds[0]["epoch"]) < epoch, "wrong incremental baseline")
+    if phase == "scan.resume":
+        require(epoch == int(current["epoch"]), "wrong resumed scan")
+    else:
+        require(epoch < int(current["epoch"]), "wrong restarted scan")
 
 
 def verify_hits(data):
@@ -200,14 +223,22 @@ def verify(case, data, fixture=None, *, budget=None):
         require(data["client"] == "smb-rs", "SMB client")
     if phase.endswith("incremental"):
         require(data["baseline_committed"] and data["delta_applied"], "delta")
+        require(fixture is not None, "incremental fixture")
+        rounds = data["rounds"]
         if phase == "scan.incremental":
-            require(fixture is not None, "incremental fixture")
-            verify_versions(fixture, data["rounds"])
-        elif fixture is not None:
-            verify_versions(fixture, [r for r in data["rounds"] if r["stage"] in ("baseline", "after")],
-                            scan=False)
+            verify_versions(fixture, rounds)
+        else:
+            require(rounds and rounds[-1]["execution"] == data["execution"]
+                    and all(r["generation"] == i for i, r in enumerate(rounds, 1))
+                    and len({r["execution"] for r in rounds}) == len(rounds)
+                    and all(r["stage"] in ("failed", "interrupted") for r in rounds[1:-1]), "copy history")
+            verify_versions(fixture, [rounds[0], rounds[-1]], scan=False)
     if phase.endswith("resume"):
         require(data["checkpoint_before"] > 0 and data["resume_started"], "resume")
+        if phase == "scan.resume":
+            point = data["interrupted_snapshot"]
+            verify_unfinished_scan(phase, data, point)
+            require(point["checkpoint"] == data["checkpoint_before"], "wrong interrupted checkpoint")
         if phase == "migrate.resume":
             extended = "protocol_code" in case
             destination = case["path"].split("->")[1]
@@ -233,6 +264,12 @@ def verify(case, data, fixture=None, *, budget=None):
                     and data["degraded_exit_code"] == 0, "degraded execution")
         if fault == "cluster-power" or case.get("role") == "executor":
             verify_interruption(data, phase.startswith("scan"))
+            if phase.startswith("scan"):
+                point = data["restart_snapshot"]
+                verify_unfinished_scan(phase, data, point)
+                require(all(point[k] == data["interruption"][k] for k in (
+                    "generation_before", "generation_at_snapshot", "checkpoint", "durable_rows")),
+                    "power snapshot mismatch")
         if fault.endswith("loss"):
             require(data["other_network_up"] is True, "network")
             allowed = ("source", "clickhouse") if phase.startswith("scan.") else ("source", "target", "clickhouse")
@@ -257,7 +294,11 @@ def verify(case, data, fixture=None, *, budget=None):
                 and failed["exit_code"] != 0, "failed attempt")
         require(errors and all(e["reason"] == fault and e["path"] for e in errors), "cause")
         verify_report(failed, errors)
-        if phase.startswith("migrate."):
+        if phase.startswith("scan."):
+            point = failed["snapshot"]
+            verify_unfinished_scan(phase, data, point)
+            require(failed["round_id"] == f"scan_result:{point['epoch']}", "wrong failed scan")
+        else:
             rounds = data["rounds"]
             expected_stages = {"migrate.full": [], "migrate.incremental": ["baseline"],
                                "migrate.resume": ["interrupted"]}[phase]
@@ -281,9 +322,10 @@ def verify(case, data, fixture=None, *, budget=None):
         require(sorted(data["expected_rows"]) == sorted(expected), "fixture rows")
     require(expected and sorted(data["ch_rows"]) == sorted(expected)
             and len(set(expected)) == len(expected), "ch_rows")
-    require(data["committed"] and not data["premature_commit"], "generation")
+    require(data["committed"] is True and data.get("premature_commit", False) is False, "generation")
     if phase.startswith("scan"):
-        require(not data["premature_delete"] and data["checkpoint"] <= len(expected), "checkpoint")
+        require(data.get("premature_delete", False) is False and type(data["checkpoint"]) is int
+                and data["checkpoint"] == len(expected), "checkpoint")
     else:
         target = expected_target(fixture) if fixture is not None else data["source_hashes"]
         require(data["source_hashes"] and target == data["target_hashes"]

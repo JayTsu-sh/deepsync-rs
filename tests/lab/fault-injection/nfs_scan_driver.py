@@ -3,6 +3,7 @@
 from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import guest_session
+import guest_checkpoint
 import fixture_cleanup
 import guest_storage
 import json
@@ -91,6 +92,7 @@ def check_copy(sql, db, stage, final, expected, target, fixture, rounds, source_
             all(r["generation"] == i for i, r in enumerate(rounds, 1)), "copy history")
     baseline = fixture["baseline"]["files"]
     ch_versions = {}
+    changed_sequences = {}
     if stage == "after":
         require(rounds and rounds[0]["stage"] == "baseline", "missing copy baseline")
     for fact in facts:
@@ -99,6 +101,7 @@ def check_copy(sql, db, stage, final, expected, target, fixture, rounds, source_
         name = fact["relative_path"]
         if stage == "after" and name in expected["files"] and expected["files"][name] != baseline.get(name):
             require(seq > rounds[0]["generation"], "stale copy sequence")
+            changed_sequences[name] = seq
         if name in source_versions:
             ch_versions[name] = int(fact["modified_ns"]) // 10**9
         require(fact["copy_path_confirmed"] and fact["copy_data_confirmed"], "copy facts")
@@ -109,7 +112,7 @@ def check_copy(sql, db, stage, final, expected, target, fixture, rounds, source_
     retained = {**fixture["baseline"]["files"], **expected["files"]}
     inventory(target, dict(dirs=expected["dirs"], files=retained))
     rounds.append(dict(stage=stage, execution=execution, generation=sequence, paths=len(paths),
-                       source_versions=source_versions, ch_versions=ch_versions,
+                       source_versions=source_versions, ch_versions=ch_versions, changed_sequences=changed_sequences,
                        files=len(expected["files"]), task_errors=final["task_error_count"],
                        entry_errors=final["detail"]["error_count"]))
     return paths
@@ -137,35 +140,43 @@ def error_events(row, events):
     return errors
 
 
+def terminal_reports(deliveries, job):
+    _, batches = index_deliveries(deliveries, {job})
+    finals = {seq: row for (_, seq), row in batches.items() if row["is_final"]}
+    if finals:
+        require(batches[max(batches)]["is_final"], "progress after final")
+    return finals
+
+
+def archived_finals(sql, db, job, attempt):
+    records = sql(f"SELECT payload_json FROM {db}.notifications_{job} FINAL WHERE kind=2 AND attempt_id='{attempt}'")
+    saved = {}
+    for record in records:
+        row = json.loads(json.loads(record["payload_json"])["payload_json"])
+        seq = row["callback_identity"]["sequence"]
+        require(type(seq) is int and saved.setdefault(seq, row) == row, "conflicting archive")
+    return saved
+
+
 def match_reports(sql, db, job_id, deliveries, *, failed=False):
-    identities, batches = index_deliveries(deliveries, {job_id})
-    require(batches, "missing HTTP final")
-    require(batches[max(batches)]["is_final"], "progress after final")
-    finals = [row for row in batches.values() if row["is_final"]]
-    _, attempt = identities[job_id]
+    received = terminal_reports(deliveries, job_id)
+    require(received, "missing HTTP final")
+    latest = max(received)
+    final = received[latest]
+    attempt = final["callback_identity"]["attempt_id"]
     require(re.fullmatch("[a-zA-Z0-9_-]+", attempt), "attempt")
-    received = {}
-    for row in deliveries:
-        if not failed and row["callback_identity"]["attempt_id"] == attempt:
+    if not failed:
+        for row in deliveries:
             counts = (row["task_error_count"], row["detail"]["error_count"])
             require(all(type(n) is int and n == 0 for n in counts), "unexpected error count")
-    for row in finals:
-        ident = row["callback_identity"]
-        outcome = "not_committed" if failed else "committed"
-        require(ident["attempt_id"] == attempt and row["generation_commit_result"] == outcome, "attempt")
+    outcome = "not_committed" if failed else "committed"
+    for row in received.values():
+        require(row["generation_commit_result"] == outcome, "attempt")
         if job_id == "mig_result":
             require(row["migration"]["execution_id"] == attempt, "migration attempt")
-        received[ident["sequence"]] = row
     for retry in range(6):
-        records = sql(f"SELECT payload_json FROM {db}.notifications_{job_id} FINAL WHERE kind=2 AND attempt_id='{attempt}'")
-        saved = {}
-        for r in records:
-            decoded = json.loads(json.loads(r["payload_json"])["payload_json"])
-            seq = decoded["callback_identity"]["sequence"]
-            require(saved.setdefault(seq, decoded) == decoded, "conflicting archive")
+        saved = archived_finals(sql, db, job_id, attempt)
         if saved == received:
-            latest = max(received)
-            final = received[latest]
             require(final.get("diagnostics_complete") is True, "incomplete diagnostics")
             events, omitted = attempt_diagnostics(deliveries, attempt)
             require(not omitted, "omitted diagnostics")
@@ -233,7 +244,10 @@ def interrupt_scan(command, env, work, db, sql, count):
     persisted, = read_checkpoint(sql, statement)
     require(partial(persisted, count), "partial cursor after interruption")
     require(not read_checkpoint(sql, f"SELECT epoch FROM {db}.state FINAL WHERE job_id='scan_result'"), "premature baseline")
-    return persisted
+    point = guest_checkpoint.active_snapshot(sql, db, count)
+    require(point and point["epoch"] == persisted["event_time"]
+            and point["checkpoint"] == int(persisted["observed_entries"]), "interrupted scan snapshot")
+    return dict(persisted, snapshot=point)
 
 
 def partial(snapshot, count):
@@ -279,13 +293,15 @@ def attempt_diagnostics(deliveries, attempt):
 def failed_terminal(out, sql, db, job):
     """Report only counts and archive equality. Never return callback payloads to logs."""
     path = out / "callback.jsonl"
-    deliveries = list(map(json.loads, path.read_text().splitlines())) if path.exists() else []
-    finals = [row for row in deliveries if row["is_final"]]
+    try:
+        deliveries = list(map(json.loads, path.read_text().splitlines())) if path.exists() else []
+        finals = terminal_reports(deliveries, job)
+    except (ValueError, KeyError, TypeError, AttributeError):
+        return "HTTP invalid delivery"
     if not finals:
         return "HTTP final absent"
-    last = finals[-1]
-    identity = last["callback_identity"]
-    attempt = identity["attempt_id"]
+    last = finals[max(finals)]
+    attempt = last["callback_identity"]["attempt_id"]
     require(re.fullmatch(r"[a-zA-Z0-9_-]+", attempt), "failure attempt")
     tasks = last["task_error_count"]
     entries = last["detail"]["error_count"]
@@ -295,19 +311,19 @@ def failed_terminal(out, sql, db, job):
     markers = diagnostic_markers(json.dumps(events).encode())
     if markers:
         summary += " markers=" + ",".join(markers)
-    query = f"SELECT payload_json FROM {db}.notifications_{job} FINAL WHERE kind=2 AND attempt_id='{attempt}'"
     for retry in range(6):
         try:
-            archived = [json.loads(json.loads(r["payload_json"])["payload_json"]) for r in sql(query)]
-            same = [r for r in archived if r["callback_identity"] == identity]
+            archived = archived_finals(sql, db, job, attempt)
         except OSError:
             return summary + " CH unavailable"
-        except (TypeError, KeyError, ValueError):
+        except (TypeError, KeyError, json.JSONDecodeError):
             return summary + " CH_invalid_payload"
-        if same:
-            if not all(r == last for r in same):
-                return summary + " CH_final_equal=False CH_final_changed"
+        except ValueError:
+            return summary + " CH_final_equal=False CH_final_changed"
+        if archived == finals:
             return summary + " CH_final_equal=True" + (" CH_final_delayed" if retry else "")
+        if any(finals.get(seq) != row for seq, row in archived.items()):
+            return summary + " CH_final_equal=False CH_final_changed"
         if retry < 5:
             time.sleep(1)
     return summary + " CH_final_equal=False CH_final_missing"
@@ -660,6 +676,11 @@ read_timeout = 30
                 else:
                     env.update(LAB_SCAN_CALLBACK_CONFIG=str(config), LAB_SCAN_CALLBACK_JOB_DIR=str(job),
                                LAB_SCAN_CALLBACK_SOURCE=source, LAB_SCAN_CALLBACK_URL=cb)
+                    for key in ("LAB_SCAN_CALLBACK_RESUME", "DEEPSYNC_LAB_SCAN_PAUSE_AFTER_BATCH_MS",
+                                "DEEPSYNC_LAB_SCAN_PAUSE_AFTER_CHECKPOINT_MS", "DEEPSYNC_LAB_SCAN_CHECKPOINT_EVERY_MS"):
+                        env.pop(key, None)
+                    if case["phase"] == "scan.resume":
+                        env["LAB_SCAN_CALLBACK_RESUME"] = "1"
                     test = "scan_generation_callback_entrypoint"
                 command = [env[binary], "--ignored", "--exact", test, "--nocapture"]
                 if case["phase"] == "migrate.resume" and not restart:
@@ -676,7 +697,6 @@ read_timeout = 30
                     def read_prefix():
                         return resumed_prefix(target, dst, rounds[0]["checkpoint_before"], relative)
                 if case["phase"] == "scan.resume" and not restart:
-                    env["LAB_SCAN_CALLBACK_RESUME"] = "1"
                     interrupted = interrupt_scan(command, env, work, db, sql,
                                                  len(expected["dirs"]) + len(expected["files"]))
                 if (interrupted or prior or case["phase"] == "migrate.resume") and not restart:
@@ -688,8 +708,6 @@ read_timeout = 30
                                 "terminal before interruption")
                         path.rename(out/"interrupted.jsonl")
                 if power_scan and stage == ("after" if "after" in fixture else "baseline"):
-                    import guest_checkpoint
-                    env["LAB_SCAN_CALLBACK_RESUME"] = "1"
                     total = len(expected["dirs"]) + len(expected["files"])
                     if not restart:
                         guest_checkpoint.barrier(command, env, work, sql, db, total, out, previous, rounds, interrupted)
@@ -708,18 +726,17 @@ read_timeout = 30
                         result = sp.run(command, env=env, cwd=work, stdout=sp.PIPE,
                                         stderr=sp.STDOUT, timeout=900)
                 elif peer and stage == ("after" if "after" in fixture else "baseline"):
-                    import guest_checkpoint
                     total = len(expected["dirs"]) + len(expected["files"])
-                    result = guest_checkpoint.peer_scan(command, env, work, sql, db, total, interrupted)
+                    result = guest_checkpoint.peer_scan(command, env, work, sql, db, total, interrupted, previous)
                 elif rpc and stage == ("after" if "after" in fixture else "baseline"):
                     import guest_smb
                     result, rpc_evidence = guest_smb.run(command, env, work, sql, db, case, expected,
-                                                        interrupted, rounds, prior, read_prefix, out, job_id)
+                                                        interrupted, rounds, prior, read_prefix, out, job_id, previous)
                 elif network_scan and stage == ("after" if "after" in fixture else "baseline"):
                     import guest_network
                     total = len(expected["dirs"]) + len(expected["files"])
                     result = guest_network.run(command, env, work, sql, db, total, case["fault"], interrupted,
-                                               len(rounds) + 1 if migration else None, window, prior, read_prefix)
+                                               len(rounds) + 1 if migration else None, window, prior, read_prefix, previous)
                 else:
                     result = sp.run(command, env=env, cwd=work, stdout=sp.PIPE, stderr=sp.STDOUT,
                                     timeout=100 if degraded else 900)
@@ -779,12 +796,11 @@ read_timeout = 30
                 return {str(p.relative_to(folder)): hashlib.sha256(p.read_bytes()).hexdigest()
                         for p in folder.rglob("*") if p.is_file()}
             evidence.update(source_hashes=hashes(root), target_hashes=hashes(target),
-                            partial_files=[str(p.relative_to(target)) for p in target.rglob("*.part")],
-                            premature_commit=len(rounds) != int(final["migration"]["generation"]))
+                            partial_files=[str(p.relative_to(target)) for p in target.rglob("*.part")])
         else:
-            evidence.update(premature_commit=int(cursor["observed_entries"]) < len(paths),
-                            premature_delete=not set(expected["files"]).issubset(paths),
-                            checkpoint=int(cursor["observed_entries"]))
+            evidence["checkpoint"] = int(cursor["observed_entries"])
+            if restart:
+                evidence["restart_snapshot"] = restart["point"]
         if case["phase"] == "migrate.resume":
             transferred = int(final["detail"]["transferred_bytes"])
             # The contract is final convergence. A backend may retransmit the whole file.
@@ -794,7 +810,8 @@ read_timeout = 30
             evidence.update(transferred_after_resume=transferred, checkpoint_before=before, checkpoint_file=relative, resume_started=True)
         if interrupted:
             require(cursor["event_time"] == interrupted["event_time"], "restarted instead of resuming")
-            evidence.update(checkpoint_before=int(interrupted["observed_entries"]), resume_started=True)
+            evidence.update(checkpoint_before=int(interrupted["observed_entries"]), resume_started=True,
+                            interrupted_snapshot=interrupted["snapshot"])
         evidence.update(rpc_evidence)
         return evidence
 
