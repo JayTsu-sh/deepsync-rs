@@ -308,6 +308,19 @@ def validate_cifs_attempt(attempt):
         raise ValueError(f"{name} success contradicts CIFS failure evidence")
 
 
+def cifs_transfer_window(operations, latest):
+    _, prepared = operation_window(latest["cifs.prepare.source"])
+    claiming, claimed = operation_window(latest["cifs.claim.source"])
+    verifying, verified = operation_window(latest["cifs.verify.destination"])
+    if claiming < prepared or verifying < claimed:
+        raise ValueError("CIFS preparation, claim and verification must run in order")
+    first_delete = min(
+        operation_window(op, interrupted=op.get("status") == "interrupted")[0]
+        for op in operations if op["operation"].startswith("cifs.delete.")
+    )
+    return verified, first_delete
+
+
 def validate_operation_evidence(report, profiles, deferred):
     operations = report.get("operations")
     version = report["schema_version"]
@@ -356,6 +369,7 @@ def validate_operation_evidence(report, profiles, deferred):
             confirm(name, {"acknowledged"}, ["nfs40"])
     for name, outcomes in required.items():
         confirm(name, outcomes)
+    cifs_window = cifs_transfer_window(operations, latest) if version == 4 and not deferred else None
     nfs40_transfers = {}
     for source in profiles:
         for destination in profiles:
@@ -374,6 +388,9 @@ def validate_operation_evidence(report, profiles, deferred):
                     if previous_end is not None and start < previous_end:
                         raise ValueError(f"{cell} requires preload, copy and readback in order without overlap")
                     previous_end = end
+                    if cifs_window and any(ep.startswith("cifs_fas2750:") for ep in endpoints):
+                        if start < cifs_window[0] or end > cifs_window[1]:
+                            raise ValueError(f"{name} must run after CIFS verification and before cleanup")
                 if any(endpoint.startswith("nfs40:") for endpoint in endpoints):
                     nfs40_transfers[name] = endpoints
     if version == 4:

@@ -116,19 +116,24 @@ class SingleProcessMatrixTest(unittest.TestCase):
                      ("nfs40.delete", "2026-08-31T00:00:02+00:00", ["delete_data", "delete_scope"]),
                  )
             ] + [
-                {"operation": name, "status": "passed", "exit_code": 0, "write_outcome": outcome,
-                 **({"endpoints": [f"cifs_fas2750:{name.split('.')[-1]}"]} if name.startswith("cifs.") else {})}
+                {"operation": name, "status": "passed", "exit_code": 0, "write_outcome": outcome}
                 for name, outcome in (
                     ("hdfs.delete", "acknowledged"),
                     ("dxn.recheck", "not_indicated"),
                     ("dxn.abort", "acknowledged"),
                     ("dxn.delete", "acknowledged"),
                     ("dxn.verify", "not_indicated"),
-                    ("cifs.prepare.source", "not_indicated"),
-                    ("cifs.claim.source", "acknowledged"),
-                    ("cifs.verify.destination", "not_indicated"),
-                    ("cifs.delete.source", "acknowledged"),
-                    ("cifs.delete.destination", "acknowledged"),
+                )
+            ] + [
+                {"operation": f"cifs.{action}.{role}", "endpoints": [f"cifs_fas2750:{role}"],
+                 "status": "passed", "exit_code": 0, "write_outcome": outcome,
+                 "started_at": started, "duration_ms": 100}
+                for action, role, outcome, started in (
+                    ("prepare", "source", "not_indicated", "2026-08-30T23:59:56Z"),
+                    ("claim", "source", "acknowledged", "2026-08-30T23:59:57Z"),
+                    ("verify", "destination", "not_indicated", "2026-08-30T23:59:58Z"),
+                    ("delete", "source", "acknowledged", "2026-08-31T00:00:03Z"),
+                    ("delete", "destination", "acknowledged", "2026-08-31T00:00:04Z"),
                 )
             ],
             "cells": cells,
@@ -296,6 +301,26 @@ class SingleProcessMatrixTest(unittest.TestCase):
                     if replacement is not None:
                         report["operations"].append(success)
                         self.validator.validate_report(report)
+
+    def test_cifs_transfers_require_verified_ownership_until_cleanup(self):
+        for operation, change in (
+            ("cifs.prepare.source", {"duration_ms": 1001}),
+            ("cifs.claim.source", {"duration_ms": 1001}),
+            ("cifs.verify.destination", {"duration_ms": 2001}),
+            ("cifs.delete.destination", {"started_at": "2026-08-31T00:00:00.650Z"}),
+        ):
+            with self.subTest(operation=operation, change=change):
+                report = self.report()
+                op = next(op for op in report["operations"] if op["operation"] == operation)
+                op.update(change)
+                with self.assertRaisesRegex(ValueError, "CIFS"):
+                    self.validator.validate_report(report)
+        report = self.report()
+        delete = next(op for op in report["operations"] if op["operation"] == "cifs.delete.source")
+        earlier = dict(delete, status="failed", exit_code=124, cause="Timeout", write_outcome="unknown",
+                       started_at="2026-08-31T00:00:00.650Z")
+        with self.assertRaisesRegex(ValueError, "CIFS"):
+            self.validator.validate_report(dict(report, operations=[earlier, *report["operations"]]))
 
     def test_cifs_operations_require_the_recorded_role_even_on_recheck(self):
         for name in ("cifs.prepare.source", "cifs.claim.source", "cifs.verify.destination",
