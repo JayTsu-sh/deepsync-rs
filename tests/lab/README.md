@@ -646,7 +646,8 @@ files or releasing the lock. Certification also requires a successful
 service exit and matching evidence. The first process to close admission records a single
 80-second recovery deadline on the boot's monotonic clock. The launcher
 and cancellation requests share the remaining time for polling and
-systemctl calls. A heartbeat, retry or late observation cannot reset it.
+systemctl calls. If the first cancellation waits for an in-progress
+launch, the recovery window starts when admission closes. A heartbeat, retry or late observation cannot reset it.
 After timeout, `--cancel` records cancellation without starting another
 systemctl call. A sweep or a separate `reconcile` without `--cancel` can still
 finish pending cleanup. Filesystem operations already in progress can delay

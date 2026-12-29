@@ -88,7 +88,7 @@ def unit(run_id):
 
 
 class RecoveryTimeout(TimeoutError):
-    """The foreground wait ended. A later sweep can still finish cleanup."""
+    """前台等待已结束，后续清理仍可继续。"""
 
 
 def systemctl(*arguments, required=True, deadline=None):
@@ -698,10 +698,10 @@ def record_service_exit(run_id):
 
 
 class AttemptBusy(Exception):
-    """Leave this attempt for the next sweep without delaying other attempts."""
+    """本轮正忙，推迟到下一次清理，避免阻塞其他运行。"""
 
 
-def reconcile(run_id, *, cancelled=lambda: False, launcher=False, wait_deadline=None, sweep=False):
+def reconcile(run_id, *, cancelled=lambda: False, launcher=False, sweep=False):
     def defer():
         raise AttemptBusy
 
@@ -712,8 +712,7 @@ def reconcile(run_id, *, cancelled=lambda: False, launcher=False, wait_deadline=
         record = read_optional(path)
         if record is None:
             if not launcher and attempt.is_dir():
-                # claim() holds the same attempt lock until it publishes state.
-                # An unpublished staging directory cannot have an admitted worker.
+                # claim() 发布状态前持有同一把锁。未发布的暂存目录不可能已有获准的 worker。
                 shutil.rmtree(attempt)
                 sync_directory(STATE)
             return None
@@ -728,15 +727,14 @@ def reconcile(run_id, *, cancelled=lambda: False, launcher=False, wait_deadline=
         # 独立清理器即使在等待期结束后也必须能回收资源。
         end = recovery_deadline(record)
         # 查询服务状态也可能耗尽剩余时间。先持久化已收到的取消，包括无输出的恢复。
-        if cancelled() and not record.get("cancel_requested"):
+        cancelling = cancelled()
+        if cancelling and not record.get("cancel_requested"):
             if close_admission(record):
                 end = record["recovery_deadline"]
             record["cancel_requested"] = True
             atomic_json(path, record)
-        if launcher:
-            wait_deadline = end
-        elif wait_deadline is not None:
-            wait_deadline = min(wait_deadline, end)
+        # 首次取消可能要等正在创建的子进程。等待锁不应消耗尚未开始的收尾预算。
+        wait_deadline = end if launcher or cancelling else None
         execution_end = (
             record["execution_started"] + ATTEMPT_LIMIT
             if launcher and "execution_started" in record else float("inf")
@@ -1023,20 +1021,15 @@ def run(run_id, output):
 
 def wait_for_attempt(run_id, *, cancelled, launcher=False):
     # 独立观察者只检查一次，显式取消最多等待剩余的收尾时间。
-    manual = not launcher
-    deadline = time.monotonic() + RECOVERY_LIMIT if manual and cancelled() else None
+    wait = launcher or cancelled()
     while True:
         try:
-            record = reconcile(
-                run_id, cancelled=cancelled, launcher=launcher,
-                wait_deadline=deadline,
-            )
+            record = reconcile(run_id, cancelled=cancelled, launcher=launcher)
         except RecoveryTimeout:
             return read_optional(STATE / run_id / "state.json")
-        if not record or record["local_cleanup"] == "passed" or (manual and deadline is None):
+        if not wait or not record or record["local_cleanup"] == "passed":
             return record
-        end = recovery_deadline(record)
-        deadline = end if deadline is None else min(deadline, end)
+        deadline = recovery_deadline(record)
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             return record

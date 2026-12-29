@@ -1551,6 +1551,37 @@ class HdfsLabTest(unittest.TestCase):
         self.assertEqual(self.manager.commands, ["clean"])
         self.assertEqual(self.assert_withheld()["hdfs_cleanup"], "passed")
 
+    def test_cancel_waiting_for_spawn_gets_recovery_budget_from_first_close(self):
+        self.controller.claim(RUN_ID)
+        self.worker_state(populated=True, test="running", execution_started=self.now)
+        origin = self.now
+        waiting = threading.Event()
+        flock = fcntl.flock
+
+        def contend(fd, operation):
+            waiting.set()
+            return flock(fd, operation)
+
+        def stopped(seconds):
+            self.assertEqual(self.manager.commands, ["stop"])
+            self.advance(seconds)
+            self.finish_worker()
+
+        with (
+            ThreadPoolExecutor(max_workers=1) as pool,
+            patch.object(self.controller.time, "sleep", side_effect=stopped),
+        ):
+            with self.controller.locked(RUN_ID), patch.object(fcntl, "flock", side_effect=contend):
+                cancel = pool.submit(self.reconcile, "--cancel")
+                self.assertTrue(waiting.wait(timeout=3))
+                self.advance(81)
+            self.assertEqual(cancel.result(timeout=3), 0)
+        self.assertEqual(self.manager.commands, ["stop"])
+        self.assertEqual(self.now - origin, 82)
+        self.assertEqual(self.assert_withheld()["recovery_deadline"], origin + 161)
+        self.assertEqual(self.reconcile("--cancel"), 0)
+        self.assertEqual(self.manager.commands, ["stop"])
+
     def test_cancel_and_retries_cannot_restart_a_closed_recovery_window(self):
         self.controller.claim(RUN_ID)
         self.finish_worker()
