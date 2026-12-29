@@ -24,9 +24,18 @@ async fn main() -> Result<()> {
         return Err("bad lease".into());
     }
     let base = env::var("LAB_HDFS_BASE_PATH")?;
-    if base != "/tmp/terrasync-nightly/terrasync-lab-ci"
-        || env::var_os("LAB_HDFS_NAMESPACE_ANCHOR").is_some()
-        || env::var_os("LAB_HDFS_BLOCK_POOL_ID").is_some()
+    let principal = env::var("LAB_HDFS_ADMIN_USER")?;
+    let allowed = matches!(
+        (base.as_str(), principal.as_str()),
+        (
+            "/tmp/terrasync-nightly/terrasync-lab-ci",
+            "terrasync-lab-ci@HDFS.INTERNAL"
+        ) | (
+            "/tmp/terrasync-nightly/deepsync-fi-lisa",
+            "deepsync-fi-lisa@HDFS.INTERNAL"
+        )
+    );
+    if !allowed || env::var_os("LAB_HDFS_NAMESPACE_ANCHOR").is_some() || env::var_os("LAB_HDFS_BLOCK_POOL_ID").is_some()
     {
         return Err("unexpected HDFS namespace".into());
     }
@@ -34,7 +43,7 @@ async fn main() -> Result<()> {
     let client = ClientBuilder::new()
         .with_url("hdfs://hdfscluster")
         .with_config_dir(env::var("LAB_HDFS_CONFIG_DIR")?)
-        .with_kerberos_principal(env::var("LAB_HDFS_ADMIN_USER")?)
+        .with_kerberos_principal(principal)
         .with_kerberos_keytab(env::var("LAB_HDFS_KEYTAB")?)
         .with_kerberos_cache(env::var("FI_HDFS_CACHE")?)
         .build_async()

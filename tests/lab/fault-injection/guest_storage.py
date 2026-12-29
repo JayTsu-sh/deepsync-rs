@@ -25,7 +25,9 @@ def settings(name, data, root):
         raise ValueError("invalid storage profile")
     config = {prefix+k:v for k,v in data.items()}
     if name == "hdfs":
-        if data["BASE_PATH"] != "/tmp/terrasync-nightly/terrasync-lab-ci":
+        if (data["BASE_PATH"] != "/tmp/terrasync-nightly/deepsync-fi-lisa"
+                or data["ADMIN_USER"] != "deepsync-fi-lisa@HDFS.INTERNAL"
+                or data["LOCATION"].rstrip("/") != "hdfs://hdfscluster"):
             raise ValueError("unexpected HDFS namespace")
         config.update(FI_HDFS_HELPER="/usr/local/libexec/deepsync-fi/lab_hdfs_tree",
                       KRB5_CONFIG="/etc/deepsync-fi/hdfs/krb5.conf",

@@ -120,6 +120,8 @@ LISA_FI_DRIVER="$PWD/nfs_scan_driver.py" python3 run-fault-case.py --run --case 
 
 来宾机执行时，控制端部署测试进程，用内核挂载独立核对 NFS 结果。独立执行机执行时，存储访问保留在 runner，ClickHouse 链路分别经过业务网或管理网。两种模式都要观测到目标链路不可用、另一条链路可用、任务实际检测到故障，并核对恢复后的 HTTP 终报、CH 归档和数据集。该断网证据针对所选 ClickHouse 依赖，不证明源端和目标端也发生断连。
 
+HDFS 断电场景使用专用 Kerberos 主体 `deepsync-fi-lisa@HDFS.INTERNAL` 和私有根目录 `/tmp/terrasync-nightly/deepsync-fi-lisa`。执行机原有主体只使用自己的目录。测试辅助程序逐对验证主体和目录，不允许交换。来宾机必须通过独立的建目录、写入、回读、删除检查，才可认定数据链路就绪。按租约创建测试树，恢复和清理使用原租约。不要把 keytab、票据缓存或转发私钥放入工作流制品。
+
 ### LiSA 执行节点兼容性
 
 在 x86_64 隔离 runner 上构建上述两个测试入口后，运行 `./pack-executor.sh > "$RUNNER_TEMP/executor.tar"`。包中仅有两个测试入口、动态加载器和所需的三个运行库。只在受信任的专用测试节点临时目录内使用。以非特权账号执行 `./ld-linux-x86-64.so.2 --library-path . ./scan --ignored --exact scan_generation_callback_entrypoint --list`，迁移入口用 copy 和 copy_generation_callback_entrypoint。此步骤仅验证可加载性。实际断电需另行采集任务位置、进度、故障窗口、降级写入、重跑和副本恢复证据。禁止对共享集群执行。
