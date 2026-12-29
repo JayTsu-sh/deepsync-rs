@@ -1644,13 +1644,14 @@ else:
     raise AssertionError(sys.argv)
 """
 
+# 每格会多次调用监督和证据脚本。仅拦截 S3，转发时避免重复启动解释器。
 MOCK_PYTHON = """
-import os, sys
-if len(sys.argv) > 1 and sys.argv[1].endswith("/s3_helper.py"):
-    if os.environ.get("MOCK_MODE") == "versioned" and sys.argv[2] == "assert-unversioned":
-        sys.exit(1)
-    sys.exit(0)
-os.execv(REAL_PYTHON, [REAL_PYTHON, *sys.argv[1:]])
+case "$1" in
+    */s3_helper.py)
+        if [ "$MOCK_MODE" = versioned ] && [ "$2" = assert-unversioned ]; then exit 1; fi
+        exit 0 ;;
+esac
+exec "$MATRIX_TEST_PYTHON" "$@"
 """
 
 MOCK_GIT = """
@@ -1874,7 +1875,7 @@ class MatrixRunnerTest(unittest.TestCase):
         self.receipt = self.state / "cifs-receipt.json"
         self.install("bin/git", MOCK_GIT)
         self.install("bin/cargo", MOCK_CARGO)
-        self.install("bin/python3", f"REAL_PYTHON = {sys.executable!r}\n" + MOCK_PYTHON)
+        self.install("bin/python3", MOCK_PYTHON, interpreter="/bin/sh")
         self.install("target/release/examples/single_process_matrix", MOCK_DRIVER)
         for name in ("core-site.xml", "hdfs-site.xml", "test.keytab"):
             (self.root / name).touch()
@@ -1884,6 +1885,7 @@ class MatrixRunnerTest(unittest.TestCase):
             "RUNNER_TEMP": str(self.root),
             "TS_SINGLE_STATE_ROOT": str(self.state.parent),
             "MOCK_ROOT": str(self.root),
+            "MATRIX_TEST_PYTHON": sys.executable,
             "TS_SINGLE_DEFER_CIFS": "false",
             "LAB_HDFS_LOCATION": "hdfs://hdfs-fixture/",
             "LAB_HDFS_ADMIN_USER": "test",
@@ -1900,10 +1902,10 @@ class MatrixRunnerTest(unittest.TestCase):
             "LAB_CIFS_NIGHTLY_PASSWORD": "redact-this-password",
         }
 
-    def install(self, name, program):
+    def install(self, name, program, *, interpreter=sys.executable):
         path = self.root / name
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(f"#!{sys.executable}\n" + program)
+        path.write_text(f"#!{interpreter}\n" + program)
         path.chmod(0o700)
 
     def start(self, mode, *, reconcile=False, producer_outcome="", lifecycle_outcome="", finalizer_outcome="",
