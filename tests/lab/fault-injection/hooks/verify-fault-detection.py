@@ -5,13 +5,7 @@ args:
   sender_log: str        第 1 轮 sender 日志(必填)
   budget_detect_s: num   检测预算秒数，缺少注入或检测时间时失败
   transport_log: str     Sender 传输层日志，标准错误无时间戳时使用
-  error_patterns: [str]  覆盖默认错误签名(正则,逐行 search)
-退出码:0 通过;1 失败。
-默认错误签名来自 deepsync 二进制传输层故障变体(strings 探测):
-  QuicClosed|SendFailed|SendTimeout|RecvFailed|IoChannelClosed|SetupTimeout|
-  StreamSetupFailed|timed out|connection closed/failed/reset|transport error
-注意:刻意不用裸 "error/failed" 宽匹配——ProgressReport 含 error_count 字段名,
-正常进度日志也会命中,造成假阳性。
+  error_patterns: [str]  覆盖分区与 HTTP 回调共用 QUIC 断连判定，排除握手、证书和无关超时错误。
 """
 
 from __future__ import annotations
@@ -24,12 +18,10 @@ import sys
 from datetime import datetime, timezone
 from pathlib import Path
 
-DEFAULT_PATTERNS = [
-    r"QuicClosed", r"SendFailed", r"SendTimeout", r"RecvFailed", r"IoChannelClosed",
-    r"SetupTimeout", r"StreamSetupFailed", r"CreditAccountingOverflow",
-    r"timed out", r"connection closed", r"connection failed", r"connection reset",
-    r"transport error", r"Connection refused",
-]
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+from remote_callback import QUIC_DISCONNECT
+
+DEFAULT_PATTERNS = [QUIC_DISCONNECT]
 SUCCESS_MARKERS = [
     r"sync (completed|finished) successfully",
     r"migration (completed|finished) successfully",

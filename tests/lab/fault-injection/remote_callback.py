@@ -2,6 +2,7 @@
 from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, HTTPServer
 import json
+import re
 from pathlib import Path
 import sys
 import time
@@ -9,6 +10,12 @@ from threading import Thread
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from copy_takeover import request_body
+
+
+# Connection loss may reach the mux or an in-flight stream first.
+QUIC_DISCONNECT = re.compile(
+    r"\bQUIC (?:connection closed|transport failed: QUIC (?:read|write) error: connection lost)\b"
+)
 
 
 @contextmanager
@@ -83,7 +90,7 @@ def verify(reports, first, second, partition):
             finals.setdefault(job, []).append(sequence)
         for event in (report.get("diagnostics") or {}).get("events", []):
             if (job != first or not partition or event["code"] != "Copy"
-                    or "QUIC connection closed" not in event["message"]
+                    or not QUIC_DISCONNECT.search(event["message"])
                     or not event["event_id"] or errors.setdefault(event["event_id"], event) != event):
                 raise ValueError("unexpected callback diagnostic")
 

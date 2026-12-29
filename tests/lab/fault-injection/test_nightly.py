@@ -216,6 +216,26 @@ class Contracts(unittest.TestCase):
         def verify(*reports):
             rc.verify(reports, "one", "two", True)
         verify(fault, final, fault, success, success)
+        with n.tempfile.TemporaryDirectory() as work:
+            path = n.Path(work)
+            (path / "measurements.json").write_text('{"inject_epoch": 0}')
+            (path / "transport").write_text("1970-01-01T00:00:29Z transport::quic::mux QUIC read error: connection lost")
+            args = dict(sender_log=str(path/"sender"), transport_log=str(path/"transport"))
+            for cause, ok in (("QUIC connection closed: timed out", True),
+                              ("QUIC transport failed: QUIC write error: connection lost", True),
+                              ("QUIC transport failed: QUIC read error: connection lost", True),
+                              ("QUIC transport failed: TLS error: invalid certificate", False),
+                              ("connection lost", False), ("QUIC setup timed out", False)):
+                message = "Remote Sender session requests/acks: " + cause
+                (path/"sender").write_text("Error: " + message)
+                result = n.engine.run_hook("verify-fault-detection", args, path, {}, 5, "check.log")
+                self.assertEqual(result["status"] == "passed", ok, cause)
+                delivery = dict(fault, diagnostics=dict(events=[dict(event, message=message)]))
+                if ok:
+                    verify(delivery, final, success)
+                else:
+                    with self.assertRaises(ValueError):
+                        verify(delivery, final, success)
         for bad in [(fault, success), (fault, final, dict(success, task_error_count=1), success),
                     (dict(fault, detail=dict(error_count=99)), final, success),
                     (fault, dict(final, callback_identity=dict(identity, sequence=2, attempt_id="x")), success),
