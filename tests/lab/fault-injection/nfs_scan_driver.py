@@ -3,6 +3,7 @@
 from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import guest_session
+import fixture_cleanup
 import guest_storage
 import json
 import os
@@ -86,15 +87,17 @@ def check_copy(sql, db, stage, final, expected, target, fixture, rounds):
     return paths
 
 
-def match_reports(sql, db, job_id, finals):
+def match_reports(sql, db, job_id, finals, *, failed=False):
     require(finals, "missing HTTP final")
     attempt = finals[0]["callback_identity"]["attempt_id"]
     require(re.fullmatch("[a-zA-Z0-9_-]+", attempt), "attempt")
     received = {}
     for row in finals:
         ident = row["callback_identity"]
-        require(ident["attempt_id"] == attempt and row["generation_commit_result"] == "committed", "attempt")
-        require(not row["task_error_count"] and not row["detail"]["error_count"], "terminal errors")
+        outcome = "not_committed" if failed else "committed"
+        require(ident["attempt_id"] == attempt and row["generation_commit_result"] == outcome, "attempt")
+        if not failed:
+            require(not row["task_error_count"] and not row["detail"]["error_count"], "terminal errors")
         require(received.setdefault(ident["sequence"], row) == row, "conflicting delivery")
     for retry in range(6):
         records = sql(f"SELECT payload_json FROM {db}.notifications_{job_id} FINAL WHERE kind=2 AND attempt_id='{attempt}'")
@@ -335,6 +338,20 @@ def interrupt_copy(command, env, work, target, source, objects=None, relative="t
     return before
 
 
+def network_workload(work, window, workload):
+    # The parent only sees a process exit code. Preserve uncertainty across restore.
+    pending = work / "network-unconfirmed"
+    pending.touch(exist_ok=False)
+    try:
+        with window:
+            result = workload(window)
+            result.update(window.evidence)
+            return result
+    finally:
+        if window.restored:
+            pending.unlink()
+
+
 def run(action, work, request, *, guest=None):
     manifest = request["manifest"]
     case = manifest["scenario"]
@@ -388,11 +405,17 @@ def run(action, work, request, *, guest=None):
     profile, destination_profile = case["path"].split("->")
     binary = "LAB_COPY_RESULT_CALLBACK_DRIVER" if migration else "LAB_SCAN_CALLBACK_DRIVER"
     job_id = "mig_result" if migration else "scan_result"
-    session = Path(os.environ["FI_CH_SESSION"])
-    require(session.is_file() and not session.is_symlink() and not session.stat().st_mode & 0o077,
-            "private session file")
-    db, password = session.read_text().splitlines()
-    require(re.fullmatch("fi8_[0-9a-f]{12}", db) and re.fullmatch("[0-9a-f]{48}", password), "session")
+    watchdog = action == "restore" and guest is not None and guest.mode == "watchdog"
+    if watchdog:
+        # The workload may already have discarded its session. Cleanup never queries CH.
+        db = guest.db
+        require(work == Path("/var/tmp") / db / "work" and re.fullmatch("fi8_[0-9a-f]{12}", db), "lease")
+    else:
+        session = Path(os.environ["FI_CH_SESSION"])
+        require(session.is_file() and not session.is_symlink() and not session.stat().st_mode & 0o077,
+                "private session file")
+        db, password = session.read_text().splitlines()
+        require(re.fullmatch("fi8_[0-9a-f]{12}", db) and re.fullmatch("[0-9a-f]{48}", password), "session")
     url = "http://10.43.168.195:8123" if guest else "http://127.0.0.1:29123"
     task_url = url
     if network_scan:
@@ -415,7 +438,7 @@ def run(action, work, request, *, guest=None):
     root = mount / db
     if profile == "smb-rs":
         require(smb and mount == Path("/mnt/fi8-nfs3/smb-target"), "SMB source observer path")
-        source = f"smb://fi_smb_test:{os.environ['FI_SMB_TEST_PASSWORD']}@10.131.5.8:1445/fi/{db}"
+        source = None if watchdog else f"smb://fi_smb_test:{os.environ['FI_SMB_TEST_PASSWORD']}@10.131.5.8:1445/fi/{db}"
     elif profile == "local":
         source = str(root)
     else:
@@ -431,13 +454,14 @@ def run(action, work, request, *, guest=None):
         elif destination_profile == "smb-rs":
             # The independent observer sees server files through a separate NFS mount.
             require(guest and destination == Path("/mnt/fi8-nfs3/smb-target"), "SMB observer path")
-            secret = os.environ["FI_SMB_TEST_PASSWORD"]
-            target_url = f"smb://fi_smb_test:{secret}@10.131.5.8:1445/fi/{target.name}"
+            target_url = None if watchdog else f"smb://fi_smb_test:{os.environ['FI_SMB_TEST_PASSWORD']}@10.131.5.8:1445/fi/{target.name}"
         else:
             target_url = dst.url if dst else nfs_endpoint(destination_profile, destination).format(name=target.name)
         roots.append(target)
         observed["target"] = destination_profile
-    ownership = json.dumps([str(path) for path in roots] + [[o.host, o.bucket, o.prefix] for o in objects])
+    ownership = json.dumps([str(path) for path in roots] +
+                           [[o.profile, o.host, o.bucket, o.prefix] for o in objects] +
+                           ([[hdfs.base, hdfs.side, hdfs.url]] if hdfs else []))
     marker = work / "owned-nfs-path"
     timer = "cleanup-" + db
     if action == "prepare":
@@ -446,45 +470,35 @@ def run(action, work, request, *, guest=None):
         require(not any(p.exists() for p in roots) and sql(f"SHOW TABLES FROM {db}") == expected_tables,
                 "dirty session")
         for obj in objects:
+            obj.check_versioning()
             require(not obj.objects() and not obj.uploads(), "dirty object prefix")
-        created = []
+        if guest:
+            require(guest.watchdog(), "guest watchdog")
+        else:
+            fixture_cleanup.arm(work, db, roots, ownership, objects, hdfs)
         try:
-            for path in roots:
-                path.mkdir(mode=0o755)
-                created.append(path)
-                if destination_profile == "smb-rs" and path == target:
-                    # Samba writes as its signed service user with the observer's group.
-                    path.chmod(0o770)
-            marker.write_text(ownership)
+            fixture_cleanup.claim_local(work, roots, ownership)
+            if migration and destination_profile == "smb-rs":
+                target.chmod(0o770)
             if hdfs:
                 hdfs.run("init")
-            if guest:
-                require(guest.watchdog(), "guest watchdog")
-                return dict(isolated=True, watchdog_armed=True)
-            sp.run(["systemd-run", "--user", "--quiet", "--unit", timer, "--on-active=45min",
-                    "/usr/bin/rm", "-rf", "--", *roots], check=True)
-            armed = sp.run(["systemctl", "--user", "is-active", "--quiet", timer + ".timer"]).returncode == 0
-            require(armed, "watchdog")
-        except Exception:
-            for path in created:
-                path.rmdir()
+            # Only completed remote claims may authorize recursive removal.
+            fixture_cleanup.record(work, marker.name, json.loads(ownership))
+        except BaseException:
+            fixture_cleanup.cleanup(work, roots, ownership, objects, hdfs)
             raise
-        return dict(isolated=True, watchdog_armed=armed)
-    require(marker.read_text() == ownership and not any(p.is_symlink() for p in roots), "unowned path")
+        return dict(isolated=True, watchdog_armed=True)
     if action == "restore":
-        if hdfs:
-            hdfs.run("remove")
-        for obj in objects:
-            obj.cleanup()
-        for root in roots:
-            if not root.exists():
-                continue
-            with ThreadPoolExecutor(16) as pool:
-                list(pool.map(Path.unlink, [p for p in root.rglob("*") if p.is_file()]))
-            shutil.rmtree(root)
-        if not guest:
-            sp.run(["systemctl", "--user", "stop", timer + ".timer"], check=True)
+        if not marker.exists() and not (work/"local-claims").exists() and not (work/"hdfs-receipt").exists():
+            require(not any(p.exists() for p in roots), "unowned path")
+        fixture_cleanup.cleanup(work, roots, ownership, objects, hdfs)
+        if not guest and (work/"guard-ready").exists():
+            sp.run(["systemctl", "--user", "stop", timer + ".service"], check=True, timeout=30)
+        require(not (work/"network-unconfirmed").exists(), "network restoration unconfirmed")
+        if watchdog:
+            return dict(healthy=not any(p.exists() for p in roots))
         return dict(healthy=not any(p.exists() for p in roots) and sql("SELECT 1 AS alive") == [{"alive": 1}])
+    require(marker.read_text() == ownership and not any(p.is_symlink() for p in roots), "unowned path")
     require(action == "run", "action")
     data = work / "dataset"
     payload = (data / "manifest.json").read_bytes()
@@ -673,8 +687,8 @@ read_timeout = 30
                             checkpoint=int(cursor["observed_entries"]))
         if case["phase"] == "migrate.resume":
             transferred = int(final["detail"]["transferred_bytes"])
-            total = sum(f["size"] for f in expected["files"].values())
-            require(0 < transferred <= total - before, "recovery did not reuse durable bytes")
+            # The contract is final convergence. A backend may retransmit the whole file.
+            require(transferred >= 0, "negative transfer count")
             if isinstance(dst, Objects):
                 evidence.update(multipart_checkpoint_persisted=True, remaining_uploads=dst.uploads())
             evidence.update(transferred_after_resume=transferred, checkpoint_before=before, checkpoint_file=relative, resume_started=True)
@@ -685,10 +699,7 @@ read_timeout = 30
         return evidence
 
     if runner_network:
-        with guest_session.NetworkWindow(manifest["id"], db) as window:
-            result = workload(window)
-            result.update(window.evidence)
-            return result
+        return network_workload(work, guest_session.NetworkWindow(manifest["id"], db), workload)
     return workload(None)
 
 

@@ -48,16 +48,60 @@ async fn main() -> Result<()> {
         .with_kerberos_cache(env::var("FI_HDFS_CACHE")?)
         .build_async()
         .await?;
+    let receipt = env::var("FI_HDFS_RECEIPT")?;
+    if receipt.len() != 32 || !receipt.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err("invalid HDFS receipt".into());
+    }
+    let lease = format!("{base}/{id}");
+    let owner = format!("{lease}/.owner-{receipt}");
+    let pending = format!("{base}/.claim-{id}-{receipt}");
+    // Publish the empty tree and its receipt together. A competing mkdir must
+    // never turn a failed claim into ownership of an existing directory.
+    if mode == "claim-v2" {
+        match client.get_file_info(&lease).await {
+            Err(hdfs_native::HdfsError::FileNotFound(_)) => (),
+            _ => return Err("HDFS lease not confirmed absent".into()),
+        }
+        client
+            .mkdirs(&format!("{pending}/.owner-{receipt}"), 0o700, true)
+            .await?;
+        client.mkdirs(&format!("{pending}/hdfs"), 0o700, false).await?;
+        client.rename(&pending, &lease, false).await?;
+        client.get_file_info(&owner).await?;
+        return Ok(());
+    }
+    if mode == "rollback-v2" {
+        // An interrupted claim contains only empty directories. Never recurse
+        // here, even if publication succeeded but the reply was lost.
+        for path in [&pending, &lease] {
+            let proof = format!("{path}/.owner-{receipt}");
+            match client.get_file_info(&proof).await {
+                Ok(_) => {
+                    client.delete(&format!("{path}/hdfs"), false).await?;
+                    client.delete(&proof, false).await?;
+                    client.delete(path, false).await?;
+                }
+                Err(hdfs_native::HdfsError::FileNotFound(_)) => (),
+                Err(err) => return Err(err.into()),
+            }
+        }
+        return Ok(());
+    }
+    client.get_file_info(&owner).await?;
     match mode.as_str() {
-        "init" => match client.get_file_info(&root).await {
-            Err(hdfs_native::HdfsError::FileNotFound(_)) => client.mkdirs(&root, 0o700, true).await?,
-            _ => return Err("HDFS prefix not confirmed absent".into()),
-        },
-        "remove" => {
+        "remove-owned" => {
             if !client.delete(&root, true).await? {
                 return Err("HDFS cleanup unconfirmed".into());
             }
-            client.delete(&format!("{base}/{id}"), false).await?;
+            if !client.delete(&owner, false).await? || !client.delete(&lease, false).await? {
+                return Err("HDFS lease cleanup unconfirmed".into());
+            }
+            if !matches!(
+                client.get_file_info(&lease).await,
+                Err(hdfs_native::HdfsError::FileNotFound(_))
+            ) {
+                return Err("HDFS lease still visible".into());
+            }
         }
         "stage" => {
             let (put, delete): (Vec<String>, Vec<String>) = serde_json::from_reader(std::io::stdin())?;

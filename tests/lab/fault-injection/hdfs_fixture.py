@@ -4,6 +4,7 @@ import json
 import os
 from pathlib import Path
 import re
+import secrets
 import subprocess as sp
 import tempfile
 
@@ -21,7 +22,16 @@ class HdfsTree:
         self.env = dict(os.environ, FI_HDFS_CACHE="FILE:" + str(work/"observer.ccache"))
 
     def run(self, operation, cwd=None, changes=None):
-        result = sp.run([self.binary, operation, self.db], cwd=cwd or self.work, env=self.env,
+        receipt = self.work / "hdfs-receipt"
+        if operation == "init":
+            with receipt.open("x") as out:
+                out.write(secrets.token_hex(16))
+        token = receipt.read_text()
+        if not re.fullmatch("[0-9a-f]{32}", token):
+            raise RuntimeError("invalid HDFS receipt")
+        self.env["FI_HDFS_RECEIPT"] = token
+        mode = {"init":"claim-v2", "remove":"remove-owned", "rollback":"rollback-v2"}.get(operation, operation)
+        result = sp.run([self.binary, mode, self.db], cwd=cwd or self.work, env=self.env,
                         input=json.dumps(changes), text=True, capture_output=True, timeout=450)
         if result.returncode:
             raise RuntimeError("HDFS fixture " + operation + " failed")

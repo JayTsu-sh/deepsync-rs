@@ -53,22 +53,44 @@ def ticket(case_id):
         return json.load(reply)["value"]
 
 
+def verify_restore(case, result):
+    spec = case.get("manifest", {})
+    scenario = spec.get("scenario", case)
+    if result.get("healthy") is not True:
+        raise ValueError("health")
+    if (scenario.get("fault") in ("node-power", "cluster-power")
+            or spec.get("id") == "FI_PWR-FSYNC_NFS3_LOC-0001"):
+        nodes = result.get("healthy_replica_nodes")
+        if (not isinstance(nodes, list) or not all(type(i) is int for i in nodes)
+                or sorted(nodes) != [0, 1, 2]):
+            raise ValueError("replica health")
+
+
 def execute(case):
     if not supports(case):
         raise ValueError("unsupported guest test")
     with socket.socket(socket.AF_UNIX) as channel:
         channel.settimeout(2400)
         channel.connect(os.environ["FI_GUEST_SOCKET"])
-        channel.sendall(json.dumps(dict(case=case.id, token=ticket(case.id))).encode()+b"\n")
-        with channel.makefile("rb") as stream:
-            data = json.loads(stream.readline(4*1024*1024))
-    if data.get("restored") is not True:
-        raise RuntimeError("guest controller did not confirm restore")
+        payload = json.dumps(dict(case=case.id, token=ticket(case.id))).encode()+b"\n"
+        # From sendall onwards a controller may already have applied the fault.
+        try:
+            channel.sendall(payload)
+            with channel.makefile("rb") as stream:
+                data = json.loads(stream.readline(4*1024*1024))
+            if data.get("restored") is not True:
+                raise ValueError("missing restoration acknowledgement")
+            if not (data.get("missing_storage") is True and data.get("not_started") is True):
+                if data["restoration"].get("case") != case.id:
+                    raise ValueError("wrong restoration case")
+                verify_restore({"manifest": case.raw}, data["restoration"])
+        except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
+            raise RuntimeError("guest controller did not confirm restore") from exc
     if data.get("missing_storage") is True:
         raise MissingStorage()
     if data.get("failed") is True:
         raise ValueError("guest task failed")
-    return data["result"]
+    return dict(data["result"], restoration=data["restoration"])
 
 
 def runner_network(spec):
@@ -81,6 +103,7 @@ class NetworkWindow:
     def __init__(self, case_id, db):
         self.case_id = case_id
         self.db = db
+        self.restored = False
 
     def send(self, event):
         self.channel.sendall(json.dumps(event).encode() + b"\n")
@@ -101,9 +124,11 @@ class NetworkWindow:
             if self.read() != {"ready": True}:
                 raise ValueError("relay startup")
             return self
-        except BaseException:
+        except BaseException as exc:
             if hasattr(self, "stream"):
                 self.stream.close()
+                self.channel.close()
+                raise RuntimeError("network window not confirmed") from exc
             self.channel.close()
             raise
 
@@ -112,6 +137,9 @@ class NetworkWindow:
             self.send({"done": kind is None})
             if self.read() != {"restored": True}:
                 raise RuntimeError("relay cleanup")
+            self.restored = True
+        except (OSError, ValueError, TypeError, AttributeError) as exc:
+            raise RuntimeError("network restoration not confirmed") from exc
         finally:
             self.stream.close()
             self.channel.close()

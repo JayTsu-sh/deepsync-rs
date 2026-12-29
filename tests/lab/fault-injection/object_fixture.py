@@ -21,6 +21,7 @@ class Objects:
             raise ValueError("invalid bucket")
         self.prefix = f"deepsync-fi/{db}/{side}/"
         self.host = endpoint.netloc
+        self.profile = profile
         key = os.environ[prefix + "ACCESS_KEY"]
         secret = os.environ[prefix + "SECRET_KEY"]
         if not key or not secret:
@@ -43,7 +44,15 @@ class Objects:
     def uploads(self):
         return [item for page in self.pages("list_multipart_uploads") for item in page.get("Uploads", [])]
 
+    def check_versioning(self):
+        if self.profile == "s3_dxn":
+            reply = self.client.get_bucket_versioning(Bucket=self.bucket)
+            if (reply.get("ResponseMetadata", {}).get("HTTPStatusCode") != 200
+                    or "Status" in reply or "MFADelete" in reply):
+                raise RuntimeError("DXN bucket must be confirmed unversioned")
+
     def stage(self, root, fixture, stage):
+        self.check_versioning()
         files = fixture[stage]["files"]
         baseline = fixture["baseline"]["files"] if stage == "after" else {}
         for old in baseline.keys() - files.keys():
@@ -78,6 +87,7 @@ class Objects:
         return sorted(dirs.union(names))
 
     def cleanup(self):
+        self.check_versioning()
         for upload in self.uploads():
             if not upload["Key"].startswith(self.prefix):
                 raise ValueError("wrong multipart prefix")

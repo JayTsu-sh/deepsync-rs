@@ -46,40 +46,44 @@ def expected_error(case, hit, paths):
 
 
 def failure(case, hit, paths, out, sql, db, job, rc):
-    from nfs_scan_driver import attempt_diagnostics, failed_terminal
+    from nfs_scan_driver import attempt_diagnostics, match_reports
     require(rc != 0, "permanent failure not reported")
-    observed = failed_terminal(out, sql, db, job)
-    print(observed, file=sys.stderr)
-    require("CH_final_equal=True" in observed, "fault archive mismatch")
     expected = expected_error(case, hit, paths)
     deliveries = [json.loads(line) for line in (out/"callback.jsonl").read_text().splitlines()]
-    final = [row for row in deliveries if row["is_final"]][-1]
+    finals = [row for row in deliveries if row["is_final"]]
+    final, archived = match_reports(sql, db, job, finals, failed=True)
     attempt = final["callback_identity"]["attempt_id"]
-    require(re.fullmatch("[a-zA-Z0-9_-]+", attempt) and final["generation_commit_result"] != "committed",
-            "unexpected publish")
+    require(final.get("diagnostics_complete") is True, "incomplete diagnostics")
     events, omitted = attempt_diagnostics(deliveries, attempt)
     require(not omitted and events, "incomplete diagnostics")
+    # kind=1 is the original diagnostic event, not a copy of the HTTP final.
+    records = sql(f"SELECT payload_json FROM {db}.notifications_{job} FINAL WHERE kind=1 AND attempt_id='{attempt}'")
+    saved = {}
+    for record in records:
+        event = json.loads(record["payload_json"])
+        require(event["attempt_id"] == attempt and event["event_id"] not in saved,
+                "duplicate or foreign archived diagnostic")
+        saved[event["event_id"]] = event
+    require(saved == events, "fault archive mismatch")
     fault = case["fault"]
-    def decoded(row):
+
+    def decoded(row, diagnostics):
         tasks, entries = row["task_error_count"], row["detail"]["error_count"]
-        require((tasks, entries) in ((1, 0), (0, 1)), "unexpected fault count")
+        require(type(tasks) is int and type(entries) is int and (tasks, entries) in ((1, 0), (0, 1)),
+                "unexpected fault count")
         category = "task" if tasks else "entry"
-        details = set()
-        for event in events.values():
+        details = []
+        for event in diagnostics.values():
             reason = (event["code"] + " " + event["message"]).lower()
-            if any(word in reason for word in CAUSES[fault]):
-                details.add(event.get("path"))
-        require(details == {expected["path"]}, "wrong fault reason or path")
-        return dict(execution=row["callback_identity"]["attempt_id"],
-                    errors=[dict(reason=fault, category=category, path=details.pop())],
+            require(any(word in reason for word in CAUSES[fault]), "wrong fault reason or path")
+            details.append(dict(reason=fault, category=category, path=event.get("path")))
+        require(details == [expected], "wrong fault reason or path")
+        return dict(execution=row["callback_identity"]["attempt_id"], errors=details,
                     task_error_count=tasks, error_count=entries)
-    # The archive query is independent of the callback capture.
-    records = sql(f"SELECT payload_json FROM {db}.notifications_{job} FINAL WHERE kind=2 AND attempt_id='{attempt}'")
-    saved = [json.loads(json.loads(r["payload_json"])["payload_json"]) for r in records]
-    archive = [row for row in saved if row["callback_identity"] == final["callback_identity"]]
-    require(archive and all(row == final for row in archive), "different archived final")
-    return dict(expected_errors=[expected],fault_round=dict(execution=attempt, committed=False, exit_code=rc,
-                callback=decoded(final), ch_report=decoded(archive[0])))
+
+    return dict(expected_errors=[expected], fault_round=dict(
+        execution=attempt, committed=False, exit_code=rc,
+        callback=decoded(final, events), ch_report=decoded(archived, saved)))
 
 
 def run(command, env, work, sql, db, case, expected, interrupted, rounds, prior, read_prefix, out, job):

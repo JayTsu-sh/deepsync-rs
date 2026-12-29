@@ -10,6 +10,7 @@ from object_fixture import Objects
 class ObjectFixtureTests(unittest.TestCase):
     def setUp(self):
         self.o = object.__new__(Objects)
+        self.o.profile = "s3_standard"
         self.o.bucket = "lab"
         self.o.prefix = "deepsync-fi/fi8_abcdef012345/src/"
         self.o.client = Mock()
@@ -38,6 +39,21 @@ class ObjectFixtureTests(unittest.TestCase):
         self.o.objects.side_effect = [[key], [key]]
         with self.assertRaisesRegex(RuntimeError, "not empty"):
             self.o.cleanup()
+
+    def test_dxn_refuses_unknown_or_versioned_buckets_before_any_mutation(self):
+        self.o.profile = "s3_dxn"
+        self.o.uploads.return_value = [{"Key":self.o.prefix+"item", "UploadId":"id"}]
+        ok = {"ResponseMetadata":{"HTTPStatusCode":200}}
+        for response in ({}, dict(ok,Status="Enabled"), dict(ok,Status="Suspended")):
+            self.o.client.get_bucket_versioning.return_value = response
+            with self.assertRaisesRegex(RuntimeError,"unversioned"):
+                self.o.cleanup()
+            with self.assertRaisesRegex(RuntimeError,"unversioned"):
+                self.o.stage(None, {}, "baseline")
+        self.o.client.abort_multipart_upload.assert_not_called()
+        self.o.client.delete_object.assert_not_called()
+        self.o.client.get_bucket_versioning.return_value = ok
+        self.o.check_versioning()
 
     def test_partition(self):
         cases = nightly.object_inventory()

@@ -1,5 +1,6 @@
 """Nightly inventory and independent assertions for isolated lab observations."""
 import argparse
+import contextlib
 from collections import Counter
 import lab_session
 import guest_session
@@ -96,11 +97,7 @@ def verify_power(case, data):
             require(start <= data["task_started_ms"] < end, "startup window")
 
 
-def verify_restore(case, result):
-    require(result["healthy"] is True, "health")
-    if case.get("manifest", {}).get("scenario", case).get("fault") in ("node-power", "cluster-power") or (
-            case.get("manifest", {}).get("id") == "FI_PWR-FSYNC_NFS3_LOC-0001"):
-        require(sorted(result["healthy_replica_nodes"]) == [0, 1, 2], "replica health")
+verify_restore = guest_session.verify_restore
 
 
 def expected_target(fixture):
@@ -208,6 +205,10 @@ def verify(case, data, fixture=None):
         require(not errors and data["reconnected"], "transient")
     verify_report(data, errors)
     expected = data["expected_rows"]
+    if fixture is not None:
+        final = fixture.get("after", fixture["baseline"])
+        expected = final["dirs"] + list(final["files"])
+        require(sorted(data["expected_rows"]) == sorted(expected), "fixture rows")
     require(expected and sorted(data["ch_rows"]) == sorted(expected)
             and len(set(expected)) == len(expected), "ch_rows")
     require(data["committed"] and not data["premature_commit"], "generation")
@@ -219,13 +220,32 @@ def verify(case, data, fixture=None):
                 and not data["partial_files"], "target")
 
 
+@contextlib.contextmanager
+def driver_work():
+    work = Path(tempfile.mkdtemp(prefix="fi-driver-"))
+    try:
+        yield str(work)
+    finally:
+        # The independent guard still needs its receipts after a failed restore.
+        receipts = {"owned-nfs-path", "local-claims", "hdfs-receipt"}
+        if (work/"guard-ready").exists() and any((work/name).exists() for name in receipts):
+            for item in work.iterdir():
+                if item.name not in receipts:
+                    if item.is_symlink() or not item.is_dir():
+                        item.unlink(missing_ok=True)
+                    else:
+                        shutil.rmtree(item)
+        else:
+            shutil.rmtree(work)
+
+
 def isolated(driver, case, evidence=None):
     spec = case.get("manifest", {})
     if evidence is None:
         evidence = engine.EVIDENCE_ROOT / uuid.uuid4().hex / spec.get("id", "driver")
     evidence.mkdir(mode=0o700, parents=True)
     (evidence / "case.json").write_text(json.dumps(case))
-    with tempfile.TemporaryDirectory() as work:
+    with driver_work() as work:
         if "scenario" in spec or "D2" in spec.get("keywords", {}).get("dataset", []):
             root = Path(work) / "dataset"
             digest = prepare(root, spec["keywords"]["dataset"])
@@ -239,8 +259,8 @@ def isolated(driver, case, evidence=None):
             (evidence / (action + ".json")).write_text(json.dumps(result))
             return result
 
-        ready = call("prepare", 60)
         try:
+            ready = call("prepare", 540)
             require(ready["isolated"] is True and ready["watchdog_armed"] is True, "isolation")
             total = engine.parse_duration(spec.get("budget", {}).get("total"), 1800)
             if ready.get("protocol") == "lisa-steps-v1":
@@ -275,6 +295,10 @@ def verified_guest(case, evidence):
         fixture = json.loads((root/"manifest.json").read_text())
         final = fixture.get("after", fixture["baseline"])
         result = guest_session.execute(case)
+        try:
+            verify_restore({"manifest": case.raw}, result["restoration"])
+        except (KeyError, ValueError, TypeError, AttributeError) as exc:
+            raise RuntimeError("missing guest restoration evidence") from exc
         require(result["dataset_sha256"] == digest, "guest dataset")
         require(sorted(result["observed_paths"]) == sorted(final["dirs"] + list(final["files"])),
                 "guest source inventory")

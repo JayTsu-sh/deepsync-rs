@@ -94,7 +94,7 @@ class ProtocolMatrix(unittest.TestCase):
         report = dict(execution="new", errors=[], task_error_count=0, error_count=0)
         data = dict(case=case, execution="new", observed_profiles=dict(source="nfs41", target="s3_dxn"),
                     checkpoint_file="transfer/large.bin", checkpoint_before=8388608,
-                    resume_started=True, multipart_checkpoint_persisted=True, remaining_uploads=[],
+                    resume_started=True, transferred_after_resume=96*1024**2, multipart_checkpoint_persisted=True, remaining_uploads=[],
                     callback=report, ch_report=report, expected_errors=[], committed=True,
                     premature_commit=False, expected_rows=["a"], ch_rows=["a"],
                     source_hashes={"a":"x"}, target_hashes={"a":"x"}, partial_files=[])

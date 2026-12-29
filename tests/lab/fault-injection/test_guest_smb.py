@@ -22,7 +22,7 @@ class SMBEvidence(unittest.TestCase):
             event = dict(attempt_id="one", event_id="event", path=path, code=code, message="redacted")
             row = dict(is_final=True, callback_identity=dict(sequence=1, attempt_id="one"),
                        diagnostics=dict(batch_id="a", events=[event], omitted_count=0),
-                       generation_commit_result="failed", task_error_count=0, detail={"error_count":count})
+                       diagnostics_complete=True, generation_commit_result="not_committed", task_error_count=0, detail={"error_count":count})
             with tempfile.TemporaryDirectory() as folder, redirect_stderr(StringIO()):
                 out = Path(folder)
                 (out/"callback.jsonl").write_text((json.dumps(row)+"\n")*2)
@@ -30,7 +30,7 @@ class SMBEvidence(unittest.TestCase):
                     row["detail"]["error_count"] = 0
                 saved = dict(payload_json=json.dumps(dict(payload_json=json.dumps(row))))
                 return guest_smb.failure({"fault":"disk-full"}, {"path":"name","errno":28},
-                                         {"name"},out,lambda _: [saved],"db","job",1)
+                                         {"name"},out,lambda query: [saved] if "kind=2" in query else [dict(payload_json=json.dumps(event))],"db","job",1)
         result = observe()
         self.assertEqual(result["fault_round"]["callback"]["errors"], result["expected_errors"])
         for options in (dict(path="other"),dict(code="Timeout"),dict(count=2),dict(invalid_archive=True)):
