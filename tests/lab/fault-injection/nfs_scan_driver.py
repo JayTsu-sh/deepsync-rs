@@ -18,7 +18,7 @@ import tempfile
 import urllib.request
 from urllib.parse import parse_qs, urlsplit
 
-from remote_callback import capture, complete_summary, index_deliveries
+from remote_callback import attempt_diagnostics, capture, complete_summary, error_events, index_deliveries, verify_counts
 from fixtures.smb_tree import same_size_updates
 from object_fixture import Objects
 from hdfs_fixture import HdfsTree
@@ -137,30 +137,10 @@ def check_copy(sql, db, stage, final, expected, target, fixture, rounds, source_
     return paths
 
 
-def error_events(row, events):
-    # Mirror consumer/stats/consumer.rs. The journal also stores informational
-    # retention and skip events, which are not task or entry failures.
-    errors = {}
-    retained = skipped = 0
-    for key, event in events.items():
-        kind = (event.get("origin"), event.get("code"))
-        if kind == ("target", "target_preserved"):
-            scope = event["retention"]["scope"]
-            require(scope in ("entry", "source_range"), "retention scope")
-            retained += int(scope == "entry")
-        elif kind == ("copy", "copy_skipped"):
-            skipped += 1
-        else:
-            errors[key] = event
-    # Integrity skips can also increment skipped_count without a copy diagnostic.
-    preserved, total_skips = row.get("target_preserved_count", 0), row.get("skipped_count", 0)
-    require(type(preserved) is int and preserved == retained
-            and type(total_skips) is int and total_skips >= skipped, "diagnostic counters")
-    return errors
-
-
-def terminal_reports(deliveries, job):
+def terminal_reports(deliveries, job, *, validate_counts=False):
     _, batches = index_deliveries(deliveries, {job})
+    if validate_counts:
+        verify_counts(batches, job)
     finals = {seq: row for (_, seq), row in batches.items() if row["is_final"]}
     if finals:
         require(batches[max(batches)]["is_final"], "progress after final")
@@ -178,16 +158,14 @@ def archived_finals(sql, db, job, attempt):
 
 
 def match_reports(sql, db, job_id, deliveries, *, failed=False):
-    received = terminal_reports(deliveries, job_id)
+    received = terminal_reports(deliveries, job_id, validate_counts=True)
     require(received, "missing HTTP final")
     latest = max(received)
     final = received[latest]
     attempt = final["callback_identity"]["attempt_id"]
     require(re.fullmatch("[a-zA-Z0-9_-]+", attempt), "attempt")
     if not failed:
-        for row in deliveries:
-            counts = (row["task_error_count"], row["detail"]["error_count"])
-            require(all(type(n) is int and n == 0 for n in counts), "unexpected error count")
+        require(final["task_error_count"] == final["detail"]["error_count"] == 0, "unexpected error count")
     outcome = "not_committed" if failed else "committed"
     for row in received.values():
         require(row["generation_commit_result"] == outcome, "attempt")
@@ -291,22 +269,6 @@ def prefix_at(pointer):
     length = int.from_bytes(data[pos:pos+4], "little")
     require(length > 0 and pos + 4 + length + 32 == len(data), "checkpoint payload")
     return int.from_bytes(data[76:84], "little")
-
-
-def attempt_diagnostics(deliveries, attempt):
-    events, batches = {}, {}
-    for row in deliveries:
-        if row["callback_identity"]["attempt_id"] != attempt:
-            continue
-        batch = row.get("diagnostics")
-        if not batch:
-            continue
-        require(type(batch["omitted_count"]) is int and batch["omitted_count"] >= 0, "omitted count")
-        require(batches.setdefault(batch["batch_id"], batch) == batch, "conflicting diagnostic batch")
-        for event in batch["events"]:
-            require(event["attempt_id"] == attempt, "foreign diagnostic event")
-            require(events.setdefault(event["event_id"], event) == event, "conflicting diagnostic event")
-    return events, sum(b["omitted_count"] for b in batches.values())
 
 
 def failed_terminal(out, sql, db, job):

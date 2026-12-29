@@ -84,6 +84,64 @@ def index_deliveries(reports, jobs):
     return identities, batches
 
 
+def verify_counts(batches, job):
+    # Transport order is irrelevant. A snapshot may grow until the first terminal batch.
+    previous = (0, 0)
+    terminal = False
+    for key in sorted(k for k in batches if k[0] == job):
+        row = batches[key]
+        counts = row["task_error_count"], row["detail"]["error_count"]
+        if (any(type(v) is not int or v < prior for v, prior in zip(counts, previous))
+                or (terminal and (not row["is_final"] or counts != previous))):
+            raise ValueError("inconsistent cumulative callback counts")
+        previous, terminal = counts, row["is_final"]
+    return previous
+
+
+def require(ok, field):
+    if not ok:
+        raise ValueError(field)
+
+
+def error_events(row, events):
+    # Mirror consumer/stats/consumer.rs. The journal also stores informational
+    # retention and skip events, which are not task or entry failures.
+    errors = {}
+    retained = skipped = 0
+    for key, event in events.items():
+        kind = (event.get("origin"), event.get("code"))
+        if kind == ("target", "target_preserved"):
+            scope = event["retention"]["scope"]
+            require(scope in ("entry", "source_range"), "retention scope")
+            retained += int(scope == "entry")
+        elif kind == ("copy", "copy_skipped"):
+            skipped += 1
+        else:
+            errors[key] = event
+    # Integrity skips can also increment skipped_count without a copy diagnostic.
+    preserved, total_skips = row.get("target_preserved_count", 0), row.get("skipped_count", 0)
+    require(type(preserved) is int and preserved == retained
+            and type(total_skips) is int and total_skips >= skipped, "diagnostic counters")
+    return errors
+
+
+def attempt_diagnostics(deliveries, attempt):
+    events, batches = {}, {}
+    for row in deliveries:
+        if row["callback_identity"]["attempt_id"] != attempt:
+            continue
+        batch = row.get("diagnostics")
+        if not batch:
+            continue
+        require(type(batch["omitted_count"]) is int and batch["omitted_count"] >= 0, "omitted count")
+        require(batches.setdefault(batch["batch_id"], batch) == batch, "conflicting diagnostic batch")
+        for event in batch["events"]:
+            require(isinstance(event["event_id"], str) and event["event_id"].strip(), "missing diagnostic ID")
+            require(event["attempt_id"] == attempt, "foreign diagnostic event")
+            require(events.setdefault(event["event_id"], event) == event, "conflicting diagnostic event")
+    return events, sum(b["omitted_count"] for b in batches.values())
+
+
 def complete_summary(finals):
     # 交付可以乱序或重投。只有序号最大的无明细终报才代表交付完成。
     if not finals:
@@ -117,6 +175,7 @@ def verify(reports, first, second, partition):
                 raise ValueError("unexpected callback diagnostic")
 
     for job in ([first, second] if partition else [second]):
+        verify_counts(batches, job)
         sequences = finals[job]
         last = max(sequences)
         if last != max(seq for owner, seq in batches if owner == job):

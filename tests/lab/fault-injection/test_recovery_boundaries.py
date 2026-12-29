@@ -126,7 +126,15 @@ class RecoveryBoundaries(unittest.TestCase):
             return guest_smb.failure({"fault":"disk-full"}, {"path":"file","errno":28},
                                      {"file"}, self.work,sql,"db","job",1)
         with patch.object(driver.time,"sleep"):
-            evaluate([last, first],[event])
+            evaluate([last, first],[event], [last, first, first])
+            for counts in ((999,777), (1,0), (0,0), (0,True)):
+                bad = dict(first,task_error_count=counts[0],detail=dict(error_count=counts[1]))
+                with self.assertRaises(ValueError):
+                    evaluate([bad,last],[event],[last,bad,bad])
+            progress = dict(first, is_final=False, task_error_count=1,
+                            callback_identity=dict(first["callback_identity"],sequence=0))
+            with self.assertRaises(ValueError):
+                evaluate([first,last],[event],[last,first,progress])
             for bad in ([dict(first, diagnostics_complete=True)],
                         [dict(first, diagnostics=None, diagnostics_complete=True),last]):
                 with self.assertRaises(ValueError):
