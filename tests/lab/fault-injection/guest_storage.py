@@ -29,6 +29,9 @@ def settings(name, data, root):
                 or data["ADMIN_USER"] != "deepsync-fi-lisa@HDFS.INTERNAL"
                 or data["LOCATION"].rstrip("/") != "hdfs://hdfscluster"):
             raise ValueError("unexpected HDFS namespace")
+        # The native observer receives its identity separately. The product also
+        # requires the percent-encoded Kerberos principal in the HDFS URI.
+        config["LAB_HDFS_LOCATION"] = "hdfs://deepsync-fi-lisa%40HDFS.INTERNAL@hdfscluster/"
         config.update(FI_HDFS_HELPER="/usr/local/libexec/deepsync-fi/lab_hdfs_tree",
                       KRB5_CONFIG="/etc/deepsync-fi/hdfs/krb5.conf",
                       LAB_HDFS_CONFIG_DIR="/etc/deepsync-fi/hdfs",

@@ -32,5 +32,6 @@ class StoragePower(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "namespace"):
                 storage.settings("hdfs", dict(data, **override), Path("/test"))
         env = storage.settings("hdfs", data, Path("/test"))
+        self.assertEqual(env["LAB_HDFS_LOCATION"], "hdfs://deepsync-fi-lisa%40HDFS.INTERNAL@hdfscluster/")
         self.assertNotIn("LAB_HDFS_NAMESPACE_ANCHOR", env)
         self.assertNotIn("LAB_HDFS_BLOCK_POOL_ID", env)
