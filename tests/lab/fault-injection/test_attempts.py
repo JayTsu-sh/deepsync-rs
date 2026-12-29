@@ -114,7 +114,7 @@ class Attempts(unittest.TestCase):
         import os
         import sys
         worker = """
-import os,time
+import json,os,time
 from pathlib import Path
 if Path('active').exists():
     Path('retried').touch()
@@ -123,7 +123,7 @@ else:
     while not Path('active').exists():
         time.sleep(.01)
     Path('callback.jsonl').write_text(Path('report').read_text())
-    Path('error-times.jsonl').write_text('["fault", 1]')
+    Path('error-times.jsonl').write_text(json.dumps(["fault", time.monotonic_ns()//1000000]))
     raise SystemExit(101)
 """
         for job in ("mig_result", "scan_result"):
@@ -181,6 +181,8 @@ else:
                             self.assertEqual(result.returncode, 0)
                             self.assertEqual(evidence["fault_round"]["exit_code"], 101)
                             self.assertTrue((out/"fault.jsonl").exists())
+                            self.assertLessEqual(evidence["injected_ms"], evidence["detected_ms"])
+                            self.assertLessEqual(evidence["detected_ms"], evidence["recovered_or_stopped_ms"])
                             if copy:
                                 self.assertEqual(rounds[0]["stage"], "failed")
                             else:

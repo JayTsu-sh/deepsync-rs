@@ -102,7 +102,7 @@ Nightly 从本次 checkout 构建两个测试入口，校验精确测试名，�
 
 续扫首次中断后返回 interrupted_snapshot。断电重启前返回 restart_snapshot。分步驱动分别通过 checkpoint.snapshot 和 snapshot 步骤提供。每份快照需记录 epoch、checkpoint、durable_rows、generation_before、generation_at_snapshot、delete_detection_started。首次全量无已提交代次时，须明确提供 confirmed_absent_before 和 confirmed_absent_at_snapshot。未完成轮次须处于运行阶段，已发布代次与基线一致，且该轮没有删除记录。独立验收核对恢复轮的 epoch，无序扫描须重启新轮，续扫须沿用原轮。
 
-驱动使用同一观察者的单调时钟，时间字段单位为毫秒。网络故障及断电扫描记录 injected_ms、detected_ms、recovered_or_stopped_ms，后两段分别判定。执行节点断电、整集群断电及 FI_PWR-FSCAN 返回 job_id、execution、resume_ms 和 interruption 对象。对象中 job_id 与恢复轮相同，execution 必须不同，记录 progress、exit_observed、exit_ms、snapshot_ms。扫描另存 delete_detection_started、generation_before、generation_at_snapshot、checkpoint、durable_rows。整集群离线时由外部记录退出，服务恢复后、任务重启前采集快照。S3 驱动返回 run_prefix、list_operation、upload_pages（逐页保留 Prefix、Uploads、IsTruncated、请求及下一页的 KeyMarker 和 UploadIdMarker，空列表显式写 []），必须遍历本轮前缀所有 ListMultipartUploads 页。
+驱动使用同一观察者的单调时钟，时间字段单位为毫秒。单进程扫描和迁移故障均记录 injected_ms、detected_ms、recovered_or_stopped_ms，三者非负且单调。识别耗时按 detect 验收，原始集群启动前断电清单使用 node_stop。迁移记录识别后的恢复或退出耗时，不套用扫描的 3 秒上限。执行节点断电、整集群断电及 FI_PWR-FSCAN 返回 job_id、execution、resume_ms 和 interruption 对象。对象中 job_id 与恢复轮相同，execution 必须不同，记录 progress、exit_observed、exit_ms、snapshot_ms。扫描另存 epoch、delete_detection_started、generation_before、generation_at_snapshot、checkpoint、durable_rows。整集群离线时由外部记录退出，服务恢复后、任务重启前采集快照。S3 驱动返回 run_prefix、list_operation、upload_pages（逐页保留 Prefix、Uploads、IsTruncated、请求及下一页的 KeyMarker 和 UploadIdMarker，空列表显式写 []），必须遍历本轮前缀所有 ListMultipartUploads 页。
 
 双进程使用 cargo build --locked --features lab-fault-injection --bin deepsync。runner 临时监听回环地址，仅向 Sender 设置 LAB_REMOTE_CALLBACK_PORT，实收请求保存为 callback.jsonl。普通构建不读取该变量。缺失恢复终报时验收失败。
 
@@ -115,8 +115,8 @@ Nightly 从本次 checkout 构建两个测试入口，校验精确测试名，�
 成功轮和失败轮都核对 HTTP 各批次和 CH 原始诊断、终报。相同投递去重，冲突、遗漏或末批不完整均失败。target_preserved 和 copy_skipped 按产品定义单独核验，不能把合法的保留或跳过事件当作错误。HDFS 观察程序须支持 mtime，控制器及 SMB 服务端脚本须与上述时间字段配套更新。
 
 
-- 所有扫描 manifest 都必须给出注入、识别和恢复或停止时间。恢复前后的 execution 均为非空字符串。首次扫描确实没有代次时，只有两次独立查询都确认不存在，才允许两个代次字段为 null，同时提供 confirmed_absent_before 和 confirmed_absent_at_snapshot 为 true。查询失败不能声明不存在。
-- LiSA 电源场景由带外观察者记录 power_windows，每个受影响节点提供 node、off_ms、on_ms。三节点断电区间必须有共同交集，全部上电后才能复跑。单节点提供 executor_node、probe_ms 和 degraded_write_ok，启动前关机另给 task_started_ms。写入探针和降级启动须落在下电区间。restore 按实际副本检查结果返回 healthy_replica_nodes，要求覆盖 0、1、2。
+- 扫描及迁移故障 manifest 都必须给出注入、识别和恢复或停止时间。恢复前后的 execution 均为非空字符串。首次扫描确实没有代次时，只有两次独立查询都确认不存在，才允许两个代次字段为 null，同时提供 confirmed_absent_before 和 confirmed_absent_at_snapshot 为 true。查询失败不能声明不存在。
+- LiSA 电源场景由带外观察者记录 power_windows，每个受影响节点提供 node、off_ms、on_ms。三节点断电区间必须有共同交集，全部上电后才能复跑。单节点提供 executor_node、probe_ms 和 degraded_write_ok，启动前关机另给 task_started_ms。原始 FI_PWR-FSYNC_NFS3_LOC-0001 的 run-sync 也须提交降级轮的 execution、degraded_execution、degraded_exit_code、callback 和 ch_report，按同轮零错误核对。写入探针和降级启动须落在下电区间。restore 按实际副本检查结果返回 healthy_replica_nodes，要求覆盖 0、1、2。
 - ListMultipartUploads 不设 Delimiter，保留原始 CommonPrefixes，出现未展开分组即失败。HTTP 回调按作业、轮次、尝试和序号核验，同序号仅接受完全一致的重投，最后一批必须交付完整终报。
 
 ## 正常扫描与迁移的独立执行
@@ -156,7 +156,7 @@ HDFS 断电场景使用专用 Kerberos 主体 `deepsync-fi-lisa@HDFS.INTERNAL` �
 1. placement 返回实际执行节点。网络用例另由 network-baseline 确认两网连通、实际依赖与承载链路。增量任务先 baseline、delta，断点任务先 checkpoint。
    续迁 checkpoint 回执必须在启动或注入前提供 exit_observed=true、durable（字节数）和 checkpoint_file，S3 另须 multipart_checkpoint_persisted=true。按清单核对文件、最低字节数和 96 MiB 上界，收集结果不得覆盖此前的检查点。暂态恢复和重试成功轮的 HTTP、CH 均应零错误，永久错误只在独立失败轮对账。
 2. 启动前断电先 inject 再 start，其他场景先 start、progress，再 inject。单节点必须 degraded-write，启动前断电还必须 degraded-finish。网络用例要求 detect 同时给出另一路可用证据。
-3. 执行节点或整集群下电后先确认 exit。退出时间须在带外确认的离线区间内，整集群使用共同离线区间。快照时间不得早于最后一个节点上电，重启时间须晚于快照。recover 结束窗口。电源用例在 replicas 证实三节点健康后才允许取 snapshot 和 restart。续扫必须在 restart 前确认快照与首次断点同轮且游标已前进。collect 返回 result，调度器将其与步骤中的作业、执行、时间和故障证据交叉核对，随后执行原有数据集、HTTP、ClickHouse 和目标内容断言。
+3. 执行节点或整集群下电后先确认 exit。退出时间须在带外确认的离线区间内，整集群使用共同离线区间。快照时间不得早于最后一个节点上电，重启时间须晚于快照。recover 结束窗口。网络场景从 recover 或 collect.result 提供 recovered_or_stopped_ms，两处都有时须一致。电源用例在 replicas 证实三节点健康后才允许取 snapshot 和 restart。续扫必须在 restart 前确认快照与首次断点同轮且游标已前进。collect 返回 result，调度器将其与步骤中的作业、执行、时间和故障证据交叉核对，随后执行原有数据集、HTTP、ClickHouse 和目标内容断言。
 4. 每个驱动动作独占进程组，结束或超时后收束同组子进程。跨步骤任务由控制端持有。调度器在 prepare 尝试后执行 restore，包括准备超时的情况。分步协议的 prepare 和 restore 也必须返回本次 case_id 及对应 action。断电恢复回执须给出匹配的 case，集群还须给出全部健康副本节点。恢复未确认时停止套件，带外定时器兜底。
 
 字段和调用顺序见 [fault_steps.py](fault_steps.py)。[离线测试](test_fault_steps.py) 使用模拟响应，不计入真实环境的通过数。只有实现这些动作的环境驱动才可声明分步协议。

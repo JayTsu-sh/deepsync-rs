@@ -154,7 +154,8 @@ def execute(spec, call, total):
               "interrupted task still running")
     if before:
         degraded = step("degraded-finish")
-        check(degraded["execution"] == started["execution"] and degraded["exit_code"] == 0,
+        check(degraded["execution"] == started["execution"] and type(degraded["exit_code"]) is int
+              and degraded["exit_code"] == 0,
               "degraded execution failed")
     restored = step("recover")
     check(restored["restored"] is True, "window not restored")
@@ -185,14 +186,14 @@ def execute(spec, call, total):
     if not before:
         facts["progress"] = progress["progress"]
     if power:
-        facts.update(offline=window["offline"], power_windows=restored["power_windows"])
-        if phase.startswith("scan."):
-            facts.update(injected_ms=window["injected_ms"],
-                         detected_ms=max(w["off_ms"] for w in restored["power_windows"]),
-                         recovered_or_stopped_ms=stopped["exit_ms"] if interrupted else probe["probe_ms"])
+        facts.update(offline=window["offline"], power_windows=restored["power_windows"],
+                     injected_ms=window["injected_ms"], detected_ms=interval[0],
+                     recovered_or_stopped_ms=stopped["exit_ms"] if interrupted else probe["probe_ms"])
     else:
         facts.update(injected_ms=window["injected_ms"], detected_ms=detected["detected_ms"],
                      other_network_up=detected["other_network_up"], dependency=path["dependency"])
+        if "recovered_or_stopped_ms" in restored:
+            facts["recovered_or_stopped_ms"] = restored["recovered_or_stopped_ms"]
     if fault == "node-power":
         facts.update(executor_node=executor, role=role, probe_ms=probe["probe_ms"],
                      degraded_write_ok=probe["degraded_write_ok"])

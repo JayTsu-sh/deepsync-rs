@@ -125,6 +125,16 @@ class RpcContracts(unittest.TestCase):
                     with self.subTest(name=name, side=side), self.assertRaises(ValueError):
                         n.verify({"manifest":case.raw}, bad)
 
+    def test_migration_times_required_without_scan_recovery_limit(self):
+        for mode in ("reset", "delay"):
+            case, = n.engine.select(self.cases, "FI_RPC-ISYNC_NFS3_NFS40-0001", {"fault_mode":mode})
+            data = dict(receipt(case.raw), injected_ms=5, detected_ms=30005, recovered_or_stopped_ms=40000)
+            n.verify({"manifest":case.raw}, data)
+            for invalid in (dict(detected_ms=30006), dict(recovered_or_stopped_ms=30004),
+                            dict(recovered_or_stopped_ms=None), dict(injected_ms=True)):
+                with self.assertRaises(ValueError):
+                    n.verify({"manifest":case.raw}, dict(data, **invalid))
+
     def test_successful_delay_cannot_hide_a_failed_attempt(self):
         for case in n.engine.select(self.cases, filters={"fault_mode":"delay"}):
             data = receipt(case.raw)

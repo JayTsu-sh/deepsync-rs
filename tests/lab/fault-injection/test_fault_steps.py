@@ -38,7 +38,7 @@ class Steps(unittest.TestCase):
             "degraded-write": dict(degraded_write_ok=True, probe_ms=13),
             "degraded-finish": dict(execution="old", exit_code=0),
             "exit": dict(execution="old", exit_observed=True, exit_ms=14),
-            "recover": dict(restored=True, power_windows=[dict(node=n, off_ms=10, on_ms=20) for n in nodes]),
+            "recover": dict(restored=True, recovered_or_stopped_ms=14, power_windows=[dict(node=n, off_ms=10, on_ms=20) for n in nodes]),
             "replicas": dict(healthy_replica_nodes=[0, 1, 2]),
             "snapshot": dict(job_id="job", execution="old", snapshot_ms=22, generation_before=baseline,
                              confirmed_absent_before=baseline is None, confirmed_absent_at_snapshot=baseline is None,
@@ -187,3 +187,15 @@ class Steps(unittest.TestCase):
             with self.assertRaises(ValueError):
                 nightly.isolated("driver", {"manifest": spec}, nightly.Path(d)/"evidence")
             self.assertEqual([c.args[0][1] for c in run.call_args_list], ["prepare", "restore"])
+
+    def test_migration_observations_share_one_clock(self):
+        for spec in self.specs:
+            case = spec["scenario"]
+            if not case["phase"].startswith("migrate."):
+                continue
+            data = self.drive(spec)
+            nightly.verify_timing(data, 30000, None)
+            if case["fault"].endswith("-loss"):
+                with self.assertRaises(ValueError):
+                    self.drive(spec, {"collect":{"result":dict(execution="old", job_id="job",
+                                                               recovered_or_stopped_ms=1)}})

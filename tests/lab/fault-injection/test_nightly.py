@@ -84,6 +84,22 @@ class Contracts(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "degraded execution"):
                 n.verify(case, {**data, **bad})
 
+    def test_degraded_hook_requires_same_successful_attempt_and_power_clock(self):
+        case, = n.engine.select(n.engine.load_cases(), "FI_PWR-FSYNC_NFS3_LOC-0001")
+        report = dict(execution="first", errors=[], task_error_count=0, error_count=0)
+        data = dict(id=case.id, hits=1, exit_code=0, exits={"build-d1":0},
+                    checks=dict.fromkeys(case.keywords["verify"], True), role="before-start",
+                    offline=[1], executor_node=0, power_windows=[dict(node=1, off_ms=1, on_ms=9000)],
+                    task_started_ms=2, probe_ms=4000, degraded_write_ok=True, execution="first",
+                    degraded_execution="first", degraded_exit_code=0, callback=report, ch_report=report,
+                    injected_ms=0, detected_ms=1, recovered_or_stopped_ms=4000)
+        n.verify({"manifest":case.raw}, data)
+        for change in (dict(degraded_exit_code=1), dict(degraded_exit_code=False), dict(execution="retry"),
+                       dict(callback=dict(report, execution="retry")), dict(ch_report=dict(report, execution="retry")),
+                       dict(degraded_execution="foreign"), dict(detected_ms=2), dict(recovered_or_stopped_ms=0)):
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                n.verify({"manifest":case.raw}, dict(data, **change))
+
     def test_independent_budgets(self):
         data = dict(injected_ms=0, detected_ms=30000, recovered_or_stopped_ms=33000)
         n.verify_timing(data, 30000, 3000)
@@ -260,7 +276,7 @@ class Contracts(unittest.TestCase):
             n.verify_power(cluster, data)
         single = dict(fault="node-power", role="peer", node=1)
         data = dict(offline=[1], power_windows=[dict(node=1, off_ms=1, on_ms=4)], role="peer",
-                    executor_node=0, probe_ms=2, degraded_write_ok=True)
+                    executor_node=0, probe_ms=2, degraded_write_ok=True, detected_ms=1, recovered_or_stopped_ms=2)
         n.verify_power(single, data)
         for change in [dict(executor_node=1), dict(probe_ms=4), dict(degraded_write_ok=False)]:
             with self.assertRaises(ValueError):
@@ -331,9 +347,13 @@ class Contracts(unittest.TestCase):
                     expected_rows=["file"], ch_rows=["file"], committed=True,
                     premature_commit=False, source_hashes={"file":"hash"}, target_hashes={"file":"hash"},
                     partial_files=[], injected="access-denied", hits=1, progress=0.1, fault_round=failed,
+                    injected_ms=0, detected_ms=5, recovered_or_stopped_ms=8000,
                     rounds=[dict(stage="failed", generation=1, execution="failed"),
                             dict(stage="baseline", generation=2, execution="retry")])
         n.verify(case, data)
+        for key in ("injected_ms", "detected_ms", "recovered_or_stopped_ms"):
+            with self.assertRaises(ValueError):
+                n.verify(case, {k:v for k,v in data.items() if k != key})
         for bad in [dict(generation=2), dict(phase="completed"), dict(execution="retry"), dict(committed=True), dict(exit_code=0),
                     dict(ch_report={}), dict(callback=dict(fault, task_error_count=1)),
                     dict(callback=dict(fault, errors=[]))]:
@@ -357,6 +377,7 @@ class Contracts(unittest.TestCase):
                     checkpoint_before=size, checkpoint_file="SMB 专项/large file.bin", resume_started=True,
                     rounds=[initial,stopped,last], checkpoint_execution="initial", injected="cluster-power",
                     hits=1, progress=.5, offline=[0,1,2], rerun=True, resume_ms=3, interruption=point,
+                    injected_ms=0, detected_ms=0, recovered_or_stopped_ms=1,
                     power_windows=[dict(node=i, off_ms=0, on_ms=2) for i in range(3)])
         n.verify(case, data)
         for change in (dict(interruption=dict(point, execution="fiction")), dict(interruption=dict(point, generation=1)),

@@ -103,14 +103,20 @@ def verify_copy_history(phase, data, interrupted, failed):
 
 
 def verify_timing(data, detect_ms, recovery_ms):
-    keys = ["injected_ms", "detected_ms"]
-    if recovery_ms is not None:
-        keys.append("recovered_or_stopped_ms")
+    keys = ("injected_ms", "detected_ms", "recovered_or_stopped_ms")
     require(all(type(data.get(k)) is int and data[k] >= 0 for k in keys), "missing or invalid fault timing")
     detected = data["detected_ms"]
     require(0 <= detected - data["injected_ms"] <= detect_ms, "detection")
-    if recovery_ms is not None:
-        require(0 <= data["recovered_or_stopped_ms"] - detected <= recovery_ms, "recovery")
+    elapsed = data["recovered_or_stopped_ms"] - detected
+    require(elapsed >= 0 and (recovery_ms is None or elapsed <= recovery_ms), "recovery")
+
+
+def verify_fault_timing(phase, data, budget):
+    scan = phase.startswith("scan.")
+    limits = budget if budget is not None else {"detect":"30s", "scan_recovery_window":"3s"}
+    require("detect" in limits and (not scan or "scan_recovery_window" in limits), "missing timing budget")
+    verify_timing(data, engine.parse_duration(limits["detect"]) * 1000,
+                  engine.parse_duration(limits["scan_recovery_window"]) * 1000 if scan else None)
 
 
 def verify_uploads(data):
@@ -138,7 +144,8 @@ def verify_power(case, data):
     cluster = case.get("fault") == "cluster-power"
     interval = fault_steps.power_interval(case, data["offline"], data["power_windows"])
     start, end, _ = interval
-    if cluster or case.get("role") == "executor":
+    interrupted = cluster or case.get("role") == "executor"
+    if interrupted:
         point = data["interruption"]
         fault_steps.check_outage(interval, point["exit_ms"], point["snapshot_ms"])
         require(type(data["resume_ms"]) is int and data["resume_ms"] > point["snapshot_ms"],
@@ -153,6 +160,12 @@ def verify_power(case, data):
                 "degraded write")
         if case["role"] == "before-start":
             require(type(data["task_started_ms"]) is int and start <= data["task_started_ms"] < end, "startup window")
+            require(valid_id(data.get("degraded_execution")) and data["degraded_execution"] == data["execution"]
+                    and type(data.get("degraded_exit_code")) is int and data["degraded_exit_code"] == 0,
+                    "degraded execution")
+    require(data.get("detected_ms") == start
+            and data.get("recovered_or_stopped_ms") == (point["exit_ms"] if interrupted else data["probe_ms"]),
+            "power timing mismatch")
 
 
 verify_restore = guest_session.verify_restore
@@ -294,13 +307,13 @@ def verify(case, data, fixture=None, *, budget=None):
             require(data["checks"][check] is True, check)
         if "interruption" in spec["keywords"]["verify"]:
             verify_scan_outage(spec, data)
-        if spec["keywords"]["phase"].startswith("scan."):
-            budget = spec["budget"]
-            verify_timing(data, engine.parse_duration(budget["detect"]) * 1000,
-                          engine.parse_duration(budget["scan_recovery_window"]) * 1000)
+        budget = spec["budget"]
         if spec["id"] == "FI_PWR-FSYNC_NFS3_LOC-0001":
             require(len(data["offline"]) == 1 and data["offline"][0] in range(3), "offline node")
             verify_power(dict(role="before-start", node=data["offline"][0]), data)
+            verify_report(data, [])
+            budget = dict(budget, detect=budget["node_stop"])
+        verify_fault_timing(spec["keywords"]["phase"], data, budget)
         if "callback-error-count" in spec["keywords"]["verify"]:
             single_callbacks.verify(spec, data, fixture)
         if "CIFS_S3" in spec["id"]:
@@ -350,11 +363,6 @@ def verify(case, data, fixture=None, *, budget=None):
             require(0 < data["progress"] < 1, "trigger")
         if fault in ("node-power", "cluster-power"):
             verify_power(case, data)
-        if fault == "node-power" and case["role"] == "before-start":
-            # A healthy rerun cannot establish that the degraded start succeeded.
-            require(valid_id(data["degraded_execution"])
-                    and data["degraded_execution"] == data["execution"]
-                    and data["degraded_exit_code"] == 0, "degraded execution")
         if interrupted:
             verify_interruption(data, phase.startswith("scan"))
             if phase.startswith("scan"):
@@ -369,18 +377,7 @@ def verify(case, data, fixture=None, *, budget=None):
             require(data["other_network_up"] is True, "network")
             allowed = ("source", "clickhouse") if phase.startswith("scan.") else ("source", "target", "clickhouse")
             require(data.get("dependency") in allowed, "network dependency")
-        scan = phase.startswith("scan.")
-        if scan or fault.endswith("-loss"):
-            limits = budget if budget is not None else {"detect":"30s", "scan_recovery_window":"3s"}
-            require("detect" in limits and (not scan or "scan_recovery_window" in limits), "missing timing budget")
-            verify_timing(data, engine.parse_duration(limits["detect"]) * 1000,
-                          engine.parse_duration(limits["scan_recovery_window"]) * 1000 if scan else None)
-            if scan and fault in ("node-power", "cluster-power"):
-                stopped = fault == "cluster-power" or case.get("role") == "executor"
-                require(data["detected_ms"] == max(w["off_ms"] for w in data["power_windows"])
-                        and data["recovered_or_stopped_ms"] == (data["interruption"]["exit_ms"]
-                                                               if stopped else data["probe_ms"]),
-                        "power timing mismatch")
+        verify_fault_timing(phase, data, budget)
     verify_sessions(case, data.get("smb_sessions", {}))
     errors = data["expected_errors"]
     if permanent:

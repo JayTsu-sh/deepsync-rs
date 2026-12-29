@@ -126,9 +126,8 @@ def run(command, env, work, sql, db, case, expected, interrupted, rounds, prior,
             if case["fault"] == "session-reset":
                 require(proof["hit"]["reconnected"] is True,"no new SMB connection")
                 evidence["reconnected"] = True
-                if not migration:
-                    for key in ("injected_ms", "detected_ms", "recovered_or_stopped_ms"):
-                        evidence[key] = proof["hit"][key]
+                for key in ("injected_ms", "detected_ms", "recovered_or_stopped_ms"):
+                    evidence[key] = proof["hit"][key]
                 trace.seek(0)
                 return sp.CompletedProcess(command,rc,stdout=trace.read()), evidence
             evidence.update(failure(case, proof["hit"], paths, out, sql, db, job, rc))
@@ -140,11 +139,11 @@ def run(command, env, work, sql, db, case, expected, interrupted, rounds, prior,
                         and evidence["fault_round"]["round_id"] == f"scan_result:{point['epoch']}",
                         "missing failed scan snapshot")
                 evidence["fault_round"]["snapshot"] = stopped_point
-                attempt = evidence["fault_round"]["execution"]
-                observed = [stamp for key, stamp in map(json.loads, (out/"error-times.jsonl").read_text().splitlines())
-                            if key == attempt]
-                require(observed, "missing failure callback timestamp")
-                evidence.update(injected_ms=injected, detected_ms=min(observed), recovered_or_stopped_ms=stopped)
+            attempt = evidence["fault_round"]["execution"]
+            observed = [stamp for key, stamp in map(json.loads, (out/"error-times.jsonl").read_text().splitlines())
+                        if key == attempt]
+            require(observed, "missing failure callback timestamp")
+            evidence.update(injected_ms=injected, detected_ms=min(observed), recovered_or_stopped_ms=stopped)
             (out/"callback.jsonl").rename(out/"fault.jsonl")
             return sp.run(command, env=env, cwd=work, stdout=sp.PIPE, stderr=sp.STDOUT,timeout=500), evidence
         finally:
