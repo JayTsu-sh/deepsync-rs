@@ -26,6 +26,7 @@ jobs:
           spool_test=consumer::stats::delivery::tests::rejected_remote_final_preserves_files_after_consumer_drop
           cargo test --workspace --exclude deepsync-rs --locked --lib -- --exact "$spool_test"
           cargo test --workspace --exclude deepsync-rs --locked --no-fail-fast -- --exact --skip "$spool_test"
+      - run: cargo test --locked -p app --example lab_hdfs_tree
       - name: CLI and remote process E2E (serial)
         run: cargo test --locked --test selection_cli --test deletion_cli --test extension_cli --test remote_process_e2e -- --test-threads=1
 
