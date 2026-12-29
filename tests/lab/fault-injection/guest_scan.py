@@ -83,9 +83,8 @@ def main():
     if source in ("nfs3", "nfs40", "nfs41"):
         os.environ["FI_NFS_ROOT"] = "/mnt/fi8-" + source
     if info["mode"] in ("cleanup", "watchdog"):
-        if any((work/name).exists() for name in ("owned-nfs-path", "local-claims", "hdfs-receipt")):
-            require(run("restore", work, info, guest=Guest(db, info["mode"], info["pod"]))["healthy"],
-                    "storage cleanup")
+        require(run("restore", work, info, guest=Guest(db, info["mode"], info["pod"]))["healthy"],
+                "storage cleanup")
         session.unlink(missing_ok=True)
         print(json.dumps({"clean": True}), flush=True)
         return

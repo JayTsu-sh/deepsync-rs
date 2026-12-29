@@ -70,39 +70,11 @@ async fn main() -> Result<()> {
         client.get_file_info(&owner).await?;
         return Ok(());
     }
-    if mode == "rollback-v2" {
-        // An interrupted claim contains only empty directories. Never recurse
-        // here, even if publication succeeded but the reply was lost.
-        for path in [&pending, &lease] {
-            let proof = format!("{path}/.owner-{receipt}");
-            match client.get_file_info(&proof).await {
-                Ok(_) => {
-                    client.delete(&format!("{path}/hdfs"), false).await?;
-                    client.delete(&proof, false).await?;
-                    client.delete(path, false).await?;
-                }
-                Err(hdfs_native::HdfsError::FileNotFound(_)) => (),
-                Err(err) => return Err(err.into()),
-            }
-        }
-        return Ok(());
+    if matches!(mode.as_str(), "rollback-v2" | "remove-owned") {
+        return cleanup(&client, &lease, &pending, &receipt, mode == "remove-owned").await;
     }
     client.get_file_info(&owner).await?;
     match mode.as_str() {
-        "remove-owned" => {
-            if !client.delete(&root, true).await? {
-                return Err("HDFS cleanup unconfirmed".into());
-            }
-            if !client.delete(&owner, false).await? || !client.delete(&lease, false).await? {
-                return Err("HDFS lease cleanup unconfirmed".into());
-            }
-            if !matches!(
-                client.get_file_info(&lease).await,
-                Err(hdfs_native::HdfsError::FileNotFound(_))
-            ) {
-                return Err("HDFS lease still visible".into());
-            }
-        }
         "stage" => {
             let (put, delete): (Vec<String>, Vec<String>) = serde_json::from_reader(std::io::stdin())?;
             for name in delete {
@@ -178,4 +150,114 @@ async fn main() -> Result<()> {
         _ => return Err("unknown operation".into()),
     }
     Ok(())
+}
+
+trait LeaseFs {
+    async fn exists(&self, path: &str) -> Result<bool>;
+    async fn retire(&self, path: &str, private: &str) -> Result<()>;
+    async fn remove(&self, path: &str, recursive: bool) -> Result<()>;
+}
+
+impl LeaseFs for hdfs_native::Client {
+    async fn exists(&self, path: &str) -> Result<bool> {
+        match self.get_file_info(path).await {
+            Ok(_) => Ok(true),
+            Err(hdfs_native::HdfsError::FileNotFound(_)) => Ok(false),
+            Err(err) => Err(err.into()),
+        }
+    }
+
+    async fn retire(&self, path: &str, private: &str) -> Result<()> {
+        self.rename(path, private, false).await?;
+        Ok(())
+    }
+
+    async fn remove(&self, path: &str, recursive: bool) -> Result<()> {
+        if !self.delete(path, recursive).await? && self.exists(path).await? {
+            return Err("HDFS delete unconfirmed".into());
+        }
+        Ok(())
+    }
+}
+
+// Move the lease back to its unique claim name before removing anything.
+// A retry after losing any RPC reply can finish without touching a new lease.
+async fn cleanup(fs: &impl LeaseFs, lease: &str, private: &str, token: &str, committed: bool) -> Result<()> {
+    let proof = format!("/.owner-{token}");
+    if fs.exists(&format!("{lease}{proof}")).await? {
+        fs.retire(lease, private).await?;
+    } else if committed && fs.exists(lease).await? && !fs.exists(private).await? {
+        return Err("HDFS owner mismatch".into());
+    }
+    let owner = format!("{private}{proof}");
+    let data = format!("{private}/hdfs");
+    if fs.exists(&owner).await? {
+        if fs.exists(&data).await? {
+            fs.remove(&data, committed).await?;
+        }
+        fs.remove(&owner, false).await?;
+    }
+    if fs.exists(private).await? {
+        fs.remove(private, false).await?;
+    }
+    if fs.exists(private).await? || fs.exists(&format!("{lease}{proof}")).await? {
+        return Err("HDFS cleanup unconfirmed".into());
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::{Cell, RefCell};
+    use std::collections::BTreeSet;
+
+    struct Fake {
+        paths: RefCell<BTreeSet<String>>,
+        fail_after: Cell<usize>,
+    }
+    impl Fake {
+        fn reply(&self) -> Result<()> {
+            let n = self.fail_after.get();
+            self.fail_after.set(n.saturating_sub(1));
+            if n == 1 {
+                return Err("lost reply".into());
+            }
+            Ok(())
+        }
+    }
+    impl LeaseFs for Fake {
+        async fn exists(&self, path: &str) -> Result<bool> {
+            Ok(self.paths.borrow().contains(path))
+        }
+        async fn retire(&self, path: &str, private: &str) -> Result<()> {
+            let paths = self.paths.take();
+            self.paths
+                .replace(paths.into_iter().map(|p| p.replacen(path, private, 1)).collect());
+            self.reply()
+        }
+        async fn remove(&self, path: &str, recursive: bool) -> Result<()> {
+            assert!(!recursive || path == "/private/hdfs");
+            let mut paths = self.paths.borrow_mut();
+            assert!(!paths.iter().any(|p| p.starts_with(&format!("{path}/"))));
+            assert!(paths.remove(path));
+            self.reply()
+        }
+    }
+    #[tokio::test]
+    async fn retry_every_lost_reply() {
+        for committed in [false, true] {
+            for step in 1..=4 {
+                let fs = Fake {
+                    paths: RefCell::new(["/lease", "/lease/.owner-tag", "/lease/hdfs"].map(String::from).into()),
+                    fail_after: Cell::new(step),
+                };
+                assert!(cleanup(&fs, "/lease", "/private", "tag", committed).await.is_err());
+                for _ in 0..2 {
+                    cleanup(&fs, "/lease", "/private", "tag", committed).await.unwrap();
+                }
+                assert!(fs.paths.borrow().is_empty());
+            }
+        }
+    }
 }

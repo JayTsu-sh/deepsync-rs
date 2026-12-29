@@ -173,3 +173,59 @@ class RecoveryBoundaries(unittest.TestCase):
             self.assertTrue(driver.run("restore", work, {"manifest":case.raw}, guest=guest)["healthy"])
             cleanup.assert_called_once()
             query.assert_not_called()
+
+    def test_inode_reuse_does_not_authorize_recursive_delete(self):
+        root = self.work/"lease"
+        fixtures.claim_local(self.work, [root], "binding")
+        old = fixtures.identity(root)
+        root.rename(self.work/"retired")
+        (root/"data").mkdir(parents=True)
+        file = root/"data"/"foreign"
+        file.touch()
+        with patch.object(fixtures, "identity", return_value=old):
+            with self.assertRaisesRegex(ValueError, "replaced"):
+                fixtures.remove_local(self.work, [root], "binding")
+        self.assertTrue(file.exists())
+
+    def test_interruption_between_mkdir_and_proof_never_reports_clean(self):
+        root = self.work/"lease"
+        mkdir = Path.mkdir
+        def interrupt(path, *args, **kwargs):
+            mkdir(path, *args, **kwargs)
+            if path == root:
+                raise InterruptedError()
+        with patch.object(Path, "mkdir", interrupt), self.assertRaises(InterruptedError):
+            fixtures.claim_local(self.work, [root], "binding")
+        with self.assertRaisesRegex(RuntimeError, "unconfirmed"):
+            fixtures.cleanup(self.work, [root], "binding", [], None)
+        self.assertTrue(root.is_dir())
+        self.assertTrue((self.work/"local-claims").exists())
+
+    def test_guard_reopens_tunnel_after_job_files_disappear(self):
+        from shutil import rmtree
+        job, runtime = self.work/"job", self.work/"runtime"
+        job.mkdir()
+        runtime.mkdir()
+        wrapper = job/"with-hdfs-tunnel.sh"
+        wrapper.write_text('set -eu\ntest -z "${KRB5_CONFIG:-}"\nexport KRB5_CONFIG=fresh\nexec "$@"\n')
+        helper = job/"helper"
+        helper.write_text('#!/bin/sh\nset -eu\ntest "$KRB5_CONFIG" = fresh\ntest "$1" = remove-owned\ntouch cleaned\n')
+        helper.chmod(0o700)
+        (self.work/"hdfs-receipt").write_text("a"*32)
+        (self.work/"owned-nfs-path").write_text("binding")
+        env = dict(FI_HDFS_HELPER=str(helper), LAB_HDFS_BASE_PATH="/test",
+                   LAB_HDFS_LOCATION="hdfs://cluster", KRB5_CONFIG=str(job/"krb5.conf"),
+                   RUNTIME_DIRECTORY=str(runtime))
+        payload = dict(work=str(self.work), db="fi8_123456789abc", binding="binding",
+                       env=env, hdfs="src", objects=[], roots=[])
+        original = fixtures.independent_hdfs
+        with patch.dict(os.environ, env), patch.object(fixtures, "__file__", str(job/"fi"/"guard.py")), \
+                patch.object(fixtures.time, "sleep", side_effect=lambda _: rmtree(job)), \
+                patch.object(fixtures, "independent_hdfs") as snapshot:
+            def isolated_lock(hdfs, folder):
+                original(hdfs, folder)
+                hdfs.prefix[3] = str(self.work/"lock")
+            snapshot.side_effect = isolated_lock
+            fixtures.supervise(payload)
+        self.assertTrue((self.work/"cleaned").exists())
+        self.assertFalse((self.work/"hdfs-receipt").exists())

@@ -18,6 +18,7 @@ class HdfsTree:
         self.side = side
         self.base = os.environ["LAB_HDFS_BASE_PATH"]
         self.url = os.environ["LAB_HDFS_LOCATION"].rstrip("/") + self.base + "/" + db + "/hdfs"
+        self.prefix = []
         self.binary = os.environ["FI_HDFS_HELPER"]
         self.env = dict(os.environ, FI_HDFS_CACHE="FILE:" + str(work/"observer.ccache"))
 
@@ -31,8 +32,8 @@ class HdfsTree:
             raise RuntimeError("invalid HDFS receipt")
         self.env["FI_HDFS_RECEIPT"] = token
         mode = {"init":"claim-v2", "remove":"remove-owned", "rollback":"rollback-v2"}.get(operation, operation)
-        result = sp.run([self.binary, mode, self.db], cwd=cwd or self.work, env=self.env,
-                        input=json.dumps(changes), text=True, capture_output=True, timeout=450)
+        result = sp.run([*self.prefix, self.binary, mode, self.db], cwd=cwd or self.work, env=self.env,
+                        input=json.dumps(changes), text=True, capture_output=True, timeout=850 if self.prefix else 450)
         if result.returncode:
             raise RuntimeError("HDFS fixture " + operation + " failed")
 

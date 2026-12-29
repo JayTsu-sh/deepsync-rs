@@ -435,29 +435,29 @@ def run(action, work, request, *, guest=None):
     if destination_profile == "hdfs":
         hdfs = dst = HdfsTree(db, work, "dst")
     mount = work if src or profile == "local" else Path(os.environ["FI_NFS_ROOT"])
-    root = mount / db
+    root = mount / db / "data"
     if profile == "smb-rs":
         require(smb and mount == Path("/mnt/fi8-nfs3/smb-target"), "SMB source observer path")
-        source = None if watchdog else f"smb://fi_smb_test:{os.environ['FI_SMB_TEST_PASSWORD']}@10.131.5.8:1445/fi/{db}"
+        source = None if watchdog else f"smb://fi_smb_test:{os.environ['FI_SMB_TEST_PASSWORD']}@10.131.5.8:1445/fi/{db}/data"
     elif profile == "local":
         source = str(root)
     else:
-        source = src.url if src else nfs_endpoint(profile, mount).format(name=db)
-    roots = [root]
+        source = src.url if src else nfs_endpoint(profile, mount).format(name=db + "/data")
+    roots = [root.parent]
     objects = [o for o in (src, dst) if isinstance(o, Objects)]
     observed = {"source": profile}
     if migration:
         destination = work if dst or destination_profile == "local" else Path(os.environ["FI_NFS_TARGET"])
-        target = destination / (db + "_dst")
+        target = destination / (db + "_dst") / "data"
         if destination_profile == "local":
             target_url = str(target)
         elif destination_profile == "smb-rs":
             # The independent observer sees server files through a separate NFS mount.
             require(guest and destination == Path("/mnt/fi8-nfs3/smb-target"), "SMB observer path")
-            target_url = None if watchdog else f"smb://fi_smb_test:{os.environ['FI_SMB_TEST_PASSWORD']}@10.131.5.8:1445/fi/{target.name}"
+            target_url = None if watchdog else f"smb://fi_smb_test:{os.environ['FI_SMB_TEST_PASSWORD']}@10.131.5.8:1445/fi/{target.parent.name}/data"
         else:
-            target_url = dst.url if dst else nfs_endpoint(destination_profile, destination).format(name=target.name)
-        roots.append(target)
+            target_url = dst.url if dst else nfs_endpoint(destination_profile, destination).format(name=target.parent.name + "/data")
+        roots.append(target.parent)
         observed["target"] = destination_profile
     ownership = json.dumps([str(path) for path in roots] +
                            [[o.profile, o.host, o.bucket, o.prefix] for o in objects] +
