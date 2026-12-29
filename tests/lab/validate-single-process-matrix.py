@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# TS-SINGLE matrix report v4
+# TS-SINGLE matrix report v4, checks v2
 """Validate an independently produced deepsync single-process evidence report."""
 
 import json
