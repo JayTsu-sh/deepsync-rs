@@ -880,12 +880,12 @@ class SingleProcessMatrixTest(unittest.TestCase):
             scripts = ("run-single-process-matrix.sh", "reconcile-single-process-matrix.sh",
                        "single-matrix-evidence.py", VALIDATOR_PATH.name)
             marker = "# TS-SINGLE matrix report v4"
-            legacy_markers = (marker, marker + ", checks v2", marker + ", checks v3")
+            legacy_markers = (marker, marker + ", checks v2", marker + ", checks v3", marker + ", checks v4")
             for name, legacy in itertools.product(scripts, legacy_markers):
                 with self.subTest(script=name, legacy=legacy):
                     script = lab / name
                     current = (ROOT / "tests/lab" / name).read_text()
-                    script.write_text(current.replace(marker + ", checks v4", legacy))
+                    script.write_text(current.replace(marker + ", checks v5", legacy))
                     result = subprocess.run(["bash", "-ec", command], cwd=directory, capture_output=True)
                     script.write_text(current)
                     self.assertEqual(result.returncode, 2)

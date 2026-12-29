@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# TS-SINGLE matrix report v4, checks v4
+# TS-SINGLE matrix report v4, checks v5
 """Durable progress and redacted evidence for the single-process lab matrix."""
 
 import hashlib
