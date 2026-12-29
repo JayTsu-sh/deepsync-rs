@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# TS-SINGLE matrix report v4, checks v7
+# TS-SINGLE matrix report v4, checks v8
 set -euo pipefail
 umask 077
 source "$(dirname "$0")/single-process-matrix-common.sh"
@@ -136,6 +136,8 @@ if [[ -f "$TS_SINGLE_CIFS_RECEIPT" ]]; then
     fi
     check_cancelled
   done
+  # 最后一次删除或只读确认也必须核对，不能先丢弃驱动再发现矛盾。
+  evidence cifs-cleanup-allowed || status=1
 elif [[ "$(evidence status cifs.claim.source)" != not_attempted ]]; then
   echo "CIFS reconciliation requires the private receipt for $run_id" >&2
   status=1

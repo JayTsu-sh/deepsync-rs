@@ -491,15 +491,17 @@ and AUTH_SYS identity in the private `nfs40-receipt.json`. A collision or an
 unconfirmed create stops the run. Without a valid receipt, leave the directory
 for inspection. A legacy `nfs40.mount` alone grants no cleanup authority.
 
-Under the run lock, reconciliation checks the claim and all delete attempts
-before invoking the driver. It matches the recorded server, export, UID and
+Under the run lock, reconciliation checks the claim, every transfer using
+this export and all delete attempts before invoking the driver. It matches the recorded server, export, UID and
 GID to the current run. The driver checks the receipt and looks up each
 directory from the export root. A changed binding blocks deletion. Only the
 verified matrix child is deleted recursively. The run directory must be empty
 before removal, and a fresh lookup must confirm its absence. Keep the shared
 lab lock and exclude other writers during the run. A lookup cannot prevent
 a subsequent external rename. Claim and cleanup each have a 120-second deadline.
-Reconciliation checks the updated history before discarding the receipt.
+Reconciliation checks the updated history before discarding the receipt,
+including when an earlier process already recorded a successful deletion.
+Transfers must finish before the first delete attempt, even on cancellation.
 Inconsistent evidence blocks NFSv4.0 cleanup and preserves the driver and
 receipt for inspection. Other backends still run their own cleanup checks.
 
@@ -692,7 +694,9 @@ The driver records the first recursive delete error as it arrives, then
 the first higher-priority denial and any separate session failure. A timeout
 or cancellation retains the diagnostics already emitted. Each finished
 NFSv4.0 operation requires a diagnostics array. An interrupted operation
-without an exit code may lack that array. An empty array on a failed delete
+can lack an exit code and duration. It retains any complete diagnostic
+events already written, including directory removals. Its overall write
+outcome stays unknown even when a removal was acknowledged. An empty array on a failed delete
 leaves its write outcome unknown. A successful delete can have an empty
 array when the run directory is already absent.
 The validator checks the operation, origin and order of each delete event.
@@ -716,11 +720,12 @@ reconciliation; unknown outcomes are omitted and unconfirmed exit codes remain n
 Dispatch Release validation from `main`. It defaults to the dispatch commit.
 A supplied branch, commit or tag must resolve to a commit reachable from
 `main` and include `TS-SINGLE lifecycle contract v7`,
-`TS-SINGLE matrix report v4, checks v7`,
+`TS-SINGLE matrix report v4, checks v8`,
 `tests/lab/run-s3-complete.sh`
 and `tests/lab/s3_complete.py`. The job checks the
 selected checkout before starting lab checks or fixture setup. The producer,
-reconciler, publisher and validator must all carry the checks revision.
+reconciler, shared operation script, publisher and validator must all carry
+the checks revision.
 This excludes earlier v4 refs that could certify inconsistent ownership,
 retry timing, repeated removals, reversed transfers, blocked cleanup or
 mismatched endpoints. Advance the checks revision together with the final
@@ -768,8 +773,13 @@ source endpoint, verification must identify the destination, and each
 delete or read-only confirmation must identify its own role. Diagnostic
 events must match that role and its server. Preparation, claim and
 verification must each occur once, in order. Only a failed or interrupted
-cleanup attempt can be retried on that endpoint. Each transfer using CIFS must run
-between the end of verification and the first cleanup attempt on either endpoint.
+cleanup attempt can be retried on that endpoint. Recovery, publication and
+independent validation check status, exit code and timing for every cleanup
+attempt. Attempts on the same endpoint must follow their recorded order.
+Cleanup on the two endpoints must not overlap. Every transfer attempt using
+CIFS must run between the end of verification and the first cleanup attempt
+on either endpoint. A successful transfer must include one `create_cell`
+acknowledgement per CIFS endpoint in connection order, source first.
 Non-CIFS endpoints must omit CIFS share fields and
 fingerprints, including every endpoint in deferred runs. The driver records
 the create intent before sending the request and the acknowledged exclusive
@@ -818,7 +828,19 @@ the shared lab lock from production through reconciliation. A bounded
 the `evidence/` subdirectory on failure and cancellation. It includes operation
 attempts, interrupted or unknown write outcomes, and allowlisted role, phase and
 cause fields. Acknowledged mutations are recorded alongside any later error in
-the same attempt. The private receipt and raw backend output stay on the runner. The pinned
+the same attempt. The private receipt and raw backend output stay on the runner.
+
+For NFSv4.0 and CIFS deletion and read-only confirmation, the supervisor
+writes output to a private `<attempt>.json.pending` file in the run directory,
+outside `evidence/`. After the operation ends, the publisher saves the
+allowlisted diagnostics before removing the private log. If the shell is
+killed, the next reconciliation (including `--report-only`) performs that
+step under the run lock. Preserve pending files until recovery. This protects
+against process termination after output reaches the file. A host power
+loss or a server action whose acknowledgement never reached the runner
+can still leave the result unknown.
+
+The pinned
 data-mover CIFS connector formats SMB connect errors as text. The report
 identifies known SMB statuses and transport errors with `adapter_diagnostic`
 provenance and leaves other connect causes unclassified.
@@ -886,7 +908,8 @@ the reason from the evidence. Recovery uses the recorded schema so a
 completed v3 run needs no v4 claim or share evidence. Only v4 can pass the
 current certification gate. Other backends retain their own cleanup checks.
 NFSv4.0 deletion requires v4 state, a valid new run ID and verified ownership.
-Claim and delete attempts must each be numbered consecutively from `0001`.
+NFSv4.0 claim and delete attempts and CIFS cleanup attempts on each
+endpoint must each be numbered consecutively from `0001`.
 A gap blocks recovery and certification. New attempts never overwrite an
 existing record. The state filesystem must support hard links within a directory.
 

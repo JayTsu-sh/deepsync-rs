@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# TS-SINGLE matrix report v4, checks v7
+# TS-SINGLE matrix report v4, checks v8
 """Validate an independently produced deepsync single-process evidence report."""
 
 import json
@@ -163,9 +163,9 @@ def valid_delete_trace(events):
 
 def validate_nfs40_delete_failure(attempt):
     code = attempt.get("exit_code")
-    # interrupt 只能收尾未完成的 begin。finish 总会写入明细数组，即使日志为空。
+    # 中断可能早于驱动启动，也可能已有删除确认。退出码未知时保留未知写入结论。
     diagnostics = attempt.get("diagnostics", [] if code is None else None)
-    if (not isinstance(diagnostics, list) or (code is None and diagnostics) or len(diagnostics) > 3
+    if (not isinstance(diagnostics, list) or len(diagnostics) > 3
             or not all(valid_delete_event(item) for item in diagnostics) or not valid_delete_trace(diagnostics)):
         raise ValueError("nfs40.delete has invalid failure diagnostics")
     cause, expected = failure_summary("nfs40.delete", code, diagnostics, "unknown")
@@ -200,27 +200,33 @@ def check_nfs40_endpoint(attempt, identity, endpoints):
         raise ValueError(f"{name} must match the nfs40 run identity")
 
 
-def nfs40_attempt_window(attempt, identity):
-    check_nfs40_endpoint(attempt, identity, ["nfs40"])
+def attempt_window(attempt):
     status, code = attempt.get("status"), attempt.get("exit_code")
     interrupted = status == "interrupted" and code is None
     finished = (status in ("failed", "passed") and type(code) is int and 0 <= code <= 255
                 and (code == 0) == (status == "passed"))
     if not (interrupted or finished):
         raise ValueError(f"{attempt['operation']} attempt has inconsistent status or exit code")
+    return operation_window(attempt, interrupted=interrupted)
+
+
+def nfs40_attempt_window(attempt, identity):
+    check_nfs40_endpoint(attempt, identity, ["nfs40"])
+    window = attempt_window(attempt)
+    status, code = attempt["status"], attempt.get("exit_code")
     if status == "passed":
         validate_nfs40_success(attempt)
     elif attempt["operation"] == "nfs40.delete":
         validate_nfs40_delete_failure(attempt)
     else:
         # 排他创建后可能在持久化回执或卸载时失败。可凭私有回执恢复，不能通过验收。
-        events = attempt.get("diagnostics", [] if interrupted else None)
+        events = attempt.get("diagnostics", [] if code is None else None)
         if not isinstance(events, list) or not valid_claim_failure(events, code):
             raise ValueError("nfs40.claim has invalid failure diagnostics")
         cause, outcome = failure_summary("nfs40.claim", code, events, "unknown")
         if attempt.get("cause") != cause or attempt.get("write_outcome") != outcome:
             raise ValueError("nfs40.claim failure contradicts its diagnostics or exit status")
-    return operation_window(attempt, interrupted=interrupted)
+    return window
 
 
 NFS40_CLAIM_PHASES = (["create_scope", "create_data"], ["create_parent", "create_scope", "create_data"])
@@ -294,58 +300,89 @@ def validate_nfs40_success(attempt):
         raise ValueError(f"{name} success contradicts nfs40 outcome")
     if not isinstance(diagnostics, list):
         raise ValueError(f"{name} diagnostics must be an array")
-    role, endpoint = "destination", None
     if name == "nfs40.claim":
         sequences = NFS40_CLAIM_PHASES
     elif name == "nfs40.delete":
         # 重试时运行目录可能已经消失，fresh stat 确认缺失时不会再有目录写入。
         sequences = ([], ["delete_scope"], ["delete_data", "delete_scope"])
     else:
-        # 与 NFS 交叉的传输只有 CIFS 端会报告 create_cell。
-        role = next((r for r in CIFS_SERVERS if f"cifs_fas2750:{r}" in attempt["endpoints"]), None)
-        endpoint = CIFS_SERVERS.get(role)
-        sequences = (["create_cell"],) if role else ([],)
+        validate_transfer_success(attempt)
+        return
 
-    if not any(diagnostics == [namespace_ack(phase, role, endpoint) for phase in phases] for phases in sequences):
+    if not any(diagnostics == [namespace_ack(phase) for phase in phases] for phases in sequences):
         raise ValueError(f"{name} success contradicts nfs40 diagnostics")
 
 
-def validate_nfs40(operations, identity, transfers):
-    claims = [op for op in operations if op["operation"] == "nfs40.claim"]
-    deletes = [op for op in operations if op["operation"] == "nfs40.delete"]
-    history = nfs40_history(identity, claims, deletes)
-    if claims[0]["status"] != "passed":
-        raise ValueError("nfs40.claim must confirm success")
-    if history.cleanup != "passed":
-        raise ValueError("nfs40.delete must confirm success")
-    seen = set()
+def cell_phases(source, destination):
+    return {
+        "preload": ["local:source", f"{source}:source"],
+        "copy": [f"{source}:source", f"{destination}:destination"],
+        "readback": [f"{destination}:destination", "local:destination"],
+    }
+
+
+# 从格子和阶段推导真实端点。不能只相信报告自述，也不能按格子名把本地预加载算作远端写入。
+TRANSFER_ENDPOINTS = {
+    f"{source}__{destination}.{phase}": endpoints
+    for source in PROFILES for destination in PROFILES
+    for phase, endpoints in cell_phases(source, destination).items()
+}
+
+
+def uses_profile(name, profile):
+    return any(ep.partition(":")[0] == profile for ep in TRANSFER_ENDPOINTS.get(name, ()))
+
+
+def transfers_for(operations, profile):
+    prefix = "cifs." if profile == "cifs_fas2750" else profile + "."
     for attempt in operations:
         name = attempt["operation"]
         endpoints = attempt.get("endpoints", [])
-        if not isinstance(endpoints, list) or not all(isinstance(item, str) for item in endpoints):
-            raise ValueError("invalid operation endpoints")
-        if name in transfers:
-            if name in seen:
-                raise ValueError(f"{name} may not retry an nfs40 transfer")
-            seen.add(name)
-        elif name in ("nfs40.claim", "nfs40.delete"):
+        if uses_profile(name, profile):
+            if endpoints != TRANSFER_ENDPOINTS[name]:
+                raise ValueError(f"{name} must match the {profile} operation endpoints")
+            yield attempt
+        elif not name.startswith(prefix) and isinstance(endpoints, list) and any(
+            isinstance(ep, str) and ep.partition(":")[0] == profile for ep in endpoints
+        ):
+            raise ValueError(f"unexpected {profile} operation or endpoint")
+
+
+def validate_nfs40(operations, identity, *, complete):
+    claims = [op for op in operations if op["operation"] == "nfs40.claim"]
+    deletes = [op for op in operations if op["operation"] == "nfs40.delete"]
+    history = nfs40_history(identity, claims, deletes)
+    if complete and claims[0]["status"] != "passed":
+        raise ValueError("nfs40.claim must confirm success")
+    if complete and history.cleanup != "passed":
+        raise ValueError("nfs40.delete must confirm success")
+    for op in operations:
+        name = op["operation"]
+        if name in ("nfs40.claim", "nfs40.delete"):
             continue
-        else:
-            if "nfs40" in attempt or name.startswith("nfs40.") or any(
-                item.partition(":")[0] == "nfs40" for item in endpoints
-            ):
-                raise ValueError("unexpected nfs40 operation or endpoint")
-            continue
-        check_nfs40_endpoint(attempt, identity, transfers[name])
-        validate_nfs40_success(attempt)
-        start, end = operation_window(attempt)
-        if start <= history.claimed or end >= history.first_delete:
+        if name.startswith("nfs40.") or ("nfs40" in op and not uses_profile(name, "nfs40")):
+            raise ValueError("unexpected nfs40 operation or endpoint")
+    seen = set()
+    last = history.last_end
+    for attempt in transfers_for(operations, "nfs40"):
+        name = attempt["operation"]
+        if name in seen:
+            raise ValueError(f"{name} may not retry an nfs40 transfer")
+        seen.add(name)
+        check_nfs40_endpoint(attempt, identity, TRANSFER_ENDPOINTS[name])
+        if attempt.get("status") == "passed":
+            validate_nfs40_success(attempt)
+        start, end = attempt_window(attempt)
+        if (claims[0]["status"] != "passed" or start <= history.claimed
+                or (history.first_delete is not None and end >= history.first_delete)):
             raise ValueError(f"{name} must run after nfs40.claim and before nfs40.delete")
+        last = max(last, end)
+    return history._replace(last_end=last)
 
 
 def cifs_cleanup_blocked(attempt):
     """两端共享目录。后续删除或只读复核成功都不能覆盖明确拒绝。"""
-    if attempt.get("cause") in DENIALS:
+    if not isinstance(attempt.get("cause"), (str, type(None))) or attempt.get("cause") in DENIALS:
         return True
     diagnostics = attempt.get("diagnostics", [])
     if not isinstance(diagnostics, list):
@@ -393,17 +430,93 @@ def validate_cifs_attempt(attempt, previous):
         raise ValueError(f"{name} success contradicts CIFS failure evidence")
 
 
-def cifs_transfer_window(operations, latest):
-    _, prepared = operation_window(latest["cifs.prepare.source"])
-    claiming, claimed = operation_window(latest["cifs.claim.source"])
-    verifying, verified = operation_window(latest["cifs.verify.destination"])
-    if claiming < prepared or verifying < claimed:
-        raise ValueError("CIFS preparation, claim and verification must run in order")
-    first_delete = min(
-        operation_window(op, interrupted=op.get("status") == "interrupted")[0]
-        for op in operations if op["operation"].startswith("cifs.delete.")
-    )
-    return verified, first_delete
+def validate_cifs_delete(attempt):
+    name = attempt["operation"]
+    status, code = attempt["status"], attempt.get("exit_code")
+    outcome = attempt.get("write_outcome")
+    if status == "passed":
+        if outcome not in ("acknowledged", "not_indicated"):
+            raise ValueError(f"{name} success contradicts CIFS write outcome")
+        return
+    # 删除和只读确认共用操作名，中断时分别保留 unknown 和 not_indicated。
+    events = attempt.get("diagnostics", [] if status == "interrupted" else None)
+    if events is None or any(item.get("write_outcome", "unknown") not in OUTCOME_ORDER for item in events):
+        raise ValueError(f"{name} has invalid CIFS failure diagnostics")
+    if not any((attempt.get("cause"), outcome) == failure_summary(name, code, events, initial)
+               for initial in ("unknown", "not_indicated")):
+        raise ValueError(f"{name} failure contradicts its CIFS diagnostics or exit status")
+
+
+def cifs_transfer_roles(name):
+    return [ep.partition(":")[2] for ep in TRANSFER_ENDPOINTS[name] if ep.startswith("cifs_fas2750:")]
+
+
+def validate_transfer_success(attempt):
+    name = attempt["operation"]
+    expected = [namespace_ack("create_cell", role, CIFS_SERVERS[role]) for role in cifs_transfer_roles(name)]
+    if (attempt.get("diagnostics") != expected or attempt.get("cause") is not None
+            or attempt.get("write_outcome") != "acknowledged"):
+        raise ValueError(f"{name} success contradicts CIFS endpoint diagnostics")
+
+
+def validate_cifs_transfer(attempt):
+    if attempt.get("status") == "passed":
+        validate_transfer_success(attempt)
+        return
+    name = attempt["operation"]
+    roles = cifs_transfer_roles(name)
+    events = attempt.get("diagnostics", [])
+    if not isinstance(events, list):
+        raise ValueError(f"{name} requires CIFS transfer diagnostics")
+    for item in events:
+        if not isinstance(item, dict):
+            raise ValueError(f"{name} has invalid CIFS transfer diagnostics")
+        if item.get("phase") == "create_cell" or item.get("endpoint") is not None:
+            role = item.get("role")
+            if role not in roles or item.get("endpoint") != CIFS_SERVERS[role]:
+                raise ValueError(f"{name} diagnostics must match its CIFS endpoint")
+
+
+def validate_cifs_history(operations):
+    latest = {}
+    windows = []
+    for attempt in operations:
+        name = attempt["operation"]
+        if not name.startswith("cifs."):
+            continue
+        previous = latest.get(name)
+        validate_cifs_attempt(attempt, previous)
+        latest[name] = attempt
+        if not name.startswith("cifs.delete."):
+            continue
+        start, end = attempt_window(attempt)
+        validate_cifs_delete(attempt)
+        if previous and start <= attempt_window(previous)[1]:
+            raise ValueError(f"{name} CIFS retries must be chronological and non-overlapping")
+        windows.append((start, end))
+    # 两端共享一个目录和回执。跨端按时间核对，同端还须遵守尝试编号。
+    windows.sort()
+    if any(current[0] < previous[1] for previous, current in zip(windows, windows[1:])):
+        raise ValueError("CIFS cleanup attempts must not overlap")
+    transfers = list(transfers_for(operations, "cifs_fas2750"))
+    last = windows[-1][1] if windows else None
+    if not transfers:
+        return last
+    verified = None
+    for name in ("cifs.prepare.source", "cifs.claim.source", "cifs.verify.destination"):
+        if name not in latest or latest[name].get("status") != "passed":
+            raise ValueError(f"{name} must confirm CIFS ownership before transfer")
+        start, end = attempt_window(latest[name])
+        if verified is not None and start < verified:
+            raise ValueError("CIFS preparation, claim and verification must run in order")
+        verified = end
+    for attempt in transfers:
+        start, end = attempt_window(attempt)
+        if start < verified or (windows and end > windows[0][0]):
+            raise ValueError(f"{attempt['operation']} must run after CIFS verification and before cleanup")
+        validate_cifs_transfer(attempt)
+        last = end if last is None else max(last, end)
+    return last
 
 
 def validate_operation_evidence(report, profiles, deferred):
@@ -417,10 +530,11 @@ def validate_operation_evidence(report, profiles, deferred):
         if not isinstance(attempt, dict) or not isinstance(attempt.get("operation"), str):
             raise TypeError("each operation attempt must identify its operation")
         name = attempt["operation"]
+        endpoints = attempt.get("endpoints", [])
+        if version == 4 and (not isinstance(endpoints, list) or not all(isinstance(item, str) for item in endpoints)):
+            raise ValueError("invalid operation endpoints")
         if deferred and (name.startswith("cifs.") or "cifs_fas2750" in name.rpartition(".")[0].split("__")):
             raise ValueError("deferred CIFS must have no operation attempts")
-        if version == 4 and name.startswith("cifs."):
-            validate_cifs_attempt(attempt, latest.get(name))
         latest[name] = attempt
 
     required = {
@@ -447,16 +561,10 @@ def validate_operation_evidence(report, profiles, deferred):
 
     for name, outcomes in required.items():
         confirm(name, outcomes)
-    cifs_window = cifs_transfer_window(operations, latest) if version == 4 and not deferred else None
-    nfs40_transfers = {}
     for source in profiles:
         for destination in profiles:
             cell = f"{source}__{destination}"
-            phases = {
-                "preload": ["local:source", f"{source}:source"],
-                "copy": [f"{source}:source", f"{destination}:destination"],
-                "readback": [f"{destination}:destination", "local:destination"],
-            }
+            phases = cell_phases(source, destination)
             previous_end = None
             for phase, endpoints in phases.items():
                 name = f"{cell}.{phase}"
@@ -466,13 +574,10 @@ def validate_operation_evidence(report, profiles, deferred):
                     if previous_end is not None and start < previous_end:
                         raise ValueError(f"{cell} requires preload, copy and readback in order without overlap")
                     previous_end = end
-                    if cifs_window and any(ep.startswith("cifs_fas2750:") for ep in endpoints):
-                        if start < cifs_window[0] or end > cifs_window[1]:
-                            raise ValueError(f"{name} must run after CIFS verification and before cleanup")
-                if any(endpoint.startswith("nfs40:") for endpoint in endpoints):
-                    nfs40_transfers[name] = endpoints
     if version == 4:
-        validate_nfs40(operations, report.get("nfs40"), nfs40_transfers)
+        validate_nfs40(operations, report.get("nfs40"), complete=True)
+        if not deferred:
+            validate_cifs_history(operations)
 
 
 def validate_endpoints(cell, cifs, nfs40):

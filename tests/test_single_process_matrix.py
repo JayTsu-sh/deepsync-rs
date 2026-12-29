@@ -309,7 +309,12 @@ class SingleProcessMatrixTest(unittest.TestCase):
                         self.validator.validate_report(report)
                     if replacement is not None:
                         report["operations"].append(success)
-                        self.validator.validate_report(report)
+                        # 此格的回读只经过 HDFS 和本地，CIFS 阶段不能用成功掩盖矛盾历史。
+                        if phase == "readback":
+                            self.validator.validate_report(report)
+                        else:
+                            with self.assertRaisesRegex(ValueError, name):
+                                self.validator.validate_report(report)
 
     def test_cifs_transfers_require_verified_ownership_until_cleanup(self):
         for operation, change in (
@@ -840,7 +845,8 @@ class SingleProcessMatrixTest(unittest.TestCase):
                 report = self.report()
                 success = next(item for item in report["operations"] if item["operation"] == operation)
                 report["operations"].remove(success)
-                failed = {**success, "status": "failed", "exit_code": 1, "write_outcome": "unknown"}
+                failed = {**success, "status": "failed", "exit_code": 124, "write_outcome": "unknown",
+                          "cause": "Timeout", "diagnostics": []}
                 report["operations"].append(failed)
                 with self.assertRaisesRegex(ValueError, operation):
                     self.validator.validate_report(report)
@@ -1074,9 +1080,9 @@ class SingleProcessMatrixTest(unittest.TestCase):
             subprocess.run(["bash", "-ec", command], cwd=directory, check=True)
             # 旧版 v4 既可能缺少时序校验，也可能接受缺失或跨协议的诊断。
             scripts = ("run-single-process-matrix.sh", "reconcile-single-process-matrix.sh",
-                       "single-matrix-evidence.py", VALIDATOR_PATH.name)
+                       "single-matrix-evidence.py", "single-process-matrix-common.sh", VALIDATOR_PATH.name)
             marker = "# TS-SINGLE matrix report v4"
-            legacy_markers = [marker, *(f"{marker}, checks v{n}" for n in range(2, 7))]
+            legacy_markers = [marker, *(f"{marker}, checks v{n}" for n in range(2, 8))]
             for name, legacy in itertools.product(scripts, legacy_markers):
                 with self.subTest(script=name, legacy=legacy):
                     script = lab / name
@@ -1527,6 +1533,80 @@ class SingleProcessMatrixTest(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, expected):
                 self.validator.validate_report(report)
 
+    def test_cifs_retry_history_before_driver_and_certification(self):
+        for case in ("valid", "success_first", "reversed", "overlap", "bad_exit", "missing", "gap", "wrong_role"):
+            with self.subTest(case=case), tempfile.TemporaryDirectory() as directory:
+                state = self.write_run_fixture(directory, "finished", local_identity=True)
+                evidence = state / "evidence"
+                first = evidence / "cifs.delete.source.0001.json"
+                second = evidence / "cifs.delete.source.0002.json"
+                passed = json.loads(first.read_text())
+                failure = dict(passed, status="failed", exit_code=124, cause="Timeout", diagnostics=[],
+                               write_outcome="unknown", started_at="2026-08-31T00:00:02.500Z")
+                if case in ("reversed", "success_first"):
+                    failure.update(started_at="2026-08-31T00:00:05Z")
+                elif case == "overlap":
+                    failure.update(started_at="2026-08-31T00:00:02.950Z")
+                elif case == "bad_exit":
+                    failure.update(exit_code=0)
+                elif case == "missing":
+                    del failure["exit_code"], failure["cause"], failure["write_outcome"], failure["diagnostics"]
+                elif case == "wrong_role":
+                    failure.update(endpoints=["cifs_fas2750:destination"])
+                if case == "success_first":
+                    second.write_text(json.dumps(failure))
+                elif case == "gap":
+                    first.rename(second)
+                else:
+                    first.write_text(json.dumps(failure))
+                    if case in ("overlap", "reversed", "bad_exit"):
+                        second.write_text(json.dumps(passed))
+                driver = state / "driver"
+                driver.write_text('#!/bin/sh\necho "$1 $3" >> "$0.calls"\n')
+                driver.chmod(0o700)
+                before = {p: p.read_bytes() for p in evidence.glob("cifs.delete.*")}
+                for mode in ("--report-only", "--direct"):
+                    result = subprocess.run([ROOT / "tests/lab/reconcile-single-process-matrix.sh",
+                                             state.name, mode, "success"],
+                                            env={**os.environ, "TS_SINGLE_STATE_ROOT": directory},
+                                            capture_output=True, text=True, timeout=30)
+                    self.assertNotIn("Traceback", result.stderr)
+                    self.assertEqual(result.returncode, int(mode == "--direct" and case != "valid"), result.stderr)
+                    report = json.loads((evidence / "matrix.json").read_text())
+                    if case == "valid" and mode == "--direct":
+                        self.assertEqual((state / "driver.calls").read_text().splitlines(), ["--delete-cifs-run source"])
+                        self.validator.validate_report(report)
+                    else:
+                        self.assertFalse((state / "driver.calls").exists())
+                        self.assertTrue(driver.exists())
+                        self.assertNotEqual(report["cleanup"]["cifs"], "passed")
+                        with self.assertRaises(ValueError):
+                            self.validator.validate_report(report)
+                    for path, raw in before.items():
+                        self.assertEqual(path.read_bytes(), raw)
+
+    def test_cifs_every_transfer_is_bound_to_verified_roles_and_window(self):
+        for name in ("local__cifs_fas2750.copy", "cifs_fas2750__local.preload",
+                     "local__cifs_fas2750.readback", "cifs_fas2750__cifs_fas2750.copy"):
+            report = self.report()
+            op = next(a for a in report["operations"] if a["operation"] == name)
+            failure = dict(op, status="failed", exit_code=124, cause="Timeout",
+                           write_outcome="unknown", diagnostics=[], started_at="2026-08-30T23:59:59Z")
+            candidate = dict(report, operations=[failure, *report["operations"]])
+            self.validator.validate_report(candidate)
+            for start in ("2026-08-30T23:59:55Z", "2026-08-31T00:00:06Z"):
+                with self.subTest(name=name, start=start), self.assertRaisesRegex(ValueError, "CIFS"):
+                    failure["started_at"] = start
+                    self.validator.validate_report(candidate)
+            events = op["diagnostics"]
+            for event in events:
+                peer = "source" if event["role"] == "destination" else "destination"
+                server = "10.128.61.102" if peer == "source" else "10.128.61.103"
+                for change in (dict(role=peer), dict(endpoint=server), dict(role=peer, endpoint=server)):
+                    with self.subTest(name=name, change=change), self.assertRaisesRegex(ValueError, "CIFS"):
+                        op["diagnostics"] = [dict(e, **change) if e is event else e for e in events]
+                        self.validator.validate_report(report)
+
     def test_recovery_never_certifies_blocked_cifs_cleanup(self):
         for reason in ("receipt", "history"):
             with tempfile.TemporaryDirectory() as directory:
@@ -1590,6 +1670,54 @@ class SingleProcessMatrixTest(unittest.TestCase):
             self.assertEqual(list(evidence.iterdir()), [old])
             self.assertEqual(old.read_bytes(), b"previous attempt")
 
+    @unittest.skipUnless(sys.platform.startswith("linux"), "lab locking uses Linux flock")
+    def test_killed_cleanup_retains_emitted_progress_before_releasing_lock(self):
+        for phases, flag in ((["delete_data"], "--scope-only"),
+                             (["delete_data", "delete_scope"], "--verify-absent")):
+            with self.subTest(phases=phases), tempfile.TemporaryDirectory() as directory:
+                state = self.write_run_fixture(directory, "finished", local_identity=True)
+                evidence = state / "evidence"
+                first = evidence / "nfs40.delete.0001.json"
+                first.unlink()
+                receipt = state / "nfs40-receipt.json"
+                receipt.write_text("{}")
+                events = [namespace_event(phase) for phase in phases]
+                driver = state / "driver"
+                driver.write_text(
+                    '#!/bin/sh\necho "${5:-full}" >> "$0.calls"\n'
+                    'if [ ! -e "$0.ready" ]; then\necho private-output >&2\n' +
+                    "".join("echo 'MATRIX_DIAGNOSTIC=" + json.dumps(event) + "' >&2\n" for event in events) +
+                    'touch "$0.ready"\nexec sleep 60\nfi\n'
+                )
+                driver.chmod(0o700)
+                runtime = pathlib.Path(directory) / "runtime"
+                runtime.mkdir()
+                env = {**os.environ, "TS_SINGLE_STATE_ROOT": directory, "RUNNER_TEMP": str(runtime),
+                       "LAB_NFS40_DATA": "10.128.135.141", "LAB_NFS40_EXPORT": "/labenv-nfs"}
+                args = [ROOT / "tests/lab/reconcile-single-process-matrix.sh", state.name]
+                with subprocess.Popen([*args, "--direct", "cancelled"], env=env) as process:
+                    try:
+                        deadline = time.monotonic() + 20
+                        while not (state / "driver.ready").exists():
+                            self.assertIsNone(process.poll())
+                            self.assertLess(time.monotonic(), deadline)
+                            time.sleep(0.01)
+                    finally:
+                        process.kill()
+                        process.wait(timeout=10)
+                shutil.rmtree(runtime)
+                runtime.mkdir()
+                subprocess.run([*args, "--report-only"], env=env, check=True, timeout=20)
+                saved = first.read_bytes()
+                self.assertEqual(json.loads(saved)["status"], "interrupted")
+                self.assertEqual(json.loads(saved).get("diagnostics"), events)
+                self.assertTrue(receipt.exists())
+                self.assertFalse(any(b"private-output" in p.read_bytes() for p in state.rglob("*") if p.is_file() and p != driver))
+                subprocess.run([*args, "--direct"], env=env, check=True, timeout=30, capture_output=True)
+                self.assertEqual(first.read_bytes(), saved)
+                self.assertEqual((state / "driver.calls").read_text().splitlines(), ["full", flag])
+                self.assertFalse(receipt.exists())
+
     def test_nfs40_recovery_finishes_after_recording_success_without_redriving_delete(self):
         with tempfile.TemporaryDirectory() as directory:
             state = self.write_run_fixture(directory, "finished", local_identity=True)
@@ -1643,7 +1771,7 @@ class SingleProcessMatrixTest(unittest.TestCase):
 
     def test_nfs40_recovery_checks_history_before_consuming_driver_or_receipt(self):
         for case in ("bad_exit", "wrong_uid", "prior_success", "prior_invalid", "gap", "short_claim",
-                     "short_delete", "overlap", "future", "invalid_exit", "duplicate_claim", "wrong_route", "bad_retry_result"):
+                     "short_delete", "overlap", "early_delete", "early_timeout", "future", "invalid_exit", "duplicate_claim", "wrong_route", "bad_retry_result"):
             with self.subTest(case=case), tempfile.TemporaryDirectory() as directory:
                 state = self.write_run_fixture(directory, "finished", local_identity=True)
                 evidence = state / "evidence"
@@ -1655,6 +1783,9 @@ class SingleProcessMatrixTest(unittest.TestCase):
                                write_outcome="unknown", started_at="2026-08-31T00:00:03Z")
                 if case == "bad_exit":
                     first.write_text(json.dumps(dict(success, exit_code=1)))
+                elif case in ("early_delete", "early_timeout"):
+                    record = timeout if case == "early_timeout" else success
+                    first.write_text(json.dumps(dict(record, started_at="2026-08-31T00:00:00.150Z")))
                 elif case == "future":
                     first.write_text(json.dumps(dict(timeout, started_at="2099-01-01T00:00:00Z", diagnostics=[])))
                 elif case == "invalid_exit":
@@ -1691,7 +1822,7 @@ class SingleProcessMatrixTest(unittest.TestCase):
                 before = {p: p.read_bytes() for p in evidence.glob("nfs40.*.json")}
                 env = {**os.environ, "TS_SINGLE_STATE_ROOT": directory, "LAB_NFS40_EXPORT": "/labenv-nfs",
                        "LAB_NFS40_DATA": "other" if case == "wrong_route" else "10.128.135.141"}
-                outcome = "cancelled" if case in ("bad_exit", "bad_retry_result") else "success"
+                outcome = "cancelled" if case in ("bad_exit", "early_delete", "bad_retry_result") else "success"
                 result = subprocess.run([ROOT / "tests/lab/reconcile-single-process-matrix.sh",
                                          state.name, "--direct", outcome], env=env,
                                         capture_output=True, text=True, timeout=30)
@@ -2110,6 +2241,7 @@ elif len(args) == 3:
         if marker.exists():
             marker.rmdir()
             if mode == "kill_cleanup":
+                emit("delete_marker", role, None, "acknowledged")
                 (root / "ready").touch()
                 signal.pause()
             if mode == "cleanup_worker" and role == "source":
@@ -2136,8 +2268,9 @@ else:
         assert json.loads(receipt.read_text())["phase"] == "Ready"
         report = json.loads((receipt.parent / "evidence" / "matrix.json").read_text())
         assert report["cifs"]["setup"] == "passed"
-        if "nfs40" in (source, destination):
-            emit("create_cell", source_role if source == "cifs_fas2750" else destination_role, None, "acknowledged")
+        for profile, role in ((source, source_role), (destination, destination_role)):
+            if profile == "cifs_fas2750":
+                emit("create_cell", role, None, "acknowledged")
     if mode == "cancel" and destination == "cifs_fas2750":
         def stop(*_):
             record(["transfer-stopped"])
@@ -2548,7 +2681,7 @@ class MatrixRunnerTest(unittest.TestCase):
         self.assertEqual(report["phases"]["execution"], 1)
         operation = next(op for op in report["operations"] if op["operation"] == "local__cifs_fas2750.copy")
         self.assertEqual(operation["write_outcome"], "unknown")
-        self.assertEqual(operation["diagnostics"][0]["phase"], "Publish")
+        self.assertEqual([d["phase"] for d in operation["diagnostics"]], ["create_cell", "Publish"])
         cell = next(item for item in report["cells"] if item["gate_id"] == "TS-SINGLE/local__cifs_fas2750")
         self.assertEqual(cell["outcome"], "failed")
         self.assertIsNone(cell["readback_sha256"])
@@ -2764,6 +2897,7 @@ class MatrixRunnerTest(unittest.TestCase):
         self.assertEqual(report["cleanup"]["cifs"], "passed")
         attempts = [op for op in report["operations"] if op["operation"] == "cifs.delete.source"]
         self.assertEqual([op["status"] for op in attempts], ["interrupted", "passed"])
+        self.assertEqual(attempts[0].get("diagnostics"), [namespace_event("delete_marker", "source", "10.128.61.102")])
 
 
 if __name__ == "__main__":

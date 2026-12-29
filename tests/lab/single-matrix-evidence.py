@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# TS-SINGLE matrix report v4, checks v7
+# TS-SINGLE matrix report v4, checks v8
 """Durable progress and redacted evidence for the single-process lab matrix."""
 
 import hashlib
@@ -207,21 +207,33 @@ def numbered_attempts(evidence, operation):
     return paths
 
 
-def nfs40_history(evidence, run):
-    # 只读取归属和删除记录。格子、其他后端及依赖版本的错误不得阻塞有回执的清理。
-    def attempts(name):
-        records = [read_attempt(path) for path in numbered_attempts(evidence, name)]
-        if None in records:
-            raise ValueError(f"{name} has invalid attempt evidence")
-        return records
+def backend_attempts(evidence, profile, records=None):
+    # 仅隔离无关后端的损坏记录。按文件名推导实际端点，不能让损坏的明细自行排除检查。
+    prefix = "cifs." if profile == "cifs_fas2750" else "nfs40."
+    uses = validator()["uses_profile"]
+    paths = records if records is not None else attempt_paths(evidence)
+    operations = []
+    for path in paths:
+        name = attempt_name(path)
+        relevant = name.startswith(prefix) or uses(name, profile)
+        attempt = records[path] if records is not None else read_attempt(path)
+        if attempt is None:
+            if relevant:
+                raise ValueError(f"{profile} has invalid attempt evidence")
+            continue
+        operations.append(attempt)
+    return operations
 
-    claims = attempts("nfs40.claim")
-    deletes = attempts("nfs40.delete")
+
+def nfs40_history(evidence, run, records=None):
+    claims = numbered_attempts(evidence, "nfs40.claim")
+    deletes = numbered_attempts(evidence, "nfs40.delete")
     if not claims and not deletes:
         return None
     if run["schema_version"] != 4:
         raise ValueError("nfs40 cleanup requires matrix v4")
-    return validator()["nfs40_history"](run.get("nfs40"), claims, deletes)
+    operations = backend_attempts(evidence, "nfs40", records)
+    return validator()["validate_nfs40"](operations, run.get("nfs40"), complete=False)
 
 
 def nfs40_recovery(evidence):
@@ -241,6 +253,10 @@ def nfs40_recovery(evidence):
         return "blocked"
 
 
+def pending_log(path):
+    return path.parent.parent / (path.name + ".pending")
+
+
 def begin(evidence, operation, mutates, *endpoints):
     try:
         files = numbered_attempts(evidence, operation)
@@ -249,6 +265,8 @@ def begin(evidence, operation, mutates, *endpoints):
     if len(files) >= 9999:
         raise SystemExit("matrix operation attempt limit reached")
     path = evidence / f"{operation}.{len(files) + 1:04d}.json"
+    if pending_log(path).exists():
+        raise SystemExit("cannot reuse a pending matrix operation")
     status = {
         "operation": operation,
         "endpoints": list(endpoints),
@@ -322,6 +340,8 @@ def finish(path, exit_code, log):
         status.update(status="failed", cause=cause, write_outcome=outcome)
         print(f"{status['operation']} failed: {cause} (exit {exit_code})", file=sys.stderr)
     durable_write(path, status)
+    if Path(log) == pending_log(path):
+        Path(log).unlink()
 
 
 def cifs_share(env):
@@ -399,19 +419,38 @@ def read_attempt(path):
 def interrupt(evidence):
     for path in attempt_paths(evidence):
         attempt = read_attempt(path)
-        if attempt is not None and attempt["status"] == "running":
+        if attempt is None:
+            continue
+        pending = pending_log(path)
+        if attempt["status"] == "running":
             attempt.pop("started_ns")
             attempt["status"] = "interrupted"
+            if pending.exists():
+                attempt["diagnostics"] = list(redacted_diagnostics(pending))
             durable_write(path, attempt)
+        # finish 或上一次 interrupt 可能在发布证据后、移除日志前退出。
+        if pending.exists():
+            pending.unlink()
 
 
 def attempt_paths(evidence):
     return sorted(evidence.glob("*.[0-9][0-9][0-9][0-9].json"))
 
 
-def cifs_cleanup_allowed(receipt, attempts):
-    blocked = validator()["cifs_cleanup_blocked"]
-    return receipt.get("phase") != "Blocked" and not any(attempt is None or blocked(attempt) for attempt in attempts)
+def cifs_cleanup_allowed(evidence, receipt, version, records=None):
+    if receipt.get("phase") == "Blocked":
+        return False
+    if version == 3:
+        blocked = validator()["cifs_cleanup_blocked"]
+        deletes = (read_attempt(path) for path in evidence.glob("cifs.delete.*.json"))
+        return not any(attempt is None or blocked(attempt) for attempt in deletes)
+    for role in ("source", "destination"):
+        numbered_attempts(evidence, f"cifs.delete.{role}")
+    operations = backend_attempts(evidence, "cifs_fas2750", records)
+    last = validator()["validate_cifs_history"](operations)
+    if records is None and last is not None and datetime.now(UTC) <= last:
+        raise ValueError("CIFS recovery would overlap a recorded attempt")
+    return True
 
 
 def record_phase(evidence, name, code):
@@ -467,16 +506,9 @@ def publish(evidence):
     touched = report.pop("touched")
     for field in ("producer", "workflow_outcome", "hdfs_target", "dxn_target", "hdfs_guard", "validation_error"):
         report.pop(field, None)
-    operations = []
-    latest = {}
-    deletes = []
-    for path in attempt_paths(evidence):
-        name = attempt_name(path)
-        attempt = read_attempt(path)
-        operations.append(attempt)
-        latest[name] = attempt["status"] if attempt is not None else "failed"
-        if name.startswith("cifs.delete."):
-            deletes.append(attempt)
+    records = {path: read_attempt(path) for path in attempt_paths(evidence)}
+    operations = list(records.values())
+    latest = {attempt_name(path): item["status"] if item else "failed" for path, item in records.items()}
 
     def status(name):
         return latest.get(name, "not_attempted")
@@ -524,24 +556,28 @@ def publish(evidence):
         "s3_dxn": cleanup_result("dxn", "dxn.recheck", "dxn.abort", "dxn.delete", "dxn.verify"),
         "cifs": combined(("cifs.delete.source", "cifs.delete.destination")),
     }
-    nfs_error = None
+    history_error = None
     if report["schema_version"] == 4:
-        if not cifs_cleanup_allowed(ownership, deletes):
-            cleanup["cifs"] = "failed"
         try:
-            history = nfs40_history(evidence, report)
+            if not cifs_cleanup_allowed(evidence, ownership, 4, records):
+                cleanup["cifs"] = "failed"
+        except ValueError as error:
+            cleanup["cifs"] = "failed"
+            history_error = str(error)
+        try:
+            history = nfs40_history(evidence, report, records)
             cleanup["nfs40"] = history.cleanup if history else "not_attempted"
         except ValueError as error:
             cleanup["nfs40"] = "unknown" if status("nfs40.delete") == "not_attempted" else "failed"
-            nfs_error = str(error)
+            history_error = str(error)
     cells = [read(path) for path in sorted(path for path in evidence.glob("*__*.json") if path.name.count(".") == 1)]
     report.update(status=overall or "completed", cleanup=cleanup, cells=cells, operations=operations)
     # 初次验收失败后，包装脚本还会发布一次收尾结果。保留具体的证据错误。
     if overall is None or (overall == "failed" and report["phases"] == {"execution": 0, "cleanup": 0}):
         check = validator()["validate_report" if overall is None else "validate_evidence"]
         try:
-            if nfs_error:
-                raise ValueError(nfs_error)
+            if history_error:
+                raise ValueError(history_error)
             check(report, version=report["schema_version"])
         except (ValueError, TypeError) as error:
             report["status"] = "failed"
@@ -595,8 +631,11 @@ def main(args):
         interrupt(evidence)
     elif command == "cifs-cleanup-allowed":
         receipt = read(evidence.parent / "cifs-receipt.json")
-        deletes = (read_attempt(path) for path in evidence.glob("cifs.delete.*.json"))
-        sys.exit(not cifs_cleanup_allowed(receipt, deletes))
+        version = read(evidence.parent / "run.json")["schema_version"]
+        try:
+            sys.exit(not cifs_cleanup_allowed(evidence, receipt, version))
+        except ValueError as error:
+            raise SystemExit(str(error)) from None
     elif command in {"status", "retryable"}:
         latest = sorted(evidence.glob(f"{values[0]}.*.json"))
         attempt = read_attempt(latest[-1]) if latest else {}

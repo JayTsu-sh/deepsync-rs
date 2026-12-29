@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# TS-SINGLE matrix report v4, checks v8
 source "$(dirname "${BASH_SOURCE[0]}")/common.sh"
 
 validate_matrix_run_id() {
@@ -79,13 +80,17 @@ record_operation() {
   while [[ "$1" != -- ]]; do endpoints+=("$1"); shift; done
   shift
   attempt="$(evidence begin "$name" "$mutates" "${endpoints[@]}")" || return
-  # 下游原始输出只进入私有临时文件。公开证据仅保留允许列表中的诊断字段。
-  run_bounded "$deadline" "$@" >"$raw_log" 2>&1 || status=$?
+  # 删除确认会约束下一次重试。私有日志按尝试隔离，收尾被强杀后仍可在锁内读取。
+  local output="$raw_log"
+  case "$name" in
+    nfs40.delete|cifs.delete.*) output="$state_root/${attempt##*/}.pending" ;;
+  esac
+  run_bounded "$deadline" "$@" >"$output" 2>&1 || status=$?
   if (( status == 0 )) && [[ "${2:-}" == --delete-verified-hdfs-run ]] &&
-    ! grep -Fxq -- 'HDFS_CLEANUP_VERIFIED' "$raw_log"; then
+    ! grep -Fxq -- 'HDFS_CLEANUP_VERIFIED' "$output"; then
     status=1
   fi
-  evidence finish "$attempt" "$status" "$raw_log" || return
+  evidence finish "$attempt" "$status" "$output" || return
   return "$status"
 }
 
