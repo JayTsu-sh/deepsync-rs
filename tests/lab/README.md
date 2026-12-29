@@ -746,7 +746,10 @@ Before the first CIFS mutation, the driver durably records a receipt with the
 run ID, share, a random share-relative scope and a private marker token.
 The public report takes `cifs.share` from this receipt. Each CIFS endpoint's
 `source_cifs_share` or `destination_cifs_share` and its environment fingerprint
-must match that share. Non-CIFS endpoints must omit CIFS share fields and
+must match that share. Each v4 prepare and claim attempt must identify the
+source endpoint, verification must identify the destination, and each
+delete or read-only confirmation must identify its own role.
+Non-CIFS endpoints must omit CIFS share fields and
 fingerprints, including every endpoint in deferred runs. The driver records
 the create intent before sending the request and the acknowledged exclusive
 scope create before creating the marker. Cell writes require a record of the

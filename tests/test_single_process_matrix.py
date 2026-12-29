@@ -116,7 +116,8 @@ class SingleProcessMatrixTest(unittest.TestCase):
                      ("nfs40.delete", "2026-08-31T00:00:02+00:00", ["delete_data", "delete_scope"]),
                  )
             ] + [
-                {"operation": name, "status": "passed", "exit_code": 0, "write_outcome": outcome}
+                {"operation": name, "status": "passed", "exit_code": 0, "write_outcome": outcome,
+                 **({"endpoints": [f"cifs_fas2750:{name.split('.')[-1]}"]} if name.startswith("cifs.") else {})}
                 for name, outcome in (
                     ("hdfs.delete", "acknowledged"),
                     ("dxn.recheck", "not_indicated"),
@@ -295,6 +296,26 @@ class SingleProcessMatrixTest(unittest.TestCase):
                     if replacement is not None:
                         report["operations"].append(success)
                         self.validator.validate_report(report)
+
+    def test_cifs_operations_require_the_recorded_role_even_on_recheck(self):
+        for name in ("cifs.prepare.source", "cifs.claim.source", "cifs.verify.destination",
+                     "cifs.delete.source", "cifs.delete.destination"):
+            for endpoints in (None, [], ["cifs_fas2750:source"], ["cifs_fas2750:destination"]):
+                report = self.report()
+                attempt = next(op for op in report["operations"] if op["operation"] == name)
+                if endpoints == attempt.pop("endpoints"):
+                    continue
+                if endpoints is not None:
+                    attempt["endpoints"] = endpoints
+                if name == "cifs.delete.destination":
+                    attempt["write_outcome"] = "not_indicated"
+                with self.subTest(name=name, endpoints=endpoints), self.assertRaisesRegex(ValueError, name):
+                    self.validator.validate_report(report)
+        report = self.report()
+        deletes = [op for op in report["operations"] if op["operation"].startswith("cifs.delete.")]
+        deletes[0]["endpoints"], deletes[1]["endpoints"] = deletes[1]["endpoints"], deletes[0]["endpoints"]
+        with self.assertRaisesRegex(ValueError, "cifs.delete"):
+            self.validator.validate_report(report)
 
     def test_cifs_confirmation_cannot_erase_a_permanent_refusal(self):
         for role in ("source", "destination"):
@@ -1138,6 +1159,8 @@ class SingleProcessMatrixTest(unittest.TestCase):
                     path.unlink()
                     continue
                 entry = json.loads(path.read_text())
+                if path.name.startswith("cifs."):
+                    entry.pop("endpoints", None)
                 for field in ("source_cifs_share", "destination_cifs_share", "nfs40"):
                     entry.pop(field, None)
                 path.write_text(json.dumps(entry))

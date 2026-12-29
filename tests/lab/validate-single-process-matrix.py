@@ -27,6 +27,14 @@ OUTCOME_ORDER = ("not_indicated", "acknowledged", "published", "changed_or_unkno
 DENIALS = {"Authentication", "PermissionDenied"}
 SUPERVISOR_CAUSES = {124: "Timeout", 137: "Killed", 130: "Cancelled", 143: "Cancelled"}
 CIFS_SERVERS = {"source": "10.128.61.102", "destination": "10.128.61.103"}
+CIFS_OPERATIONS = {
+    "cifs.prepare.source": {"not_indicated"},
+    "cifs.claim.source": {"acknowledged"},
+    "cifs.verify.destination": {"not_indicated"},
+    # 只读复核沿用对应端的删除操作名。
+    "cifs.delete.source": {"acknowledged", "not_indicated"},
+    "cifs.delete.destination": {"acknowledged", "not_indicated"},
+}
 SHA = re.compile(r"^[0-9a-f]{40}$")
 DIGEST = re.compile(r"[0-9a-f]{64}")
 RUN_ID = re.compile(r"(nightly|release)-[A-Za-z0-9._-]{1,80}")
@@ -283,8 +291,14 @@ def validate_operation_evidence(report, profiles, deferred):
             raise ValueError("deferred CIFS must have no operation attempts")
         if name == "nfs40.claim" and name in latest:
             raise ValueError("nfs40.claim must occur exactly once")
-        if version == 4 and name.startswith("cifs.delete.") and cifs_cleanup_blocked(attempt):
-            raise ValueError("CIFS cleanup blocked by a previous refusal")
+        if version == 4 and name.startswith("cifs."):
+            if name not in CIFS_OPERATIONS:
+                raise ValueError("unexpected CIFS operation")
+            role = name.rsplit(".", 1)[1]
+            if attempt.get("endpoints") != [f"cifs_fas2750:{role}"]:
+                raise ValueError(f"{name} must match its CIFS endpoint")
+            if name.startswith("cifs.delete.") and cifs_cleanup_blocked(attempt):
+                raise ValueError("CIFS cleanup blocked by a previous refusal")
         latest[name] = attempt
 
     required = {
@@ -295,14 +309,7 @@ def validate_operation_evidence(report, profiles, deferred):
         "dxn.verify": {"not_indicated"},
     }
     if not deferred:
-        required.update({
-            "cifs.prepare.source": {"not_indicated"},
-            "cifs.claim.source": {"acknowledged"},
-            "cifs.verify.destination": {"not_indicated"},
-            # A successful read-only recheck can confirm the same absence as a delete.
-            "cifs.delete.source": {"acknowledged", "not_indicated"},
-            "cifs.delete.destination": {"acknowledged", "not_indicated"},
-        })
+        required.update(CIFS_OPERATIONS)
 
     def confirm(name, outcomes, endpoints=None):
         attempt = latest.get(name, {})
