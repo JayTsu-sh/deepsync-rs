@@ -67,6 +67,11 @@ class AcceptanceChain(unittest.TestCase):
                 nightly.verify(case, data, fixture)
             data.update(injected_ms=0, detected_ms=2000, recovered_or_stopped_ms=3000)
             nightly.verify(case, data, fixture)
+            for kind in ("task","entry"):
+                errors = [dict(category=kind, reason="timeout", path="file")]
+                wrong = dict(report, errors=errors, task_error_count=int(kind=="task"), error_count=int(kind=="entry"))
+                with self.assertRaises(ValueError):
+                    nightly.verify(case, dict(data, expected_errors=errors, callback=wrong, ch_report=wrong), fixture)
             for change in (dict(injected_ms=-1), dict(detected_ms=2001), dict(detected_ms=True),
                            dict(recovered_or_stopped_ms=1999), dict(recovered_or_stopped_ms=3001)):
                 with self.assertRaises(ValueError):

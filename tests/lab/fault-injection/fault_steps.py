@@ -1,10 +1,40 @@
 """Coordinate a step-capable LiSA lab driver. The caller always owns final restore."""
 import time
+from smb_cases import checkpoint_minimum
 
 
 def check(ok, message):
     if not ok:
         raise ValueError(message)
+
+
+def copy_checkpoint(case, size, observed):
+    destination = case["path"].split("->")[1]
+    name = "transfer/large.bin" if "protocol_code" in case else "SMB 专项/large file.bin"
+    check(type(size) is int and checkpoint_minimum(destination) <= size < 96 * 1024**2
+          and observed.get("checkpoint_file") == name, "durable prefix")
+    facts = dict(checkpoint_before=size, checkpoint_file=name)
+    if destination.startswith("s3_"):
+        check(observed.get("multipart_checkpoint_persisted") is True, "multipart checkpoint")
+        facts["multipart_checkpoint_persisted"] = True
+    return facts
+
+
+def power_interval(case, offline, windows):
+    expected = [0, 1, 2] if case.get("fault") == "cluster-power" else [case["node"]]
+    check(all(type(i) is int for i in offline)
+          and all(type(w[k]) is int and w[k] >= 0 for w in windows for k in ("node","off_ms","on_ms"))
+          and sorted(offline) == expected == sorted(w["node"] for w in windows), "power targets")
+    start = max(w["off_ms"] for w in windows)
+    end = min(w["on_ms"] for w in windows)
+    check(start < end, "no simultaneous outage")
+    return start, end, max(w["on_ms"] for w in windows)
+
+
+def check_outage(interval, exit_ms, snapshot_ms):
+    start, end, restored = interval
+    check(type(exit_ms) is int and start <= exit_ms < end, "exit outside power window")
+    check(type(snapshot_ms) is int and restored <= snapshot_ms, "snapshot before power restoration")
 
 
 def verify_scan_snapshot(before, phase=None):
@@ -57,9 +87,13 @@ def execute(spec, call, total):
     if phase.endswith(".incremental"):
         check(step("baseline")["committed"] is True, "baseline")
         check(step("delta")["verified"] is True, "delta")
+    checkpoint_facts = {}
     if phase.endswith(".resume"):
         checkpoint = step("checkpoint")
-        check(checkpoint["exit_observed"] is True and checkpoint["durable"] > 0, "checkpoint")
+        check(checkpoint["exit_observed"] is True and type(checkpoint["durable"]) is int
+              and checkpoint["durable"] > 0, "checkpoint")
+        if phase == "migrate.resume":
+            checkpoint_facts = copy_checkpoint(case, checkpoint["durable"], checkpoint)
         if phase == "scan.resume":
             verify_scan_snapshot(checkpoint["snapshot"], phase)
             check(checkpoint["snapshot"]["checkpoint"] == checkpoint["durable"], "foreign checkpoint")
@@ -97,21 +131,24 @@ def execute(spec, call, total):
     restored = step("recover")
     check(restored["restored"] is True, "window not restored")
     if power:
+        interval = power_interval(case, window["offline"], restored["power_windows"])
         check(sorted(step("replicas")["healthy_replica_nodes"]) == [0, 1, 2], "replica health")
     if interrupted:
         snapshot = step("snapshot")
         check(snapshot["execution"] == started["execution"] and snapshot["job_id"] == started["job_id"],
               "foreign snapshot")
-        check(stopped["exit_ms"] <= snapshot["snapshot_ms"], "snapshot before exit")
+        check_outage(interval, stopped["exit_ms"], snapshot["snapshot_ms"])
         if phase.startswith("scan."):
             verify_scan_snapshot(snapshot, phase)
         rerun = step("restart")
+        check(type(rerun["resume_ms"]) is int and rerun["resume_ms"] > snapshot["snapshot_ms"],
+              "premature restart")
         check(rerun["job_id"] == started["job_id"] and rerun["execution"] != started["execution"],
               "invalid restart")
     result = step("collect")["result"]
     check(result["execution"] == (rerun if interrupted else started)["execution"]
           and result["job_id"] == started["job_id"], "foreign terminal result")
-    facts = dict(injected=window["injected"], hits=window["hits"])
+    facts = dict(injected=window["injected"], hits=window["hits"], **checkpoint_facts)
     if phase == "scan.resume":
         facts.update(interrupted_snapshot=checkpoint["snapshot"], checkpoint_before=checkpoint["durable"])
     if not before:

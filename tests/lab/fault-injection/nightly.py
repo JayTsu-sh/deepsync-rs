@@ -14,7 +14,7 @@ import fault_steps
 import importlib
 import shutil
 from fixtures.smb_tree import prepare, same_size_updates
-from smb_cases import PHASES, checkpoint_minimum, profiles
+from smb_cases import PHASES, profiles
 from suite_report import SuiteReport
 import json
 import os
@@ -47,7 +47,8 @@ def verify_interruption(data, scan):
             and before["execution"] != data["execution"]
             and before["job_id"] == data["job_id"] and valid_id(data["job_id"])
             and before["exit_observed"] is True and 0 < before["progress"] < 1
-            and before["exit_ms"] <= before["snapshot_ms"] < data["resume_ms"],
+            and all(type(t) is int for t in (before["exit_ms"], before["snapshot_ms"], data["resume_ms"]))
+            and 0 <= before["exit_ms"] <= before["snapshot_ms"] < data["resume_ms"],
             "interruption evidence")
     if scan:
         fault_steps.verify_scan_snapshot(before)
@@ -87,24 +88,23 @@ def verify_uploads(data):
 
 def verify_power(case, data):
     cluster = case.get("fault") == "cluster-power"
-    expected = [0, 1, 2] if cluster else [case["node"]]
-    windows = data["power_windows"]
-    require(sorted(data["offline"]) == expected == sorted(w["node"] for w in windows),
-            "power targets")
-    start = max(w["off_ms"] for w in windows)
-    end = min(w["on_ms"] for w in windows)
-    require(0 <= start < end, "no simultaneous outage")
+    interval = fault_steps.power_interval(case, data["offline"], data["power_windows"])
+    start, end, _ = interval
+    if cluster or case.get("role") == "executor":
+        point = data["interruption"]
+        fault_steps.check_outage(interval, point["exit_ms"], point["snapshot_ms"])
+        require(type(data["resume_ms"]) is int and data["resume_ms"] > point["snapshot_ms"],
+                "restart before snapshot")
     if cluster:
-        require(data["rerun"] is True and data["resume_ms"] >= max(w["on_ms"] for w in windows),
-                "restart before power restoration")
+        require(data["rerun"] is True, "missing cluster rerun")
     else:
         executor = data["executor_node"]
-        require(data["role"] == case["role"] and executor in range(3)
+        require(data["role"] == case["role"] and type(executor) is int and executor in range(3)
                 and (executor == case["node"]) == (case["role"] == "executor"), "executor role")
-        require(start <= data["probe_ms"] < end and data["degraded_write_ok"] is True,
+        require(type(data["probe_ms"]) is int and start <= data["probe_ms"] < end and data["degraded_write_ok"] is True,
                 "degraded write")
         if case["role"] == "before-start":
-            require(start <= data["task_started_ms"] < end, "startup window")
+            require(type(data["task_started_ms"]) is int and start <= data["task_started_ms"] < end, "startup window")
 
 
 verify_restore = guest_session.verify_restore
@@ -237,22 +237,16 @@ def verify(case, data, fixture=None, *, budget=None):
                     and all(r["stage"] in ("failed", "interrupted") for r in rounds[1:-1]), "copy history")
             verify_versions(fixture, [rounds[0], rounds[-1]], scan=False)
     if phase.endswith("resume"):
-        require(data["checkpoint_before"] > 0 and data["resume_started"], "resume")
+        require(type(data["checkpoint_before"]) is int and data["checkpoint_before"] > 0
+                and data["resume_started"] is True, "resume")
         if phase == "scan.resume":
             point = data["interrupted_snapshot"]
             verify_unfinished_scan(phase, data, point)
             require(point["checkpoint"] == data["checkpoint_before"], "wrong interrupted checkpoint")
         if phase == "migrate.resume":
-            extended = "protocol_code" in case
-            destination = case["path"].split("->")[1]
-            minimum = checkpoint_minimum(destination)
-            name = "transfer/large.bin" if extended else "SMB 专项/large file.bin"
-            require(type(data["checkpoint_before"]) is int
-                    and minimum <= data["checkpoint_before"] < 96 * 1024**2
-                    and data["checkpoint_file"] == name, "durable prefix")
-            if destination.startswith("s3_"):
-                require(data["multipart_checkpoint_persisted"] is True
-                        and data["remaining_uploads"] == [], "multipart resume")
+            facts = fault_steps.copy_checkpoint(case, data["checkpoint_before"], data)
+            if "multipart_checkpoint_persisted" in facts:
+                require(data["remaining_uploads"] == [], "multipart resume")
     if fault != "normal":
         verify_hits(data)
         require(data["injected"] == fault, "fault")
@@ -312,12 +306,11 @@ def verify(case, data, fixture=None, *, budget=None):
                     and failed["phase"] == "failed" and failed["generation"] == rounds[-2]["generation"]
                     and failed["execution"] == rounds[-2]["execution"] and data["execution"] == rounds[-1]["execution"],
                     "copy retry history")
-        errors = []
-    elif fault == "normal":
-        require(not errors, "normal")
+    else:
+        require(errors == [], "recovered fault counted as error")
     if fault == "session-reset":
-        require(not errors and data["reconnected"], "transient")
-    verify_report(data, errors)
+        require(data["reconnected"] is True, "transient")
+    verify_report(data, [])
     expected = data["expected_rows"]
     if fixture is not None:
         final = fixture.get("after", fixture["baseline"])

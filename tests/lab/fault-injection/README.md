@@ -144,8 +144,9 @@ HDFS 断电场景使用专用 Kerberos 主体 `deepsync-fi-lisa@HDFS.INTERNAL` �
 针对 protocol-lisa 的 159 条故障计划，LISA_FI_DRIVER 可在 prepare 返回 `protocol=lisa-steps-v1`、`isolated=true` 和 `watchdog_armed=true`。旧驱动仍按 prepare、run、restore 执行。分步驱动的每个动作都使用原来的工作目录和标准输入，每次响应必须带 case_id 和 action。各步骤共用一次运行预算。控制端独立保存窗口凭证，禁止将口令、窗口凭证或原始连接串放入响应。
 
 1. placement 返回实际执行节点。网络用例另由 network-baseline 确认两网连通、实际依赖与承载链路。增量任务先 baseline、delta，断点任务先 checkpoint。
+   续迁 checkpoint 回执必须在启动或注入前提供 exit_observed=true、durable（字节数）和 checkpoint_file，S3 另须 multipart_checkpoint_persisted=true。按清单核对文件、最低字节数和 96 MiB 上界，收集结果不得覆盖此前的检查点。暂态恢复和重试成功轮的 HTTP、CH 均应零错误，永久错误只在独立失败轮对账。
 2. 启动前断电先 inject 再 start，其他场景先 start、progress，再 inject。单节点必须 degraded-write，启动前断电还必须 degraded-finish。网络用例要求 detect 同时给出另一路可用证据。
-3. 执行节点或整集群下电后先确认 exit。recover 结束窗口。电源用例在 replicas 证实三节点健康后才允许取 snapshot 和 restart。collect 返回 result，调度器将其与步骤中的作业、执行、时间和故障证据交叉核对，随后执行原有数据集、HTTP、ClickHouse 和目标内容断言。
+3. 执行节点或整集群下电后先确认 exit。退出时间须在带外确认的离线区间内，整集群使用共同离线区间。快照时间不得早于最后一个节点上电，重启时间须晚于快照。recover 结束窗口。电源用例在 replicas 证实三节点健康后才允许取 snapshot 和 restart。collect 返回 result，调度器将其与步骤中的作业、执行、时间和故障证据交叉核对，随后执行原有数据集、HTTP、ClickHouse 和目标内容断言。
 4. 每个驱动动作独占进程组，结束或超时后收束同组子进程。跨步骤任务由控制端持有。调度器在 prepare 尝试后执行 restore，包括准备超时的情况。断电恢复回执须给出匹配的 case 及全部健康副本节点。恢复未确认时停止套件，带外定时器兜底。
 
 字段和调用顺序见 [fault_steps.py](fault_steps.py)。[离线测试](test_fault_steps.py) 使用模拟响应，不计入真实环境的通过数。只有实现这些动作的环境驱动才可声明分步协议。

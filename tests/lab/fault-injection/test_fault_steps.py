@@ -47,6 +47,9 @@ class Steps(unittest.TestCase):
             "restart": dict(job_id="job", execution="new", resume_ms=23),
             "collect": dict(result=result),
         }
+        if case["phase"] == "migrate.resume":
+            replies["checkpoint"].update(durable=64*1024**2, checkpoint_file="transfer/large.bin",
+                                         multipart_checkpoint_persisted=True)
         def call(action, timeout):
             self.assertGreater(timeout, 0)
             self.actions.append(action)
@@ -110,3 +113,37 @@ class Steps(unittest.TestCase):
             with self.assertRaises(nightly.subprocess.TimeoutExpired):
                 nightly.isolated("driver", {"manifest": spec}, nightly.Path(d)/"evidence")
             self.assertEqual([c.args[0][1] for c in run.call_args_list], ["prepare", "placement", "restore"])
+
+    def test_copy_checkpoint_must_authorize_injection_and_match_collection(self):
+        for spec in self.specs:
+            if spec["scenario"]["phase"] != "migrate.resume":
+                continue
+            step = next(s for s in spec["steps"] if s["name"]=="interrupt-after-checkpoint")
+            size = step["min_bytes"]
+            bad = [dict(durable=v) for v in (1,True,size-1,96*1024**2)] + [dict(checkpoint_file="other")]
+            if "multipart" in step["trigger"]:
+                bad.append(dict(multipart_checkpoint_persisted=False))
+            for change in bad:
+                with self.subTest(case=spec["id"],change=change), self.assertRaises(ValueError):
+                    self.drive(spec, {"checkpoint":change})
+                self.assertNotIn("inject", self.actions)
+            initial = self.drive(spec, {"checkpoint":{"durable":size}})
+            self.assertEqual(initial["checkpoint_before"], size)
+            with self.assertRaisesRegex(ValueError, "conflicting"):
+                self.drive(spec, {"checkpoint":{"durable":size},
+                                  "collect":{"result":dict(job_id="job",execution=initial["execution"],
+                                                           checkpoint_before=size+1)}})
+
+    def test_power_window_must_enclose_interruption_before_recovery(self):
+        for key in ("FI_PWR-FSYNC_S3_HDFS-0105", "FI_PWR-FSYNC_NFS3_S3DXN-0110"):
+            spec = next(s for s in self.specs if s["id"]==key)
+            case = spec["scenario"]
+            valid = self.drive(spec)
+            nightly.verify_power(case, valid)
+            for change in (dict(exit_ms=9),dict(exit_ms=20),dict(snapshot_ms=19),dict(exit_ms=True)):
+                data = dict(valid, interruption=dict(valid["interruption"],**change))
+                with self.subTest(key=key,change=change),self.assertRaises(ValueError):
+                    nightly.verify_power(case, data)
+            with self.assertRaises(ValueError):
+                self.drive(spec, {"exit":{"exit_ms":1}, "snapshot":{"snapshot_ms":2}})
+            self.assertNotIn("restart", self.actions)
