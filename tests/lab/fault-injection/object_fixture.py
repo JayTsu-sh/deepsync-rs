@@ -45,11 +45,10 @@ class Objects:
         return [item for page in self.pages("list_multipart_uploads") for item in page.get("Uploads", [])]
 
     def check_versioning(self):
-        if self.profile == "s3_dxn":
-            reply = self.client.get_bucket_versioning(Bucket=self.bucket)
-            if (reply.get("ResponseMetadata", {}).get("HTTPStatusCode") != 200
-                    or "Status" in reply or "MFADelete" in reply):
-                raise RuntimeError("DXN bucket must be confirmed unversioned")
+        reply = self.client.get_bucket_versioning(Bucket=self.bucket)
+        if (reply.get("ResponseMetadata", {}).get("HTTPStatusCode") != 200
+                or "Status" in reply or "MFADelete" in reply):
+            raise RuntimeError("S3 bucket must be confirmed unversioned")
 
     def modified_seconds(self, name):
         head = self.client.head_object(Bucket=self.bucket, Key=self.prefix + name)

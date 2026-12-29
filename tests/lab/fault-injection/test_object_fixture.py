@@ -14,6 +14,7 @@ class ObjectFixtureTests(unittest.TestCase):
         self.o.bucket = "lab"
         self.o.prefix = "deepsync-fi/fi8_abcdef012345/src/"
         self.o.client = Mock()
+        self.o.client.get_bucket_versioning.return_value = {"ResponseMetadata":{"HTTPStatusCode":200}}
         self.o.objects = Mock(return_value=[self.o.prefix+"dir/key"])
         self.o.uploads = Mock(return_value=[])
 
@@ -40,8 +41,13 @@ class ObjectFixtureTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "not empty"):
             self.o.cleanup()
 
-    def test_dxn_refuses_unknown_or_versioned_buckets_before_any_mutation(self):
-        self.o.profile = "s3_dxn"
+    def test_refuse_unknown_or_versioned_buckets_before_any_mutation(self):
+        for profile in ("s3_standard", "s3_dxn"):
+            with self.subTest(profile=profile):
+                self.o.profile = profile
+                self.check_bucket()
+
+    def check_bucket(self):
         self.o.uploads.return_value = [{"Key":self.o.prefix+"item", "UploadId":"id"}]
         ok = {"ResponseMetadata":{"HTTPStatusCode":200}}
         for response in ({}, dict(ok,Status="Enabled"), dict(ok,Status="Suspended")):

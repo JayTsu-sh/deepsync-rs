@@ -61,23 +61,20 @@ def manifest_path(out: Path) -> Path:
 
 
 def build(out: Path, force: bool) -> int:
+    if not __package__:
+        sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+    from fixtures.build_tree import build_tree
+    try:
+        return build_tree(out, force, generate, verify)
+    except (ValueError, OSError) as exc:
+        print(f"cannot build {out}: {exc}", file=sys.stderr)
+        return 2
+
+
+def generate(out: Path) -> None:
     source = out / "source"
-    if manifest_path(out).is_file():
-        code = verify(out)
-        if code == 0 and not force:
-            print(f"already built and verified: {out}")
-            return 0
-        if code != 0 and not force:
-            print(f"existing dataset failed verification; rerun with --force to rebuild: {out}", file=sys.stderr)
-            return code
     directories, files = plan()
     entries: Dict[str, Dict[str, object]] = {}
-    if source.exists():
-        for child in sorted(source.rglob("*"), reverse=True):
-            if child.is_dir():
-                child.rmdir()
-            else:
-                child.unlink()
     source.mkdir(parents=True, exist_ok=True)
     for name in directories:
         (source / name).mkdir()
@@ -101,8 +98,6 @@ def build(out: Path, force: bool) -> int:
         "files": entries,
     }
     manifest_path(out).write_text(json.dumps(manifest, ensure_ascii=False, indent=1, sort_keys=True) + "\n", encoding="utf-8")
-    print(f"built {out}: entries={manifest['totals']['entries']} dirs={manifest['totals']['dirs']} files={manifest['totals']['files']}")
-    return 0
 
 
 def verify(out: Path) -> int:
