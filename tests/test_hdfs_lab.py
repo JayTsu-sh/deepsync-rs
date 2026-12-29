@@ -4,10 +4,12 @@ import importlib.util
 import json
 import os
 import signal
+import socket
 import subprocess
 import sys
 import tempfile
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -44,6 +46,7 @@ class FakeManager:
         self.state = {
             "ActiveState": "inactive",
             "LoadState": "loaded",
+            "Type": "notify",
             "FileDescriptorStorePreserve": "yes",
             "Job": "",
             "NFileDescriptorStore": "0",
@@ -486,23 +489,115 @@ class HdfsLabTest(unittest.TestCase):
         self.assertFalse(self.scratch.exists())
         self.assertTrue(unrelated.is_dir())
 
-    def test_nightly_queues_outside_the_managed_attempt(self):
-        workflow = (LAB.parents[1] / ".github/workflows/nightly.yml").read_text()
-        before, step = workflow.split("      - name: HDFS single and remote process E2E", 1)
-        queue = before.rsplit("      - name:", 1)[1]
-        self.assertIn("id: hdfs_queue", queue)
-        self.assertIn("steps.hdfs_queue.outcome == 'success'", step.split("run: |", 1)[0])
-        # 等待在受管服务外完成。不能持锁启动服务，否则 worker 自身无法获得同一把锁。
-        command = queue.split("        run: ", 1)[1].strip().split()
-        self.assertEqual(command, ["flock", "--wait", "10800", str(load_controller().LAB_LOCK), "true"])
-        command[3] = str(self.lab_lock)
+    def test_worker_queues_once_and_retains_lock_until_manager_cleanup(self):
+        # 等过原 120 秒窗口，再让第二个等待者在 worker 仍持锁时加入。
+        self.controller.claim(RUN_ID)
+        owner = self.enterContext(self.lab_lock.open("a+"))
+        contender = self.enterContext(self.lab_lock.open("a+"))
+        fcntl.flock(owner, fcntl.LOCK_EX)
+        started = self.now
+
+        def release_after_wait(seconds):
+            self.advance(seconds)
+            if self.now - started >= 183:
+                fcntl.flock(owner, fcntl.LOCK_UN)
+
+        def assert_busy():
+            with self.assertRaises(BlockingIOError):
+                fcntl.flock(contender, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+        # 临时通知套接字模拟管理器，用真实 libsystemd 和内核传递同一把锁。
+        notify = self.enterContext(socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM))
+        notify.bind(str(self.root / "notify"))
+        notify.settimeout(4)
+
+        def retain_lock():
+            message, fds, _, _ = socket.recv_fds(notify, 1024, 1)
+            self.manager.lock_stream = os.fdopen(fds[0])
+            self.assertIn(b"FDSTORE=1", message)
+            self.manager.state["NFileDescriptorStore"] = "1"
+            assert_busy()
+            message, fds, _, _ = socket.recv_fds(notify, 1024, 1)
+            os.close(fds[0])
+            self.assertIn(b"BARRIER=1", message)
+            self.assertEqual(notify.recv(1024), b"READY=1")
+
+        with (
+            patch.object(self.controller.time, "sleep", side_effect=release_after_wait),
+            patch.dict(os.environ, {"NOTIFY_SOCKET": notify.getsockname()}),
+            ThreadPoolExecutor(max_workers=1) as executor,
+        ):
+            retained = executor.submit(retain_lock)
+            self.assertTrue(self.controller.receive_lab_lock(RUN_ID, lambda: False))
+            retained.result()
+        self.assertEqual(self.now - started, 183)
+        assert_busy()
+        self.manager.close()
+        fcntl.flock(contender, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+    def test_worker_queue_observes_cancel_and_three_hour_deadline(self):
         with self.lab_lock.open("a+") as owner:
             fcntl.flock(owner, fcntl.LOCK_EX)
-            with self.assertRaises(subprocess.TimeoutExpired):
-                subprocess.run(command, timeout=0.2, check=True)
-            fcntl.flock(owner, fcntl.LOCK_UN)
-            subprocess.run(command, timeout=5, check=True)
-            fcntl.flock(owner, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            start = self.now
+            self.assertFalse(self.controller.receive_lab_lock(RUN_ID, lambda: self.now > start))
+            self.assertLessEqual(self.now - start, 1)
+            start = self.now
+            with self.assertRaisesRegex(RuntimeError, "lab lock wait"):
+                self.controller.receive_lab_lock(RUN_ID, lambda: False)
+            self.assertEqual(self.now - start, 10800)
+
+    def test_queue_does_not_consume_execution_budget(self):
+        def start():
+            self.worker_state(populated=True, active="activating", test="running", stage="lab_lock")
+
+        def advance_attempt(seconds):
+            self.advance(seconds)
+            if self.now == start_time + 3000:
+                self.worker_state(populated=True, test="running", stage="clickhouse_setup",
+                                  execution_started=self.now)
+            if self.now == start_time + 3000 + 2390:
+                self.finish_worker()
+
+        self.manager.on_start = start
+        start_time = self.now
+        with patch.object(self.controller.time, "sleep", side_effect=advance_attempt):
+            self.assertEqual(self.controller.run(RUN_ID, self.output), 0)
+        self.assertEqual(self.manager.commands, ["start"])
+
+    def test_heartbeat_does_not_extend_execution_deadline(self):
+        def start():
+            self.worker_state(populated=True, test="running", stage="hdfs_gate",
+                              execution_started=self.now)
+
+        def advance_attempt(seconds):
+            self.advance(seconds)
+            if "stop" in self.manager.commands:
+                self.worker_state(populated=False, active="failed", test="cancelled")
+
+        self.manager.on_start = start
+        start_time = self.now
+        with patch.object(self.controller.time, "sleep", side_effect=advance_attempt):
+            self.assertEqual(self.controller.run(RUN_ID, self.output), 1)
+        self.assertEqual(self.manager.commands, ["start", "stop", "reset-failed"])
+        self.assertEqual(self.now - start_time, 2401)
+        self.assertEqual(self.assert_withheld()["test"], "cancelled")
+
+    def test_nightly_uses_managed_queue_and_separate_runtime_budget(self):
+        workflow = (LAB.parents[1] / ".github/workflows/nightly.yml").read_text()
+        self.assertNotIn("hdfs_queue", workflow)
+        step = workflow.split("id: hdfs\n", 1)[1].split("      - name:", 1)[0]
+        self.assertIn("steps.build.outcome == 'success'", step)
+        self.assertIn("timeout-minutes: 225", step)
+        self.assertIn("exec python3 tests/lab/hdfs_lab.py run", step)
+        self.assertNotIn("flock", step)
+        unit = (LAB / "hdfs-runner/systemd/terrasync-hdfs-attempt@.service").read_text().splitlines()
+        self.assertIn("Type=notify", unit)
+        self.assertIn("TimeoutStartSec=181min", unit)
+        self.assertIn("RuntimeMaxSec=40min", unit)
+        self.manager.state["Type"] = "exec"
+        with self.assertRaisesRegex(RuntimeError, "incompatible"):
+            self.controller.run(RUN_ID, self.output)
+        self.assertFalse(self.attempt.exists())
 
     def test_reconcile_preserves_files_and_lock_until_cgroup_drains(self):
         self.controller.claim(RUN_ID)

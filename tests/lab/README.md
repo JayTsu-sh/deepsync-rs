@@ -592,15 +592,19 @@ and the copies it stages for the worker. The runner UID shares the existing
 trust boundary across repositories. Docker, shared ClickHouse, and the HDFS
 SSH forwards use their existing runner configuration.
 
-Nightly first waits up to three hours for the shared lab lock, subject to the
-job timeout. It releases the lock before launching the managed attempt so
-queueing does not consume the service runtime. A competing job can still
-acquire the lock during handoff. The worker always acquires its own lock.
+The managed worker waits up to three hours for the shared lab lock, subject
+to the Nightly job timeout. It acquires the lock once and verifies that
+systemd retained a duplicate descriptor before sending `READY=1`. The
+`Type=notify` unit allows 181 minutes for startup. The controller renews the
+lease while the worker queues and times execution separately. The workflow
+allows 225 minutes for this step within the existing 240-minute job.
+Reinstall the managed worker and unit together before running this revision.
+Admission rejects the old `Type=exec` unit.
 
 Each attempt gets a private loopback ClickHouse server and data directory.
 The systemd unit owns the test processes, SSH and ClickHouse in one cgroup.
 It keeps a copy of the existing lab lock descriptor even if the main
-process is killed. Setup waits up to 120 seconds for the lock, the unit runs
+process is killed. After readiness the unit runs
 for up to 40 minutes, and stopping it allows up to 75 seconds before
 systemd signals remaining processes. The caller renews a 90-second lease.
 The independent timer stops abandoned attempts and reconciles local

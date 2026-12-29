@@ -29,7 +29,7 @@ BOOT = Path("/proc/sys/kernel/random/boot_id").read_text().strip()
 HEARTBEAT = 5
 LEASE = 90
 ADMISSION_LIMIT = 30
-LOCK_LIMIT = 120
+LOCK_LIMIT = 10800
 ATTEMPT_LIMIT = 2400
 TERMINAL = {"passed", "failed", "cancelled", "unknown"}
 RELEASE_BINARIES = ("deepsync", "examples/single_process_matrix")
@@ -105,6 +105,8 @@ def unit_state(run_id):
         "ActiveState",
         "-p",
         "LoadState",
+        "-p",
+        "Type",
         "-p",
         "Job",
         "-p",
@@ -371,12 +373,12 @@ def receive_lab_lock(run_id, cancelled):
         while True:
             if cancelled():
                 return False
+            if time.monotonic() >= deadline:
+                raise RuntimeError(f"lab lock wait exceeded {LOCK_LIMIT} seconds")
             try:
                 fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
                 break
             except BlockingIOError:
-                if time.monotonic() >= deadline:
-                    raise RuntimeError("lab lock wait exceeded 120 seconds")
                 time.sleep(0.25)
         lib = ctypes.CDLL("libsystemd.so.0")
         fd = ctypes.c_int(stream.fileno())
@@ -392,7 +394,11 @@ def receive_lab_lock(run_id, cancelled):
             or retained.get("NFileDescriptorStore") != "1"
         ):
             raise RuntimeError("systemd did not retain the lab lock")
-        # Close only this copy. LOCK_UN would unlock the shared description.
+        # 确认托管后才切换到运行时限。关闭本地副本即可，显式解锁会影响 systemd。
+        if cancelled():
+            return False
+        if lib.sd_notify(0, b"READY=1") != 1:
+            raise RuntimeError("could not start the managed HDFS runtime budget")
         return True
 
 
@@ -436,7 +442,7 @@ def worker(run_id):
         if not receive_lab_lock(run_id, cancelled) or cancelled():
             note(run_id, test="cancelled")
             return 143
-        note(run_id, stage="clickhouse_setup")
+        note(run_id, stage="clickhouse_setup", execution_started=time.monotonic())
         scratch = SCRATCH / run_id
         root_stat = SCRATCH.lstat()
         if (
@@ -739,11 +745,12 @@ def validate_installation(run_id, check_cancelled):
     check_cancelled()
     if (
         observed.get("LoadState") != "loaded"
+        or observed.get("Type") != "notify"
         or observed.get("FileDescriptorStorePreserve") != "yes"
     ):
         raise AdmissionError(
             "incompatible_service_unit",
-            "the runner needs terrasync-hdfs-attempt@.service with FD preservation",
+            "incompatible terrasync-hdfs-attempt@.service: require Type=notify and FD preservation",
         )
     validate_service_commands(run_id, check_cancelled)
     for file in ("hdfs_lab.py", "hdfs_lab_clickhouse.py", "evidence-matrix.json"):
@@ -816,13 +823,16 @@ def run(run_id, output):
             systemctl("start", "--no-block", unit(run_id), required=False)
         except subprocess.TimeoutExpired:
             pass
-    deadline = time.monotonic() + ATTEMPT_LIMIT
+    # 队列期间照常续租。worker 发布的单调时钟起点固定，轮询不能延长执行期限。
+    deadline = time.monotonic() + ADMISSION_LIMIT + LOCK_LIMIT
     while True:
         if interrupted or time.monotonic() >= deadline:
             wait_for_recovery(run_id, cancel_requested=True)
             publish(run_id, output)
             return 143 if interrupted else 1
         record = reconcile(run_id)
+        if "execution_started" in record:
+            deadline = record["execution_started"] + ATTEMPT_LIMIT
         if record["local_cleanup"] == "passed":
             result = publish(
                 run_id, output, finalize=True, cancelled=lambda: interrupted
