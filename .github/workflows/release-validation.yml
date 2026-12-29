@@ -66,8 +66,8 @@ jobs:
             exit 2
           fi
           # 旧 v7 可能只支持普通清理。预检只接收是否已登记，不传主体列表。
-          if [[ "${REQUIRE_HDFS_PRINCIPALS:-false}" == true ]] &&
-             { ! grep -Fxq '# TS-SINGLE NameNode principals v1' "$lifecycle" ||
+          if [[ "${REQUIRE_HDFS_PRINCIPALS:-false}" == true || -v LAB_HDFS_EXPECTED_NAMENODE_PRINCIPALS ]] &&
+             { ! grep -Fxq '# TS-SINGLE NameNode principals v2' "$lifecycle" ||
                ! grep -Fq 'env::var_os("LAB_HDFS_EXPECTED_NAMENODE_PRINCIPALS")' crates/app/examples/single_process_matrix.rs; }; then
             echo '::error::Select a release ref supporting registered NameNode principals for the matrix producer.'
             exit 2

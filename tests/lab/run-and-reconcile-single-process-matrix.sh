@@ -36,14 +36,20 @@ run_phase() {
 TS_SINGLE_CLAIM_FILE="$(mktemp "${RUNNER_TEMP:-/tmp}/deepsync-matrix-claim.XXXXXXXX")"
 export TS_SINGLE_CLAIM_FILE
 trap 'rm -f -- "$TS_SINGLE_CLAIM_FILE"' EXIT
-# TS-SINGLE NameNode principals v1
-# 两个工作流共用入口。空 secret 表示未登记，直接调用仍沿用驱动环境。
-if [[ -v TS_SINGLE_HDFS_PRINCIPALS ]]; then
-  unset LAB_HDFS_EXPECTED_NAMENODE_PRINCIPALS
-  if [[ -n "$TS_SINGLE_HDFS_PRINCIPALS" ]]; then
-    export LAB_HDFS_EXPECTED_NAMENODE_PRINCIPALS="$TS_SINGLE_HDFS_PRINCIPALS"
+# TS-SINGLE NameNode principals v2
+# 空 Actions secret 不撤销 runner 已登记的约束。两处登记必须完全一致。
+if [[ -n "${TS_SINGLE_HDFS_PRINCIPALS:-}" ]]; then
+  if [[ -v LAB_HDFS_EXPECTED_NAMENODE_PRINCIPALS &&
+        "$LAB_HDFS_EXPECTED_NAMENODE_PRINCIPALS" != "$TS_SINGLE_HDFS_PRINCIPALS" ]]; then
+    echo 'Conflicting runner and workflow NameNode principals.' >&2
+    exit 2
   fi
-  unset TS_SINGLE_HDFS_PRINCIPALS
+  export LAB_HDFS_EXPECTED_NAMENODE_PRINCIPALS="$TS_SINGLE_HDFS_PRINCIPALS"
+fi
+unset TS_SINGLE_HDFS_PRINCIPALS
+if [[ -v LAB_HDFS_EXPECTED_NAMENODE_PRINCIPALS && -z "${LAB_HDFS_EXPECTED_NAMENODE_PRINCIPALS//[[:space:]]/}" ]]; then
+  echo 'Explicit NameNode principals must not be blank.' >&2
+  exit 2
 fi
 producer_status=0
 run_phase "${producer[@]}" || producer_status=$?

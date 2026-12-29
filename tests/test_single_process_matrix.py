@@ -433,23 +433,31 @@ class SingleProcessMatrixTest(unittest.TestCase):
                 LIFECYCLE_PATH.name, VALIDATOR_PATH.name, OPERATION_PATH.name,
             ):
                 shutil.copy2(ROOT / "tests/lab" / filename, lab)
-            subprocess.run(["bash", "-ec", command], cwd=directory, check=True)
+            unregistered = {"PATH": os.environ["PATH"], "REQUIRE_HDFS_PRINCIPALS": "false"}
+            subprocess.run(["bash", "-ec", command], env=unregistered, cwd=directory, check=True)
             # 已登记时，旧 v7 即使包含所有文件也无法保证主体约束。
             self.assertIn("REQUIRE_HDFS_PRINCIPALS: ${{ secrets.LAB_HDFS_EXPECTED_NAMENODE_PRINCIPALS != '' }}",
                           release[start:end])
-            required = dict(os.environ, REQUIRE_HDFS_PRINCIPALS="true")
+            registrations = [
+                dict(unregistered, REQUIRE_HDFS_PRINCIPALS="true"),
+                dict(unregistered, LAB_HDFS_EXPECTED_NAMENODE_PRINCIPALS="nn/fixture@EXAMPLE"),
+            ]
             driver = pathlib.Path(directory) / "crates/app/examples/single_process_matrix.rs"
             driver.parent.mkdir(parents=True)
             shutil.copy2(ROOT / "crates/app/examples" / driver.name, driver)
-            subprocess.run(["bash", "-ec", command], env=required, cwd=directory, check=True)
+            for required in registrations:
+                subprocess.run(["bash", "-ec", command], env=required, cwd=directory, check=True)
             lifecycle = lab / LIFECYCLE_PATH.name
-            for file, marker in ((lifecycle, "TS-SINGLE NameNode principals v1"), (driver, "LAB_HDFS_EXPECTED_NAMENODE_PRINCIPALS")):
+            for file, marker in ((lifecycle, "NameNode principals v2"), (driver, "LAB_HDFS_EXPECTED_NAMENODE_PRINCIPALS")):
                 original = file.read_text()
-                file.write_text(original.replace(marker, "obsolete"))
-                result = subprocess.run(["bash", "-ec", command], env=required, cwd=directory, capture_output=True)
-                self.assertEqual(result.returncode, 2)
-                self.assertIn(b"NameNode", result.stdout)
-                subprocess.run(["bash", "-ec", command], cwd=directory, check=True)
+                self.assertIn(marker, original)
+                file.write_text(original.replace(marker, "NameNode principals v1" if file == lifecycle else "obsolete"))
+                for required in registrations:
+                    with self.subTest(unsupported=marker, secret=required["REQUIRE_HDFS_PRINCIPALS"]):
+                        result = subprocess.run(["bash", "-ec", command], env=required, cwd=directory, capture_output=True)
+                        self.assertEqual(result.returncode, 2)
+                        self.assertIn(b"NameNode", result.stdout)
+                subprocess.run(["bash", "-ec", command], env=unregistered, cwd=directory, check=True)
                 file.write_text(original)
             # 旧版脚本即使齐全，v6 仍可能产出 terrasync 二进制和证据目录。
             lifecycle = lab / LIFECYCLE_PATH.name
@@ -696,13 +704,19 @@ class SingleProcessMatrixTest(unittest.TestCase):
                 self.assertEqual(workflow.count(f"${{{{ secrets.{key} }}}}"), 1)
                 command = textwrap.dedent(matrix.split("        run: |", 1)[1])
                 command = command.replace("/tmp/terrasync-lab-tests.lock", "fixture.lock")
-                for value, old_anchor, old_pool in (
-                    (principals, "", ""), ("", "", ""), ("", "anchor", ""), ("", "", "pool"),
-                    (principals, "anchor", "pool"),
+                for value, inherited, old_anchor, old_pool, expected in (
+                    (principals, None, "", "", principals), ("", None, "", "", "unset"),
+                    ("", principals, "", "", principals), (principals, principals, "", "", principals),
+                    ("nn/other@EXAMPLE", principals, "", "", None), ("", "", "", "", None),
+                    ("  ", None, "", "", None), (principals, "nn/b@EXAMPLE,nn/a@EXAMPLE", "", "", None),
+                    ("", None, "anchor", "", None), ("", None, "", "pool", None),
+                    (principals, None, "anchor", "pool", None), ("", principals, "anchor", "", None),
                 ):
-                    with self.subTest(workflow=workflow_name, new=bool(value), anchor=old_anchor, pool=old_pool):
+                    with self.subTest(workflow=workflow_name, new=value, runner=inherited, anchor=old_anchor, pool=old_pool):
                         env = {"HOME": directory, "RUN_ID": workflow_name.split("-")[0] + "-fixture",
                                "LAB_DXN_S3_ENDPOINT": "fixture", "LAB_DXN_S3_BUCKET": "fixture"}
+                        if inherited is not None:
+                            env[key] = inherited
                         for secret, data in ((key, value), (anchor, old_anchor), (pool, old_pool)):
                             binding = f"${{{{ secrets.{secret} }}}}"
                             self.assertEqual(matrix.count(binding), 1)
@@ -710,14 +724,16 @@ class SingleProcessMatrixTest(unittest.TestCase):
                             env[variable] = data
                         result = subprocess.run(["bash", "-eu", "-c", command], cwd=directory, env=env,
                                                 capture_output=True, text=True, timeout=10)
-                        if old_anchor or old_pool:
+                        if expected is None:
                             self.assertEqual(result.returncode, 2, result.stderr)
-                            self.assertIn("cannot verify HDFS namespace identity", result.stderr)
+                            self.assertIn("cannot verify HDFS namespace identity" if old_anchor or old_pool else "NameNode",
+                                          result.stderr)
+                            self.assertNotIn("@EXAMPLE", result.stderr)
                             self.assertEqual(result.stdout, "")
                         else:
                             self.assertEqual(result.returncode, 0, result.stderr)
                             self.assertEqual(result.stdout.splitlines(), [
-                                f"producer {value or 'unset'}", "--hdfs-tunnel unset", "--report-only unset",
+                                f"producer {expected}", "--hdfs-tunnel unset", "--report-only unset",
                             ])
 
     def test_hdfs_run_root_preserves_nameservice_case(self):
@@ -754,6 +770,9 @@ else:
 
 MOCK_PYTHON = """
 import os, sys
+if len(sys.argv) > 2 and sys.argv[2] == "record-outcomes":
+    assert "TS_SINGLE_HDFS_PRINCIPALS" not in os.environ
+    assert "LAB_HDFS_EXPECTED_NAMENODE_PRINCIPALS" not in os.environ
 if len(sys.argv) > 1 and sys.argv[1].endswith("/s3_helper.py"):
     if os.environ.get("MOCK_MODE") == "versioned" and sys.argv[2] == "assert-unversioned":
         sys.exit(1)
