@@ -74,7 +74,9 @@ impl CifsError {
             Self::DeleteTerminal(DeleteTreeTerminalFailure::Session(error)) => Cause::session(error),
             // 本地校验尚未联系端点。只有远端拒绝才应阻止修正配置后的清理。
             Self::Credentials | Self::InvalidScope | Self::Path(_) => Cause::class(FailureClass::InvalidInput),
-            Self::Ownership | Self::ScopeRemaining => Cause::class(FailureClass::Conflict),
+            // 归属冲突会阻止两端清理，延迟写入造成的目录残留仍允许按回执重试。
+            Self::Ownership => Cause::ownership_conflict(),
+            Self::ScopeRemaining => Cause::class(FailureClass::Conflict),
             Self::ClaimOutcomeUnknown => Cause::unknown_outcome(FailureClass::Conflict),
             Self::Cancelled => Cause::class(FailureClass::Cancelled),
             _ => Cause::class(FailureClass::Internal),
@@ -1181,6 +1183,35 @@ mod tests {
         assert_eq!(diagnostics[1]["phase"], "connect_cell");
         assert_eq!(diagnostics[1]["class"], "Connectivity");
         assert_eq!(diagnostics[1]["write_outcome"], "not_indicated");
+        Ok(())
+    }
+
+    #[test]
+    fn ownership_and_remaining_directory_have_distinct_diagnostics() -> TestResult {
+        if env::var_os("MATRIX_OWNERSHIP_CHILD").is_some() {
+            for error in [CifsError::Ownership, CifsError::ScopeRemaining] {
+                report_failure(Role::Source, &at::<(), _>("confirm_absence", Err(error)));
+            }
+            return Ok(());
+        }
+        let output = Command::new(env::current_exe()?)
+            .args([
+                "--exact",
+                "cifs::tests::ownership_and_remaining_directory_have_distinct_diagnostics",
+                "--nocapture",
+            ])
+            .env("MATRIX_OWNERSHIP_CHILD", "1")
+            .output()?;
+        assert!(output.status.success());
+        let events: Vec<serde_json::Value> = String::from_utf8(output.stderr)?
+            .lines()
+            .filter_map(|line| line.strip_prefix("MATRIX_DIAGNOSTIC="))
+            .map(serde_json::from_str)
+            .collect::<Result<_, _>>()?;
+        assert_eq!(events.len(), 2);
+        assert!(events.iter().all(|e| e["class"] == "Conflict"));
+        assert_eq!(events[0]["cause"], "OwnershipConflict");
+        assert!(events[1]["cause"].is_null());
         Ok(())
     }
 

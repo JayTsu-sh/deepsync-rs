@@ -31,7 +31,7 @@ PHASES = {
 CAUSES = {
     "TimedOut", "ConnectionLost", "SessionInvalidated", "OutcomeUnknown", "smb_logon_rejected",
     "smb_access_denied", "smb_io_timeout", "smb_session_lost", "smb_status", "smb_deadline",
-    "smb_transport",
+    "smb_transport", "OwnershipConflict",
 }
 HDFS_GATEWAYS = {"10.128.135.164", "10.128.135.161"}
 HDFS_RETRYABLE = {"Connectivity", "Timeout", "Killed", "Cancelled"}

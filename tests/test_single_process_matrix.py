@@ -333,7 +333,8 @@ class SingleProcessMatrixTest(unittest.TestCase):
                 ("InvalidInput", "load_receipt", None, False),
             ):
                 with self.subTest(role=role, error=error, phase=phase, cause=cause):
-                    event = {"role": role, "phase": phase, "class": error, "cause": cause}
+                    event = {"role": role, "endpoint": "10.128.61.102" if role == "source" else "10.128.61.103",
+                             "phase": phase, "class": error, "cause": cause}
                     failed = dict(confirmed, status="failed", exit_code=1, cause=error, diagnostics=[event])
                     candidate = dict(report, operations=[failed, *report["operations"]])
                     if blocked:
@@ -341,6 +342,59 @@ class SingleProcessMatrixTest(unittest.TestCase):
                             self.validator.validate_report(candidate)
                     else:
                         self.validator.validate_report(candidate)
+
+    def test_cifs_cleanup_checks_summary_and_diagnostic_identity(self):
+        report = self.report()
+        delete = next(op for op in report["operations"] if op["operation"] == "cifs.delete.destination")
+        event = namespace_event("delete_scope", "destination", "10.128.61.103")
+        delete["diagnostics"] = [event]
+        self.validator.validate_report(report)
+        for change in ({"role": "source"}, {"endpoint": "10.128.61.102"}, {"class": "Timeout"}):
+            with self.subTest(change=change), self.assertRaisesRegex(ValueError, "CIFS"):
+                self.validator.validate_report(dict(report, operations=[
+                    dict(op, diagnostics=[dict(event, **change)]) if op is delete else op
+                    for op in report["operations"]
+                ]))
+        for cause in ("PermissionDenied", "Authentication"):
+            prior = dict(delete, status="failed", exit_code=1, cause=cause, diagnostics=[])
+            with self.subTest(cause=cause), self.assertRaisesRegex(ValueError, "CIFS cleanup"):
+                self.validator.validate_report(dict(report, operations=[prior, *report["operations"]]))
+
+    def test_cifs_observation_conflicts_distinguish_ownership_from_remaining_directory(self):
+        report = self.report()
+        delete = next(op for op in report["operations"] if op["operation"] == "cifs.delete.source")
+        for phase in ("observe_data", "confirm_absence"):
+            for provenance, cause, blocked in (
+                ("typed", None, True), ("adapter_diagnostic", "OutcomeUnknown", True),
+                ("classified", "OwnershipConflict", True), ("classified", None, False),
+            ):
+                event = {"role": "source", "endpoint": "10.128.61.102", "phase": phase,
+                         "class": "Conflict", "cause": cause, "provenance": provenance,
+                         "operation": None if provenance == "classified" else "Observe",
+                         "write_outcome": "unknown" if provenance == "adapter_diagnostic" else "not_indicated"}
+                prior = dict(delete, status="failed", exit_code=1, cause="Conflict",
+                             write_outcome=event["write_outcome"], diagnostics=[event])
+                candidate = dict(report, operations=[prior, *report["operations"]])
+                with self.subTest(event=event):
+                    if blocked:
+                        with self.assertRaisesRegex(ValueError, "CIFS cleanup"):
+                            self.validator.validate_report(candidate)
+                    else:
+                        self.validator.validate_report(candidate)
+
+    def test_cifs_ownership_marker_survives_redaction(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = pathlib.Path(directory)
+            path, log = root / "cifs.delete.source.0001.json", root / "private.log"
+            path.write_text(json.dumps(dict(operation="cifs.delete.source", status="running",
+                                            started_ns=time.monotonic_ns(), write_outcome="unknown")))
+            event = {"role": "source", "endpoint": "10.128.61.102", "phase": "confirm_absence",
+                     "class": "Conflict", "cause": "OwnershipConflict", "operation": None,
+                     "provenance": "classified", "write_outcome": "not_indicated"}
+            log.write_text("MATRIX_DIAGNOSTIC=" + json.dumps(event) + "\n")
+            subprocess.run([sys.executable, ROOT / "tests/lab/single-matrix-evidence.py", "finish",
+                            root, path, "1", log], check=True, capture_output=True)
+            self.assertEqual(json.loads(path.read_text())["diagnostics"], [event])
 
     def test_nfs40_requires_one_confirmed_claim(self):
         report = self.report()

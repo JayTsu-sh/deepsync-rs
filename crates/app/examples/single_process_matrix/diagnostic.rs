@@ -50,6 +50,13 @@ impl Cause {
         }
     }
 
+    pub(super) fn ownership_conflict() -> Self {
+        Self {
+            reason: Some("OwnershipConflict"),
+            ..Self::class(FailureClass::Conflict)
+        }
+    }
+
     pub(super) fn unknown_outcome(class: FailureClass) -> Self {
         Self {
             reason: Some("OutcomeUnknown"),

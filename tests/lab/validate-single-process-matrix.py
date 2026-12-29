@@ -24,7 +24,7 @@ FAILURE_CLASSES = {
     "NotFound", "Conflict", "Capacity", "Corruption", "Protocol", "Throttled", "Cancelled", "Internal",
 }
 OUTCOME_ORDER = ("not_indicated", "acknowledged", "published", "changed_or_unknown", "unknown")
-DENIALS = {"Authentication", "PermissionDenied"}
+DENIALS = ("Authentication", "PermissionDenied")
 SUPERVISOR_CAUSES = {124: "Timeout", 137: "Killed", 130: "Cancelled", 143: "Cancelled"}
 CIFS_SERVERS = {"source": "10.128.61.102", "destination": "10.128.61.103"}
 CIFS_OPERATIONS = {
@@ -257,13 +257,15 @@ def validate_nfs40(operations, identity, claim, transfers):
 
 def cifs_cleanup_blocked(attempt):
     """两端共享目录。后续删除或只读复核成功都不能覆盖明确拒绝。"""
+    if attempt.get("cause") in DENIALS:
+        return True
     diagnostics = attempt.get("diagnostics", [])
     if not isinstance(diagnostics, list):
         return True
     for item in diagnostics:
         if not isinstance(item, dict) or "class" not in item or not isinstance(item["class"], (str, type(None))):
             return True
-        if item["class"] in DENIALS:
+        if item["class"] in DENIALS or item.get("cause") == "OwnershipConflict":
             return True
         # 延迟创建造成的残留允许恢复，归属冲突则必须保留现场。
         if item["class"] == "Conflict":
@@ -271,7 +273,31 @@ def cifs_cleanup_blocked(attempt):
                 return True
             if item.get("phase") == "check_ownership" and item.get("cause") != "OutcomeUnknown":
                 return True
+            if item["phase"] in {"observe_data", "confirm_absence"} and item.get("provenance") != "classified":
+                return True
     return False
+
+
+def validate_cifs_attempt(attempt):
+    name = attempt["operation"]
+    if name not in CIFS_OPERATIONS:
+        raise ValueError("unexpected CIFS operation")
+    role = name.rsplit(".", 1)[1]
+    if attempt.get("endpoints") != [f"cifs_fas2750:{role}"]:
+        raise ValueError(f"{name} must match its CIFS endpoint")
+    if name.startswith("cifs.delete.") and cifs_cleanup_blocked(attempt):
+        raise ValueError("CIFS cleanup blocked by a previous refusal")
+    diagnostics = attempt.get("diagnostics", [])
+    if not isinstance(diagnostics, list) or any(
+        not isinstance(item, dict) or item.get("role") != role or item.get("endpoint") != CIFS_SERVERS[role]
+        for item in diagnostics
+    ):
+        raise ValueError(f"{name} diagnostics must match its CIFS endpoint")
+    if attempt.get("status") == "passed" and (
+        attempt.get("cause") is not None or any(item.get("class") is not None or item.get("cause") is not None
+                                                for item in diagnostics)
+    ):
+        raise ValueError(f"{name} success contradicts CIFS failure evidence")
 
 
 def validate_operation_evidence(report, profiles, deferred):
@@ -292,13 +318,7 @@ def validate_operation_evidence(report, profiles, deferred):
         if version == 4 and name == "nfs40.delete" and latest.get(name, {}).get("status") == "passed":
             raise ValueError("nfs40.delete cannot retry after confirmed success")
         if version == 4 and name.startswith("cifs."):
-            if name not in CIFS_OPERATIONS:
-                raise ValueError("unexpected CIFS operation")
-            role = name.rsplit(".", 1)[1]
-            if attempt.get("endpoints") != [f"cifs_fas2750:{role}"]:
-                raise ValueError(f"{name} must match its CIFS endpoint")
-            if name.startswith("cifs.delete.") and cifs_cleanup_blocked(attempt):
-                raise ValueError("CIFS cleanup blocked by a previous refusal")
+            validate_cifs_attempt(attempt)
         latest[name] = attempt
 
     required = {

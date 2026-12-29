@@ -751,7 +751,8 @@ The public report takes `cifs.share` from this receipt. Each CIFS endpoint's
 `source_cifs_share` or `destination_cifs_share` and its environment fingerprint
 must match that share. Each v4 prepare and claim attempt must identify the
 source endpoint, verification must identify the destination, and each
-delete or read-only confirmation must identify its own role.
+delete or read-only confirmation must identify its own role. Diagnostic
+events must match that role and its server.
 Non-CIFS endpoints must omit CIFS share fields and
 fingerprints, including every endpoint in deferred runs. The driver records
 the create intent before sending the request and the acknowledged exclusive
@@ -776,7 +777,9 @@ reconciler stops CIFS cleanup on both endpoints. The block survives manual
 and automatic retries. For v4, publication also rejects a blocked private
 receipt. Both publication and independent validation check all delete and
 read-only confirmation attempts for permanent refusals, even when the last
-attempt passed. A missing account, blank password or mismatched
+attempt passed. The driver marks a local ownership mismatch with
+`OwnershipConflict` so an existing directory after a late write can still
+be retried. A missing account, blank password or mismatched
 account and share yields `InvalidInput`. A valid pair for a different share
 fails receipt verification. In either case correct the configuration and
 retry with the original receipt.
