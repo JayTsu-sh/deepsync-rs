@@ -486,8 +486,10 @@ impl ScanDatabaseExecution {
             return;
         }
         let error = match result {
-            Ok(Ok(1)) => return self.recovered(id).await,
-            Ok(Ok(_)) => DatabaseError::ClusterProbeIncomplete,
+            Ok(Ok(value)) => match serving::check_coverage(value) {
+                Ok(()) => return self.recovered(id).await,
+                Err(error) => error,
+            },
             Ok(Err(error)) => DatabaseError::from(error),
             Err(source) => DatabaseError::ProbeTimeout { source },
         };

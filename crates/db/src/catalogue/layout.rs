@@ -1,6 +1,6 @@
 //! 通用目录的部署差异：业务查询复用同一投影，集群 DDL 和物理表名只在这里出现。
 
-use clickhouse::Client;
+use clickhouse::{Client, sql::Bind};
 use std::collections::HashSet;
 use tokio::sync::MutexGuard;
 use uuid::Uuid;
@@ -252,7 +252,7 @@ impl ClickHouseDatabase {
             return Ok(());
         };
         let temporary = matches!(engine, CatalogueEngine::Temporary);
-        if !temporary && self.catalogue_ready(table).await? {
+        if !temporary && self.catalogue_ready(table, engine).await? {
             return Ok(());
         }
         let [local, public] = cluster.create_statements(table, columns, order, engine, identity)?;
@@ -274,25 +274,30 @@ impl ClickHouseDatabase {
         Ok(())
     }
 
-    async fn catalogue_ready(&self, table: &str) -> Result<bool> {
+    async fn catalogue_ready(&self, table: &str, engine: CatalogueEngine) -> Result<bool> {
         let Some(cluster) = &self.catalogue_cluster else {
             return Ok(false);
         };
+        // 以建表时的 SQL 字面量核对完整分片键。作业名称中的空格与引号不能被归一化掉。
+        let mut job = String::new();
+        cluster.job_id.write(&mut job).map_err(DatabaseError::ConfigError)?;
         let expected = format!(
-            "Distributed('{}','{}','__catalogue_{table}',",
+            "Distributed('{}', '{}', '__catalogue_{table}', cityHash64({job}))",
             cluster.cluster, cluster.database
         );
+        let local = format!("__catalogue_{table}");
         let query = serving::metadata(
             &self.sync_client,
             &cluster.cluster,
-            "view(SELECT countIf(name=? AND startsWith(engine,'Replicated')) AS local_n,
-             countIf(name=?) AS routes, countIf(name=? AND (engine!='Distributed' OR
-             NOT startsWith(replaceAll(replaceAll(engine_full,' ',''),'`',''),?))) AS wrong
+            "view(SELECT countIf(name=?) AS local_n, countIf(name=?) AS routes,
+                countIf((name=? AND engine!=?) OR (name=? AND engine_full!=?)) AS wrong
              FROM system.tables WHERE database=?)",
             "toUInt8(covered),length(cfg),count(),sum(local_n),sum(routes),sum(wrong)",
         )
-        .bind(format!("__catalogue_{table}"))
+        .bind(&local)
         .bind(table)
+        .bind(&local)
+        .bind(engine.name(true))
         .bind(table)
         .bind(expected)
         .bind(&cluster.database);

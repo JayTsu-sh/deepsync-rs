@@ -23,8 +23,9 @@ pub(crate) fn metadata(client: &Client, cluster: &str, source: &str, projection:
             .query(&format!(
             "WITH (SELECT arraySort(groupArray((shard_num, replica_num))) FROM system.clusters WHERE cluster=?) AS cfg,
          groupUniqArray(toUInt64(_shard_num)) AS live,
-         (length(cfg)>0 AND uniqExact(serverUUID())=count() AND length(live)=count()
-          AND arrayAll(s -> 2*arrayCount(i -> cfg[i].1=s AND has(live,i), arrayEnumerate(cfg))
+         if(uniqExact(serverUUID())!=count() OR length(live)!=count()
+          OR arrayExists(i -> i=0 OR i>length(cfg),live), 2,
+          length(cfg)>0 AND arrayAll(s -> 2*arrayCount(i -> cfg[i].1=s AND has(live,i), arrayEnumerate(cfg))
                        > arrayCount(x -> x.1=s,cfg), arrayDistinct(cfg.1))) AS covered
          SELECT {projection} FROM clusterAllReplicas(?, {source})"
         ))
@@ -37,13 +38,22 @@ pub(crate) fn probe(client: &Client, cluster: &str) -> Query {
     metadata(client, cluster, "system.one", "toUInt8(covered)")
 }
 
+/// 1 表示逐片多数，0 表示覆盖不足，2 表示配置成员与实际实例不能一一对应。
+pub(super) fn check_coverage(value: u8) -> Result<()> {
+    match value {
+        1 => Ok(()),
+        0 => Err(DatabaseError::ClusterProbeIncomplete),
+        _ => Err(DatabaseError::ConfigError(
+            "ClickHouse cluster has duplicate or invalid member identities".into(),
+        )),
+    }
+}
+
 /// 解析覆盖结果也属于读取尝试，避免无多数派的 HTTP 200 重置故障窗口。
 pub(crate) async fn checked<T: RowOwned + RowRead>(query: Query, covered: fn(&T) -> u8) -> Result<T> {
     read_quorum(query, |request| async move {
         let result = request.fetch_one::<T>().await?;
-        if covered(&result) != 1 {
-            return Err(DatabaseError::ClusterProbeIncomplete);
-        }
+        check_coverage(covered(&result))?;
         Ok(result)
     })
     .await
@@ -89,8 +99,8 @@ pub(crate) async fn await_replica(client: &Client, cluster: &str, database: &str
     )
     .bind(database)
     .bind(table);
-    let started = Instant::now();
-    loop {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while Instant::now() < deadline {
         let (_, rows, ready): (u8, u64, u64) = checked::<(u8, u64, u64)>(query.clone(), |row| row.0).await?;
         if rows != 1 {
             return Err(DatabaseError::ClusterTableIncomplete { table: table.into() });
@@ -98,11 +108,10 @@ pub(crate) async fn await_replica(client: &Client, cluster: &str, database: &str
         if ready == 1 {
             return Ok(());
         }
-        if started.elapsed() >= Duration::from_secs(30) {
-            return Err(DatabaseError::ReplicaNotReady { table: table.into() });
-        }
-        scan_retry_delay(Duration::from_millis(100)).await?;
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        scan_retry_delay(remaining.min(Duration::from_millis(100))).await?;
     }
+    Err(DatabaseError::ReplicaNotReady { table: table.into() })
 }
 
 #[cfg(test)]
@@ -112,6 +121,17 @@ mod tests {
         Compression,
         test::{Mock, handlers},
     };
+
+    #[tokio::test]
+    async fn duplicate_server_identity_is_a_permanent_configuration_error() {
+        let mock = Mock::new();
+        let client = Client::default()
+            .with_url(mock.url())
+            .with_validation(false)
+            .with_compression(Compression::None);
+        mock.add(handlers::provide([2u8]));
+        assert!(matches!(ping(&client, "c").await, Err(DatabaseError::ConfigError(_))));
+    }
 
     #[tokio::test]
     async fn only_replication_lag_retries_in_the_queue_wait_loop() -> Result<()> {
