@@ -1,6 +1,7 @@
 //! 一次扫描内共享的连通性恢复窗口；探测入口可达不等于失败操作已恢复。
 #[cfg(test)]
 mod tests;
+use super::serving;
 use crate::{
     ClickHouseConfig, DatabaseError, Result,
     execution::transport::{ScanHttpCancellation, build_client},
@@ -512,13 +513,10 @@ impl ScanDatabaseExecution {
     fn probe_query(&self) -> Query {
         match &self.inner.probe_cluster {
             None => self.inner.probe.query("SELECT 1"),
-            Some(cluster) => {
-                // 当前快照发布使用全节点 DDL，任务最终确认本就要求全部配置节点可达。
-                // 这里只读 system.one，不向业务表写探测数据；失败操作仍有独立 ticket。
-                // 标量子查询保留 Nullable，必须消除空值标记再按 RowBinary UInt8 读取。
-                self.inner.probe.query("SELECT ifNull(toUInt8((SELECT count() FROM clusterAllReplicas(?,system.one))=(SELECT count() FROM system.clusters WHERE cluster=?)),toUInt8(0)) SETTINGS skip_unavailable_shards=0,connect_timeout_with_failover_ms=250,receive_timeout=1,send_timeout=1,max_execution_time=1")
-                    .bind(cluster).bind(cluster)
-            }
+            Some(cluster) => serving::probe(&self.inner.probe, cluster)
+                .with_option("receive_timeout", "1")
+                .with_option("send_timeout", "1")
+                .with_option("max_execution_time", "1"),
         }
     }
 }

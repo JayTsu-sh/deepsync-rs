@@ -8,7 +8,7 @@ use tokio::sync::OnceCell;
 use tracing::debug;
 
 use super::{CatalogueLifecycle, ClickHouseDatabase, ClusterCatalogue};
-use crate::execution::{ScanQueryCancellation, read::QuorumRead};
+use crate::execution::{ScanQueryCancellation, read::QuorumRead, serving};
 use crate::{config::ClickHouseConfig, error::Result, execution::base_client, scan::ScanStore};
 
 impl ClickHouseDatabase {
@@ -107,9 +107,13 @@ fn catalogue_clients(cluster: Option<&ClusterCatalogue>, client: Client) -> (Cli
 }
 
 impl ClickHouseDatabase {
-    /// 通过 SELECT 1 测试连接
+    /// 集群按分片校验多数派，单机探测入口连接。
     pub async fn ping(&self) -> Result<()> {
-        self.sync_client.query("SELECT 1").fetch_quorum_one::<u8>().await?;
+        if let Some(cluster) = self.connection_config.cluster_name()? {
+            serving::ping(&self.sync_client, cluster).await?;
+        } else {
+            self.sync_client.query("SELECT 1").fetch_quorum_one::<u8>().await?;
+        }
 
         debug!("ClickHouse connection established successfully");
         Ok(())

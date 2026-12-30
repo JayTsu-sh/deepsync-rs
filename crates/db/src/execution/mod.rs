@@ -5,6 +5,7 @@ use clickhouse::Client;
 pub(crate) mod commit;
 mod monitor;
 mod quorum;
+pub(crate) mod serving;
 pub use monitor::DatabaseExecutionMonitor;
 pub(crate) use quorum::WriteQuorum;
 pub(crate) mod queries;

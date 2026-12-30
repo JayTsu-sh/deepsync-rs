@@ -9,9 +9,9 @@ use super::ClickHouseDatabase;
 use super::lifecycle::CopyFactRange;
 use crate::config::ClickHouseConfig;
 use crate::error::{DatabaseError, Result};
-use crate::execution::WriteQuorum;
 use crate::execution::queries::{ScanExecute, check_scan_cancellation};
 use crate::execution::read::QuorumRead;
+use crate::execution::{WriteQuorum, serving};
 use crate::schema::identifier;
 use crate::schema::records::ExcludeRecord;
 
@@ -77,6 +77,7 @@ impl ClusterCatalogue {
             .with_option("skip_unavailable_shards", "0")
             .with_option("distributed_product_mode", "global")
             .with_option("distributed_ddl_task_timeout", "60")
+            .with_option("distributed_ddl_output_mode", "throw")
     }
 
     fn local(table: &str) -> Result<String> {
@@ -251,8 +252,8 @@ impl ClickHouseDatabase {
             return Ok(());
         };
         let temporary = matches!(engine, CatalogueEngine::Temporary);
-        if !temporary {
-            self.validate_catalogue_frontend(table).await?;
+        if !temporary && self.catalogue_ready(table).await? {
+            return Ok(());
         }
         let [local, public] = cluster.create_statements(table, columns, order, engine, identity)?;
         check_scan_cancellation()?;
@@ -273,30 +274,40 @@ impl ClickHouseDatabase {
         Ok(())
     }
 
-    async fn validate_catalogue_frontend(&self, table: &str) -> Result<()> {
+    async fn catalogue_ready(&self, table: &str) -> Result<bool> {
         let Some(cluster) = &self.catalogue_cluster else {
-            return Ok(());
+            return Ok(false);
         };
-        let engines = self
-            .sync_client
-            .query("SELECT engine, engine_full FROM clusterAllReplicas(?, system.tables) WHERE database=? AND name=?")
-            .bind(&cluster.cluster)
-            .bind(&cluster.database)
-            .bind(table)
-            .fetch_quorum_all::<(String, String)>()
-            .await?;
         let expected = format!(
             "Distributed('{}','{}','__catalogue_{table}',",
             cluster.cluster, cluster.database
         );
-        if engines.iter().any(|(engine, definition)| {
-            engine != "Distributed" || !definition.replace([' ', '`'], "").starts_with(&expected)
-        }) {
+        let query = serving::metadata(
+            &self.sync_client,
+            &cluster.cluster,
+            "view(SELECT countIf(name=? AND startsWith(engine,'Replicated')) AS local_n,
+             countIf(name=?) AS routes, countIf(name=? AND (engine!='Distributed' OR
+             NOT startsWith(replaceAll(replaceAll(engine_full,' ',''),'`',''),?))) AS wrong
+             FROM system.tables WHERE database=?)",
+            "toUInt8(covered),length(cfg),count(),sum(local_n),sum(routes),sum(wrong)",
+        )
+        .bind(format!("__catalogue_{table}"))
+        .bind(table)
+        .bind(table)
+        .bind(expected)
+        .bind(&cluster.database);
+        let (_, configured, live, physical, routes, wrong) =
+            serving::checked::<(u8, u64, u64, u64, u64, u64)>(query, |row| row.0).await?;
+        if wrong != 0 {
             return Err(DatabaseError::ConfigError(format!(
                 "ClickHouse cluster catalogue {table} already exists with a different layout or route; use a separate database or migrate it before enabling cluster mode"
             )));
         }
-        Ok(())
+        let complete = physical == live && routes == live;
+        if !complete && live != configured {
+            return Err(DatabaseError::ClusterTableIncomplete { table: table.into() });
+        }
+        Ok(complete)
     }
 
     pub(super) fn catalogue_storage_table(&self, table: &str) -> Result<String> {
@@ -343,9 +354,10 @@ impl ClickHouseDatabase {
             let on_cluster = cluster.on_cluster()?;
             check_scan_cancellation()?;
             let mut writes = self.generation_lifecycle.writes.lock().await;
-            // 删除可部分生效。只撤销目标表的证明，清理本身不依赖拓扑查询。
+            // 删除可部分生效。只撤销目标表的证明。
             writes.verified.remove(table);
             for name in [public, local] {
+                serving::require_all(&self.sync_client, &cluster.cluster).await?;
                 self.sync_client
                     .query(&format!("DROP TABLE IF EXISTS {name} {on_cluster} SYNC"))
                     .execute_scan()

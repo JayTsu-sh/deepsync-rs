@@ -73,13 +73,13 @@ async fn binding_requires_database_and_configured_cluster_even_without_scan_layo
     let mock = Mock::new();
     let mut config = mock_config(&mock);
     mock.add(handlers::provide([1u64]));
-    mock.add(handlers::provide([0u64]));
+    mock.add(handlers::provide([0u8]));
     assert!(matches!(
         ScanStore::preflight_binding(&config, "job", false)?.await,
-        Err(DatabaseError::ConfigError(_))
+        Err(DatabaseError::ClusterProbeIncomplete)
     ));
     mock.add(handlers::provide([1u64]));
-    mock.add(handlers::provide([6u64]));
+    mock.add(handlers::provide([1u8]));
     ScanStore::preflight_binding(&config, "job", false)?.await?;
 
     config.mode = ClickHouseMode::Single;
@@ -97,10 +97,10 @@ async fn binding_requires_database_and_configured_cluster_even_without_scan_layo
 async fn cluster_ping_checks_connectivity_and_membership_in_one_request() -> Result<()> {
     let mock = Mock::new();
     let store = mock_schema_store(&mock)?;
-    mock.add(handlers::provide([6u64]));
+    mock.add(handlers::provide([1u8]));
     store.ping().await?;
-    mock.add(handlers::provide([0u64]));
-    assert!(matches!(store.ping().await, Err(DatabaseError::ConfigError(_))));
+    mock.add(handlers::provide([0u8]));
+    assert!(matches!(store.ping().await, Err(DatabaseError::ClusterProbeIncomplete)));
     Ok(())
 }
 

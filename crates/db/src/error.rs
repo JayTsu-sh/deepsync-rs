@@ -86,8 +86,14 @@ pub enum DatabaseError {
     },
     #[error("Notification archive batch exceeds bounds: records={records}, payload_bytes={bytes}")]
     NotificationBatchTooLarge { records: usize, bytes: usize },
-    #[error("ClickHouse probe could not reach all nodes required by scan snapshot publication")]
+    #[error("ClickHouse could not confirm a majority of configured replicas in every shard")]
     ClusterProbeIncomplete,
+    #[error("ClickHouse operation requires all configured replicas to respond")]
+    ClusterMembersMissing,
+    #[error("ClickHouse table {table} is missing on a responding replica")]
+    ClusterTableIncomplete { table: String },
+    #[error("ClickHouse replication for {table} did not catch up before the deadline")]
+    ReplicaNotReady { table: String },
     #[error("ClickHouse connectivity monitor ended unexpectedly")]
     ConnectivityMonitorStopped,
     #[error("ClickHouse scan request failed: {source}")]

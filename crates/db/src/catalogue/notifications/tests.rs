@@ -68,7 +68,7 @@ async fn notification_ddl_invalidates_cached_single_replica_registration() -> Re
             mock.add(handlers::provide([(1u64, 1u64, 1u64, 1u64, 0u64)]));
             write.client(&database.sync_client, "state").await?;
         }
-        mock.add(handlers::provide(Vec::<(String, String)>::new()));
+        mock.add(handlers::provide([(1u8, 1u64, 1u64, 0u64, 0u64, 0u64)]));
         let local = mock.add(handlers::record_ddl());
         let public = mock.add(handlers::record_ddl());
         mock.add(handlers::provide([(1u64, 1u64)]));
@@ -125,8 +125,10 @@ async fn single_replica_writes_require_registration_for_the_target_on_every_shar
     mock.add(handlers::provide([(2u64, 2u64, 2u64, 2u64, 1u64)]));
     assert!(write.client(&database.sync_client, "base").await.is_err());
     drop(write);
-    mock.add(handlers::record_ddl());
-    mock.add(handlers::record_ddl());
+    for _ in 0..2 {
+        mock.add(handlers::provide([(1u8, 1u8)]));
+        mock.add(handlers::record_ddl());
+    }
     database.drop_catalogue_table("state").await?;
     mock.add(handlers::provide([(2u64, 1u64, 1u64, 1u64, 0u64)]));
     let mut write = database.catalogue_write_guard().await;
@@ -135,11 +137,13 @@ async fn single_replica_writes_require_registration_for_the_target_on_every_shar
 }
 
 #[tokio::test]
-async fn drop_needs_no_quorum_probe_and_temporary_tables_reuse_topology() -> Result<()> {
+async fn drop_checks_all_members_and_temporary_tables_reuse_topology() -> Result<()> {
     let mock = Mock::new();
     let database = mocked_catalogue(&mock, Some("solo".into()))?;
     for table in ["exclude_a", "exclude_b"] {
+        mock.add(handlers::provide([(1u8, 1u8)]));
         let public = mock.add(handlers::record_ddl());
+        mock.add(handlers::provide([(1u8, 1u8)]));
         let local = mock.add(handlers::record_ddl());
         database.drop_catalogue_table(table).await?;
         assert!(public.query().await.contains("DROP TABLE IF EXISTS"));
@@ -635,5 +639,104 @@ async fn real_archive_reopens_beyond_memory_limit_and_late_inserts_cannot_revoke
         .await?;
     assert_eq!(raw, exact);
     println!("durable_errors=1024 replay_duplicates=0 late_insert_ack_regressions=0 exact_final_payload=verified");
+    Ok(())
+}
+
+#[tokio::test]
+async fn degraded_catalogue_reuses_only_complete_matching_routes() -> Result<()> {
+    for (covered, physical, routes, wrong, ready) in [
+        (1u8, 4u64, 4u64, 0u64, true),
+        (0, 4, 4, 0, false),
+        (1, 3, 4, 0, false),
+        (1, 4, 3, 0, false),
+        (1, 4, 4, 1, false),
+    ] {
+        let mock = Mock::new();
+        let database = mocked_catalogue(&mock, Some("clickhouse".into()))?;
+        mock.add(handlers::provide([(covered, 6u64, 4u64, physical, routes, wrong)]));
+        // 没有为 CREATE 安装 handler，缺表时不能向只有部分响应的集群补建永久表。
+        let result = database.ensure_notification_archive().await;
+        if ready {
+            result?;
+        } else if covered == 1 && wrong == 0 {
+            assert!(matches!(result, Err(DatabaseError::ClusterTableIncomplete { .. })));
+        } else if wrong > 0 {
+            assert!(matches!(result, Err(DatabaseError::ConfigError(_))));
+        } else {
+            assert!(matches!(result, Err(DatabaseError::ClusterProbeIncomplete)));
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn permanent_drop_refuses_partial_membership_before_any_ddl() -> Result<()> {
+    for copy in [true, false] {
+        let mock = Mock::new();
+        let database = mocked_catalogue(&mock, Some("cluster".into()))?;
+        mock.add(handlers::provide([(1u8, 0u8)]));
+        assert!(matches!(
+            database.clear_task_catalogue(copy).await,
+            Err(DatabaseError::ClusterMembersMissing)
+        ));
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn permanent_drop_rechecks_members_before_physical_table() -> Result<()> {
+    let mock = Mock::new();
+    let database = mocked_catalogue(&mock, Some("cluster".into()))?;
+    mock.add(handlers::provide([(1u8, 1u8)]));
+    let first = mock.add(handlers::record_ddl());
+    mock.add(handlers::provide([(1u8, 0u8)]));
+    assert!(matches!(
+        database.drop_catalogue_table("state").await,
+        Err(DatabaseError::ClusterMembersMissing)
+    ));
+    assert!(first.query().await.contains("DROP TABLE IF EXISTS"));
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "仅供 tests/lab/clickhouse_degraded_local.py 的六实例回环集群调用"]
+async fn isolated_membership_and_catalogue_drop() -> Result<()> {
+    let database = env::var("LAB_CH_DATABASE").unwrap();
+    assert!(
+        database.starts_with("isolated_")
+            && database.len() == 41
+            && database[9..].bytes().all(|b| b.is_ascii_hexdigit())
+    );
+    let config = ClickHouseConfig {
+        path_shard_dsns: None,
+        mode: ClickHouseMode::Cluster,
+        cluster: Some("notification_cluster".into()),
+        dsn: "http://127.0.0.1:28123".into(),
+        database,
+        username: "default".into(),
+        password: None,
+        dial_timeout: 1,
+        read_timeout: 8,
+    };
+    let db = ClickHouseDatabase::new(&config, "probe")?;
+    match env::var("LAB_CH_STAGE").unwrap().as_str() {
+        "healthy" => {
+            db.ping().await?;
+            db.ensure_notification_archive().await?;
+        }
+        "offline" => {
+            db.ping().await?;
+            db.ensure_notification_archive().await?;
+            assert!(matches!(
+                db.clear_task_catalogue(false).await,
+                Err(DatabaseError::ClusterMembersMissing)
+            ));
+        }
+        "restored" => {
+            db.clear_task_catalogue(false).await?;
+        }
+        "minority" => assert!(matches!(db.ping().await, Err(DatabaseError::ClusterProbeIncomplete))),
+        stage => panic!("unknown stage {stage}"),
+    }
     Ok(())
 }

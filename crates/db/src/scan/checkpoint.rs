@@ -6,8 +6,8 @@ mod tests;
 use crate::execution::queries::{
     ScanExecute, check_scan_cancellation, current_execution, job_query_prefix, scan_retry_delay,
 };
-use crate::execution::read::QuorumRead;
 use crate::execution::{ScanDatabaseExecution, queries::execute_request, recovery::RequestSafety};
+use crate::execution::{read::QuorumRead, serving};
 use crate::scan::ScanResumeState;
 use crate::{ClickHouseConfig, DatabaseError, Result, execution::base_client, schema::identifier};
 use clickhouse::{
@@ -145,8 +145,8 @@ impl ScanCuts {
     }
 
     async fn synchronize(&self, table: &str) -> Result<()> {
-        if self.cluster.is_some() {
-            self.client
+        if let Some(cluster) = &self.cluster {
+            serving::active_ddl(&self.client)
                 .query(&format!(
                     "SYSTEM SYNC REPLICA{} {} LIGHTWEIGHT",
                     self.on_cluster()?,
@@ -154,6 +154,7 @@ impl ScanCuts {
                 ))
                 .execute_scan()
                 .await?;
+            serving::await_replica(&self.client, cluster, &self.database, table).await?;
         }
         Ok(())
     }

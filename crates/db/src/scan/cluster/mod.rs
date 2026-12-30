@@ -1,7 +1,7 @@
 //! 共享表的集群扫描存储。所有读写在这里绑定 job_id，业务层不拼接集群 SQL。
-use crate::execution::WriteQuorum;
 use crate::execution::queries::{ScanExecute, check_scan_cancellation, scan_retry_delay};
 use crate::execution::read::QuorumRead;
+use crate::execution::{WriteQuorum, serving};
 use crate::execution::{
     queries::{execute_request, execution_active, idempotent_insert_client},
     recovery::RequestSafety,
@@ -213,19 +213,7 @@ impl ClusterScanStore {
     }
 
     pub(crate) async fn ping(&self) -> Result<()> {
-        // 集群配置查询本身已经验证连接，执行中的故障探测仍由独立监控负责。
-        let count: u64 = self
-            .client
-            .query("SELECT count() FROM system.clusters WHERE cluster=?")
-            .bind(&self.cluster)
-            .fetch_quorum_one()
-            .await?;
-        if count == 0 {
-            return Err(DatabaseError::ConfigError(
-                "Configured ClickHouse cluster does not exist".into(),
-            ));
-        }
-        Ok(())
+        serving::ping(&self.client, &self.cluster).await
     }
 
     /// 临时键与基线采用相同的分片规则，保证相同路径的版本共置。

@@ -1,0 +1,140 @@
+//! 只对元数据广播允许跳过失联实例。业务读写始终使用部署的完整集群。
+use super::{queries::scan_retry_delay, read::read_quorum};
+use crate::{DatabaseError, Result};
+use clickhouse::{Client, RowOwned, RowRead, query::Query};
+use std::time::Duration;
+use tokio::time::Instant;
+
+/// 元数据广播每个目标只尝试一次。断电导致 TCP 静默时，默认三次连接重试会耗尽排空预算。
+fn broadcast(query: Query) -> Query {
+    query
+        .with_option("skip_unavailable_shards", "1")
+        .with_option("connect_timeout_with_failover_ms", "200")
+        .with_option("connect_timeout_with_failover_secure_ms", "200")
+        .with_option("connections_with_failover_max_tries", "1")
+}
+
+/// 每个实例必须返回一行，空表也要用无 GROUP BY 的聚合返回零。
+/// `clusterAllReplicas` 的 `_shard_num` 是展开后的序号，不能当成业务分片号。
+/// 使用同一次查询的响应集合校验覆盖，禁止用先前成功的探针为本次空结果背书。
+pub(crate) fn metadata(client: &Client, cluster: &str, source: &str, projection: &str) -> Query {
+    broadcast(
+        client
+            .query(&format!(
+            "WITH (SELECT arraySort(groupArray((shard_num, replica_num))) FROM system.clusters WHERE cluster=?) AS cfg,
+         groupUniqArray(toUInt64(_shard_num)) AS live,
+         (length(cfg)>0 AND uniqExact(serverUUID())=count() AND length(live)=count()
+          AND arrayAll(s -> 2*arrayCount(i -> cfg[i].1=s AND has(live,i), arrayEnumerate(cfg))
+                       > arrayCount(x -> x.1=s,cfg), arrayDistinct(cfg.1))) AS covered
+         SELECT {projection} FROM clusterAllReplicas(?, {source})"
+        ))
+            .bind(cluster)
+            .bind(cluster),
+    )
+}
+
+pub(crate) fn probe(client: &Client, cluster: &str) -> Query {
+    metadata(client, cluster, "system.one", "toUInt8(covered)")
+}
+
+/// 解析覆盖结果也属于读取尝试，避免无多数派的 HTTP 200 重置故障窗口。
+pub(crate) async fn checked<T: RowOwned + RowRead>(query: Query, covered: fn(&T) -> u8) -> Result<T> {
+    read_quorum(query, |request| async move {
+        let result = request.fetch_one::<T>().await?;
+        if covered(&result) != 1 {
+            return Err(DatabaseError::ClusterProbeIncomplete);
+        }
+        Ok(result)
+    })
+    .await
+}
+
+pub(crate) async fn ping(client: &Client, cluster: &str) -> Result<()> {
+    checked(probe(client, cluster), |value| *value).await?;
+    Ok(())
+}
+
+/// 对永久对象的操作要在入队前确认全部成员。执行中的失联仍由严格 DDL 等待上报。
+pub(crate) async fn require_all(client: &Client, cluster: &str) -> Result<()> {
+    let query = metadata(
+        client,
+        cluster,
+        "system.one",
+        "toUInt8(covered),toUInt8(count()=length(cfg))",
+    );
+    let (_, full): (u8, u8) = checked::<(u8, u8)>(query, |row| row.0).await?;
+    if full != 1 {
+        return Err(DatabaseError::ClusterMembersMissing);
+    }
+    Ok(())
+}
+
+/// 仅用于可安全延迟的同步、执行独占对象或有代次边界的变更。
+pub(crate) fn active_ddl(client: &Client) -> Client {
+    client
+        .clone()
+        .with_option("distributed_ddl_output_mode", "throw_only_active")
+}
+
+/// 复制追赶与网络故障分别计时。缺少多数派时直接交给读取的恢复域。
+pub(crate) async fn await_replica(client: &Client, cluster: &str, database: &str, table: &str) -> Result<()> {
+    let query = metadata(
+        client,
+        cluster,
+        "view(SELECT count() AS n, countIf(NOT is_readonly AND NOT is_session_expired
+          AND active_replicas*2>total_replicas AND (log_pointer>log_max_index OR log_max_index=0)
+          AND inserts_in_queue=0 AND part_mutations_in_queue=0) AS ready
+          FROM system.replicas WHERE database=? AND table=?)",
+        "toUInt8(covered),min(n),min(ready)",
+    )
+    .bind(database)
+    .bind(table);
+    let started = Instant::now();
+    loop {
+        let (_, rows, ready): (u8, u64, u64) = checked::<(u8, u64, u64)>(query.clone(), |row| row.0).await?;
+        if rows != 1 {
+            return Err(DatabaseError::ClusterTableIncomplete { table: table.into() });
+        }
+        if ready == 1 {
+            return Ok(());
+        }
+        if started.elapsed() >= Duration::from_secs(30) {
+            return Err(DatabaseError::ReplicaNotReady { table: table.into() });
+        }
+        scan_retry_delay(Duration::from_millis(100)).await?;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clickhouse::{
+        Compression,
+        test::{Mock, handlers},
+    };
+
+    #[tokio::test]
+    async fn only_replication_lag_retries_in_the_queue_wait_loop() -> Result<()> {
+        let mock = Mock::new();
+        let client = Client::default()
+            .with_url(mock.url())
+            .with_validation(false)
+            .with_compression(Compression::None);
+        mock.add(handlers::provide([(1u8, 1u64, 0u64)]));
+        mock.add(handlers::provide([(1u8, 1u64, 1u64)]));
+        await_replica(&client, "c", "d", "t").await?;
+        mock.add(handlers::provide([(1u8, 0u64, 0u64)]));
+        assert!(matches!(
+            await_replica(&client, "c", "d", "t").await,
+            Err(DatabaseError::ClusterTableIncomplete { .. })
+        ));
+        mock.add(handlers::provide([(0u8, 1u64, 1u64)]));
+        assert!(matches!(
+            await_replica(&client, "c", "d", "t").await,
+            Err(DatabaseError::ClusterProbeIncomplete)
+        ));
+        assert!(!DatabaseError::ClusterMembersMissing.is_transient_connectivity_failure());
+        assert!(!DatabaseError::ReplicaNotReady { table: "t".into() }.is_transient_connectivity_failure());
+        Ok(())
+    }
+}
