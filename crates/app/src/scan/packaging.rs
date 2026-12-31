@@ -1,7 +1,7 @@
 use super::source::WalkOptions;
 use chrono::NaiveDate;
 use data_mover::DslTraversalFilter;
-use data_mover::model::{EntryKind, MetadataObservations, MetadataRequirements};
+use data_mover::model::{EntryKind, MetadataObservations, MetadataRequirements, TimestampFields};
 use data_mover::traversal::{TraversalCandidate, TraversalDecision, TraversalFilter};
 /// 打包选择属于产品层；遍历仍由上游按页执行，在选中目录处停止下钻。
 #[derive(Debug)]
@@ -64,6 +64,9 @@ impl TraversalFilter for PackageFilter {
     fn required_metadata(&self) -> MetadataRequirements {
         self.dsl.required_metadata()
     }
+    fn required_timestamp_fields(&self) -> TimestampFields {
+        self.dsl.required_timestamp_fields()
+    }
     fn decide(&self, candidate: &TraversalCandidate<'_>) -> TraversalDecision {
         let mut decision = self.dsl.decide(candidate);
         let is_dir = candidate.kind == EntryKind::Directory;
@@ -92,4 +95,39 @@ fn date_name(name: &str) -> bool {
                     .is_some_and(|value| NaiveDate::parse_from_str(value, format).is_ok())
             })
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use data_mover::filter::parse_filter_expression;
+
+    #[test]
+    fn package_filter_forwards_timestamp_dependencies() -> Result<(), Box<dyn std::error::Error>> {
+        for (include, exclude, expected) in [
+            (Some("modified < 7d"), None, TimestampFields::MODIFIED),
+            (
+                Some("extension == \"txt\""),
+                Some("modified > 30d"),
+                TimestampFields::MODIFIED,
+            ),
+            (None, Some("modified > 30d"), TimestampFields::MODIFIED),
+            (Some("extension == \"txt\""), None, TimestampFields::NONE),
+        ] {
+            let options = WalkOptions {
+                packaged: true,
+                match_expressions: include.map(parse_filter_expression).transpose()?,
+                exclude_expressions: exclude.map(parse_filter_expression).transpose()?,
+                ..WalkOptions::default()
+            };
+            let filter = PackageFilter::new(&options);
+            assert_eq!(
+                filter.required_timestamp_fields(),
+                expected,
+                "{include:?} / {exclude:?}"
+            );
+            assert_eq!(filter.required_metadata(), options.dsl_filter().required_metadata());
+        }
+        Ok(())
+    }
 }
