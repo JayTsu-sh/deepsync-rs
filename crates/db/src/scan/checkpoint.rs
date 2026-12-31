@@ -164,7 +164,9 @@ impl ScanCuts {
         // 读取先按自身语义恢复；确认成功后，正常的快照构造不再消耗该读取的恢复窗口。
         self.ensure_prior_execution_quiescent().await?;
         // writer 屏障保持 working 不变；失败尝试只留下未发布的独立 UUID 快照，可整体重启。
-        execute_request(RequestSafety::IsolatedRestart, || self.capture_once()).await
+        // 同时封存两张表，包含各自的同步和复制检查。每次封存只分配一次，
+        // 避免两个并行 Future 的大小沿请求重试和扫描启动链逐层放大。
+        execute_request(RequestSafety::IsolatedRestart, || Box::pin(self.capture_once())).await
     }
 
     pub(super) async fn ensure_prior_execution_quiescent(&self) -> Result<()> {
