@@ -1,8 +1,7 @@
 //! 只对元数据广播允许跳过失联实例。业务读写始终使用部署的完整集群。
 use super::{
-    queries::{ScanExecute, check_scan_cancellation, execute_request, execution_active, scan_retry_delay},
+    queries::{ScanExecute, check_scan_cancellation, current_execution, execute_unconfirmed, scan_retry_delay},
     read::read_quorum,
-    recovery::RequestSafety,
 };
 use crate::{DatabaseError, Result};
 use clickhouse::{Client, Row, RowOwned, RowRead, query::Query};
@@ -88,25 +87,21 @@ pub(crate) async fn execute_strict(client: &Client, cluster: Option<&str>, query
         "toUInt8(covered),toUInt8(count()=length(cfg))",
     );
     let query = query.with_option("distributed_ddl_output_mode", "throw");
-    execute_request(RequestSafety::UnconfirmedWrite, || async {
+    execute_unconfirmed(|| async {
         check_scan_cancellation()?;
         // 与写请求共用一次恢复预算，不为探针启动嵌套重试。
         let proof = async {
             let (coverage, full) = guard.clone().fetch_one::<(u8, u8)>().await?;
             check_coverage(coverage)?;
             require_full(full)
+        };
+        if let Some(execution) = current_execution() {
+            execution.confirm_ddl(proof).await?;
+        } else {
+            proof.await?;
         }
-        .await;
-        if let Err(source) = proof {
-            return Err(if source.is_transient_connectivity_failure() && execution_active() {
-                DatabaseError::DdlGuardFailed {
-                    source: Box::new(source),
-                }
-            } else {
-                source
-            });
-        }
-        query.clone().execute_scan().await
+        check_scan_cancellation()?;
+        query.clone().execute().await.map_err(DatabaseError::from)
     })
     .await
 }

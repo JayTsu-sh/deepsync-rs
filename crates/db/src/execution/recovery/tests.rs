@@ -515,3 +515,48 @@ async fn strict_ddl_rechecks_members_after_refusal_and_releases_the_gate() {
     assert!(execution.recovery_started().await.is_none());
     server.stop().await;
 }
+
+#[tokio::test(start_paused = true)]
+async fn a_guard_cannot_authorize_ddl_after_the_shared_recovery_deadline() {
+    let server = Blackhole::start(false).await;
+    let execution = ScanDatabaseExecution::new(&server.config).unwrap();
+    let attempts = AtomicUsize::new(0);
+    let sent = AtomicBool::new(false);
+    let result = execution
+        .request(RequestSafety::UnconfirmedWrite, || async {
+            let attempt = attempts.fetch_add(1, Ordering::Relaxed);
+            execution
+                .confirm_ddl(async {
+                    if attempt == 0 {
+                        return Err(DatabaseError::ClusterProbeIncomplete);
+                    }
+                    sleep(RECOVERY_WINDOW).await;
+                    Ok(())
+                })
+                .await?;
+            sent.store(true, Ordering::Relaxed);
+            Ok(())
+        })
+        .await;
+    assert!(matches!(result, Err(DatabaseError::ScanRequestFailed { .. })));
+    assert_eq!(attempts.load(Ordering::Relaxed), 2);
+    assert!(!sent.load(Ordering::Relaxed));
+    assert_eq!(execution.recovery_window(), RECOVERY_WINDOW);
+    server.stop().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_stalled_guard_wakes_when_a_peer_exhausts_the_execution_window() {
+    let server = Blackhole::start(false).await;
+    let execution = ScanDatabaseExecution::new(&server.config).unwrap();
+    let guard = execution.confirm_ddl(pending());
+    let peer = async {
+        yield_now().await;
+        execution.settle_failure(DatabaseError::ClusterProbeIncomplete).await
+    };
+    let (result, failure) = tokio::join!(timeout(RECOVERY_WINDOW * 2, guard), peer);
+    assert!(matches!((result,failure),
+        (Ok(Err(DatabaseError::ScanRequestFailed {source: left})),
+         DatabaseError::ScanRequestFailed {source: right}) if Arc::ptr_eq(&left,&right)));
+    server.stop().await;
+}

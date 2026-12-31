@@ -313,6 +313,32 @@ impl ScanDatabaseExecution {
         deadline
     }
 
+    /// 探针发出时可能仍有预算，返回时却已过期。未提交的 DDL 不得越过停止信号。
+    pub(super) async fn confirm_ddl(&self, guard: impl Future<Output = Result<()>>) -> Result<()> {
+        let deadline = self.expire_if_due().await;
+        let result = select! {
+            biased;
+            // 其他并发请求也可能在探针开始后才触发整个执行的失败。
+            _ = self.failed() => None,
+            () = async { if let Some(end) = deadline { sleep_until(end).await; } }, if deadline.is_some() => None,
+            result = guard => Some(result),
+        };
+        self.expire_if_due().await;
+        if let Some(source) = self.failure() {
+            return Err(DatabaseError::ScanRequestFailed { source });
+        }
+        if self.inner.stopping.is_cancelled() {
+            return Err(DatabaseError::ScanCancelled);
+        }
+        match result {
+            Some(Err(source)) if source.is_transient_connectivity_failure() => Err(DatabaseError::DdlGuardFailed {
+                source: Box::new(source),
+            }),
+            Some(result) => result,
+            None => Err(DatabaseError::ScanCancelled),
+        }
+    }
+
     async fn before_request(&self, operation: u64) -> Result<()> {
         loop {
             let changed = self.inner.changed.notified();
