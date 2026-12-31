@@ -70,6 +70,7 @@ async fn notification_ddl_invalidates_cached_single_replica_registration() -> Re
             mock.add(handlers::provide([(1u64, 1u64, 1u64, 1u64, 0u64)]));
             write.client(&database.sync_client, "state").await?;
         }
+        mock.add(handlers::provide([(1u8, 0u64)]));
         mock.add(handlers::provide([0u64]));
         mock.add(handlers::provide([(1u8, 1u64, 1u64, 0u64, 0u64, 0u64)]));
         let local = mock.add(handlers::record_ddl());
@@ -657,6 +658,7 @@ async fn degraded_catalogue_reuses_only_complete_matching_routes() -> Result<()>
     ] {
         let mock = Mock::new();
         let database = mocked_catalogue(&mock, Some("clickhouse".into()))?;
+        mock.add(handlers::provide([(1u8, 0u64)]));
         mock.add(handlers::provide([0u64]));
         mock.add(handlers::provide([(covered, 6u64, 4u64, physical, routes, wrong)]));
         // 没有为 CREATE 安装 handler，缺表时不能向只有部分响应的集群补建永久表。
@@ -726,6 +728,22 @@ async fn isolated_membership_and_catalogue_drop() -> Result<()> {
     let mut db = ClickHouseDatabase::new(&config, "probe")?;
     let task = TaskData::new(&config, "probe")?;
     match env::var("LAB_CH_STAGE").unwrap().as_str() {
+        "job_literals" => {
+            for name in ["H`I", "F\tG", "G\nH", "L\rM", "D'E", "A\\B", "a?b", "空 格"] {
+                for _ in 0..2 {
+                    ClickHouseDatabase::new(&config, name)?
+                        .ensure_notification_archive()
+                        .await?;
+                }
+                let collision = ClickHouseDatabase::new(&config, &utils::sanitize_job_id(name))?;
+                assert!(matches!(
+                    collision.ensure_notification_archive().await,
+                    Err(DatabaseError::ConfigError(_))
+                ));
+                let original = ClickHouseDatabase::new(&config, name)?;
+                original.clear_task_catalogue(false).await?;
+            }
+        }
         "healthy" => {
             db.ping().await?;
             db.ensure_notification_archive().await?;
@@ -817,6 +835,7 @@ async fn isolated_membership_and_catalogue_drop() -> Result<()> {
 async fn incomplete_catalogue_cannot_republish_rows_left_by_interrupted_drop() -> Result<()> {
     let mock = Mock::new();
     let database = mocked_catalogue(&mock, Some("cluster".into()))?;
+    mock.add(handlers::provide([(1u8, 0u64)]));
     mock.add(handlers::provide([0u64]));
     mock.add(handlers::provide([(1u8, 6u64, 6u64, 6u64, 0u64, 0u64)]));
     mock.add(handlers::provide([(1u8, 1u8, 1u64)]));
@@ -840,6 +859,7 @@ async fn interrupted_create_retries_only_proven_empty_and_reconstructible_layout
     ] {
         let mock = Mock::new();
         let database = mocked_catalogue(&mock, Some("cluster".into()))?;
+        mock.add(handlers::provide([(1u8, 0u64)]));
         mock.add(handlers::provide([0u64]));
         mock.add(handlers::provide([(1u8, 6u64, 6u64, physical, routes, 0u64)]));
         if can_finish {
@@ -865,6 +885,7 @@ async fn interrupted_create_retries_only_proven_empty_and_reconstructible_layout
 async fn partial_create_losing_a_member_does_not_cache_readiness() -> Result<()> {
     let mock = Mock::new();
     let database = mocked_catalogue(&mock, Some("cluster".into()))?;
+    mock.add(handlers::provide([(1u8, 0u64)]));
     mock.add(handlers::provide([0u64]));
     mock.add(handlers::provide([(1u8, 6u64, 6u64, 6u64, 0u64, 0u64)]));
     mock.add(handlers::provide([(1u8, 0u8, 0u64)]));
@@ -872,6 +893,7 @@ async fn partial_create_losing_a_member_does_not_cache_readiness() -> Result<()>
         database.ensure_notification_archive().await,
         Err(DatabaseError::ClusterMembersMissing)
     ));
+    mock.add(handlers::provide([(1u8, 0u64)]));
     mock.add(handlers::provide([0u64]));
     mock.add(handlers::provide([(1u8, 6u64, 6u64, 6u64, 6u64, 0u64)]));
     tokio::try_join!(
@@ -902,11 +924,13 @@ async fn reusable_resume_batch_never_gets_uuid_cleanup_privileges() -> Result<()
 async fn only_workers_in_the_same_execution_share_a_live_archive() -> Result<()> {
     let mock = Mock::new();
     let db = mocked_catalogue(&mock, Some("cluster".into()))?;
+    mock.add(handlers::provide([(1u8, 0u64)]));
     mock.add(handlers::provide([0u64]));
     mock.add(handlers::provide([(1u8, 6u64, 6u64, 6u64, 6u64, 0u64)]));
     db.ensure_notification_archive().await?;
     let worker = db.clone();
     worker.ensure_notification_archive().await?;
+    mock.add(handlers::provide([(1u8, 0u64)]));
     mock.add(handlers::provide([1u64]));
     assert!(matches!(
         db.new_execution_scope().ensure_notification_archive().await,
@@ -919,10 +943,30 @@ async fn only_workers_in_the_same_execution_share_a_live_archive() -> Result<()>
         db.drop_catalogue_table(&db.notification_table()).await,
         Err(DatabaseError::ClusterMembersMissing)
     ));
+    mock.add(handlers::provide([(1u8, 0u64)]));
     mock.add(handlers::provide([1u64]));
     assert!(matches!(
         worker.ensure_notification_archive().await,
         Err(DatabaseError::CatalogueDdlPending { .. })
     ));
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_pending_submitter_blocks_reuse_before_the_ddl_queue_is_read() -> Result<()> {
+    let mock = Mock::new();
+    let db = mocked_catalogue(&mock, Some("cluster".into()))?;
+    let first = mock.add(handlers::record_ddl());
+    assert!(db.ensure_notification_archive().await.is_err());
+    let query = first.query().await;
+    assert!(query.contains("system.processes"), "{query}");
+    let mock = Mock::new();
+    let db = mocked_catalogue(&mock, Some("cluster".into()))?;
+    mock.add(handlers::provide([(1u8, 1u64)]));
+    let result = db.ensure_notification_archive().await;
+    assert!(
+        matches!(result, Err(DatabaseError::CatalogueDdlPending { .. })),
+        "{result:?}"
+    );
     Ok(())
 }

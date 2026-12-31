@@ -183,6 +183,7 @@ def membership(base, args, start, stop, ready):
             ).splitlines()
         )
 
+    run("job_literals")
     run("healthy")
     permanent = tables(1)
     assert len(permanent) == 4

@@ -1,6 +1,6 @@
 //! 通用目录的部署差异：业务查询复用同一投影，集群 DDL 和物理表名只在这里出现。
 
-use clickhouse::{Client, sql::Bind};
+use clickhouse::Client;
 use std::collections::HashSet;
 use tokio::{
     sync::MutexGuard,
@@ -92,6 +92,22 @@ impl ClusterCatalogue {
     }
 
     async fn check_pending_ddl(&self, client: &Client, table: &str) -> Result<()> {
+        // 旧请求可能仍在入口执行，尚未向 Keeper 排队。先检查可见提交者，
+        // 再查队列，最后核对布局。只匹配本程序使用的目标表和集群。
+        let local = format!("__catalogue_{table}");
+        let submitters = serving::metadata(
+            client, &self.cluster,
+            "view(SELECT count() AS pending FROM system.processes
+                WHERE is_initial_query AND current_database=?
+                AND (startsWith(query,'DROP TABLE ') OR startsWith(query,'CREATE TABLE ') OR startsWith(query,'TRUNCATE TABLE '))
+                AND hasAny(splitByChar(' ',replaceAll(query,'`','')), [?,?])
+                AND position(concat(replaceAll(query,'`',''),' '), ?) > 0)",
+            "toUInt8(covered),sum(pending)",
+        ).bind(&self.database).bind(table).bind(&local).bind(format!(" ON CLUSTER {} ", self.cluster));
+        let (_, pending) = serving::checked::<(u8, u64)>(submitters, |row| row.0).await?;
+        if pending != 0 {
+            return Err(DatabaseError::CatalogueDdlPending { table: table.into() });
+        }
         // 队列保存补齐库名的规范化 SQL。完整标识符匹配，不能阻塞同前缀作业和 UUID 暂存表。
         let pending = client.query(
             "SELECT count() FROM system.distributed_ddl_queue
@@ -329,11 +345,10 @@ impl ClickHouseDatabase {
         let Some(cluster) = &self.catalogue_cluster else {
             return Ok(false);
         };
-        // 以建表时的 SQL 字面量核对完整分片键。作业名称中的空格与引号不能被归一化掉。
-        let mut job = String::new();
-        cluster.job_id.write(&mut job).map_err(DatabaseError::ConfigError)?;
-        let expected = format!(
-            "Distributed('{}', '{}', '__catalogue_{table}', cityHash64({job}))",
+        // 让 ClickHouse 自己生成带括号的字符串字面量。驱动绑定用的转义与
+        // engine_full 的规范拼写不同，不能按原始 SQL 比较或删掉作业名中的字符。
+        let route_prefix = format!(
+            "Distributed('{}', '{}', '__catalogue_{table}', cityHash64",
             cluster.cluster, cluster.database
         );
         let local = format!("__catalogue_{table}");
@@ -345,7 +360,7 @@ impl ClickHouseDatabase {
                 anyIf(splitByChar('/',zookeeper_path)[5], name=?) AS keeper_id,
                 countIf((name=? AND (engine!=? OR replica_name!=getMacro('replica')
                     OR zookeeper_path!=concat(?,if(empty(?),splitByChar('/',zookeeper_path)[5],?), '/',getMacro('shard'))))
-                    OR (name=? AND engine_full!=?)) AS wrong
+                    OR (name=? AND engine_full!=concat(?,toString(tuple(?)),')'))) AS wrong
              FROM system.tables AS t LEFT JOIN
                 (SELECT database,table,zookeeper_path,replica_name FROM system.replicas WHERE database=? AND table=?) AS r
              ON t.database=r.database AND t.name=r.table
@@ -364,7 +379,8 @@ impl ClickHouseDatabase {
         .bind(stable_id.unwrap_or_default())
         .bind(stable_id.unwrap_or_default())
         .bind(table)
-        .bind(expected)
+        .bind(route_prefix)
+        .bind(&cluster.job_id)
         .bind(&cluster.database)
         .bind(&local)
         .bind(&cluster.database)
