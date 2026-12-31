@@ -388,7 +388,13 @@ impl ScanDatabaseExecution {
                     }
                     self.expire_if_due().await;
                 }
-                Err(error) => return Err(error),
+                Err(error) => {
+                    // 前几次都确认未发送，重试得到明确拒绝时不能留下阻塞其他请求的恢复票据。
+                    if first_failure.as_ref().is_some_and(|e| e.request_was_not_sent()) {
+                        self.resolve_operation(id, false).await;
+                    }
+                    return Err(error);
+                }
             }
         }
     }

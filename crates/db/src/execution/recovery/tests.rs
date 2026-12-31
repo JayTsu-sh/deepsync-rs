@@ -479,3 +479,39 @@ async fn dropping_last_shard_guard_releases_only_path_probe_failures() {
     watch.finish().await.unwrap();
     server.stop().await;
 }
+
+#[tokio::test]
+async fn strict_ddl_rechecks_members_after_refusal_and_releases_the_gate() {
+    use crate::execution::{serving, with_scan_cancellation};
+    use clickhouse::{
+        Compression,
+        test::{Mock, handlers},
+    };
+    use tokio::net::TcpListener;
+
+    let server = Blackhole::start(false).await;
+    let execution = ScanDatabaseExecution::new(&server.config).unwrap();
+    let mock = Mock::new();
+    let guard = Client::default()
+        .with_url(mock.url())
+        .with_validation(false)
+        .with_compression(Compression::None);
+    let closed = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let target = Client::default().with_url(format!("http://{}", closed.local_addr().unwrap()));
+    drop(closed);
+    mock.add(handlers::provide([(0u8, 0u8)]));
+    mock.add(handlers::provide([(1u8, 1u8)]));
+    mock.add(handlers::provide([(1u8, 0u8)]));
+    let result = with_scan_cancellation(
+        CancellationToken::new(),
+        Some(execution.clone()),
+        serving::execute_strict(&guard, Some("c"), target.query("DROP TABLE t")),
+    )
+    .await;
+    assert!(
+        matches!(result, Err(DatabaseError::ClusterMembersMissing)),
+        "{result:?}"
+    );
+    assert!(execution.recovery_started().await.is_none());
+    server.stop().await;
+}

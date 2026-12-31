@@ -1,7 +1,8 @@
 //! 只对元数据广播允许跳过失联实例。业务读写始终使用部署的完整集群。
 use super::{
-    queries::{ScanExecute, scan_retry_delay},
+    queries::{ScanExecute, check_scan_cancellation, execute_request, execution_active, scan_retry_delay},
     read::read_quorum,
+    recovery::RequestSafety,
 };
 use crate::{DatabaseError, Result};
 use clickhouse::{Client, RowOwned, RowRead, query::Query};
@@ -67,32 +68,46 @@ pub(crate) async fn ping(client: &Client, cluster: &str) -> Result<()> {
     Ok(())
 }
 
-/// 对永久对象的操作要在入队前确认全部成员。执行中的失联仍由严格 DDL 等待上报。
-pub(crate) async fn require_all(client: &Client, cluster: &str) -> Result<()> {
-    let query = metadata(
-        client,
-        cluster,
-        "system.one",
-        "toUInt8(covered),toUInt8(count()=length(cfg))",
-    );
-    let (_, full): (u8, u8) = checked::<(u8, u8)>(query, |row| row.0).await?;
+fn require_full(full: u8) -> Result<()> {
     if full != 1 {
         return Err(DatabaseError::ClusterMembersMissing);
     }
     Ok(())
 }
 
-/// 共用表名或分区可能被下一次执行复用，每条变更独立检查，不能复用排空时的成员集合。
+/// 每次重试都重新验证。探针自己出错时 DDL 一定没有发出；发送后响应不明则禁止重放。
 pub(crate) async fn execute_strict(client: &Client, cluster: Option<&str>, query: Query) -> Result<()> {
-    if let Some(cluster) = cluster {
-        require_all(client, cluster).await?;
-        query
-            .with_option("distributed_ddl_output_mode", "throw")
-            .execute_scan()
-            .await
-    } else {
-        query.execute_scan().await
-    }
+    let Some(cluster) = cluster else {
+        return query.execute_scan().await;
+    };
+    let guard = metadata(
+        client,
+        cluster,
+        "system.one",
+        "toUInt8(covered),toUInt8(count()=length(cfg))",
+    );
+    let query = query.with_option("distributed_ddl_output_mode", "throw");
+    execute_request(RequestSafety::UnconfirmedWrite, || async {
+        check_scan_cancellation()?;
+        // 与写请求共用一次恢复预算，不为探针启动嵌套重试。
+        let proof = async {
+            let (coverage, full) = guard.clone().fetch_one::<(u8, u8)>().await?;
+            check_coverage(coverage)?;
+            require_full(full)
+        }
+        .await;
+        if let Err(source) = proof {
+            return Err(if source.is_transient_connectivity_failure() && execution_active() {
+                DatabaseError::DdlGuardFailed {
+                    source: Box::new(source),
+                }
+            } else {
+                source
+            });
+        }
+        query.clone().execute_scan().await
+    })
+    .await
 }
 
 /// 每个成员即使没有匹配项也必须返回一行。缺员时不能把局部的零当作全局的零。
@@ -107,9 +122,7 @@ pub(crate) fn count_query(client: &Client, cluster: &str, source: &str) -> Query
 
 pub(crate) async fn full_count(query: Query) -> Result<u64> {
     let (_, full, count) = checked::<(u8, u8, u64)>(query, |row| row.0).await?;
-    if full != 1 {
-        return Err(DatabaseError::ClusterMembersMissing);
-    }
+    require_full(full)?;
     Ok(count)
 }
 

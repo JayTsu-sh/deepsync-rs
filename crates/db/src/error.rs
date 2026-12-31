@@ -90,6 +90,11 @@ pub enum DatabaseError {
     ClusterProbeIncomplete,
     #[error("ClickHouse operation requires all configured replicas to respond")]
     ClusterMembersMissing,
+    #[error("ClickHouse DDL was not sent because membership verification failed: {source}")]
+    DdlGuardFailed {
+        #[source]
+        source: Box<DatabaseError>,
+    },
     #[error("ClickHouse table {table} is missing on a responding replica")]
     ClusterTableIncomplete { table: String },
     #[error("ClickHouse replication for {table} did not catch up before the deadline")]
@@ -281,7 +286,9 @@ pub enum ScanPreflightFailure {
 impl DatabaseError {
     pub fn scan_preflight_failure(&self) -> ScanPreflightFailure {
         match self {
-            Self::RequestFailureInPhase { source, .. } => source.scan_preflight_failure(),
+            Self::DdlGuardFailed { source } | Self::RequestFailureInPhase { source, .. } => {
+                source.scan_preflight_failure()
+            }
             Self::ScanRequestFailed { source } | Self::ScanDatabaseUnavailable { source, .. } => {
                 source.scan_preflight_failure()
             }
@@ -310,7 +317,7 @@ impl DatabaseError {
             Self::ScanRequestFailed { source } | Self::ScanDatabaseUnavailable { source, .. } => {
                 source.diagnostic_class()
             }
-            Self::RequestFailureInPhase { source, .. } => source.diagnostic_class(),
+            Self::DdlGuardFailed { source } | Self::RequestFailureInPhase { source, .. } => source.diagnostic_class(),
             Self::ScanTerminationUnconfirmed { .. } => ("termination_unconfirmed", None),
             Self::RequestOutcomeUnconfirmed { .. } => ("request_unconfirmed", None),
             Self::ProbeTimeout { .. } => ("probe_timeout", None),
@@ -343,6 +350,7 @@ impl DatabaseError {
 
     pub(crate) fn request_was_not_sent(&self) -> bool {
         match self {
+            Self::DdlGuardFailed { .. } => true,
             Self::ScanRequestFailed { source } => source.request_was_not_sent(),
             Self::RequestFailureInPhase { source, .. } => source.request_was_not_sent(),
             Self::ClickHouseError(clickhouse::error::Error::Network(error)) => error
@@ -357,7 +365,9 @@ impl DatabaseError {
             Self::ScanRequestFailed { source } | Self::ScanDatabaseUnavailable { source, .. } => {
                 source.is_transient_connectivity_failure()
             }
-            Self::RequestFailureInPhase { source, .. } => source.is_transient_connectivity_failure(),
+            Self::DdlGuardFailed { source } | Self::RequestFailureInPhase { source, .. } => {
+                source.is_transient_connectivity_failure()
+            }
             Self::RequestOutcomeUnconfirmed { .. } => true,
             Self::ClickHouseError(source) => match source {
                 clickhouse::error::Error::Network(_) | clickhouse::error::Error::TimedOut => true,
