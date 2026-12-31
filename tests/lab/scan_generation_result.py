@@ -33,6 +33,8 @@ class Fault:
         self.probes = 0
         self.cleanups = 0
         self.archive_delayed = False
+        self.archive_setup = None
+        self.archive_checks = 0
         self.snapshot_collections = []
         self.snapshot_creates = 0
         self.candidate_cleanups = 0
@@ -80,6 +82,15 @@ class Relay(http.server.BaseHTTPRequestHandler):
             return
         query = urllib.parse.unquote_plus(self.path).upper() + body[:512].decode(errors="ignore").upper()
         fault = self.server.fault
+        archive_layout = False
+        if fault.archive_setup is not None:
+            statement = body[:4096].decode(errors="ignore").upper()
+            if "NOTIFICATIONS_SCAN_RESULT" in statement:
+                if "SYSTEM.PROCESSES" in statement:
+                    fault.archive_checks += 1
+                    if fault.archive_checks == 1:
+                        fault.archive_setup = time.monotonic()
+                archive_layout = "SYSTEM.TABLES" in statement and "ENGINE_FULL" in statement
         topology = "FROM SYSTEM.CLUSTERS" in query and "GROUP BY SHARD_NUM" in query
         registration = "SYSTEM.REPLICAS" in query and "TOTAL_REPLICAS != 1" in query
         if "INSERT INTO" in query:
@@ -243,6 +254,11 @@ class Relay(http.server.BaseHTTPRequestHandler):
                 probe.resolved = owner
             if extension_query and response.status != 200:
                 fault.extension_error = response.getheader("X-ClickHouse-Exception-Code")
+            if archive_layout and not fault.archive_delayed and response.status == 200:
+                # 整段目录检查跨过原明细阶段的 500 ms，不额外叠加一次完整延迟。
+                assert fault.archive_checks == 1
+                time.sleep(max(0, 0.54 - (time.monotonic() - fault.archive_setup)))
+                fault.archive_delayed = True
             if (fault.mode == "slow-archive" and not fault.archive_delayed and response.status == 200
                     and "CREATE TABLE IF NOT EXISTS" in query and "NOTIFICATIONS_SCAN_RESULT" in query):
                 # 无 callback 时归档可使用完整的 1 秒预算。延迟首次建表响应，覆盖集群两步建表之间的超时。
@@ -303,6 +319,19 @@ def archived_reports(database, job):
     ]
 
 
+def wait_for_reports(database, job, seen, received):
+    # 请求超时退出时，服务端可能仍在写入。只读回本次新 attempt，逐份匹配已收到的终报。
+    deadline = time.monotonic() + 2
+    while True:
+        new = [report for report in archived_reports(database, job)
+               if report["callback_identity"]["attempt_id"] not in seen]
+        if new and all(report in new for report in received):
+            return new
+        if time.monotonic() >= deadline:
+            return new  # 调用方保留缺失或不一致的断言及日志位置。
+        time.sleep(0.05)
+
+
 def check_report(report, outcome, *, failed):
     assert report["is_final"] and report.get("generation_commit_result") == outcome, report
     assert "generation_committed" not in report, report
@@ -345,7 +374,8 @@ def exhausted_window(log_lines):
 
 
 def run_scan(binary, work, config, source, database, name, relay, *, resume=False,
-             fault=None, outcome="committed", failed=False, kind="Incremental", callback_driver=None, replay=None):
+             fault=None, outcome="committed", failed=False, kind="Incremental", callback_driver=None, replay=None,
+             slow_archive_setup=False):
     job = "scan_result"
     command = [str(binary), "-c", str(config), "scan", "--id", job]
     if resume:
@@ -360,6 +390,8 @@ def run_scan(binary, work, config, source, database, name, relay, *, resume=Fals
     scanner_log = log_root / "logs" / job / "app.log"
     seen = {report["callback_identity"]["attempt_id"] for report in archived_reports(database, job)}
     relay.fault = Fault(fault)
+    if slow_archive_setup:
+        relay.fault.archive_setup = 0.0
     relay.fault.held = replay
     relay.fault.database = database
     relay.callbacks.clear()
@@ -394,8 +426,8 @@ def run_scan(binary, work, config, source, database, name, relay, *, resume=Fals
     if fault == "preflight":
         assert relay.fault.preflight_rejections == 1, (name, relay.fault.preflight_rejections, log.name)
     assert (result != 0) == (failed is not False), (name, result, log.name)
-    new = [report for report in archived_reports(database, job)
-           if report["callback_identity"]["attempt_id"] not in seen]
+    received = [report for report in relay.callbacks if report["is_final"]] if callback_driver else []
+    new = wait_for_reports(database, job, seen, received)
     assert new, (name, log.name)
     for report in new:
         check_report(report, outcome, failed=failed)
@@ -408,7 +440,6 @@ def run_scan(binary, work, config, source, database, name, relay, *, resume=Fals
     if fault in CANCEL_FAULTS and fault != "cancel-extension":
         assert "ClickHouse request termination could not be confirmed" in output, (name, log.name)
     if callback_driver:
-        received = [report for report in relay.callbacks if report["is_final"]]
         assert received, (name, log.name)
         for report in received:
             check_report(report, outcome, failed=failed)
@@ -416,6 +447,11 @@ def run_scan(binary, work, config, source, database, name, relay, *, resume=Fals
         (work / f"{name}-callbacks.json").write_text(json.dumps(received, ensure_ascii=False, indent=2) + "\n")
         assert all("generation_commit_result" not in report for report in relay.callbacks if not report["is_final"])
     report = max(new, key=lambda value: value["callback_identity"]["sequence"])
+    if slow_archive_setup:
+        assert relay.fault.archive_delayed and relay.fault.archive_checks == 1, (name, relay.fault.archive_checks)
+        assert report["task_error_count"] == 1, (name, report)
+        if callback_driver:
+            assert report["diagnostics_complete"], (name, report)
     (work / f"{name}.json").write_text(json.dumps(report, ensure_ascii=False, indent=2) + "\n")
     if not callback_driver:
         check_startup_log(scanner_log.read_text(), relay.mode, fault == "preflight")
@@ -776,7 +812,8 @@ read_timeout = {relay.extension_timeout}
     assert not snapshot_tables(database, mode)
     if not callback_driver and not full_only:
         assert relay.fault.snapshot_collections == [0, 1], relay.fault.snapshot_collections
-    startup = scan("preflight", fault="preflight", outcome="not_committed", failed=True, kind="Full")
+    startup = scan("preflight", fault="preflight", outcome="not_committed", failed=True, kind="Full",
+                   slow_archive_setup=mode == "cluster" and (full_only or callback_driver is not None))
     assert "extension_stats" not in startup["final_stats"]
     assert relay.fault.writes == 0 and evidence(database, mode) == (full, full, 2)
     if full_only:

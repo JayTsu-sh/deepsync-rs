@@ -33,6 +33,7 @@ struct Recovery {
 enum Operation {
     Archive = 1,
     Confirm = 4,
+    Initialize = 8,
     Read = 2,
 }
 
@@ -72,6 +73,11 @@ impl DiagnosticJournal {
         self.cursor = None;
         self.head_checked_revision = None;
         self.in_flight = None;
+    }
+
+    pub(super) async fn initialize_archive(&self, database: &ClickHouseDatabase) -> Result<()> {
+        self.request(Operation::Initialize, || database.ensure_notification_archive())
+            .await
     }
 
     /// 所有分页、归档和确认共用同一次连接故障的预算，不按批次重新计时。
