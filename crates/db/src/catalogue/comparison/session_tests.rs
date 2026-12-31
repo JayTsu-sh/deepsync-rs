@@ -14,16 +14,18 @@ use super::{ClickHouseDatabase, ComparisonMode, TemporaryDrops, TemporaryPart};
 use crate::catalogue::lifecycle::ScanGenerationLifecycle;
 use crate::execution::with_scan_cancellation;
 use crate::{ClickHouseConfig, DatabaseError, Result};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
 use tokio::time::timeout;
 use utils::app_config::ClickHouseMode;
 use uuid::Uuid;
 
-fn config(mock: &Mock) -> ClickHouseConfig {
+fn connection(dsn: &str) -> ClickHouseConfig {
     ClickHouseConfig {
         path_shard_dsns: None,
         mode: Default::default(),
         cluster: None,
-        dsn: mock.url().into(),
+        dsn: dsn.into(),
         database: "default".into(),
         username: "default".into(),
         password: None,
@@ -33,7 +35,7 @@ fn config(mock: &Mock) -> ClickHouseConfig {
 }
 
 async fn catalogue(mock: &Mock) -> Result<ClickHouseDatabase> {
-    let config = config(mock);
+    let config = connection(mock.url());
     let client = Client::default()
         .with_url(mock.url())
         .with_validation(false)
@@ -203,14 +205,27 @@ async fn an_invalid_classification_cannot_publish_a_partial_plan() -> Result<()>
     Ok(())
 }
 
+fn cluster_catalogue(dsn: &str) -> Result<ClickHouseDatabase> {
+    let mut config = connection(dsn);
+    config.mode = ClickHouseMode::Cluster;
+    config.cluster = Some("cluster".into());
+    ClickHouseDatabase::new(&config, "batch_fault")
+}
+
+async fn accept_drop(listener: &TcpListener) -> std::io::Result<(TcpStream, bool)> {
+    let (mut stream, _) = listener.accept().await?;
+    let mut bytes = Vec::new();
+    while !String::from_utf8_lossy(&bytes).contains(" SYNC") {
+        assert!(stream.read_buf(&mut bytes).await? > 0);
+    }
+    Ok((stream, String::from_utf8_lossy(&bytes).contains("__catalogue_")))
+}
+
 #[tokio::test]
 async fn owned_cleanup_submits_both_drops_and_retries_under_independent_cancellation() -> Result<()> {
     use tokio_util::sync::CancellationToken;
     let mock = Mock::new();
-    let mut config = config(&mock);
-    config.mode = ClickHouseMode::Cluster;
-    config.cluster = Some("cluster".into());
-    let database = ClickHouseDatabase::new(&config, "batch_fault")?;
+    let database = cluster_catalogue(mock.url())?;
     let table = format!("exclude_{}", Uuid::new_v4().simple());
     for failed_first in [true, false] {
         if failed_first {
@@ -244,10 +259,7 @@ async fn owned_cleanup_submits_both_drops_and_retries_under_independent_cancella
 #[tokio::test]
 async fn concurrent_drop_failures_keep_both_typed_causes() -> Result<()> {
     let mock = Mock::new();
-    let mut config = config(&mock);
-    config.mode = ClickHouseMode::Cluster;
-    config.cluster = Some("cluster".into());
-    let database = ClickHouseDatabase::new(&config, "batch_fault")?;
+    let database = cluster_catalogue(mock.url())?;
     mock.add(handlers::failure(StatusCode::FORBIDDEN));
     mock.add(handlers::failure(StatusCode::UNAUTHORIZED));
     let result = database.drop_comparison_table("exclude_batch", true, false).await;
@@ -265,10 +277,7 @@ async fn concurrent_drop_failures_keep_both_typed_causes() -> Result<()> {
 #[tokio::test]
 async fn only_interrupted_drop_is_retried_without_hiding_permission_failure() -> Result<()> {
     let mock = Mock::new();
-    let mut config = config(&mock);
-    config.mode = ClickHouseMode::Cluster;
-    config.cluster = Some("cluster".into());
-    let database = ClickHouseDatabase::new(&config, "batch_fault")?;
+    let database = cluster_catalogue(mock.url())?;
     for storage in [false, true] {
         let retry = mock.add(handlers::record_ddl());
         let permanent = Err(DatabaseError::ClickHouseError(ClickHouseError::BadResponse(
@@ -307,25 +316,14 @@ async fn only_interrupted_drop_is_retried_without_hiding_permission_failure() ->
 
 #[tokio::test]
 async fn bounded_cleanup_preserves_a_completed_failure_when_its_peer_stalls() -> Result<()> {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    use tokio::net::TcpListener;
-
     for stalled_storage in [true, false] {
         let listener = TcpListener::bind("127.0.0.1:0").await?;
-        let mut config = config(&Mock::new());
-        config.dsn = format!("http://{}", listener.local_addr()?);
-        config.mode = ClickHouseMode::Cluster;
-        config.cluster = Some("cluster".into());
-        let database = ClickHouseDatabase::new(&config, "batch_fault")?;
+        let database = cluster_catalogue(&format!("http://{}", listener.local_addr()?))?;
         let server = async {
             let mut pending = None;
             for _ in 0..2 {
-                let (mut stream, _) = listener.accept().await?;
-                let mut bytes = Vec::new();
-                while !String::from_utf8_lossy(&bytes).contains(" SYNC") {
-                    assert!(stream.read_buf(&mut bytes).await? > 0);
-                }
-                if String::from_utf8_lossy(&bytes).contains("__catalogue_") == stalled_storage {
+                let (mut stream, storage) = accept_drop(&listener).await?;
+                if storage == stalled_storage {
                     pending = Some(stream);
                 } else {
                     stream
@@ -390,23 +388,12 @@ fn repeated_cancellation_requires_every_attempt_to_be_confirmed() {
 
 #[tokio::test]
 async fn both_drops_repeatedly_cancelled_are_classified_after_real_retries() -> Result<()> {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    use tokio::net::TcpListener;
     let listener = TcpListener::bind("127.0.0.1:0").await?;
-    let mut config = config(&Mock::new());
-    config.dsn = format!("http://{}", listener.local_addr()?);
-    config.mode = ClickHouseMode::Cluster;
-    config.cluster = Some("cluster".into());
-    let database = ClickHouseDatabase::new(&config, "batch_fault")?;
+    let database = cluster_catalogue(&format!("http://{}", listener.local_addr()?))?;
     let server = async {
         let mut attempts = [0; 2];
         for _ in 0..4 {
-            let (mut stream, _) = listener.accept().await?;
-            let mut bytes = Vec::new();
-            while !String::from_utf8_lossy(&bytes).contains(" SYNC") {
-                assert!(stream.read_buf(&mut bytes).await? > 0);
-            }
-            let storage = String::from_utf8_lossy(&bytes).contains("__catalogue_");
+            let (mut stream, storage) = accept_drop(&listener).await?;
             attempts[usize::from(storage)] += 1;
             let body = "Code: 394. DB::Exception: Query was cancelled";
             let response = format!(

@@ -518,17 +518,9 @@ mod resume_tests {
         Ok(())
     }
 
-    #[tokio::test]
-    async fn migration_preserves_both_drop_failures_and_suppresses_secondary_cancellation() -> Result<()> {
-        use clickhouse::error::Error as ClickHouseError;
-        use db::error::TemporaryPart;
+    fn migration_failure_manager(job: &str) -> ConsumerManager {
         let stats = StatisticConsumer {
-            stats: StatsKind::Full(FullStats::new(
-                JobType::Copy,
-                "temporary-drop".into(),
-                String::new(),
-                String::new(),
-            )),
+            stats: StatsKind::Full(FullStats::new(JobType::Copy, job.into(), String::new(), String::new())),
             progress_bar: ProgressBar::new(),
             callback_url: None,
             generation_commit_result: None,
@@ -537,14 +529,21 @@ mod resume_tests {
             scan_snapshot: None,
             callback: Default::default(),
         };
-        let manager = ConsumerManager {
+        ConsumerManager {
             database_consumer: None,
             stats_consumer: Some(Arc::new(Mutex::new(stats))),
             callback_guard: None,
             notification_database: None,
             copy_pipeline_prepared: false,
             copy_database_execution: None,
-        };
+        }
+    }
+
+    #[tokio::test]
+    async fn migration_preserves_both_drop_failures_and_suppresses_secondary_cancellation() -> Result<()> {
+        use clickhouse::error::Error as ClickHouseError;
+        use db::error::TemporaryPart;
+        let manager = migration_failure_manager("temporary-drop");
         let error = |code: u32| {
             DatabaseError::ClickHouseError(ClickHouseError::BadResponse(format!("Code: {code}. DB::Exception")))
         };
@@ -606,29 +605,7 @@ mod resume_tests {
 
     #[tokio::test]
     async fn migration_reports_independent_causes_without_recounting_propagated_or_entry_errors() -> Result<()> {
-        let stats = StatisticConsumer {
-            stats: StatsKind::Full(FullStats::new(
-                JobType::Copy,
-                "version-failure".into(),
-                String::new(),
-                String::new(),
-            )),
-            progress_bar: ProgressBar::new(),
-            callback_url: None,
-            generation_commit_result: None,
-            migration: None,
-            pb_handle: None,
-            scan_snapshot: None,
-            callback: Default::default(),
-        };
-        let manager = ConsumerManager {
-            database_consumer: None,
-            stats_consumer: Some(Arc::new(Mutex::new(stats))),
-            callback_guard: None,
-            notification_database: None,
-            copy_pipeline_prepared: false,
-            copy_database_execution: None,
-        };
+        let manager = migration_failure_manager("version-failure");
         let source = AppError::CopyError("version v2 upload refused".into());
         let failure = AppError::ReportedCopyFailure {
             source: Box::new(source),
