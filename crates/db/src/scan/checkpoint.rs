@@ -147,14 +147,15 @@ impl ScanCuts {
 
     async fn synchronize(&self, table: &str, partition: Option<&str>) -> Result<()> {
         if let Some(cluster) = &self.cluster {
-            // LIGHTWEIGHT 会等待其他作业的部件。共享表先拉取日志，再核对目标分区队列。
-            let mode = if partition.is_some() { "PULL" } else { "LIGHTWEIGHT" };
-            let sync = serving::active_ddl(&self.client).query(&format!(
-                "SYSTEM SYNC REPLICA{} {} {mode}",
-                self.on_cluster()?,
-                self.qualified(table)?
-            ));
-            serving::synchronize(&self.client, cluster, &self.database, table, partition, sync).await?;
+            serving::synchronize(
+                &self.client,
+                cluster,
+                &self.database,
+                table,
+                partition,
+                &self.qualified(table)?,
+            )
+            .await?;
         }
         Ok(())
     }

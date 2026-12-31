@@ -3,7 +3,7 @@ use super::{
     queries::{ScanExecute, check_scan_cancellation, current_execution, execute_unconfirmed, scan_retry_delay},
     read::read_quorum,
 };
-use crate::{DatabaseError, Result};
+use crate::{DatabaseError, Result, schema::identifier};
 use clickhouse::{Client, Row, RowOwned, RowRead, query::Query};
 use serde::Deserialize;
 use std::time::Duration;
@@ -138,7 +138,7 @@ struct ReplicaBarrier {
 
 /// 先独立核实物理表存在，避免 SYNC 的多节点错误行掩盖缺表。各 Keeper 组分别固定日志水位。
 pub(crate) async fn synchronize(
-    client: &Client, cluster: &str, database: &str, table: &str, partition: Option<&str>, sync: Query,
+    client: &Client, cluster: &str, database: &str, table: &str, partition: Option<&str>, qualified: &str,
 ) -> Result<()> {
     let before = metadata(
         client,
@@ -153,15 +153,30 @@ pub(crate) async fn synchronize(
     if barrier.present != 1 {
         return Err(DatabaseError::ClusterTableIncomplete { table: table.into() });
     }
-    sync.execute_scan().await?;
-    // 共享表只需本作业分区的复制操作完成。空部件名无法证明属于其他分区，保守等待。
-    // 独占 UUID 快照没有其他写者，必须整表追齐。
-    let condition = if partition.is_some() {
-        "arrayExists(x -> x.1=zookeeper_path, ?) AND arrayAll(x -> x.1!=zookeeper_path OR x.2=0 OR log_pointer>x.2, ?)
-         AND (SELECT count() FROM system.replication_queue WHERE database=? AND table=?
-             AND (empty(new_part_name) OR startsWith(new_part_name,concat(partitionID(?),'_'))))=0"
-    } else {
-        "(log_pointer>log_max_index OR log_max_index=0) AND inserts_in_queue=0 AND part_mutations_in_queue=0"
+    // 先独立证明日志已拉入，再读取队列。标量子查询可能在读取 log_pointer
+    // 前执行，回归副本可能先返回空队列，随后才把水位以内的部件加入队列。
+    let (mode, condition, queue) = match partition {
+        Some(job) => (
+            "PULL",
+            "arrayExists(x -> x.1=zookeeper_path, ?) AND arrayAll(x -> x.1!=zookeeper_path OR x.2=0 OR log_pointer>x.2, ?)",
+            Some(
+                metadata(
+                    client,
+                    cluster,
+                    "view(SELECT count() AS pending FROM system.replication_queue WHERE database=? AND table=?
+                    AND (empty(new_part_name) OR startsWith(new_part_name,concat(partitionID(?),'_'))))",
+                    "toUInt8(covered),sum(pending),toString(arraySort(groupArray((_shard_num,serverUUID()))))",
+                )
+                .bind(database)
+                .bind(table)
+                .bind(job),
+            ),
+        ),
+        None => (
+            "LIGHTWEIGHT",
+            "(log_pointer>log_max_index OR log_max_index=0) AND inserts_in_queue=0 AND part_mutations_in_queue=0",
+            None,
+        ),
     };
     let query = metadata(
         client,
@@ -171,31 +186,40 @@ pub(crate) async fn synchronize(
           AND active_replicas*2>total_replicas AND {condition}) AS ready
           FROM system.replicas WHERE database=? AND table=?)"
         ),
-        "toUInt8(covered),min(n),min(ready)",
+        "toUInt8(covered),min(n),min(ready),toString(arraySort(groupArray((_shard_num,serverUUID()))))",
     );
-    let query = if let Some(job) = partition {
-        query
-            .bind(&barrier.positions)
-            .bind(&barrier.positions)
-            .bind(database)
-            .bind(table)
-            .bind(job)
+    let query = if queue.is_some() {
+        query.bind(&barrier.positions).bind(&barrier.positions)
     } else {
         query
     };
-    await_replica(query.bind(database).bind(table), table).await
+    let sync = active_ddl(client).query(&format!(
+        "SYSTEM SYNC REPLICA ON CLUSTER {} {qualified} {mode}",
+        identifier(cluster)?
+    ));
+    let deadline = Instant::now() + Duration::from_secs(30);
+    sync.execute_scan().await?;
+    await_replica(query.bind(database).bind(table), queue, table, deadline).await
 }
 
-/// 复制追赶与网络故障分别计时。缺少多数派时直接交给读取的恢复域。
-async fn await_replica(query: Query, table: &str) -> Result<()> {
-    let deadline = Instant::now() + Duration::from_secs(30);
+/// 同步与后续轮询共用截止时间。两次证明必须来自同一组响应成员。
+async fn await_replica(query: Query, queue: Option<Query>, table: &str, deadline: Instant) -> Result<()> {
     while Instant::now() < deadline {
-        let (_, rows, ready): (u8, u64, u64) = checked::<(u8, u64, u64)>(query.clone(), |row| row.0).await?;
+        let (_, rows, ready, members) = checked::<(u8, u64, u64, String)>(query.clone(), |row| row.0).await?;
         if rows != 1 {
             return Err(DatabaseError::ClusterTableIncomplete { table: table.into() });
         }
         if ready == 1 {
-            return Ok(());
+            let Some(queue) = &queue else {
+                return Ok(());
+            };
+            if Instant::now() >= deadline {
+                break;
+            }
+            let (_, pending, responders) = checked::<(u8, u64, String)>(queue.clone(), |row| row.0).await?;
+            if pending == 0 && members == responders {
+                return Ok(());
+            }
         }
         let remaining = deadline.saturating_duration_since(Instant::now());
         scan_retry_delay(remaining.min(Duration::from_millis(100))).await?;
@@ -229,21 +253,59 @@ mod tests {
             .with_url(mock.url())
             .with_validation(false)
             .with_compression(Compression::None);
-        mock.add(handlers::provide([(1u8, 1u64, 0u64)]));
-        mock.add(handlers::provide([(1u8, 1u64, 1u64)]));
-        await_replica(client.query("SELECT 1"), "t").await?;
-        mock.add(handlers::provide([(1u8, 0u64, 0u64)]));
+        let deadline = Instant::now() + Duration::from_secs(30);
+        mock.add(handlers::provide([(1u8, 1u64, 0u64, String::new())]));
+        mock.add(handlers::provide([(1u8, 1u64, 1u64, String::new())]));
+        await_replica(client.query("SELECT 1"), None, "t", deadline).await?;
+        mock.add(handlers::provide([(1u8, 0u64, 0u64, String::new())]));
         assert!(matches!(
-            await_replica(client.query("SELECT 1"), "t").await,
+            await_replica(client.query("SELECT 1"), None, "t", deadline).await,
             Err(DatabaseError::ClusterTableIncomplete { .. })
         ));
-        mock.add(handlers::provide([(0u8, 1u64, 1u64)]));
+        mock.add(handlers::provide([(0u8, 1u64, 1u64, String::new())]));
         assert!(matches!(
-            await_replica(client.query("SELECT 1"), "t").await,
+            await_replica(client.query("SELECT 1"), None, "t", deadline).await,
             Err(DatabaseError::ClusterProbeIncomplete)
         ));
         assert!(!DatabaseError::ClusterMembersMissing.is_transient_connectivity_failure());
         assert!(!DatabaseError::ReplicaNotReady { table: "t".into() }.is_transient_connectivity_failure());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn partition_queue_must_follow_the_watermark_on_the_same_members() -> Result<()> {
+        let mock = Mock::new();
+        let client = Client::default()
+            .with_url(mock.url())
+            .with_validation(false)
+            .with_compression(Compression::None);
+        let wait = |deadline| {
+            await_replica(
+                client.query("SELECT pointer"),
+                Some(client.query("SELECT queue")),
+                "t",
+                deadline,
+            )
+        };
+        // 同步已经用完预算，不应再发起第一轮探测。
+        assert!(matches!(
+            wait(Instant::now()).await,
+            Err(DatabaseError::ReplicaNotReady { .. })
+        ));
+        let members = "[(1,a),(2,b)]";
+        mock.add(handlers::provide([(1u8, 1u64, 0u64, members.to_owned())]));
+        for (pending, responders) in [(0u64, "[(1,a),(2,c)]"), (1, members), (0, members)] {
+            mock.add(handlers::provide([(1u8, 1u64, 1u64, members.to_owned())]));
+            mock.add(handlers::provide([(1u8, pending, responders.to_owned())]));
+        }
+        wait(Instant::now() + Duration::from_secs(5)).await?;
+        // 空队列也必须有多数派，不能沿用上次指针查询的覆盖。
+        mock.add(handlers::provide([(1u8, 1u64, 1u64, members.to_owned())]));
+        mock.add(handlers::provide([(0u8, 0u64, members.to_owned())]));
+        assert!(matches!(
+            wait(Instant::now() + Duration::from_secs(5)).await,
+            Err(DatabaseError::ClusterProbeIncomplete)
+        ));
         Ok(())
     }
 }
