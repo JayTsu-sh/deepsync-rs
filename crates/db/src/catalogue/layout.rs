@@ -188,6 +188,23 @@ impl CatalogueWrite<'_> {
     }
 }
 
+pub(super) struct TemporaryDrops {
+    pub route: Result<()>,
+    pub storage: Result<()>,
+}
+
+impl TemporaryDrops {
+    pub fn finish(self) -> Result<()> {
+        match (self.route, self.storage) {
+            (Ok(()), result) | (result, Ok(())) => result,
+            (Err(route), Err(storage)) => Err(DatabaseError::TemporaryDropsFailed {
+                route: Box::new(route),
+                storage: Box::new(storage),
+            }),
+        }
+    }
+}
+
 impl ClickHouseDatabase {
     pub(super) async fn catalogue_write_guard(&self) -> CatalogueWrite<'_> {
         CatalogueWrite(match &self.catalogue_cluster {
@@ -377,21 +394,36 @@ impl ClickHouseDatabase {
 
     /// 只接收本批已建成的 UUID 暂存表。离线实例回归时补执行不会删除下一批数据。
     pub(super) async fn drop_temporary(&self, table: &str) -> Result<()> {
+        self.drop_temporary_parts(table, true, true).await?.finish()
+    }
+
+    pub(super) async fn drop_temporary_parts(&self, table: &str, route: bool, storage: bool) -> Result<TemporaryDrops> {
         let public = identifier(table)?;
         let Some(cluster) = &self.catalogue_cluster else {
-            return self.execute(&format!("DROP TABLE IF EXISTS {public}"), &[]).await;
+            return Ok(TemporaryDrops {
+                route: if route {
+                    self.execute(&format!("DROP TABLE IF EXISTS {public}"), &[]).await
+                } else {
+                    Ok(())
+                },
+                storage: Ok(()),
+            });
         };
         let local = ClusterCatalogue::local(table)?;
         let on_cluster = cluster.on_cluster()?;
         let client = serving::active_ddl(&self.sync_client);
         // 清理有独立超时预算。两个名字均不再复用，即使一个响应丢失也要提交另一个。
-        let drop_table = |name: String| {
+        let drop_table = async |name: String, requested: bool| {
+            if !requested {
+                return Ok(());
+            }
             client
                 .query(&format!("DROP TABLE IF EXISTS {name} {on_cluster} SYNC"))
                 .execute_scan()
+                .await
         };
-        let (route, storage) = tokio::join!(drop_table(public), drop_table(local));
-        route.and(storage)
+        let (route, storage) = tokio::join!(drop_table(public, route), drop_table(local, storage));
+        Ok(TemporaryDrops { route, storage })
     }
 
     pub(super) async fn drop_catalogue_table(&self, table: &str) -> Result<()> {

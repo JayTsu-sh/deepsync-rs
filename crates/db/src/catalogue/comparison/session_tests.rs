@@ -11,7 +11,9 @@ use serde::{Deserialize, Serialize};
 
 use super::{ClickHouseDatabase, ComparisonMode};
 use crate::catalogue::lifecycle::ScanGenerationLifecycle;
+use crate::execution::with_scan_cancellation;
 use crate::{ClickHouseConfig, DatabaseError, Result};
+use uuid::Uuid;
 
 fn config(mock: &Mock) -> ClickHouseConfig {
     ClickHouseConfig {
@@ -207,7 +209,7 @@ async fn owned_cleanup_submits_both_drops_and_retries_under_independent_cancella
     config.mode = ClickHouseMode::Cluster;
     config.cluster = Some("cluster".into());
     let database = ClickHouseDatabase::new(&config, "batch_fault")?;
-    let table = format!("exclude_{}", uuid::Uuid::new_v4().simple());
+    let table = format!("exclude_{}", Uuid::new_v4().simple());
     for failed_first in [true, false] {
         if failed_first {
             mock.add(handlers::failure(StatusCode::FORBIDDEN));
@@ -221,8 +223,7 @@ async fn owned_cleanup_submits_both_drops_and_retries_under_independent_cancella
         let second = mock.add(handlers::record_ddl());
         let cancelled = CancellationToken::new();
         cancelled.cancel();
-        crate::execution::with_scan_cancellation(cancelled, None, database.drop_comparison_table(&table, true, true))
-            .await?;
+        with_scan_cancellation(cancelled, None, database.drop_comparison_table(&table, true, true)).await?;
         let drops = [first.query().await, second.query().await];
         assert!(
             drops
@@ -230,6 +231,62 @@ async fn owned_cleanup_submits_both_drops_and_retries_under_independent_cancella
                 .all(|q| q.starts_with("DROP TABLE IF EXISTS") && q.contains(&table))
         );
         assert_eq!(drops.iter().filter(|q| q.contains("__catalogue_")).count(), 1);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn concurrent_drop_failures_keep_both_typed_causes() -> Result<()> {
+    use utils::app_config::ClickHouseMode;
+    let mock = Mock::new();
+    let mut config = config(&mock);
+    config.mode = ClickHouseMode::Cluster;
+    config.cluster = Some("cluster".into());
+    let database = ClickHouseDatabase::new(&config, "batch_fault")?;
+    mock.add(handlers::failure(StatusCode::FORBIDDEN));
+    mock.add(handlers::failure(StatusCode::UNAUTHORIZED));
+    let result = database.drop_comparison_table("exclude_batch", true, false).await;
+    let Err(DatabaseError::TemporaryDropsFailed { route, storage }) = result else {
+        panic!("expected both drop failures: {result:?}");
+    };
+    let statuses = [route, storage].map(|error| match *error {
+        DatabaseError::ClickHouseError(ClickHouseError::BadResponse(message)) => message,
+        error => panic!("unexpected cause: {error:?}"),
+    });
+    assert!(statuses.contains(&"Forbidden".to_owned()) && statuses.contains(&"Unauthorized".to_owned()));
+    Ok(())
+}
+
+#[tokio::test]
+async fn only_interrupted_drop_is_retried_without_hiding_permission_failure() -> Result<()> {
+    use super::TemporaryDrops;
+    use utils::app_config::ClickHouseMode;
+    let mock = Mock::new();
+    let mut config = config(&mock);
+    config.mode = ClickHouseMode::Cluster;
+    config.cluster = Some("cluster".into());
+    let database = ClickHouseDatabase::new(&config, "batch_fault")?;
+    for storage in [false, true] {
+        let retry = mock.add(handlers::record_ddl());
+        let permanent = Err(DatabaseError::ClickHouseError(ClickHouseError::BadResponse(
+            "403 Forbidden".into(),
+        )));
+        let pending = Err(DatabaseError::ScanRequestFailed {
+            source: Arc::new(DatabaseError::ClusterProbeIncomplete),
+        });
+        let (route, local) = if storage {
+            (permanent, pending)
+        } else {
+            (pending, permanent)
+        };
+        let result = database
+            .retry_temporary_drops("exclude_batch", TemporaryDrops { route, storage: local })
+            .await;
+        assert!(matches!(
+            result,
+            Err(DatabaseError::ClickHouseError(ClickHouseError::BadResponse(_)))
+        ));
+        assert_eq!(retry.query().await.contains("__catalogue_"), storage);
     }
     Ok(())
 }

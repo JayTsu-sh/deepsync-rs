@@ -151,6 +151,12 @@ pub enum DatabaseError {
         source: Box<DatabaseError>,
         cleanup: Box<DatabaseError>,
     },
+    #[error("Temporary route drop failed: {route}; storage drop also failed: {storage}")]
+    TemporaryDropsFailed {
+        #[source]
+        route: Box<DatabaseError>,
+        storage: Box<DatabaseError>,
+    },
     #[error("ClickHouse comparison staging cleanup exceeded the shutdown deadline: {source}")]
     ComparisonCleanupTimeout {
         #[source]
