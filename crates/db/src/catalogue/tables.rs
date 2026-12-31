@@ -4,8 +4,8 @@ use clickhouse::error::Error as ClickHouseError;
 use tracing::debug;
 use tracing::trace;
 
-use super::ClickHouseDatabase;
 use super::layout::CatalogueEngine;
+use super::{ClickHouseDatabase, ScanStage};
 use crate::error::{DatabaseError, Result};
 use crate::execution::read::QuorumRead;
 use crate::schema::columns::{FILE_INCREMENTAL_SCAN_COLUMNS_DEFINITION, FILE_SCAN_COLUMNS_DEFINITION};
@@ -211,7 +211,7 @@ impl ClickHouseDatabase {
             "ClickHouse scan temporary table '{}' created successfully",
             temp_table_name
         );
-        self.scan_temp_table_name = Some(super::ScanStage::Batch(temp_table_name));
+        self.scan_temp_table_name = Some(ScanStage::Batch(temp_table_name));
         Ok(())
     }
 
@@ -219,8 +219,8 @@ impl ClickHouseDatabase {
     pub async fn drop_scan_temporary_table(&mut self) -> Result<()> {
         if let Some(stage) = &self.scan_temp_table_name {
             match stage {
-                super::ScanStage::Batch(name) => self.drop_temporary(name).await?,
-                super::ScanStage::Resume(name) => self.drop_catalogue_table(name).await?,
+                ScanStage::Batch(name) => self.drop_temporary(name).await?,
+                ScanStage::Resume(name) => self.drop_catalogue_table(name).await?,
             }
 
             let name: &str = stage;

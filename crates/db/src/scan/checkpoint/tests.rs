@@ -2,8 +2,8 @@
 #![allow(clippy::unwrap_used)]
 
 use super::ScanCuts;
-use crate::ClickHouseConfig;
 use crate::scan::{COMPLETED, FINALIZING, RUNNING, ScanResumeState, ScanStore};
+use crate::{ClickHouseConfig, DatabaseError};
 use crate::{
     execution::transport::build_client,
     scan::{ScanDatabaseExecution, with_scan_cancellation},
@@ -652,7 +652,7 @@ async fn strict_drain_reports_missing_members_at_either_broadcast() {
         mock.add(handlers::provide([(1u8, 0u8, 0u64)]));
         let result = cuts.await_prior_operations().await;
         assert!(
-            matches!(result, Err(crate::DatabaseError::ClusterMembersMissing)),
+            matches!(result, Err(DatabaseError::ClusterMembersMissing)),
             "{result:?}"
         );
     }
@@ -676,7 +676,7 @@ async fn restore_checks_membership_immediately_before_each_partition_change() {
         mock.add(handlers::provide([(1u8, 0u8)]));
         let result = cuts.restore_table("cut", "base_local").await;
         assert!(
-            matches!(result, Err(crate::DatabaseError::ClusterMembersMissing)),
+            matches!(result, Err(DatabaseError::ClusterMembersMissing)),
             "{result:?}"
         );
         if let Some(drop) = drop {
