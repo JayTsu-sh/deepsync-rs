@@ -756,16 +756,23 @@ read_timeout = {relay.extension_timeout}
         check_deletion_boundary(scan, source, database, mode, relay)
         return
     full_only = group == "cli-resume"
+    pending = None
     if callback_driver or full_only:
         full_attempt = scan("full-before", resume=True, fault="before", outcome="not_committed",
                             failed=True, kind="Full")["callback_identity"]
+        # 请求提前超时也会返回未提交。确认已持久化 FINALIZING，避免把一次新扫描误判成续扫。
+        pending = manifest(database, mode)
+        assert pending["phase"] == 1 and relay.fault.writes == 0, (pending, relay.fault.writes)
         full_retry = scan("full-retry", resume=True, kind="Full")["callback_identity"]
         assert full_retry["round_id"] == full_attempt["round_id"]
+        assert full_retry["attempt_id"] != full_attempt["attempt_id"]
     else:
         scan("full", kind="Full", fault="slow-archive")
         assert relay.fault.archive_delayed
     full, baseline, phase = evidence(database, mode)
     assert full == baseline and phase == 2
+    if pending is not None:
+        assert full == int(pending["event_time"])
     assert not snapshot_tables(database, mode)
     if not callback_driver and not full_only:
         assert relay.fault.snapshot_collections == [0, 1], relay.fault.snapshot_collections
