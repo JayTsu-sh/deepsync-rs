@@ -135,6 +135,10 @@ impl<'a> Failures<'a> {
         match error {
             DatabaseError::ScanRequestFailed { source } => self.database(phase, source),
             DatabaseError::RequestFailureInPhase { phase, source } => self.database(phase, source),
+            DatabaseError::TemporaryDropsFailed { route, storage } => {
+                self.database("catalogue_route_cleanup", route);
+                self.database("catalogue_storage_cleanup", storage);
+            }
             DatabaseError::CatalogueBatchCleanupFailed { source, cleanup } => {
                 self.database(phase, source);
                 self.database("catalogue_cleanup", cleanup);

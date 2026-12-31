@@ -2,7 +2,10 @@
 
 use clickhouse::{Client, sql::Bind};
 use std::collections::HashSet;
-use tokio::sync::MutexGuard;
+use tokio::{
+    sync::MutexGuard,
+    time::{Instant, timeout_at},
+};
 use uuid::Uuid;
 
 use super::ClickHouseDatabase;
@@ -199,6 +202,16 @@ impl CatalogueWrite<'_> {
             .client(client, &cluster.cluster, &cluster.database)
             .await?
             .with_option("insert_deduplication_token", Uuid::new_v4().to_string()))
+    }
+}
+
+// 两条请求共用同一截止时间，分别结算。对整个 join 计时会丢掉先返回的一侧。
+async fn drop_before(deadline: Option<Instant>, drop: impl Future<Output = Result<()>>) -> Result<()> {
+    match deadline {
+        None => drop.await,
+        Some(end) => timeout_at(end, drop)
+            .await
+            .map_err(|source| DatabaseError::ComparisonCleanupTimeout { source })?,
     }
 }
 
@@ -432,15 +445,17 @@ impl ClickHouseDatabase {
 
     /// 只接收本批已建成的 UUID 暂存表。离线实例回归时补执行不会删除下一批数据。
     pub(super) async fn drop_temporary(&self, table: &str) -> Result<()> {
-        self.drop_temporary_parts(table, true, true).await?.finish()
+        self.drop_temporary_parts(table, true, true, None).await?.finish()
     }
 
-    pub(super) async fn drop_temporary_parts(&self, table: &str, route: bool, storage: bool) -> Result<TemporaryDrops> {
+    pub(super) async fn drop_temporary_parts(
+        &self, table: &str, route: bool, storage: bool, deadline: Option<Instant>,
+    ) -> Result<TemporaryDrops> {
         let public = identifier(table)?;
         let Some(cluster) = &self.catalogue_cluster else {
             return Ok(TemporaryDrops {
                 route: if route {
-                    self.execute(&format!("DROP TABLE IF EXISTS {public}"), &[]).await
+                    drop_before(deadline, self.execute(&format!("DROP TABLE IF EXISTS {public}"), &[])).await
                 } else {
                     Ok(())
                 },
@@ -455,10 +470,8 @@ impl ClickHouseDatabase {
             if !requested {
                 return Ok(());
             }
-            client
-                .query(&format!("DROP TABLE IF EXISTS {name} {on_cluster} SYNC"))
-                .execute_scan()
-                .await
+            let query = client.query(&format!("DROP TABLE IF EXISTS {name} {on_cluster} SYNC"));
+            drop_before(deadline, query.execute_scan()).await
         };
         let (route, storage) = tokio::join!(drop_table(public, route), drop_table(local, storage));
         Ok(TemporaryDrops { route, storage })

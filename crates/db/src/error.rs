@@ -335,6 +335,7 @@ impl DatabaseError {
             Self::ClusterTableIncomplete { .. } => ("cluster_table_incomplete", None),
             Self::ReplicaNotReady { .. } => ("replica_not_ready", None),
             Self::ConnectivityMonitorStopped => ("monitor_stopped", None),
+            Self::TemporaryDropsFailed { .. } => ("temporary_drops_failed", None),
             Self::ComparisonCleanupTimeout { .. } => ("comparison_cleanup_timeout", None),
             Self::ScanCancelled => ("cancelled", None),
             Self::ClickHouseError(clickhouse::error::Error::BadResponse(message)) => {
@@ -392,6 +393,9 @@ impl DatabaseError {
     }
     pub fn is_confirmed_scan_cancellation(&self) -> bool {
         match self {
+            Self::TemporaryDropsFailed { route, storage } => {
+                route.is_confirmed_scan_cancellation() && storage.is_confirmed_scan_cancellation()
+            }
             Self::ScanCancelled => true,
             Self::RequestFailureInPhase { source, .. } => source.is_confirmed_scan_cancellation(),
             Self::ClickHouseError(clickhouse::error::Error::BadResponse(message)) => {

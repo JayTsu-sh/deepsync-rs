@@ -9,7 +9,7 @@ use serde_json::Value;
 use task_model::migration::TargetCleanupPolicy;
 use task_model::observation::{ObservedItem, ObservedView};
 use task_model::{ChangeKind, EntryChange, MetadataTargetVersion};
-use tokio::time::timeout;
+use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, info};
 
@@ -280,7 +280,7 @@ impl ClickHouseDatabase {
         if operation_failed {
             return self.drop_comparison_table_bounded(table, true, true).await?.finish();
         }
-        let first = self.drop_temporary_parts(table, true, true).await?;
+        let first = self.drop_temporary_parts(table, true, true, None).await?;
         self.retry_temporary_drops(table, first).await
     }
 
@@ -326,16 +326,13 @@ impl ClickHouseDatabase {
         // 本批最多两张已确认建成的暂存表，额外预算合计不超过一秒。
         let mut cleanup = self.clone();
         cleanup.sync_client = base_client(&self.connection_config)?;
-        timeout(
-            Duration::from_millis(500),
-            with_scan_cancellation(
-                CancellationToken::new(),
-                None,
-                cleanup.drop_temporary_parts(table, route, storage),
-            ),
+        let deadline = Instant::now() + Duration::from_millis(500);
+        with_scan_cancellation(
+            CancellationToken::new(),
+            None,
+            cleanup.drop_temporary_parts(table, route, storage, Some(deadline)),
         )
         .await
-        .map_err(|source| DatabaseError::ComparisonCleanupTimeout { source })?
     }
 }
 

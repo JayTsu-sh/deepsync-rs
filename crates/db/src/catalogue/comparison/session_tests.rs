@@ -290,3 +290,65 @@ async fn only_interrupted_drop_is_retried_without_hiding_permission_failure() ->
     }
     Ok(())
 }
+
+#[tokio::test]
+async fn bounded_cleanup_preserves_a_completed_failure_when_its_peer_stalls() -> Result<()> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+    use utils::app_config::ClickHouseMode;
+
+    for stalled_storage in [true, false] {
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let mut config = config(&Mock::new());
+        config.dsn = format!("http://{}", listener.local_addr()?);
+        config.mode = ClickHouseMode::Cluster;
+        config.cluster = Some("cluster".into());
+        let database = ClickHouseDatabase::new(&config, "batch_fault")?;
+        let server = async {
+            let mut pending = None;
+            for _ in 0..2 {
+                let (mut stream, _) = listener.accept().await?;
+                let mut bytes = Vec::new();
+                while !String::from_utf8_lossy(&bytes).contains(" SYNC") {
+                    assert!(stream.read_buf(&mut bytes).await? > 0);
+                }
+                if String::from_utf8_lossy(&bytes).contains("__catalogue_") == stalled_storage {
+                    pending = Some(stream);
+                } else {
+                    stream
+                        .write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 9\r\nConnection: close\r\n\r\nForbidden")
+                        .await?;
+                }
+            }
+            std::io::Result::Ok(pending)
+        };
+        // 若实现遗漏其中一侧，不能永久等待第二个连接。
+        let accept = tokio::time::timeout(std::time::Duration::from_secs(3), server);
+        let (pending, result) = tokio::join!(accept, database.drop_comparison_table("exclude_batch", true, true));
+        assert!(pending.map_err(std::io::Error::other)??.is_some());
+        let Err(DatabaseError::TemporaryDropsFailed { route, storage }) = result else {
+            panic!("expected refusal and timeout: {result:?}");
+        };
+        let (denied, expired) = if stalled_storage {
+            (route, storage)
+        } else {
+            (storage, route)
+        };
+        assert!(matches!(
+            *denied,
+            DatabaseError::ClickHouseError(ClickHouseError::BadResponse(_))
+        ));
+        assert!(matches!(*expired, DatabaseError::ComparisonCleanupTimeout { .. }));
+    }
+    Ok(())
+}
+
+#[test]
+fn dual_drop_cancellation_requires_both_confirmations() {
+    let both = |storage| DatabaseError::TemporaryDropsFailed {
+        route: Box::new(DatabaseError::ScanCancelled),
+        storage: Box::new(storage),
+    };
+    assert!(both(DatabaseError::ScanCancelled).is_confirmed_scan_cancellation());
+    assert!(!both(DatabaseError::ClusterProbeIncomplete).is_confirmed_scan_cancellation());
+}
