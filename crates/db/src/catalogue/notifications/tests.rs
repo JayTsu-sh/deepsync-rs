@@ -69,6 +69,7 @@ async fn notification_ddl_invalidates_cached_single_replica_registration() -> Re
             mock.add(handlers::provide([(1u64, 1u64, 1u64, 1u64, 0u64)]));
             write.client(&database.sync_client, "state").await?;
         }
+        mock.add(handlers::provide([0u64]));
         mock.add(handlers::provide([(1u8, 1u64, 1u64, 0u64, 0u64, 0u64)]));
         let local = mock.add(handlers::record_ddl());
         let public = mock.add(handlers::record_ddl());
@@ -240,12 +241,12 @@ async fn oversize_archive_batches_fail_before_any_request_and_empty_batches_do_n
             .await,
         Err(DatabaseError::NotificationRecordInvalid { field: "cursor_scope" })
     ));
-    assert!(database.notifications_initialized.get().is_none());
+    assert!(!*database.notifications_initialized.lock().await);
     assert!(matches!(
         database.final_report("round", "attempt", 0).await,
         Err(DatabaseError::NotificationRecordInvalid { field: "sequence" })
     ));
-    assert!(database.notifications_initialized.get().is_none());
+    assert!(!*database.notifications_initialized.lock().await);
     Ok(())
 }
 
@@ -509,7 +510,8 @@ async fn real_archive_rejects_a_preexisting_physical_table_on_an_unrelated_keepe
     );
     let rows = database
         .sync_client
-        .query(&format!("SELECT count() FROM {table}"))
+        .query("SELECT count() FROM system.tables WHERE database=currentDatabase() AND name=?")
+        .bind(&table)
         .fetch_one::<u64>()
         .await?;
     assert_eq!(rows, 0);
@@ -654,6 +656,7 @@ async fn degraded_catalogue_reuses_only_complete_matching_routes() -> Result<()>
     ] {
         let mock = Mock::new();
         let database = mocked_catalogue(&mock, Some("clickhouse".into()))?;
+        mock.add(handlers::provide([0u64]));
         mock.add(handlers::provide([(covered, 6u64, 4u64, physical, routes, wrong)]));
         // 没有为 CREATE 安装 handler，缺表时不能向只有部分响应的集群补建永久表。
         let result = database.ensure_notification_archive().await;
@@ -727,6 +730,18 @@ async fn isolated_membership_and_catalogue_drop() -> Result<()> {
             db.ensure_notification_archive().await?;
             db.create_scan_base_table().await?;
         }
+        "foreign" => {
+            let result = db.ensure_notification_archive().await;
+            assert!(matches!(result, Err(DatabaseError::ConfigError(_))), "{result:?}");
+        }
+        "pending" => {
+            let result = db.ensure_notification_archive().await;
+            assert!(
+                matches!(result, Err(DatabaseError::CatalogueDdlPending { .. })),
+                "{result:?}"
+            );
+        }
+        "archive" => db.ensure_notification_archive().await?,
         "interrupted" => {
             assert!(matches!(
                 db.create_scan_base_table().await,
@@ -750,6 +765,7 @@ async fn isolated_membership_and_catalogue_drop() -> Result<()> {
         "offline" => {
             db.ping().await?;
             db.ensure_notification_archive().await?;
+            db.archive_notifications(&[record(1)?]).await?;
             for scope in [Cleanup::Scan, Cleanup::Sync, Cleanup::IntegrityCheck] {
                 let result = task.clear(scope).await;
                 assert!(
@@ -781,6 +797,7 @@ async fn isolated_membership_and_catalogue_drop() -> Result<()> {
 async fn incomplete_catalogue_cannot_republish_rows_left_by_interrupted_drop() -> Result<()> {
     let mock = Mock::new();
     let database = mocked_catalogue(&mock, Some("cluster".into()))?;
+    mock.add(handlers::provide([0u64]));
     mock.add(handlers::provide([(1u8, 6u64, 6u64, 6u64, 0u64, 0u64)]));
     mock.add(handlers::provide([(1u8, 1u8, 1u64)]));
     let result = database.ensure_notification_archive().await;
@@ -803,6 +820,7 @@ async fn interrupted_create_retries_only_proven_empty_and_reconstructible_layout
     ] {
         let mock = Mock::new();
         let database = mocked_catalogue(&mock, Some("cluster".into()))?;
+        mock.add(handlers::provide([0u64]));
         mock.add(handlers::provide([(1u8, 6u64, 6u64, physical, routes, 0u64)]));
         if can_finish {
             mock.add(handlers::provide([(1u8, 1u8, 0u64)]));
@@ -827,12 +845,14 @@ async fn interrupted_create_retries_only_proven_empty_and_reconstructible_layout
 async fn partial_create_losing_a_member_does_not_cache_readiness() -> Result<()> {
     let mock = Mock::new();
     let database = mocked_catalogue(&mock, Some("cluster".into()))?;
+    mock.add(handlers::provide([0u64]));
     mock.add(handlers::provide([(1u8, 6u64, 6u64, 6u64, 0u64, 0u64)]));
     mock.add(handlers::provide([(1u8, 0u8, 0u64)]));
     assert!(matches!(
         database.ensure_notification_archive().await,
         Err(DatabaseError::ClusterMembersMissing)
     ));
+    mock.add(handlers::provide([0u64]));
     mock.add(handlers::provide([(1u8, 6u64, 6u64, 6u64, 6u64, 0u64)]));
     tokio::try_join!(
         database.ensure_notification_archive(),
@@ -855,5 +875,34 @@ async fn reusable_resume_batch_never_gets_uuid_cleanup_privileges() -> Result<()
         "{result:?}"
     );
     assert!(database.scan_temp_table_name.is_some());
+    Ok(())
+}
+
+#[tokio::test]
+async fn only_workers_in_the_same_execution_share_a_live_archive() -> Result<()> {
+    let mock = Mock::new();
+    let db = mocked_catalogue(&mock, Some("cluster".into()))?;
+    mock.add(handlers::provide([0u64]));
+    mock.add(handlers::provide([(1u8, 6u64, 6u64, 6u64, 6u64, 0u64)]));
+    db.ensure_notification_archive().await?;
+    let worker = db.clone();
+    worker.ensure_notification_archive().await?;
+    mock.add(handlers::provide([1u64]));
+    assert!(matches!(
+        db.new_execution_scope().ensure_notification_archive().await,
+        Err(DatabaseError::CatalogueDdlPending { .. })
+    ));
+    mock.add(handlers::provide([(1u8, 1u8)]));
+    mock.add(handlers::record_ddl());
+    mock.add(handlers::provide([(1u8, 0u8)]));
+    assert!(matches!(
+        db.drop_catalogue_table(&db.notification_table()).await,
+        Err(DatabaseError::ClusterMembersMissing)
+    ));
+    mock.add(handlers::provide([1u64]));
+    assert!(matches!(
+        worker.ensure_notification_archive().await,
+        Err(DatabaseError::CatalogueDdlPending { .. })
+    ));
     Ok(())
 }

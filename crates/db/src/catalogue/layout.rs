@@ -88,24 +88,38 @@ impl ClusterCatalogue {
         Ok(format!("ON CLUSTER {}", identifier(&self.cluster)?))
     }
 
+    async fn check_pending_ddl(&self, client: &Client, table: &str) -> Result<()> {
+        // 队列保存补齐库名的规范化 SQL。完整标识符匹配，不能阻塞同前缀作业和 UUID 暂存表。
+        let pending = client.query(
+            "SELECT count() FROM system.distributed_ddl_queue
+             WHERE cluster=? AND (status IS NULL OR status NOT IN ('Finished','Removing'))
+             AND (startsWith(query,'DROP TABLE ') OR startsWith(query,'CREATE TABLE ') OR startsWith(query,'TRUNCATE TABLE '))
+             AND hasAny(splitByChar(' ',replaceAll(query,'`','')), [?,?])"
+        ).bind(&self.cluster)
+        .bind(format!("{}.{table}", self.database))
+        .bind(format!("{}.__catalogue_{table}", self.database))
+        .fetch_quorum_one::<u64>().await?;
+        if pending != 0 {
+            return Err(DatabaseError::CatalogueDdlPending { table: table.into() });
+        }
+        Ok(())
+    }
+
+    fn keeper_id(&self, identity: &str) -> String {
+        let mut hash = blake3::Hasher::new();
+        hash.update(b"deepsync/persistent-table/v1\0");
+        hash.update(&(self.cluster.len() as u64).to_le_bytes());
+        hash.update(self.cluster.as_bytes());
+        hash.update(identity.as_bytes());
+        hash.finalize().to_hex().to_string()
+    }
+
     fn create_statements(
-        &self, table: &str, columns: &str, order: &str, engine: CatalogueEngine, identity: Option<&str>,
+        &self, table: &str, columns: &str, order: &str, engine: CatalogueEngine, table_id: &str,
     ) -> Result<[String; 2]> {
         let local = Self::local(table)?;
         let public = identifier(table)?;
         let on_cluster = self.on_cluster()?;
-        // 普通目录重建使用独立 Keeper 路径；持久表显式绑定身份以便重试部分 DDL。
-        let table_id = identity.map_or_else(
-            || Uuid::new_v4().simple().to_string(),
-            |identity| {
-                let mut hash = blake3::Hasher::new();
-                hash.update(b"deepsync/persistent-table/v1\0");
-                hash.update(&(self.cluster.len() as u64).to_le_bytes());
-                hash.update(self.cluster.as_bytes());
-                hash.update(identity.as_bytes());
-                hash.finalize().to_hex().to_string()
-            },
-        );
         let path = format!("/deepsync/catalogue/{}/{}/{{shard}}", self.database, table_id);
         let version = engine.version()?;
         let version = if version.is_empty() {
@@ -272,10 +286,16 @@ impl ClickHouseDatabase {
         check_scan_cancellation()?;
         // 与同一目录的删除串行，检查到建表之间不能插入另一轮本地 DDL。
         let mut writes = self.generation_lifecycle.writes.lock().await;
-        if !temporary && self.catalogue_ready(table, engine, identity.is_some()).await? {
-            return Ok(());
+        let stable_id = identity.map(|key| cluster.keeper_id(key));
+        if !temporary {
+            // 先查未决操作，再读表状态。反序查询会在 DROP 刚完成时复用删除前的布局。
+            Box::pin(cluster.check_pending_ddl(&self.sync_client, table)).await?;
+            if self.catalogue_ready(table, engine, stable_id.as_deref()).await? {
+                return Ok(());
+            }
         }
-        let [local, public] = cluster.create_statements(table, columns, order, engine, identity)?;
+        let id = stable_id.unwrap_or_else(|| Uuid::new_v4().simple().to_string());
+        let [local, public] = cluster.create_statements(table, columns, order, engine, &id)?;
         // CREATE 可能接入已有 Keeper 路径。即使 DDL 超时或取消，后续写入也必须重新核对注册副本。
         if !temporary {
             *writes = CatalogueWrites::default();
@@ -292,7 +312,7 @@ impl ClickHouseDatabase {
         Ok(())
     }
 
-    async fn catalogue_ready(&self, table: &str, engine: CatalogueEngine, stable_identity: bool) -> Result<bool> {
+    async fn catalogue_ready(&self, table: &str, engine: CatalogueEngine, stable_id: Option<&str>) -> Result<bool> {
         let Some(cluster) = &self.catalogue_cluster else {
             return Ok(false);
         };
@@ -308,22 +328,40 @@ impl ClickHouseDatabase {
             &self.sync_client,
             &cluster.cluster,
             "view(SELECT countIf(name=?) AS local_n, countIf(name=?) AS routes,
-                countIf((name=? AND engine!=?) OR (name=? AND engine_full!=?)) AS wrong
-             FROM system.tables WHERE database=?)",
-            "toUInt8(covered),length(cfg),count(),sum(local_n),sum(routes),sum(wrong)",
+                getMacro('shard') AS shard_id,
+                anyIf(splitByChar('/',zookeeper_path)[5], name=?) AS keeper_id,
+                countIf((name=? AND (engine!=? OR replica_name!=getMacro('replica')
+                    OR zookeeper_path!=concat(?,if(empty(?),splitByChar('/',zookeeper_path)[5],?), '/',getMacro('shard'))))
+                    OR (name=? AND engine_full!=?)) AS wrong
+             FROM system.tables AS t LEFT JOIN
+                (SELECT database,table,zookeeper_path,replica_name FROM system.replicas WHERE database=? AND table=?) AS r
+             ON t.database=r.database AND t.name=r.table
+             WHERE t.database=? AND name IN (?,?))",
+            "toUInt8(covered),length(cfg),count(),sum(local_n),sum(routes),
+             sum(wrong)+toUInt64(uniqExactIf(keeper_id,local_n>0)>1
+                 OR uniqExact((cfg[_shard_num].1,shard_id))!=uniqExact(cfg[_shard_num].1)
+                 OR uniqExact(shard_id)!=uniqExact(cfg[_shard_num].1))",
         )
         .bind(&local)
         .bind(table)
         .bind(&local)
+        .bind(&local)
         .bind(engine.name(true))
+        .bind(format!("/deepsync/catalogue/{}/",cluster.database))
+        .bind(stable_id.unwrap_or_default())
+        .bind(stable_id.unwrap_or_default())
         .bind(table)
         .bind(expected)
-        .bind(&cluster.database);
+        .bind(&cluster.database)
+        .bind(&local)
+        .bind(&cluster.database)
+        .bind(&local)
+        .bind(table);
         let (_, configured, live, physical, routes, wrong) =
             serving::checked::<(u8, u64, u64, u64, u64, u64)>(query, |row| row.0).await?;
         if wrong != 0 {
             return Err(DatabaseError::ConfigError(format!(
-                "ClickHouse cluster catalogue {table} already exists with a different layout or route; use a separate database or migrate it before enabling cluster mode"
+                "ClickHouse cluster catalogue {table} already exists with a different layout or route or registered replica identity; use a separate database or migrate it before enabling cluster mode"
             )));
         }
         if physical == live && routes == live {
@@ -337,7 +375,7 @@ impl ClickHouseDatabase {
             return Ok(false);
         }
         // CREATE 先建物理表，再发布路由。随机 Keeper 路径无法续建部分物理表。
-        if physical != configured && (!stable_identity || routes != 0 || physical == 0) {
+        if physical != configured && (stable_id.is_none() || routes != 0 || physical == 0) {
             return Err(incomplete());
         }
         // DROP 顺序相反。仅在可证明所有遗留物理表为空时续建，不能重新发布旧任务数据。
@@ -428,6 +466,14 @@ impl ClickHouseDatabase {
 
     pub(super) async fn drop_catalogue_table(&self, table: &str) -> Result<()> {
         let public = identifier(table)?;
+        // 路由删除可能部分生效或丢失响应，所有 worker 都要放弃旧的初始化证明。
+        let _archive = if table == self.notification_table() {
+            let mut initialized = self.notifications_initialized.lock().await;
+            *initialized = false;
+            Some(initialized)
+        } else {
+            None
+        };
         if let Some(cluster) = &self.catalogue_cluster {
             let local = ClusterCatalogue::local(table)?;
             let on_cluster = cluster.on_cluster()?;

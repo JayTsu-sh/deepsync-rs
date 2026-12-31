@@ -3,7 +3,7 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicU8;
 
 use clickhouse::Client;
-use tokio::sync::OnceCell;
+use tokio::sync::Mutex;
 
 use self::layout::ClusterCatalogue;
 use self::lifecycle::CatalogueLifecycle;
@@ -83,5 +83,5 @@ pub struct ClickHouseDatabase {
     /// 由本任务显式克隆的目录实例共享的代次与写入协调状态
     generation_lifecycle: Arc<CatalogueLifecycle>,
     /// 通知表按需初始化，正常无错误任务不为诊断额外建表。
-    notifications_initialized: Arc<OnceCell<()>>,
+    notifications_initialized: Arc<Mutex<bool>>,
 }

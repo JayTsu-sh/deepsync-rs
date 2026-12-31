@@ -95,6 +95,8 @@ pub enum DatabaseError {
         #[source]
         source: Box<DatabaseError>,
     },
+    #[error("ClickHouse catalogue {table} still has pending DDL; finish recovery before reuse")]
+    CatalogueDdlPending { table: String },
     #[error("ClickHouse table {table} is missing on a responding replica")]
     ClusterTableIncomplete { table: String },
     #[error("ClickHouse replication for {table} did not catch up before the deadline")]
@@ -329,6 +331,7 @@ impl DatabaseError {
             Self::ProbeTimeout { .. } => ("probe_timeout", None),
             Self::ClusterProbeIncomplete => ("cluster_unavailable", None),
             Self::ClusterMembersMissing => ("cluster_members_missing", None),
+            Self::CatalogueDdlPending { .. } => ("catalogue_ddl_pending", None),
             Self::ClusterTableIncomplete { .. } => ("cluster_table_incomplete", None),
             Self::ReplicaNotReady { .. } => ("replica_not_ready", None),
             Self::ConnectivityMonitorStopped => ("monitor_stopped", None),

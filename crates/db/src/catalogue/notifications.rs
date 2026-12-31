@@ -248,19 +248,20 @@ impl ClickHouseDatabase {
     }
 
     async fn ensure_notification_archive(&self) -> Result<()> {
-        self.notifications_initialized
-            .get_or_try_init(|| async {
-                let table = self.notification_table();
-                self.create_catalogue_table_identified(
-                    &table,
-                    DEFINITION,
-                    "(round_id, attempt_id, sequence, kind, record_id)",
-                    CatalogueEngine::ReplacingVersion("delivery_revision"),
-                    Some(&table),
-                )
-                .await
-            })
+        // 与删除保持相同锁顺序。仅在本次执行内且从未开始删除时复用初始化结果。
+        let mut initialized = self.notifications_initialized.lock().await;
+        if !*initialized {
+            let table = self.notification_table();
+            self.create_catalogue_table_identified(
+                &table,
+                DEFINITION,
+                "(round_id, attempt_id, sequence, kind, record_id)",
+                CatalogueEngine::ReplacingVersion("delivery_revision"),
+                Some(&table),
+            )
             .await?;
+            *initialized = true;
+        }
         Ok(())
     }
 

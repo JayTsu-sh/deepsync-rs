@@ -3,6 +3,7 @@
 
 import argparse
 import os
+import re
 import socket
 import subprocess
 import tempfile
@@ -185,6 +186,44 @@ def membership(base, args, start, stop, ready):
     run("healthy")
     permanent = tables(1)
     assert len(permanent) == 4
+    archive = f"{db}.notifications_probe"
+    physical = f"{db}.__catalogue_notifications_probe"
+    create = sql(f"SHOW CREATE TABLE {physical} FORMAT TSVRaw")
+    # 先验证物理表缺失时能否安全续建。只改 Keeper 身份，列、引擎和空表状态保持不变。
+    sql(f"DROP TABLE {archive} ON CLUSTER {cluster} SYNC", timeout=60)
+    sql(f"DROP TABLE {physical} ON CLUSTER {cluster} SYNC", timeout=60)
+    foreign, changes = re.subn("/[0-9a-f]{64}/", "/" + "e" * 64 + "/", create)
+    assert changes == 1 and create != foreign
+    sql(foreign, 6)
+    run("foreign")
+    assert sum(len(tables(i)) for i in FULL) == 13
+    sql(f"DROP TABLE {physical} SYNC", 6)
+    sql(create, 6)
+    run("archive")
+    assert all(tables(i) == permanent for i in FULL)
+
+    # 把已入队的删除留在旧 DDL 后面，核实检查命中过渡状态，不能只看删除后的结果。
+    barrier = f"{db}.barrier"
+    sql(f"CREATE TABLE {barrier} ON CLUSTER {cluster} (id UInt8) ENGINE=MergeTree ORDER BY tuple()", timeout=40)
+    for i in FULL:
+        sql(f"INSERT INTO {barrier} VALUES (1)", i)
+    sql(
+        f"ALTER TABLE {barrier} ON CLUSTER {cluster} DELETE WHERE id=1 AND sleep(2.8)=0 "
+        "SETTINGS distributed_ddl_task_timeout=0, mutations_sync=2, allow_nondeterministic_mutations=1"
+    )
+    sql(f"DROP TABLE IF EXISTS {archive} ON CLUSTER {cluster} SYNC SETTINGS distributed_ddl_task_timeout=0")
+    pending = (
+        "SELECT count() FROM system.distributed_ddl_queue WHERE startsWith(query,'DROP') "
+        f"AND position(query,'{archive}') AND (status IS NULL OR status!='Finished')"
+    )
+    assert sql(pending) == "6"
+    run("pending")
+    assert sql(pending) == "6"
+    wait(lambda: sql(pending) == "0")
+    sql(f"DROP TABLE {barrier} ON CLUSTER {cluster} SYNC", timeout=40)
+    run("archive")
+    assert all(tables(i) == permanent for i in FULL)
+
     # 精确复现删除路由成功但物理表尚未删除的中断点。
     sql(
         f"INSERT INTO {db}.base_probe (relative_path) SETTINGS insert_distributed_sync=1 VALUES ('previous')"
@@ -227,15 +266,36 @@ def membership(base, args, start, stop, ready):
         start(i)
     ready(FULL)
     wait(lambda: all(tables(i) == permanent for i in FULL), 75)
-    wait(
-        lambda: (
-            sql(
-                f"SELECT min(active_replicas) FROM system.replicas WHERE database='{db}'"
-            )
-            == "3"
-        ),
-        75,
-    )
+    # 独立验收所有节点和两个分片，入口上的 active_replicas 不能代表其他分片。
+    def recovered():
+        if sql(
+            "SELECT count() FROM system.distributed_ddl_queue "
+            f"WHERE position(query,'{db}.') AND (status IS NULL OR status!='Finished' OR exception_code!=0)"
+        ) != "0":
+            return False
+        for i in FULL:
+            if sql(
+                f"SELECT count() FROM system.replicas WHERE database='{db}' "
+                "AND active_replicas=3 AND total_replicas=3 AND NOT is_readonly "
+                "AND NOT is_session_expired AND queue_size=0 AND (log_pointer>log_max_index OR log_max_index=0)",
+                i,
+            ) != "2":
+                return False
+        return True
+
+    wait(recovered, 75)
+    for name in sorted(t for t in permanent if t.startswith("__catalogue_")):
+        paths = []
+        for shard in (FULL[:3], FULL[3:]):
+            copies = {
+                (sql(f"SELECT zookeeper_path FROM system.replicas WHERE database='{db}' AND table='{name}'", i),
+                 sql(f"SELECT * FROM {db}.{name} FINAL ORDER BY tuple(*)", i))
+                for i in shard
+            }
+            assert len(copies) == 1
+            paths.append(copies.pop()[0])
+        assert paths[0] != paths[1]
+    assert sql(f"SELECT count() FROM {archive} FINAL WHERE round_id='round' AND sequence=1") == "1"
     run("restored")
     assert all(
         sql(f"SELECT count() FROM system.tables WHERE database='{db}'", i) == "0"

@@ -4,7 +4,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, Ordering};
 
 use clickhouse::Client;
-use tokio::sync::OnceCell;
+use tokio::sync::Mutex;
 use tracing::debug;
 
 use super::{CatalogueLifecycle, ClickHouseDatabase, ClusterCatalogue};
@@ -20,6 +20,7 @@ impl ClickHouseDatabase {
         next.cached_scan_state = AtomicU8::new(255);
         next.resume_base_has_typed_handles = None;
         next.generation_lifecycle = Arc::new(CatalogueLifecycle::default());
+        next.notifications_initialized = Arc::default();
         next
     }
 
@@ -69,7 +70,7 @@ impl ClickHouseDatabase {
             cached_scan_state: AtomicU8::new(255),
             resume_base_has_typed_handles: None,
             generation_lifecycle: Arc::new(CatalogueLifecycle::default()),
-            notifications_initialized: Arc::new(OnceCell::new()),
+            notifications_initialized: Arc::new(Mutex::new(false)),
         })
     }
 }
