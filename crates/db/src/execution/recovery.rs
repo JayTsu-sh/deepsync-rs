@@ -315,12 +315,10 @@ impl ScanDatabaseExecution {
 
     /// 探针发出时可能仍有预算，返回时却已过期。未提交的 DDL 不得越过停止信号。
     pub(super) async fn confirm_ddl(&self, guard: impl Future<Output = Result<()>>) -> Result<()> {
-        let deadline = self.expire_if_due().await;
         let result = select! {
             biased;
-            // 其他并发请求也可能在探针开始后才触发整个执行的失败。
-            _ = self.failed() => None,
-            () = async { if let Some(end) = deadline { sleep_until(end).await; } }, if deadline.is_some() => None,
+            // 同伴可能在探针期间恢复或开启下一轮故障，始终跟随执行域的当前窗口。
+            () = self.wait_for_end() => None,
             result = guard => Some(result),
         };
         self.expire_if_due().await;

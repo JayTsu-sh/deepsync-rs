@@ -560,3 +560,40 @@ async fn a_stalled_guard_wakes_when_a_peer_exhausts_the_execution_window() {
          DatabaseError::ScanRequestFailed {source: right}) if Arc::ptr_eq(&left,&right)));
     server.stop().await;
 }
+
+#[tokio::test(start_paused = true)]
+async fn guard_survives_a_recovered_peer_and_observes_the_next_window() {
+    let server = Blackhole::start(false).await;
+    for fail_again in [false, true] {
+        let execution = ScanDatabaseExecution::new(&server.config).unwrap();
+        let result = execution
+            .request(RequestSafety::UnconfirmedWrite, || async {
+                // 同伴在本请求通过入口后才开始恢复，第一次窗口结束时探针仍在运行。
+                execution.failed_operation(998, Arc::new(disconnected())).await;
+                let peer = async {
+                    sleep(Duration::from_millis(100)).await;
+                    execution.recovered(998).await;
+                    if fail_again {
+                        sleep(Duration::from_millis(100)).await;
+                        execution.failed_operation(999, Arc::new(disconnected())).await;
+                    }
+                };
+                let proof = execution.confirm_ddl(async {
+                    sleep(RECOVERY_WINDOW * 2).await;
+                    Ok(())
+                });
+                let (result, ()) = tokio::join!(proof, peer);
+                result
+            })
+            .await;
+        if fail_again {
+            assert!(
+                matches!(result, Err(DatabaseError::ScanRequestFailed { .. })),
+                "{result:?}"
+            );
+        } else {
+            assert!(result.is_ok(), "{result:?}");
+        }
+    }
+    server.stop().await;
+}
