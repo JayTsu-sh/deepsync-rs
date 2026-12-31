@@ -145,17 +145,16 @@ impl ScanCuts {
         )
     }
 
-    async fn synchronize(&self, table: &str) -> Result<()> {
+    async fn synchronize(&self, table: &str, partition: Option<&str>) -> Result<()> {
         if let Some(cluster) = &self.cluster {
-            serving::active_ddl(&self.client)
-                .query(&format!(
-                    "SYSTEM SYNC REPLICA{} {} LIGHTWEIGHT",
-                    self.on_cluster()?,
-                    self.qualified(table)?
-                ))
-                .execute_scan()
-                .await?;
-            serving::await_replica(&self.client, cluster, &self.database, table).await?;
+            // LIGHTWEIGHT 会等待其他作业的部件。共享表先拉取日志，再核对目标分区队列。
+            let mode = if partition.is_some() { "PULL" } else { "LIGHTWEIGHT" };
+            let sync = serving::active_ddl(&self.client).query(&format!(
+                "SYSTEM SYNC REPLICA{} {} {mode}",
+                self.on_cluster()?,
+                self.qualified(table)?
+            ));
+            serving::synchronize(&self.client, cluster, &self.database, table, partition, sync).await?;
         }
         Ok(())
     }
@@ -213,7 +212,7 @@ impl ScanCuts {
                 .await?;
             return Ok(());
         }
-        self.synchronize(source).await?;
+        self.synchronize(source, Some(&self.job)).await?;
         let (target, original) = (self.qualified(cut)?, self.qualified(source)?);
         let path = format!("/clickhouse/deepsync/{}/{cut}/{{shard}}", self.database);
         let tombstone = if events { "" } else { ",is_deleted" };
@@ -233,7 +232,7 @@ impl ScanCuts {
             .bind(&self.job)
             .execute_scan()
             .await?;
-        self.synchronize(cut).await
+        self.synchronize(cut, None).await
     }
 
     async fn table_exists(&self, table: &str) -> Result<bool> {
@@ -257,7 +256,7 @@ impl ScanCuts {
                     "Saved scan metadata snapshot is missing; refusing partial recovery".into(),
                 ));
             }
-            self.synchronize(table).await?;
+            self.synchronize(table, None).await?;
         }
         for (events, table) in [false, true].into_iter().zip(pair) {
             self.restore_table(&table, &self.source(events)).await?;
@@ -295,7 +294,7 @@ impl ScanCuts {
         };
         serving::execute_strict(&self.client, self.cluster.as_deref(), query).await?;
         self.await_prior_operations().await?;
-        self.synchronize(source_local).await
+        self.synchronize(source_local, Some(&self.job)).await
     }
 
     /// HTTP 查询退出后，DDL/mutation 仍可能在服务端执行。跨执行按稳定 job 标签排空，

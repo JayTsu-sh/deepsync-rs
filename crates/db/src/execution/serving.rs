@@ -5,7 +5,8 @@ use super::{
     recovery::RequestSafety,
 };
 use crate::{DatabaseError, Result};
-use clickhouse::{Client, RowOwned, RowRead, query::Query};
+use clickhouse::{Client, Row, RowOwned, RowRead, query::Query};
+use serde::Deserialize;
 use std::time::Duration;
 use tokio::time::Instant;
 
@@ -133,19 +134,65 @@ pub(crate) fn active_ddl(client: &Client) -> Client {
         .with_option("distributed_ddl_output_mode", "throw_only_active")
 }
 
-/// 复制追赶与网络故障分别计时。缺少多数派时直接交给读取的恢复域。
-pub(crate) async fn await_replica(client: &Client, cluster: &str, database: &str, table: &str) -> Result<()> {
-    let query = metadata(
+#[derive(Row, Deserialize)]
+struct ReplicaBarrier {
+    coverage: u8,
+    present: u64,
+    positions: Vec<(String, u64)>,
+}
+
+/// 先独立核实物理表存在，避免 SYNC 的多节点错误行掩盖缺表。各 Keeper 组分别固定日志水位。
+pub(crate) async fn synchronize(
+    client: &Client, cluster: &str, database: &str, table: &str, partition: Option<&str>, sync: Query,
+) -> Result<()> {
+    let before = metadata(
         client,
         cluster,
-        "view(SELECT count() AS n, countIf(NOT is_readonly AND NOT is_session_expired
-          AND active_replicas*2>total_replicas AND (log_pointer>log_max_index OR log_max_index=0)
-          AND inserts_in_queue=0 AND part_mutations_in_queue=0) AS ready
-          FROM system.replicas WHERE database=? AND table=?)",
-        "toUInt8(covered),min(n),min(ready)",
+        "view(SELECT count() AS n, any(zookeeper_path) AS path, max(log_max_index) AS idx
+         FROM system.replicas WHERE database=? AND table=?)",
+        "toUInt8(covered) AS coverage,min(n) AS present,groupArray((path,idx)) AS positions",
     )
     .bind(database)
     .bind(table);
+    let barrier = checked::<ReplicaBarrier>(before, |proof| proof.coverage).await?;
+    if barrier.present != 1 {
+        return Err(DatabaseError::ClusterTableIncomplete { table: table.into() });
+    }
+    sync.execute_scan().await?;
+    // 共享表只需本作业分区的复制操作完成。空部件名无法证明属于其他分区，保守等待。
+    // 独占 UUID 快照没有其他写者，必须整表追齐。
+    let condition = if partition.is_some() {
+        "arrayExists(x -> x.1=zookeeper_path, ?) AND arrayAll(x -> x.1!=zookeeper_path OR x.2=0 OR log_pointer>x.2, ?)
+         AND (SELECT count() FROM system.replication_queue WHERE database=? AND table=?
+             AND (empty(new_part_name) OR startsWith(new_part_name,concat(partitionID(?),'_'))))=0"
+    } else {
+        "(log_pointer>log_max_index OR log_max_index=0) AND inserts_in_queue=0 AND part_mutations_in_queue=0"
+    };
+    let query = metadata(
+        client,
+        cluster,
+        &format!(
+            "view(SELECT count() AS n, countIf(NOT is_readonly AND NOT is_session_expired
+          AND active_replicas*2>total_replicas AND {condition}) AS ready
+          FROM system.replicas WHERE database=? AND table=?)"
+        ),
+        "toUInt8(covered),min(n),min(ready)",
+    );
+    let query = if let Some(job) = partition {
+        query
+            .bind(&barrier.positions)
+            .bind(&barrier.positions)
+            .bind(database)
+            .bind(table)
+            .bind(job)
+    } else {
+        query
+    };
+    await_replica(query.bind(database).bind(table), table).await
+}
+
+/// 复制追赶与网络故障分别计时。缺少多数派时直接交给读取的恢复域。
+async fn await_replica(query: Query, table: &str) -> Result<()> {
     let deadline = Instant::now() + Duration::from_secs(30);
     while Instant::now() < deadline {
         let (_, rows, ready): (u8, u64, u64) = checked::<(u8, u64, u64)>(query.clone(), |row| row.0).await?;
@@ -189,15 +236,15 @@ mod tests {
             .with_compression(Compression::None);
         mock.add(handlers::provide([(1u8, 1u64, 0u64)]));
         mock.add(handlers::provide([(1u8, 1u64, 1u64)]));
-        await_replica(&client, "c", "d", "t").await?;
+        await_replica(client.query("SELECT 1"), "t").await?;
         mock.add(handlers::provide([(1u8, 0u64, 0u64)]));
         assert!(matches!(
-            await_replica(&client, "c", "d", "t").await,
+            await_replica(client.query("SELECT 1"), "t").await,
             Err(DatabaseError::ClusterTableIncomplete { .. })
         ));
         mock.add(handlers::provide([(0u8, 1u64, 1u64)]));
         assert!(matches!(
-            await_replica(&client, "c", "d", "t").await,
+            await_replica(client.query("SELECT 1"), "t").await,
             Err(DatabaseError::ClusterProbeIncomplete)
         ));
         assert!(!DatabaseError::ClusterMembersMissing.is_transient_connectivity_failure());

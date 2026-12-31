@@ -301,6 +301,31 @@ def membership(base, args, start, stop, ready):
         sql(f"SELECT count() FROM system.tables WHERE database='{db}'", i) == "0"
         for i in FULL
     )
+    # 在非入口副本冻结复制。其他作业的队列不能阻塞当前分区，当前分区积压则必须阻止发布。
+    run("initialize_scan")
+    base_table = f"{db}.base_local"
+    queue = f"SELECT inserts_in_queue FROM system.replicas WHERE database='{db}' AND table='base_local'"
+    sql(f"SYSTEM STOP REPLICATION QUEUES {base_table}", 6)
+    try:
+        for index, job in enumerate(("other", "probe"), 1):
+            sql(f"INSERT INTO {base_table} (job_id,epoch,relative_path) VALUES ('{job}',1,'{job}-path')", 5)
+            wait(lambda: int(sql(queue, 6)) >= index)
+            run("capture" if job == "other" else "own_queue")
+            assert int(sql(queue, 6)) >= index
+    finally:
+        sql(f"SYSTEM START REPLICATION QUEUES {base_table}", 6)
+    wait(lambda: sql(queue, 6) == "0")
+    run("capture")
+    cuts = [name for name in tables(6) if name.startswith("scan_cut_") and name.endswith("_base_local")]
+    assert len(cuts) == 2
+    for i in (4, 5, 6):
+        rows = sorted(sql(f"SELECT job_id, relative_path FROM {db}.{name} FINAL", i) for name in cuts)
+        assert rows == ["", "probe\tprobe-path"], rows
+    sql(f"DROP TABLE {base_table} SYNC", 6)
+    run("missing")
+    sql(f"DROP DATABASE {db} ON CLUSTER {cluster} SYNC", timeout=75)
+    assert all(sql(f"SELECT count() FROM system.databases WHERE name='{db}'", i) == "0" for i in FULL)
+    sql(f"CREATE DATABASE {db} ON CLUSTER {cluster}", timeout=40)
     stop([4, 5], crash=True)
     run("minority")
     print(

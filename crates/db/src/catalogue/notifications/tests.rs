@@ -16,6 +16,7 @@ use super::*;
 use crate::ClickHouseConfig;
 use crate::cleanup::{Cleanup, TaskData};
 use crate::execution::base_client;
+use crate::scan::ScanStore;
 
 fn record(sequence: u64) -> Result<NotificationRecord> {
     NotificationRecord::new(
@@ -780,6 +781,25 @@ async fn isolated_membership_and_catalogue_drop() -> Result<()> {
         }
         "restored" => {
             task.clear(Cleanup::Sync).await?;
+        }
+        "initialize_scan" => {
+            ScanStore::new(&config, "probe")?.load_resume_state().await?;
+        }
+        stage @ ("capture" | "own_queue" | "missing") => {
+            let result = ScanStore::new(&config, "probe")?.capture_scan_baseline().await;
+            match stage {
+                "capture" => {
+                    result?;
+                }
+                "own_queue" => assert!(
+                    matches!(&result, Err(DatabaseError::ReplicaNotReady {table}) if table=="base_local"),
+                    "{result:?}"
+                ),
+                _ => assert!(
+                    matches!(&result, Err(DatabaseError::ClusterTableIncomplete {table}) if table=="base_local"),
+                    "{result:?}"
+                ),
+            }
         }
         "minority" => {
             assert!(matches!(db.ping().await, Err(DatabaseError::ClusterProbeIncomplete)));
