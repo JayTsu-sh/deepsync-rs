@@ -76,8 +76,10 @@ impl DiagnosticJournal {
     }
 
     pub(super) async fn initialize_archive(&self, database: &ClickHouseDatabase) -> Result<()> {
-        self.request(Operation::Initialize, || database.ensure_notification_archive())
-            .await
+        self.request(Operation::Initialize, || {
+            database.prepare_cluster_notification_archive()
+        })
+        .await
     }
 
     /// 所有分页、归档和确认共用同一次连接故障的预算，不按批次重新计时。

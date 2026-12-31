@@ -247,8 +247,15 @@ impl ClickHouseDatabase {
         format!("notifications_{}", sanitize_job_id(&self.job_id))
     }
 
-    /// 在分配终报各阶段的剩余预算前，完成本执行只需一次的归档表检查。
-    pub async fn ensure_notification_archive(&self) -> Result<()> {
+    /// 集群目录检查与建表独立限时。单机仍在首次归档读写时初始化。
+    pub async fn prepare_cluster_notification_archive(&self) -> Result<()> {
+        if self.catalogue_cluster.is_some() {
+            self.ensure_notification_archive().await?;
+        }
+        Ok(())
+    }
+
+    async fn ensure_notification_archive(&self) -> Result<()> {
         // 与删除保持相同锁顺序。仅在本次执行内且从未开始删除时复用初始化结果。
         let mut initialized = self.notifications_initialized.lock().await;
         if !*initialized {

@@ -289,18 +289,16 @@ pub(crate) async fn send_final(
     }
     let gate = consumer.lock().await.callback.journal.delivery.clone();
     let _delivery = gate.lock().await;
-    // 目录检查、按需建表是明细与终报的共同前提。先从同一总预算支付一次，
-    // 避免明细阶段被截断后在更短的终报、ACK 窗口重复启动同一 DDL。
+    // 集群初始化只给一次独立时限，正常 1 秒，取消 500 毫秒。
+    // 之后的明细、终报和 ACK 仍共用原归档预算，不能按批次重新计时。
     let mut database = database;
     let failed = consumer.lock().await.callback.journal.failed;
     if !failed && let Some(db) = database {
-        let started = Instant::now();
         let journal = consumer.lock().await.callback.journal.clone();
         let result = match timeout(archive_budget, journal.initialize_archive(db)).await {
             Ok(result) => result,
             Err(source) => Err(DatabaseError::NotificationRequestTimedOut { source }.into()),
         };
-        archive_budget = archive_budget.saturating_sub(started.elapsed());
         if let Err(error) = result {
             // 归档失败不改变任务结果。确有未交付明细时才报告诊断不完整。
             let has_diagnostics = {

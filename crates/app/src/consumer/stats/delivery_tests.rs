@@ -349,6 +349,57 @@ async fn stalled_requests_have_four_bounded_attempts_and_leave_errors_unacknowle
     assert!(consumer.lock().await.callback.outbox.prepare_batch().is_some());
 }
 
+#[tokio::test]
+async fn stalled_cluster_initialization_is_bounded_once_and_keeps_http_diagnostics() {
+    for (cancelled, limit_ms) in [(true, 500), (false, 1000)] {
+        // 仅监听，不回任何元数据响应。客户端读超时长于预期的初始化时限。
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let config = ClickHouseConfig {
+            dsn: format!("http://{}", listener.local_addr().unwrap()),
+            mode: ClickHouseMode::Cluster,
+            cluster: Some("notification_cluster".into()),
+            database: "test_archive".into(),
+            username: "default".into(),
+            password: None,
+            path_shard_dsns: None,
+            dial_timeout: 1,
+            read_timeout: 10,
+        };
+        let database = ClickHouseDatabase::new(&config, "callback-final").unwrap();
+        let server = server(vec![Reply::Ack]).await;
+        let consumer = consumer(&server.endpoint);
+        let started = Instant::now();
+        let limit = Duration::from_millis(limit_ms);
+        timeout(
+            limit + Duration::from_secs(1),
+            StatisticConsumer::end_with_database(consumer, None, Some(&database), cancelled),
+        )
+        .await
+        .unwrap();
+        assert!(started.elapsed() >= limit);
+        let _first = timeout(Duration::from_millis(100), listener.accept())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(timeout(Duration::from_millis(50), listener.accept()).await.is_err());
+        let bodies = server.bodies.lock().await;
+        assert!(bodies[0].contains("AccessDenied"));
+        let reports: Vec<ProgressReport> = bodies.iter().map(|body| serde_json::from_str(body).unwrap()).collect();
+        assert!(
+            reports
+                .iter()
+                .all(|r| r.is_final && !r.diagnostics_complete && r.task_error_count == 1)
+        );
+        assert_eq!(
+            bodies
+                .iter()
+                .filter(|body| body.contains("journal_unavailable"))
+                .count(),
+            1
+        );
+    }
+}
+
 pub(crate) struct LiveDatabase {
     pub(crate) config: ClickHouseConfig,
 }
