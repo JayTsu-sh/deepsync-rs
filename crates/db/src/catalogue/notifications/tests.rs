@@ -14,6 +14,7 @@ use uuid::Uuid;
 
 use super::*;
 use crate::ClickHouseConfig;
+use crate::cleanup::{Cleanup, TaskData};
 use crate::execution::base_client;
 
 fn record(sequence: u64) -> Result<NotificationRecord> {
@@ -718,25 +719,141 @@ async fn isolated_membership_and_catalogue_drop() -> Result<()> {
         dial_timeout: 1,
         read_timeout: 8,
     };
-    let db = ClickHouseDatabase::new(&config, "probe")?;
+    let mut db = ClickHouseDatabase::new(&config, "probe")?;
+    let task = TaskData::new(&config, "probe")?;
     match env::var("LAB_CH_STAGE").unwrap().as_str() {
         "healthy" => {
             db.ping().await?;
             db.ensure_notification_archive().await?;
+            db.create_scan_base_table().await?;
+        }
+        "interrupted" => {
+            assert!(matches!(
+                db.create_scan_base_table().await,
+                Err(DatabaseError::ClusterTableIncomplete { .. })
+            ));
+            for _ in 0..2 {
+                db.drop_table_by_name("base_probe").await?;
+            }
+            db.create_scan_base_table().await?;
+            db.create_scan_temporary_table().await?;
+            let exclude = format!("exclude_{}", Uuid::new_v4().simple());
+            db.create_catalogue_exclusions(&exclude).await?;
+            std::fs::write("temporary-ready", "").unwrap();
+            let mut signal = String::new();
+            std::io::stdin().read_line(&mut signal).unwrap();
+            assert_eq!(signal.trim(), "offline");
+            db.drop_scan_temporary_table().await?;
+            db.drop_scan_temporary_table().await?;
+            db.drop_temporary(&exclude).await?;
         }
         "offline" => {
             db.ping().await?;
             db.ensure_notification_archive().await?;
+            for scope in [Cleanup::Scan, Cleanup::Sync, Cleanup::IntegrityCheck] {
+                let result = task.clear(scope).await;
+                assert!(
+                    matches!(result, Err(DatabaseError::ClusterMembersMissing)),
+                    "{result:?}"
+                );
+            }
             assert!(matches!(
                 db.clear_task_catalogue(false).await,
                 Err(DatabaseError::ClusterMembersMissing)
             ));
         }
         "restored" => {
-            db.clear_task_catalogue(false).await?;
+            task.clear(Cleanup::Sync).await?;
         }
-        "minority" => assert!(matches!(db.ping().await, Err(DatabaseError::ClusterProbeIncomplete))),
+        "minority" => {
+            assert!(matches!(db.ping().await, Err(DatabaseError::ClusterProbeIncomplete)));
+            assert!(matches!(
+                task.clear(Cleanup::Sync).await,
+                Err(DatabaseError::ClusterProbeIncomplete)
+            ));
+        }
         stage => panic!("unknown stage {stage}"),
     }
+    Ok(())
+}
+
+#[tokio::test]
+async fn incomplete_catalogue_cannot_republish_rows_left_by_interrupted_drop() -> Result<()> {
+    let mock = Mock::new();
+    let database = mocked_catalogue(&mock, Some("cluster".into()))?;
+    mock.add(handlers::provide([(1u8, 6u64, 6u64, 6u64, 0u64, 0u64)]));
+    mock.add(handlers::provide([(1u8, 1u8, 1u64)]));
+    let result = database.ensure_notification_archive().await;
+    assert!(
+        matches!(result, Err(DatabaseError::ClusterTableIncomplete { .. })),
+        "{result:?}"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn interrupted_create_retries_only_proven_empty_and_reconstructible_layouts() -> Result<()> {
+    for (physical, routes, stable, can_finish) in [
+        (0u64, 1u64, true, false),
+        (5, 0, false, false),
+        (5, 1, true, false),
+        (5, 0, true, true),
+        (6, 0, false, true),
+        (6, 5, true, true),
+    ] {
+        let mock = Mock::new();
+        let database = mocked_catalogue(&mock, Some("cluster".into()))?;
+        mock.add(handlers::provide([(1u8, 6u64, 6u64, physical, routes, 0u64)]));
+        if can_finish {
+            mock.add(handlers::provide([(1u8, 1u8, 0u64)]));
+            mock.add(handlers::record_ddl());
+            mock.add(handlers::record_ddl());
+        }
+        let result = if stable {
+            database.ensure_notification_archive().await
+        } else {
+            database.create_scan_state_table().await
+        };
+        if can_finish {
+            result?;
+        } else {
+            assert!(matches!(result, Err(DatabaseError::ClusterTableIncomplete { .. })));
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn partial_create_losing_a_member_does_not_cache_readiness() -> Result<()> {
+    let mock = Mock::new();
+    let database = mocked_catalogue(&mock, Some("cluster".into()))?;
+    mock.add(handlers::provide([(1u8, 6u64, 6u64, 6u64, 0u64, 0u64)]));
+    mock.add(handlers::provide([(1u8, 0u8, 0u64)]));
+    assert!(matches!(
+        database.ensure_notification_archive().await,
+        Err(DatabaseError::ClusterMembersMissing)
+    ));
+    mock.add(handlers::provide([(1u8, 6u64, 6u64, 6u64, 6u64, 0u64)]));
+    tokio::try_join!(
+        database.ensure_notification_archive(),
+        database.ensure_notification_archive()
+    )?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn reusable_resume_batch_never_gets_uuid_cleanup_privileges() -> Result<()> {
+    let mock = Mock::new();
+    let mut database = mocked_catalogue(&mock, Some("cluster".into()))?;
+    mock.add(handlers::record_ddl());
+    mock.add(handlers::record_ddl());
+    database.begin_resume_batch().await?;
+    mock.add(handlers::provide([(1u8, 0u8)]));
+    let result = database.drop_scan_temporary_table().await;
+    assert!(
+        matches!(result, Err(DatabaseError::ClusterMembersMissing)),
+        "{result:?}"
+    );
+    assert!(database.scan_temp_table_name.is_some());
     Ok(())
 }

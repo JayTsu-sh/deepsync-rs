@@ -29,6 +29,7 @@ class Fault:
         self.mode = mode
         self.writes = 0
         self.published = 0
+        self.preflight_rejections = 0
         self.probes = 0
         self.cleanups = 0
         self.archive_delayed = False
@@ -152,10 +153,15 @@ class Relay(http.server.BaseHTTPRequestHandler):
         write = "INSERT INTO STATE (JOB_ID,GENERATION,EPOCH,VER)" in query or (
             "INSERT INTO STATE_SCAN_RESULT " in query and "SCAN_EPOCH" in query
         )
-        ping = "SELECT COUNT() FROM SYSTEM.CLUSTERS WHERE CLUSTER=" if self.server.mode == "cluster" else "SELECT 1"
-        if fault.mode == "preflight" and "LOG_COMMENT=DEEPSYNC-SCAN-" in query and ping in query:
-            self.send_error(403, "owned fixture rejects the initial scanner ping")
-            return
+        if fault.mode == "preflight" and "LOG_COMMENT=DEEPSYNC-SCAN-" in query:
+            # 成员探针包含长 WITH 子句。只匹配探针投影，不能把布局或清理检查当作启动失败。
+            statement = urllib.parse.unquote_plus(self.path).upper() + body[:2048].decode(errors="ignore").upper()
+            ping = (r"SELECT\s+TOUINT8\(COVERED\)\s+FROM\s+CLUSTERALLREPLICAS\([^,]+,\s*SYSTEM\.ONE\)"
+                    if self.server.mode == "cluster" else r"SELECT\s+1\b")
+            if re.search(ping, statement):
+                fault.preflight_rejections += 1
+                self.send_error(403, "owned fixture rejects the initial scanner ping")
+                return
         headers = {key: value for key, value in self.headers.items()
                    if key.lower() not in ("host", "content-length", "connection", "transfer-encoding")}
         headers["Content-Length"] = str(len(body))
@@ -385,6 +391,8 @@ def run_scan(binary, work, config, source, database, name, relay, *, resume=Fals
                 process.kill()
                 process.wait()
                 raise
+    if fault == "preflight":
+        assert relay.fault.preflight_rejections == 1, (name, relay.fault.preflight_rejections, log.name)
     assert (result != 0) == (failed is not False), (name, result, log.name)
     new = [report for report in archived_reports(database, job)
            if report["callback_identity"]["attempt_id"] not in seen]

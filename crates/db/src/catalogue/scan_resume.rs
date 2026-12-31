@@ -103,7 +103,7 @@ impl ClickHouseDatabase {
         )
         .await?;
         self.execute(&format!("TRUNCATE TABLE {table}"), &[]).await?;
-        self.scan_temp_table_name = Some(table);
+        self.scan_temp_table_name = Some(super::ScanStage::Resume(table));
         Ok(())
     }
 

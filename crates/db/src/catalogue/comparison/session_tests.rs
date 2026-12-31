@@ -13,8 +13,8 @@ use super::{ClickHouseDatabase, ComparisonMode};
 use crate::catalogue::lifecycle::ScanGenerationLifecycle;
 use crate::{ClickHouseConfig, DatabaseError, Result};
 
-async fn catalogue(mock: &Mock) -> Result<ClickHouseDatabase> {
-    let config = ClickHouseConfig {
+fn config(mock: &Mock) -> ClickHouseConfig {
+    ClickHouseConfig {
         path_shard_dsns: None,
         mode: Default::default(),
         cluster: None,
@@ -24,7 +24,11 @@ async fn catalogue(mock: &Mock) -> Result<ClickHouseDatabase> {
         password: None,
         dial_timeout: 1,
         read_timeout: 1,
-    };
+    }
+}
+
+async fn catalogue(mock: &Mock) -> Result<ClickHouseDatabase> {
+    let config = config(mock);
     let client = Client::default()
         .with_url(mock.url())
         .with_validation(false)
@@ -191,5 +195,41 @@ async fn an_invalid_classification_cannot_publish_a_partial_plan() -> Result<()>
         })
     ));
     assert!(cleanup.query().await.starts_with("DROP TABLE"));
+    Ok(())
+}
+
+#[tokio::test]
+async fn owned_cleanup_submits_both_drops_and_retries_under_independent_cancellation() -> Result<()> {
+    use tokio_util::sync::CancellationToken;
+    use utils::app_config::ClickHouseMode;
+    let mock = Mock::new();
+    let mut config = config(&mock);
+    config.mode = ClickHouseMode::Cluster;
+    config.cluster = Some("cluster".into());
+    let database = ClickHouseDatabase::new(&config, "batch_fault")?;
+    let table = format!("exclude_{}", uuid::Uuid::new_v4().simple());
+    for failed_first in [true, false] {
+        if failed_first {
+            mock.add(handlers::failure(StatusCode::FORBIDDEN));
+            mock.add(handlers::record_ddl());
+        } else {
+            mock.add(handlers::record_ddl());
+            mock.add(handlers::failure(StatusCode::FORBIDDEN));
+        }
+        assert!(database.drop_comparison_table(&table, true, false).await.is_err());
+        let first = mock.add(handlers::record_ddl());
+        let second = mock.add(handlers::record_ddl());
+        let cancelled = CancellationToken::new();
+        cancelled.cancel();
+        crate::execution::with_scan_cancellation(cancelled, None, database.drop_comparison_table(&table, true, true))
+            .await?;
+        let drops = [first.query().await, second.query().await];
+        assert!(
+            drops
+                .iter()
+                .all(|q| q.starts_with("DROP TABLE IF EXISTS") && q.contains(&table))
+        );
+        assert_eq!(drops.iter().filter(|q| q.contains("__catalogue_")).count(), 1);
+    }
     Ok(())
 }

@@ -252,12 +252,13 @@ impl ClickHouseDatabase {
             return Ok(());
         };
         let temporary = matches!(engine, CatalogueEngine::Temporary);
-        if !temporary && self.catalogue_ready(table, engine).await? {
+        check_scan_cancellation()?;
+        // 与同一目录的删除串行，检查到建表之间不能插入另一轮本地 DDL。
+        let mut writes = self.generation_lifecycle.writes.lock().await;
+        if !temporary && self.catalogue_ready(table, engine, identity.is_some()).await? {
             return Ok(());
         }
         let [local, public] = cluster.create_statements(table, columns, order, engine, identity)?;
-        check_scan_cancellation()?;
-        let mut writes = self.generation_lifecycle.writes.lock().await;
         // CREATE 可能接入已有 Keeper 路径。即使 DDL 超时或取消，后续写入也必须重新核对注册副本。
         if !temporary {
             *writes = CatalogueWrites::default();
@@ -274,7 +275,7 @@ impl ClickHouseDatabase {
         Ok(())
     }
 
-    async fn catalogue_ready(&self, table: &str, engine: CatalogueEngine) -> Result<bool> {
+    async fn catalogue_ready(&self, table: &str, engine: CatalogueEngine, stable_identity: bool) -> Result<bool> {
         let Some(cluster) = &self.catalogue_cluster else {
             return Ok(false);
         };
@@ -308,11 +309,33 @@ impl ClickHouseDatabase {
                 "ClickHouse cluster catalogue {table} already exists with a different layout or route; use a separate database or migrate it before enabling cluster mode"
             )));
         }
-        let complete = physical == live && routes == live;
-        if !complete && live != configured {
-            return Err(DatabaseError::ClusterTableIncomplete { table: table.into() });
+        if physical == live && routes == live {
+            return Ok(true);
         }
-        Ok(complete)
+        let incomplete = || DatabaseError::ClusterTableIncomplete { table: table.into() };
+        if live != configured {
+            return Err(incomplete());
+        }
+        if physical == 0 && routes == 0 {
+            return Ok(false);
+        }
+        // CREATE 先建物理表，再发布路由。随机 Keeper 路径无法续建部分物理表。
+        if physical != configured && (!stable_identity || routes != 0 || physical == 0) {
+            return Err(incomplete());
+        }
+        // DROP 顺序相反。仅在可证明所有遗留物理表为空时续建，不能重新发布旧任务数据。
+        let nonempty = serving::count_query(
+            &self.sync_client,
+            &cluster.cluster,
+            "system.tables WHERE database=? AND name=? AND ifNull(total_rows,1)!=0",
+        )
+        .bind(&cluster.database)
+        .bind(&local);
+        // 只让中断恢复分配这次读取。常规通知归档的 Future 不再内嵌另一套完整重试状态。
+        if Box::pin(serving::full_count(nonempty)).await? != 0 {
+            return Err(incomplete());
+        }
+        Ok(false)
     }
 
     pub(super) fn catalogue_storage_table(&self, table: &str) -> Result<String> {
@@ -352,6 +375,25 @@ impl ClickHouseDatabase {
         }
     }
 
+    /// 只接收本批已建成的 UUID 暂存表。离线实例回归时补执行不会删除下一批数据。
+    pub(super) async fn drop_temporary(&self, table: &str) -> Result<()> {
+        let public = identifier(table)?;
+        let Some(cluster) = &self.catalogue_cluster else {
+            return self.execute(&format!("DROP TABLE IF EXISTS {public}"), &[]).await;
+        };
+        let local = ClusterCatalogue::local(table)?;
+        let on_cluster = cluster.on_cluster()?;
+        let client = serving::active_ddl(&self.sync_client);
+        // 清理有独立超时预算。两个名字均不再复用，即使一个响应丢失也要提交另一个。
+        let drop_table = |name: String| {
+            client
+                .query(&format!("DROP TABLE IF EXISTS {name} {on_cluster} SYNC"))
+                .execute_scan()
+        };
+        let (route, storage) = tokio::join!(drop_table(public), drop_table(local));
+        route.and(storage)
+    }
+
     pub(super) async fn drop_catalogue_table(&self, table: &str) -> Result<()> {
         let public = identifier(table)?;
         if let Some(cluster) = &self.catalogue_cluster {
@@ -362,11 +404,10 @@ impl ClickHouseDatabase {
             // 删除可部分生效。只撤销目标表的证明。
             writes.verified.remove(table);
             for name in [public, local] {
-                serving::require_all(&self.sync_client, &cluster.cluster).await?;
-                self.sync_client
-                    .query(&format!("DROP TABLE IF EXISTS {name} {on_cluster} SYNC"))
-                    .execute_scan()
-                    .await?;
+                let query = self
+                    .sync_client
+                    .query(&format!("DROP TABLE IF EXISTS {name} {on_cluster} SYNC"));
+                serving::execute_strict(&self.sync_client, Some(&cluster.cluster), query).await?;
             }
         } else {
             self.execute(&format!("DROP TABLE IF EXISTS {public}"), &[]).await?;

@@ -13,6 +13,7 @@ use crate::{ClickHouseConfig, DatabaseError, Result, execution::base_client, sch
 use clickhouse::{
     Client,
     error::Error as ClickHouseError,
+    query::Query,
     sql::{Bind, Identifier},
 };
 use std::{
@@ -280,7 +281,7 @@ impl ScanCuts {
         } else {
             query
         };
-        query.execute_scan().await?;
+        serving::execute_strict(&self.client, self.cluster.as_deref(), query).await?;
         self.await_prior_operations().await?;
         let partition = if self.cluster.is_some() { "?" } else { "ALL" };
         let query = self.client.query(&format!(
@@ -292,7 +293,7 @@ impl ScanCuts {
         } else {
             query
         };
-        query.execute_scan().await?;
+        serving::execute_strict(&self.client, self.cluster.as_deref(), query).await?;
         self.await_prior_operations().await?;
         self.synchronize(source_local).await
     }
@@ -376,21 +377,28 @@ impl ScanCuts {
         }
     }
 
+    fn pending_query(&self, source: &str) -> Query {
+        match &self.cluster {
+            Some(cluster) => serving::count_query(&self.client, cluster, source),
+            None => self.client.query(&format!("SELECT count() FROM {source}")),
+        }
+    }
+
+    async fn pending_count(&self, query: Query) -> Result<u64> {
+        match &self.cluster {
+            Some(_) => serving::full_count(query).await,
+            None => query.fetch_quorum_one().await,
+        }
+    }
+
     async fn pending_submitters(&self) -> Result<u64> {
-        let table = if let Some(cluster) = &self.cluster {
-            format!("clusterAllReplicas({}, system.processes)", identifier(cluster)?)
-        } else {
-            "system.processes".into()
-        };
-        Ok(self
-            .client
-            .query(&format!(
-                "SELECT count() FROM {table} WHERE startsWith(Settings['log_comment'],?) AND Settings['log_comment']!=?"
-            ))
+        let query = self
+            .pending_query(
+                "system.processes WHERE startsWith(Settings['log_comment'],?) AND Settings['log_comment']!=?",
+            )
             .bind(job_query_prefix(&self.database, &self.job))
-            .bind(&self.comment)
-            .fetch_quorum_one()
-            .await?)
+            .bind(&self.comment);
+        self.pending_count(query).await
     }
 
     async fn pending_ddl(&self) -> Result<u64> {
@@ -416,20 +424,14 @@ impl ScanCuts {
     }
 
     async fn pending_mutations(&self) -> Result<u64> {
-        let table = if let Some(cluster) = &self.cluster {
-            format!("clusterAllReplicas({}, system.mutations)", identifier(cluster)?)
-        } else {
-            "system.mutations".into()
-        };
         let scope = if self.cluster.is_some() {
             " AND position(command,?)>0"
         } else {
             ""
         };
         let query = self
-            .client
-            .query(&format!(
-                "SELECT count() FROM {table} WHERE database=? AND table IN (?,?) AND NOT is_done{scope}"
+            .pending_query(&format!(
+                "system.mutations WHERE database=? AND table IN (?,?) AND NOT is_done{scope}"
             ))
             .bind(&self.database)
             .bind(self.source(false))
@@ -439,7 +441,7 @@ impl ScanCuts {
         } else {
             query
         };
-        Ok(query.fetch_quorum_one().await?)
+        self.pending_count(query).await
     }
 
     /// manifest 确认之后清理未引用对象；清理失败不允许撤销已经确认的 checkpoint。

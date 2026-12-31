@@ -211,19 +211,20 @@ impl ClickHouseDatabase {
             "ClickHouse scan temporary table '{}' created successfully",
             temp_table_name
         );
-        self.scan_temp_table_name = Some(temp_table_name);
+        self.scan_temp_table_name = Some(super::ScanStage::Batch(temp_table_name));
         Ok(())
     }
 
     /// 删除扫描临时表并清空 `scan_temp_table_name`
     pub async fn drop_scan_temporary_table(&mut self) -> Result<()> {
-        if let Some(temp_table_name) = &self.scan_temp_table_name {
-            self.drop_catalogue_table(temp_table_name).await?;
+        if let Some(stage) = &self.scan_temp_table_name {
+            match stage {
+                super::ScanStage::Batch(name) => self.drop_temporary(name).await?,
+                super::ScanStage::Resume(name) => self.drop_catalogue_table(name).await?,
+            }
 
-            debug!(
-                "ClickHouse scan temporary table '{}' dropped successfully",
-                temp_table_name
-            );
+            let name: &str = stage;
+            debug!("ClickHouse scan temporary table '{name}' dropped successfully");
 
             self.scan_temp_table_name = None;
         } else {

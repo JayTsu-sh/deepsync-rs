@@ -276,7 +276,7 @@ impl ClickHouseDatabase {
         if copying && operation_failed {
             return self.drop_comparison_table_bounded(table).await;
         }
-        let result = self.drop_catalogue_table(table).await;
+        let result = self.drop_temporary(table).await;
         if copying
             && result.as_ref().is_err_and(|error| {
                 error.is_confirmed_scan_cancellation()
@@ -302,7 +302,7 @@ impl ClickHouseDatabase {
         cleanup.sync_client = base_client(&self.connection_config)?;
         timeout(
             Duration::from_millis(500),
-            with_scan_cancellation(CancellationToken::new(), None, cleanup.drop_catalogue_table(table)),
+            with_scan_cancellation(CancellationToken::new(), None, cleanup.drop_temporary(table)),
         )
         .await
         .map_err(|source| DatabaseError::ComparisonCleanupTimeout { source })?

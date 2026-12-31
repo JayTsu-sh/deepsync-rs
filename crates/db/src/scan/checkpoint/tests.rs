@@ -238,10 +238,13 @@ async fn prior_operations_recheck_submitters_before_querying_ddl_and_mutations()
             let (mut socket, _) = listener.accept().await.unwrap();
             let sql = request(&mut socket).await;
             assert!(sql.contains(table), "expected {table} in {sql}");
-            socket
-                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 8\r\nConnection: close\r\n\r\n")
-                .await
-                .unwrap();
+            let header = if table == "system.distributed_ddl_queue" {
+                b"HTTP/1.1 200 OK\r\nContent-Length: 8\r\nConnection: close\r\n\r\n".as_slice()
+            } else {
+                assert!(sql.contains("toUInt8(covered)"));
+                b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\nConnection: close\r\n\r\n\x01\x01"
+            };
+            socket.write_all(header).await.unwrap();
             socket.write_all(&pending.to_le_bytes()).await.unwrap();
         }
     };
@@ -633,4 +636,51 @@ async fn cleanup_keeps_referenced_cuts_and_drops_unreferenced_tables_in_bounded_
 #[tokio::test]
 async fn cleanup_waits_for_every_started_drop_before_returning_failure() {
     cleanup_case(true).await;
+}
+
+#[tokio::test]
+async fn strict_drain_reports_missing_members_at_either_broadcast() {
+    for lost_at_mutations in [false, true] {
+        let mock = Mock::new();
+        let mut cuts = single_cuts("127.0.0.1:1".parse().unwrap());
+        cuts.client = cuts.client.with_url(mock.url());
+        cuts.cluster = Some("cluster".into());
+        if lost_at_mutations {
+            mock.add(handlers::provide([(1u8, 1u8, 0u64)]));
+            mock.add(handlers::provide([0u64]));
+        }
+        mock.add(handlers::provide([(1u8, 0u8, 0u64)]));
+        let result = cuts.await_prior_operations().await;
+        assert!(
+            matches!(result, Err(crate::DatabaseError::ClusterMembersMissing)),
+            "{result:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn restore_checks_membership_immediately_before_each_partition_change() {
+    for lost_before_attach in [false, true] {
+        let mock = Mock::new();
+        let mut cuts = single_cuts("127.0.0.1:1".parse().unwrap());
+        cuts.client = cuts.client.with_url(mock.url());
+        cuts.cluster = Some("cluster".into());
+        let drop = lost_before_attach.then(|| {
+            mock.add(handlers::provide([(1u8, 1u8)]));
+            let drop = mock.add(handlers::record_ddl());
+            mock.add(handlers::provide([(1u8, 1u8, 0u64)]));
+            mock.add(handlers::provide([0u64]));
+            mock.add(handlers::provide([(1u8, 1u8, 0u64)]));
+            drop
+        });
+        mock.add(handlers::provide([(1u8, 0u8)]));
+        let result = cuts.restore_table("cut", "base_local").await;
+        assert!(
+            matches!(result, Err(crate::DatabaseError::ClusterMembersMissing)),
+            "{result:?}"
+        );
+        if let Some(drop) = drop {
+            assert!(drop.query().await.contains("DROP PARTITION"));
+        }
+    }
 }

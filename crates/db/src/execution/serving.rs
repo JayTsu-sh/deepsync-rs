@@ -1,5 +1,8 @@
 //! 只对元数据广播允许跳过失联实例。业务读写始终使用部署的完整集群。
-use super::{queries::scan_retry_delay, read::read_quorum};
+use super::{
+    queries::{ScanExecute, scan_retry_delay},
+    read::read_quorum,
+};
 use crate::{DatabaseError, Result};
 use clickhouse::{Client, RowOwned, RowRead, query::Query};
 use std::time::Duration;
@@ -77,6 +80,37 @@ pub(crate) async fn require_all(client: &Client, cluster: &str) -> Result<()> {
         return Err(DatabaseError::ClusterMembersMissing);
     }
     Ok(())
+}
+
+/// 共用表名或分区可能被下一次执行复用，每条变更独立检查，不能复用排空时的成员集合。
+pub(crate) async fn execute_strict(client: &Client, cluster: Option<&str>, query: Query) -> Result<()> {
+    if let Some(cluster) = cluster {
+        require_all(client, cluster).await?;
+        query
+            .with_option("distributed_ddl_output_mode", "throw")
+            .execute_scan()
+            .await
+    } else {
+        query.execute_scan().await
+    }
+}
+
+/// 每个成员即使没有匹配项也必须返回一行。缺员时不能把局部的零当作全局的零。
+pub(crate) fn count_query(client: &Client, cluster: &str, source: &str) -> Query {
+    metadata(
+        client,
+        cluster,
+        &format!("view(SELECT count() AS n FROM {source})"),
+        "toUInt8(covered),toUInt8(count()=length(cfg)),sum(n)",
+    )
+}
+
+pub(crate) async fn full_count(query: Query) -> Result<u64> {
+    let (_, full, count) = checked::<(u8, u8, u64)>(query, |row| row.0).await?;
+    if full != 1 {
+        return Err(DatabaseError::ClusterMembersMissing);
+    }
+    Ok(count)
 }
 
 /// 仅用于可安全延迟的同步、执行独占对象或有代次边界的变更。

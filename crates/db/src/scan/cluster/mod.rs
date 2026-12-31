@@ -334,15 +334,15 @@ impl ClusterScanStore {
         let cluster = identifier(&self.cluster)?;
         for table in ["base_local", "incremental_local", "state_local", "scan_resume_local"] {
             if present.contains(table) {
-                self.client
+                let query = self
+                    .client
                     .clone()
                     .with_option("max_partition_size_to_drop", "0")
                     .query(&format!(
                         "ALTER TABLE {database}.{table} ON CLUSTER {cluster} DROP PARTITION ?"
                     ))
-                    .bind(&self.job_id)
-                    .execute_scan()
-                    .await?;
+                    .bind(&self.job_id);
+                serving::execute_strict(&self.client, Some(&self.cluster), query).await?;
             }
         }
         self.cleanup_abandoned_batches(Some(&present)).await

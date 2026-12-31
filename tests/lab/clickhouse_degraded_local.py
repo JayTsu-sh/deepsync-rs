@@ -160,41 +160,78 @@ def membership(base, args, start, stop, ready):
     sql(f"CREATE DATABASE {db} ON CLUSTER {cluster}", timeout=40)
     case = binary_case(args.driver, "isolated_membership_and_catalogue_drop")
 
+    command = [args.driver, "--ignored", "--exact", case, "--nocapture"]
+
+    def environment(stage):
+        return dict(os.environ, LAB_CH_DATABASE=db, LAB_CH_STAGE=stage)
+
     def run(stage):
         subprocess.run(
-            [args.driver, "--ignored", "--exact", case, "--nocapture"],
-            check=True,
-            timeout=90,
-            cwd=base,
-            env=dict(os.environ, LAB_CH_DATABASE=db, LAB_CH_STAGE=stage),
+            command, check=True, timeout=90, cwd=base, env=environment(stage)
+        )
+
+    def tables(i):
+        return set(
+            sql(f"SELECT name FROM system.tables WHERE database='{db}'", i).splitlines()
+        )
+
+    def drops():
+        return set(
+            sql(
+                f"SELECT DISTINCT entry FROM system.distributed_ddl_queue WHERE position(query,'{db}')>0 AND startsWith(query,'DROP')"
+            ).splitlines()
         )
 
     run("healthy")
-    stop([3, 6], crash=True)
-    wait(
-        lambda: (
-            sql(f"SELECT active_replicas FROM system.replicas WHERE database='{db}'")
-            == "2"
-        ),
-        75,
+    permanent = tables(1)
+    assert len(permanent) == 4
+    # 精确复现删除路由成功但物理表尚未删除的中断点。
+    sql(
+        f"INSERT INTO {db}.base_probe (relative_path) SETTINGS insert_distributed_sync=1 VALUES ('previous')"
     )
-    run("offline")
-    assert all(
-        sql(f"SELECT count() FROM system.tables WHERE database='{db}'", i) == "2"
-        for i in (1, 2, 4, 5)
-    )
-    assert (
-        sql(
-            f"SELECT count() FROM system.distributed_ddl_queue WHERE position(query,'{db}')>0 AND startsWith(query,'DROP')"
-        )
-        == "0"
-    )
+    sql(f"DROP TABLE {db}.base_probe ON CLUSTER {cluster} SYNC", timeout=60)
+    with subprocess.Popen(
+        command, cwd=base, env=environment("interrupted"), stdin=subprocess.PIPE
+    ) as driver:
+        try:
+            wait(
+                lambda: (
+                    driver.poll() is not None or (base / "temporary-ready").exists()
+                ),
+                90,
+            )
+            assert driver.poll() is None
+            assert sql(f"SELECT count() FROM {db}.base_probe") == "0"
+            assert all(len(tables(i) - permanent) == 4 for i in FULL)
+            stop([3, 6], crash=True)
+            wait(
+                lambda: (
+                    sql(
+                        f"SELECT max(active_replicas) FROM system.replicas WHERE database='{db}'"
+                    )
+                    == "2"
+                ),
+                75,
+            )
+            prior = drops()
+            run("offline")
+            assert drops() == prior
+            driver.communicate(b"offline\n", timeout=90)
+            assert driver.returncode == 0
+        finally:
+            if driver.poll() is None:
+                driver.kill()
+    assert all(tables(i) == permanent for i in (1, 2, 4, 5))
+    assert len(drops() - prior) == 4
     for i in (3, 6):
         start(i)
     ready(FULL)
+    wait(lambda: all(tables(i) == permanent for i in FULL), 75)
     wait(
         lambda: (
-            sql(f"SELECT active_replicas FROM system.replicas WHERE database='{db}'")
+            sql(
+                f"SELECT min(active_replicas) FROM system.replicas WHERE database='{db}'"
+            )
             == "3"
         ),
         75,
@@ -206,7 +243,9 @@ def membership(base, args, start, stop, ready):
     )
     stop([4, 5], crash=True)
     run("minority")
-    print("3+3, 2+2 protected drop, rejoin and 3+1 verified")
+    print(
+        "interrupted drop, 2+2 protected cleanup, temporary replay, rejoin and 3+1 verified"
+    )
 
 
 def main(scenario, names):
