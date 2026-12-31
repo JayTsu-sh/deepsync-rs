@@ -521,6 +521,7 @@ mod resume_tests {
     #[tokio::test]
     async fn migration_preserves_both_drop_failures_and_suppresses_secondary_cancellation() -> Result<()> {
         use clickhouse::error::Error as ClickHouseError;
+        use db::error::TemporaryPart;
         let stats = StatisticConsumer {
             stats: StatsKind::Full(FullStats::new(
                 JobType::Copy,
@@ -559,13 +560,26 @@ mod resume_tests {
         manager
             .record_migration_error(&AppError::from(drops(DatabaseError::ScanCancelled, error(241))))
             .await;
+        for (part, code) in [(TemporaryPart::Storage, 497), (TemporaryPart::Route, 516)] {
+            let failure = DatabaseError::TemporaryDropFailed {
+                part,
+                source: Box::new(DatabaseError::CatalogueBatchCleanupFailed {
+                    source: Box::new(DatabaseError::ScanCancelled),
+                    cleanup: Box::new(DatabaseError::RequestFailureInPhase {
+                        phase: "incremental_compare",
+                        source: Box::new(error(code)),
+                    }),
+                }),
+            };
+            manager.record_migration_error(&AppError::from(failure)).await;
+        }
         let mut consumer = manager
             .stats_consumer
             .as_ref()
             .ok_or(AppError::ScanWorkerStopped)?
             .lock()
             .await;
-        assert_eq!(consumer.to_report(true).task_error_count, 4);
+        assert_eq!(consumer.to_report(true).task_error_count, 6);
         let batch = consumer
             .callback
             .outbox
@@ -583,6 +597,8 @@ mod resume_tests {
                 ("catalogue_route_cleanup", "clickhouse_server_497"),
                 ("catalogue_storage_cleanup", "clickhouse_server_516"),
                 ("catalogue_storage_cleanup", "clickhouse_server_241"),
+                ("catalogue_storage_cleanup", "clickhouse_server_497"),
+                ("catalogue_route_cleanup", "clickhouse_server_516"),
             ]
         );
         Ok(())

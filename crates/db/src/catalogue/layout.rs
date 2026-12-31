@@ -11,7 +11,7 @@ use uuid::Uuid;
 use super::ClickHouseDatabase;
 use super::lifecycle::CopyFactRange;
 use crate::config::ClickHouseConfig;
-use crate::error::{DatabaseError, Result};
+use crate::error::{DatabaseError, Result, TemporaryPart};
 use crate::execution::queries::{ScanExecute, check_scan_cancellation};
 use crate::execution::read::QuorumRead;
 use crate::execution::{WriteQuorum, serving};
@@ -231,15 +231,42 @@ async fn drop_before(deadline: Option<Instant>, drop: impl Future<Output = Resul
     }
 }
 
+#[derive(Clone, Copy)]
+pub(super) enum DropTargets {
+    Both,
+    Only(TemporaryPart),
+}
+
+impl DropTargets {
+    pub fn includes(self, part: TemporaryPart) -> bool {
+        match self {
+            Self::Both => true,
+            Self::Only(target) => target == part,
+        }
+    }
+}
+
 pub(super) struct TemporaryDrops {
     pub route: Result<()>,
     pub storage: Result<()>,
 }
 
 impl TemporaryDrops {
-    pub fn finish(self) -> Result<()> {
+    pub fn finish(self, database: &ClickHouseDatabase) -> Result<()> {
+        // 单机只有一张表，不把它误报为集群路由。
+        if database.catalogue_cluster.is_none() {
+            return self.route;
+        }
         match (self.route, self.storage) {
-            (Ok(()), result) | (result, Ok(())) => result,
+            (Ok(()), Ok(())) => Ok(()),
+            (Err(source), Ok(())) => Err(DatabaseError::TemporaryDropFailed {
+                part: TemporaryPart::Route,
+                source: Box::new(source),
+            }),
+            (Ok(()), Err(source)) => Err(DatabaseError::TemporaryDropFailed {
+                part: TemporaryPart::Storage,
+                source: Box::new(source),
+            }),
             (Err(route), Err(storage)) => Err(DatabaseError::TemporaryDropsFailed {
                 route: Box::new(route),
                 storage: Box::new(storage),
@@ -461,16 +488,18 @@ impl ClickHouseDatabase {
 
     /// 只接收本批已建成的 UUID 暂存表。离线实例回归时补执行不会删除下一批数据。
     pub(super) async fn drop_temporary(&self, table: &str) -> Result<()> {
-        self.drop_temporary_parts(table, true, true, None).await?.finish()
+        self.drop_temporary_parts(table, DropTargets::Both, None)
+            .await?
+            .finish(self)
     }
 
     pub(super) async fn drop_temporary_parts(
-        &self, table: &str, route: bool, storage: bool, deadline: Option<Instant>,
+        &self, table: &str, targets: DropTargets, deadline: Option<Instant>,
     ) -> Result<TemporaryDrops> {
         let public = identifier(table)?;
         let Some(cluster) = &self.catalogue_cluster else {
             return Ok(TemporaryDrops {
-                route: if route {
+                route: if targets.includes(TemporaryPart::Route) {
                     drop_before(deadline, self.execute(&format!("DROP TABLE IF EXISTS {public}"), &[])).await
                 } else {
                     Ok(())
@@ -489,7 +518,10 @@ impl ClickHouseDatabase {
             let query = client.query(&format!("DROP TABLE IF EXISTS {name} {on_cluster} SYNC"));
             drop_before(deadline, query.execute_scan()).await
         };
-        let (route, storage) = tokio::join!(drop_table(public, route), drop_table(local, storage));
+        let (route, storage) = tokio::join!(
+            drop_table(public, targets.includes(TemporaryPart::Route)),
+            drop_table(local, targets.includes(TemporaryPart::Storage))
+        );
         Ok(TemporaryDrops { route, storage })
     }
 

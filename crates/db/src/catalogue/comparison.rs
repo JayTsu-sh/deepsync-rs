@@ -14,7 +14,7 @@ use tokio_util::sync::CancellationToken;
 use tracing::{debug, info};
 
 use super::ClickHouseDatabase;
-use super::layout::TemporaryDrops;
+use super::layout::{DropTargets, TemporaryDrops};
 use super::lifecycle::CopyFactRange;
 use super::versions::CatalogueVersions;
 use crate::scan::rows::OBSERVED_COLUMNS;
@@ -23,7 +23,7 @@ use crate::schema::columns::{
     CATALOGUE_COLUMNS_WITH_T_PREFIX as FILE_SCAN_COLUMNS_LIST_WITH_T_PREFIX,
 };
 use crate::{
-    error::{DatabaseError, Result},
+    error::{DatabaseError, Result, TemporaryPart},
     execution::{base_client, read::QuorumRead, with_scan_cancellation},
     get_scan_base_table_name,
 };
@@ -278,9 +278,12 @@ impl ClickHouseDatabase {
             return self.drop_temporary(table).await;
         }
         if operation_failed {
-            return self.drop_comparison_table_bounded(table, true, true).await?.finish();
+            return self
+                .drop_comparison_table_bounded(table, DropTargets::Both)
+                .await?
+                .finish(self);
         }
-        let first = self.drop_temporary_parts(table, true, true, None).await?;
+        let first = self.drop_temporary_parts(table, DropTargets::Both, None).await?;
         self.retry_temporary_drops(table, first).await
     }
 
@@ -294,35 +297,36 @@ impl ClickHouseDatabase {
                     )
             })
         };
-        let route = retryable(&first.route);
-        let storage = retryable(&first.storage);
-        if !route && !storage {
-            return first.finish();
-        }
-        let retry = match self.drop_comparison_table_bounded(table, route, storage).await {
+        let targets = match (retryable(&first.route), retryable(&first.storage)) {
+            (false, false) => return first.finish(self),
+            (true, true) => DropTargets::Both,
+            (true, false) => DropTargets::Only(TemporaryPart::Route),
+            (false, true) => DropTargets::Only(TemporaryPart::Storage),
+        };
+        let retry = match self.drop_comparison_table_bounded(table, targets).await {
             Ok(result) => result,
-            Err(error) => return with_cleanup(first.finish(), Err(error)),
+            Err(error) => return with_cleanup(first.finish(self), Err(error)),
         };
         let resolve = |original, retried: Result<()>| match retried {
             Ok(()) => Ok(()),
             Err(error) => with_cleanup(original, Err(error)),
         };
         TemporaryDrops {
-            route: if route {
+            route: if targets.includes(TemporaryPart::Route) {
                 resolve(first.route, retry.route)
             } else {
                 first.route
             },
-            storage: if storage {
+            storage: if targets.includes(TemporaryPart::Storage) {
                 resolve(first.storage, retry.storage)
             } else {
                 first.storage
             },
         }
-        .finish()
+        .finish(self)
     }
 
-    async fn drop_comparison_table_bounded(&self, table: &str, route: bool, storage: bool) -> Result<TemporaryDrops> {
+    async fn drop_comparison_table_bounded(&self, table: &str, targets: DropTargets) -> Result<TemporaryDrops> {
         // 本批最多两张已确认建成的暂存表，额外预算合计不超过一秒。
         let mut cleanup = self.clone();
         cleanup.sync_client = base_client(&self.connection_config)?;
@@ -330,7 +334,7 @@ impl ClickHouseDatabase {
         with_scan_cancellation(
             CancellationToken::new(),
             None,
-            cleanup.drop_temporary_parts(table, route, storage, Some(deadline)),
+            cleanup.drop_temporary_parts(table, targets, Some(deadline)),
         )
         .await
     }

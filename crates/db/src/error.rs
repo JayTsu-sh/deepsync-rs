@@ -22,8 +22,12 @@ use thiserror::Error;
 #[error("scan cancellation deadline expired; remote request completion is unconfirmed")]
 pub(crate) struct ScanCancellationDeadline;
 
-// 内部模块
-// 无
+/// 集群暂存表需要独立清理的两个对象。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TemporaryPart {
+    Route,
+    Storage,
+}
 
 /// 数据库操作的错误类型定义
 /// 使用thiserror库实现错误处理和转换
@@ -152,6 +156,12 @@ pub enum DatabaseError {
         #[source]
         source: Box<DatabaseError>,
         cleanup: Box<DatabaseError>,
+    },
+    #[error("Temporary {part:?} drop failed: {source}")]
+    TemporaryDropFailed {
+        part: TemporaryPart,
+        #[source]
+        source: Box<DatabaseError>,
     },
     #[error("Temporary route drop failed: {route}; storage drop also failed: {storage}")]
     TemporaryDropsFailed {
@@ -294,9 +304,9 @@ pub enum ScanPreflightFailure {
 impl DatabaseError {
     pub fn scan_preflight_failure(&self) -> ScanPreflightFailure {
         match self {
-            Self::DdlGuardFailed { source } | Self::RequestFailureInPhase { source, .. } => {
-                source.scan_preflight_failure()
-            }
+            Self::DdlGuardFailed { source }
+            | Self::RequestFailureInPhase { source, .. }
+            | Self::TemporaryDropFailed { source, .. } => source.scan_preflight_failure(),
             Self::ScanRequestFailed { source } | Self::ScanDatabaseUnavailable { source, .. } => {
                 source.scan_preflight_failure()
             }
@@ -335,6 +345,7 @@ impl DatabaseError {
             Self::ClusterTableIncomplete { .. } => ("cluster_table_incomplete", None),
             Self::ReplicaNotReady { .. } => ("replica_not_ready", None),
             Self::ConnectivityMonitorStopped => ("monitor_stopped", None),
+            Self::TemporaryDropFailed { source, .. } => source.diagnostic_class(),
             Self::TemporaryDropsFailed { .. } => ("temporary_drops_failed", None),
             Self::ComparisonCleanupTimeout { .. } => ("comparison_cleanup_timeout", None),
             Self::ScanCancelled => ("cancelled", None),
@@ -362,7 +373,9 @@ impl DatabaseError {
         match self {
             Self::DdlGuardFailed { .. } => true,
             Self::ScanRequestFailed { source } => source.request_was_not_sent(),
-            Self::RequestFailureInPhase { source, .. } => source.request_was_not_sent(),
+            Self::RequestFailureInPhase { source, .. } | Self::TemporaryDropFailed { source, .. } => {
+                source.request_was_not_sent()
+            }
             Self::ClickHouseError(clickhouse::error::Error::Network(error)) => error
                 .downcast_ref::<HyperClientError>()
                 .is_some_and(HyperClientError::is_connect),
@@ -375,9 +388,9 @@ impl DatabaseError {
             Self::ScanRequestFailed { source } | Self::ScanDatabaseUnavailable { source, .. } => {
                 source.is_transient_connectivity_failure()
             }
-            Self::DdlGuardFailed { source } | Self::RequestFailureInPhase { source, .. } => {
-                source.is_transient_connectivity_failure()
-            }
+            Self::DdlGuardFailed { source }
+            | Self::RequestFailureInPhase { source, .. }
+            | Self::TemporaryDropFailed { source, .. } => source.is_transient_connectivity_failure(),
             Self::RequestOutcomeUnconfirmed { .. } => true,
             Self::ClickHouseError(source) => match source {
                 clickhouse::error::Error::Network(_) | clickhouse::error::Error::TimedOut => true,
@@ -393,6 +406,10 @@ impl DatabaseError {
     }
     pub fn is_confirmed_scan_cancellation(&self) -> bool {
         match self {
+            Self::TemporaryDropFailed { source, .. } => source.is_confirmed_scan_cancellation(),
+            Self::CatalogueBatchCleanupFailed { source, cleanup } => {
+                source.is_confirmed_scan_cancellation() && cleanup.is_confirmed_scan_cancellation()
+            }
             Self::TemporaryDropsFailed { route, storage } => {
                 route.is_confirmed_scan_cancellation() && storage.is_confirmed_scan_cancellation()
             }

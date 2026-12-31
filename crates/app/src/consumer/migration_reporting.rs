@@ -2,7 +2,7 @@
 use std::sync::Arc;
 use std::{collections::HashSet, ptr};
 
-use db::DatabaseError;
+use db::{DatabaseError, error::TemporaryPart};
 use task_model::diagnostics::safe_diagnostic_text;
 use tokio::sync::Mutex;
 
@@ -129,19 +129,30 @@ impl<'a> Failures<'a> {
     }
 
     fn database(&mut self, phase: &'static str, error: &'a DatabaseError) {
+        self.database_cause(phase, error, None);
+    }
+
+    fn database_cause(&mut self, phase: &'static str, error: &'a DatabaseError, part: Option<TemporaryPart>) {
         if !self.databases.insert(ptr::from_ref(error).addr()) {
             return;
         }
+        // 重试包装和请求阶段只补充上下文，不能覆盖实际清理对象。
+        let phase = match part {
+            Some(TemporaryPart::Route) => "catalogue_route_cleanup",
+            Some(TemporaryPart::Storage) => "catalogue_storage_cleanup",
+            None => phase,
+        };
         match error {
-            DatabaseError::ScanRequestFailed { source } => self.database(phase, source),
-            DatabaseError::RequestFailureInPhase { phase, source } => self.database(phase, source),
+            DatabaseError::ScanRequestFailed { source } => self.database_cause(phase, source, part),
+            DatabaseError::RequestFailureInPhase { phase, source } => self.database_cause(phase, source, part),
+            DatabaseError::TemporaryDropFailed { part, source } => self.database_cause(phase, source, Some(*part)),
             DatabaseError::TemporaryDropsFailed { route, storage } => {
-                self.database("catalogue_route_cleanup", route);
-                self.database("catalogue_storage_cleanup", storage);
+                self.database_cause(phase, route, Some(TemporaryPart::Route));
+                self.database_cause(phase, storage, Some(TemporaryPart::Storage));
             }
             DatabaseError::CatalogueBatchCleanupFailed { source, cleanup } => {
-                self.database(phase, source);
-                self.database("catalogue_cleanup", cleanup);
+                self.database_cause(phase, source, part);
+                self.database_cause("catalogue_cleanup", cleanup, part);
             }
             DatabaseError::CopyBaseRetirementFailed { source, .. } => {
                 self.database("catalogue_retirement", source);

@@ -1,6 +1,7 @@
 //! SQL failure boundaries are exercised through the actual catalogue session and HTTP client.
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use clickhouse::error::Error as ClickHouseError;
 use clickhouse::test::{Mock, handlers};
@@ -9,10 +10,12 @@ use data_mover::model::{BackendKind, EntryKind, ObservedEntry};
 use hyper::StatusCode;
 use serde::{Deserialize, Serialize};
 
-use super::{ClickHouseDatabase, ComparisonMode};
+use super::{ClickHouseDatabase, ComparisonMode, TemporaryDrops, TemporaryPart};
 use crate::catalogue::lifecycle::ScanGenerationLifecycle;
 use crate::execution::with_scan_cancellation;
 use crate::{ClickHouseConfig, DatabaseError, Result};
+use tokio::time::timeout;
+use utils::app_config::ClickHouseMode;
 use uuid::Uuid;
 
 fn config(mock: &Mock) -> ClickHouseConfig {
@@ -203,7 +206,6 @@ async fn an_invalid_classification_cannot_publish_a_partial_plan() -> Result<()>
 #[tokio::test]
 async fn owned_cleanup_submits_both_drops_and_retries_under_independent_cancellation() -> Result<()> {
     use tokio_util::sync::CancellationToken;
-    use utils::app_config::ClickHouseMode;
     let mock = Mock::new();
     let mut config = config(&mock);
     config.mode = ClickHouseMode::Cluster;
@@ -218,7 +220,11 @@ async fn owned_cleanup_submits_both_drops_and_retries_under_independent_cancella
             mock.add(handlers::record_ddl());
             mock.add(handlers::failure(StatusCode::FORBIDDEN));
         }
-        assert!(database.drop_comparison_table(&table, true, false).await.is_err());
+        let result = database.drop_comparison_table(&table, true, false).await;
+        assert!(
+            matches!(result, Err(DatabaseError::TemporaryDropFailed { .. })),
+            "{result:?}"
+        );
         let first = mock.add(handlers::record_ddl());
         let second = mock.add(handlers::record_ddl());
         let cancelled = CancellationToken::new();
@@ -237,7 +243,6 @@ async fn owned_cleanup_submits_both_drops_and_retries_under_independent_cancella
 
 #[tokio::test]
 async fn concurrent_drop_failures_keep_both_typed_causes() -> Result<()> {
-    use utils::app_config::ClickHouseMode;
     let mock = Mock::new();
     let mut config = config(&mock);
     config.mode = ClickHouseMode::Cluster;
@@ -259,8 +264,6 @@ async fn concurrent_drop_failures_keep_both_typed_causes() -> Result<()> {
 
 #[tokio::test]
 async fn only_interrupted_drop_is_retried_without_hiding_permission_failure() -> Result<()> {
-    use super::TemporaryDrops;
-    use utils::app_config::ClickHouseMode;
     let mock = Mock::new();
     let mut config = config(&mock);
     config.mode = ClickHouseMode::Cluster;
@@ -282,9 +285,20 @@ async fn only_interrupted_drop_is_retried_without_hiding_permission_failure() ->
         let result = database
             .retry_temporary_drops("exclude_batch", TemporaryDrops { route, storage: local })
             .await;
+        let Err(DatabaseError::TemporaryDropFailed { part, source }) = result else {
+            panic!("missing drop identity: {result:?}");
+        };
+        assert_eq!(
+            part,
+            if storage {
+                TemporaryPart::Route
+            } else {
+                TemporaryPart::Storage
+            }
+        );
         assert!(matches!(
-            result,
-            Err(DatabaseError::ClickHouseError(ClickHouseError::BadResponse(_)))
+            *source,
+            DatabaseError::ClickHouseError(ClickHouseError::BadResponse(_))
         ));
         assert_eq!(retry.query().await.contains("__catalogue_"), storage);
     }
@@ -295,7 +309,6 @@ async fn only_interrupted_drop_is_retried_without_hiding_permission_failure() ->
 async fn bounded_cleanup_preserves_a_completed_failure_when_its_peer_stalls() -> Result<()> {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
-    use utils::app_config::ClickHouseMode;
 
     for stalled_storage in [true, false] {
         let listener = TcpListener::bind("127.0.0.1:0").await?;
@@ -323,7 +336,7 @@ async fn bounded_cleanup_preserves_a_completed_failure_when_its_peer_stalls() ->
             std::io::Result::Ok(pending)
         };
         // 若实现遗漏其中一侧，不能永久等待第二个连接。
-        let accept = tokio::time::timeout(std::time::Duration::from_secs(3), server);
+        let accept = timeout(Duration::from_secs(3), server);
         let (pending, result) = tokio::join!(accept, database.drop_comparison_table("exclude_batch", true, true));
         assert!(pending.map_err(std::io::Error::other)??.is_some());
         let Err(DatabaseError::TemporaryDropsFailed { route, storage }) = result else {
@@ -351,4 +364,67 @@ fn dual_drop_cancellation_requires_both_confirmations() {
     };
     assert!(both(DatabaseError::ScanCancelled).is_confirmed_scan_cancellation());
     assert!(!both(DatabaseError::ClusterProbeIncomplete).is_confirmed_scan_cancellation());
+}
+
+#[test]
+fn repeated_cancellation_requires_every_attempt_to_be_confirmed() {
+    let cancelled = || {
+        DatabaseError::ClickHouseError(ClickHouseError::BadResponse(
+            "Code: 394. DB::Exception: Query was cancelled".into(),
+        ))
+    };
+    let retried = |error| {
+        Box::new(DatabaseError::CatalogueBatchCleanupFailed {
+            source: Box::new(cancelled()),
+            cleanup: Box::new(error),
+        })
+    };
+    for (last, confirmed) in [(cancelled(), true), (DatabaseError::ClusterProbeIncomplete, false)] {
+        let both = DatabaseError::TemporaryDropsFailed {
+            route: retried(cancelled()),
+            storage: retried(last),
+        };
+        assert_eq!(both.is_confirmed_scan_cancellation(), confirmed);
+    }
+}
+
+#[tokio::test]
+async fn both_drops_repeatedly_cancelled_are_classified_after_real_retries() -> Result<()> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let mut config = config(&Mock::new());
+    config.dsn = format!("http://{}", listener.local_addr()?);
+    config.mode = ClickHouseMode::Cluster;
+    config.cluster = Some("cluster".into());
+    let database = ClickHouseDatabase::new(&config, "batch_fault")?;
+    let server = async {
+        let mut attempts = [0; 2];
+        for _ in 0..4 {
+            let (mut stream, _) = listener.accept().await?;
+            let mut bytes = Vec::new();
+            while !String::from_utf8_lossy(&bytes).contains(" SYNC") {
+                assert!(stream.read_buf(&mut bytes).await? > 0);
+            }
+            let storage = String::from_utf8_lossy(&bytes).contains("__catalogue_");
+            attempts[usize::from(storage)] += 1;
+            let body = "Code: 394. DB::Exception: Query was cancelled";
+            let response = format!(
+                "HTTP/1.1 500 Internal Server Error\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            stream.write_all(response.as_bytes()).await?;
+        }
+        std::io::Result::Ok(attempts)
+    };
+    let (requests, result) = tokio::join!(
+        timeout(Duration::from_secs(3), server),
+        database.drop_comparison_table("exclude_batch", true, false)
+    );
+    assert_eq!(requests.map_err(std::io::Error::other)??, [2, 2]);
+    assert!(
+        result.as_ref().is_err_and(|e| e.is_confirmed_scan_cancellation()),
+        "{result:?}"
+    );
+    Ok(())
 }
