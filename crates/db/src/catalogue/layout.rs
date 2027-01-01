@@ -131,15 +131,6 @@ impl ClusterCatalogue {
         Ok(())
     }
 
-    pub(super) fn legacy_keeper_id(&self, identity: &str) -> String {
-        let mut hash = blake3::Hasher::new();
-        hash.update(b"deepsync/persistent-table/v1\0");
-        hash.update(&(self.cluster.len() as u64).to_le_bytes());
-        hash.update(self.cluster.as_bytes());
-        hash.update(identity.as_bytes());
-        hash.finalize().to_hex().to_string()
-    }
-
     pub(super) fn owner_id(&self, table: &str) -> String {
         // 表名经过清洗，不能单独证明作业归属。路径的上一级已经隔离数据库。
         let mut hash = blake3::Hasher::new();
@@ -196,22 +187,15 @@ struct CatalogueLayout {
 impl CatalogueLayout {
     fn verify(&self, cluster: &ClusterCatalogue, table: &str, stable: bool) -> Result<()> {
         let owner = cluster.owner_id(table);
-        let uuid = |id: &str| id.len() == 32 && id.bytes().all(|b| b.is_ascii_hexdigit());
-        let (matches_job, legacy) = if stable {
-            (
-                self.keeper_id == owner,
-                self.keeper_id == cluster.legacy_keeper_id(table),
-            )
+        // DROP 先移除路由。物理表必须能独立证明归属，才能在中断后继续清理。
+        let matches_job = if stable {
+            self.keeper_id == owner
         } else {
-            (
-                self.keeper_id
-                    .split_once('-')
-                    .is_some_and(|(prefix, id)| prefix == owner && uuid(id)),
-                uuid(&self.keeper_id),
-            )
+            self.keeper_id.split_once('-').is_some_and(|(prefix, id)| {
+                prefix == owner && id.len() == 32 && id.bytes().all(|b| b.is_ascii_hexdigit())
+            })
         };
-        // 旧版路径不含原始作业 ID，只有核验过的路由才能为旧表证明归属。
-        if self.wrong != 0 || (self.physical != 0 && !(matches_job || (legacy && self.routes > 0))) {
+        if self.wrong != 0 || (self.physical != 0 && !matches_job) {
             return Err(DatabaseError::ConfigError(format!(
                 "ClickHouse cluster catalogue {table} already exists with a different layout or route or registered replica identity, or ownership is unproven; use a separate database or migrate it before enabling cluster mode"
             )));

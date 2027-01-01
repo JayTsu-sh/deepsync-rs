@@ -13,10 +13,10 @@ use utils::app_config::ClickHouseMode;
 use uuid::Uuid;
 
 use super::*;
-use crate::ClickHouseConfig;
 use crate::cleanup::{Cleanup, TaskData};
 use crate::execution::base_client;
 use crate::scan::ScanStore;
+use crate::{ClickHouseConfig, get_scan_state_table_name};
 
 fn record(sequence: u64) -> Result<NotificationRecord> {
     NotificationRecord::new(
@@ -763,7 +763,7 @@ async fn isolated_membership_and_catalogue_drop() -> Result<()> {
             for table in [
                 owner.notification_table(),
                 owner.copy_runs_table(),
-                crate::get_scan_state_table_name("a-b"),
+                get_scan_state_table_name("a-b"),
             ] {
                 db.sync_client
                     .query(&format!("DROP TABLE {table} ON CLUSTER notification_cluster SYNC"))
@@ -928,7 +928,7 @@ async fn interrupted_create_retries_only_proven_empty_and_reconstructible_layout
         let id = if stable {
             archive_id(&database)
         } else {
-            let name = crate::get_scan_state_table_name(&database.job_id);
+            let name = get_scan_state_table_name(&database.job_id);
             format!(
                 "{}-{}",
                 database.catalogue_cluster.as_ref().unwrap().owner_id(&name),
@@ -965,32 +965,39 @@ async fn interrupted_create_retries_only_proven_empty_and_reconstructible_layout
 }
 
 #[tokio::test]
-async fn legacy_layout_requires_a_matching_route_to_prove_job_identity() -> Result<()> {
+async fn physical_ownership_must_survive_route_removal() -> Result<()> {
+    // cluster 下 notifications_notification_test 的旧表路径只包含集群和表名。
+    let unowned = "1baca08b0f969de7ed3b5d67ec6c98e2fb93803368124cbb985fb42d021be989";
     for stable in [true, false] {
-        for routes in [0u64, 4] {
+        for (live, routes) in [(6u64, 6u64), (6, 1), (6, 0), (4, 4)] {
             let mock = Mock::new();
             let db = mocked_catalogue(&mock, Some("cluster".into()))?;
-            let id = if stable {
-                db.catalogue_cluster
-                    .as_ref()
-                    .unwrap()
-                    .legacy_keeper_id(&db.notification_table())
+            let (table, id) = if stable {
+                (db.notification_table(), unowned.to_owned())
             } else {
-                Uuid::new_v4().simple().to_string()
+                (
+                    get_scan_state_table_name(&db.job_id),
+                    Uuid::new_v4().simple().to_string(),
+                )
             };
+            let layout = (1u8, 6u64, live, live, routes, 0u64, id);
             mock.add(handlers::provide([(1u8, 0u64)]));
             mock.add(handlers::provide([0u64]));
-            let live = if routes == 0 { 6u64 } else { 4 };
-            mock.add(handlers::provide([(1u8, 6u64, live, live, routes, 0u64, id)]));
+            mock.add(handlers::provide([layout.clone()]));
             let result = if stable {
                 db.ensure_notification_archive().await
             } else {
                 db.create_scan_state_table().await
             };
-            if routes == 0 {
-                assert!(matches!(result, Err(DatabaseError::ConfigError(_))));
-            } else {
-                result?;
+            assert!(matches!(result, Err(DatabaseError::ConfigError(_))));
+            if live == 6 {
+                for _ in 0..2 {
+                    mock.add(handlers::provide([layout.clone()]));
+                    assert!(matches!(
+                        db.drop_catalogue_table(&table).await,
+                        Err(DatabaseError::ConfigError(_))
+                    ));
+                }
             }
         }
     }
