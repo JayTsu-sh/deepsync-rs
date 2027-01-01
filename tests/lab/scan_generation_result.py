@@ -333,13 +333,27 @@ def identity_key(value):
     return value["round_id"], value["attempt_id"], value["sequence"]
 
 
-def diagnostic_events(reports):
-    return [event for item in reports for event in item.get("diagnostics", {}).get("events", [])]
+def checked_diagnostics(reports, summary):
+    # 调用方已按 HTTP 批次去重。此次交付中，每条明细的存储键和事件 ID 都只能出现一次。
+    round_id, attempt, _ = identity_key(summary["callback_identity"])
+    sent = {}
+    event_ids = set()
+    errors = []
+    for report in reports:
+        for event in report.get("diagnostics", {}).get("events", []):
+            key = identity_key(event)
+            event_id = event["event_id"]
+            assert key[0] == round_id and isinstance(event_id, str) and event_id, key
+            assert key not in sent and event_id not in event_ids, ("duplicate diagnostic", key)
+            sent[key] = canonical(event)
+            event_ids.add(event_id)
+            if key[1] == attempt:
+                errors.append((event["origin"], event["code"]))
 
-
-def current_errors(events, identity):
-    return [(event["origin"], event["code"]) for event in events
-            if event["attempt_id"] == identity["attempt_id"] and event["round_id"] == identity["round_id"]]
+    # 只有本次扫描失败并同时报告归档故障，才允许内存明细缺少归档行。
+    degraded = (summary["diagnostics_complete"] is False and summary.get("task_error_count", 0) >= 2
+                and ("operation", "Scan") in errors and ("diagnostics", "journal_unavailable") in errors)
+    return sent, errors, degraded
 
 
 def diagnostics_match(current, periodic, stored, callback):
@@ -347,18 +361,7 @@ def diagnostics_match(current, periodic, stored, callback):
         return False
     summary = max(current, key=lambda item: item["callback_identity"]["sequence"])
     round_id, attempt, _ = identity_key(summary["callback_identity"])
-    events = diagnostic_events([*periodic, *current])
-    sent = {}
-    for event in events:
-        key = identity_key(event)
-        assert key[0] == round_id and isinstance(event["event_id"], str) and event["event_id"], key
-        payload = canonical(event)
-        assert sent.setdefault(key, payload) == payload, key
-
-    # 归档故障时当前执行可能只剩内存明细。旧执行的故障不能为本次缺行背书。
-    errors = current_errors(events, summary["callback_identity"])
-    degraded = (summary["diagnostics_complete"] is False and summary.get("task_error_count", 0) >= 2
-                and ("operation", "Scan") in errors and ("diagnostics", "journal_unavailable") in errors)
+    sent, _, degraded = checked_diagnostics([*periodic, *current], summary)
     for key, payload in sent.items():
         if key not in stored:
             if degraded and key[1] == attempt:
@@ -486,14 +489,12 @@ def check_final_delivery(received, first, last, *, failed=False, preflight=False
         omitted = item.get("diagnostics", {}).get("omitted_count", 0)
         assert type(omitted) is int and omitted == 0, ("omitted diagnostics", identity)
     # 旧执行的诊断允许重放，但不能解释本次错误或本次汇总不完整。
-    events = diagnostic_events(items)
-    errors = current_errors(events, identity)
-    journal_failed = ("diagnostics", "journal_unavailable") in errors
-    if journal_failed:
-        assert (failed or preflight) and summary["task_error_count"] >= 2, identity
+    sent, errors, degraded = checked_diagnostics(items, summary)
+    if ("diagnostics", "journal_unavailable") in errors:
+        assert (failed or preflight) and degraded, identity
     if callback:
         assert not summary.get("diagnostics"), identity
-        assert summary.get("diagnostics_complete") is (not journal_failed), identity
+        assert summary.get("diagnostics_complete") is (not degraded), identity
         for i in range(first, last):
             assert batches[i].get("diagnostics", {}).get("events"), identity
             assert batches[i]["diagnostics_complete"] is False, identity
@@ -504,7 +505,7 @@ def check_final_delivery(received, first, last, *, failed=False, preflight=False
     if failed or preflight:
         assert ("operation", "Scan") in errors, ("missing scan diagnostic", identity)
         if preflight:
-            assert first == 1 and not periodic and len(events) == len(errors), identity
+            assert first == 1 and not periodic and len(sent) == len(errors), identity
             check_preflight_errors(summary, errors, resume)
 
 

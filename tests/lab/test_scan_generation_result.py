@@ -233,7 +233,11 @@ class ReportDeadlineTests(unittest.TestCase):
             stale = scan_detail(2, origin="diagnostics", code="journal_unavailable", **changes)
             with self.assertRaises(AssertionError):
                 check(stale, summary)
-            check(stale, dict(summary, diagnostics_complete=True))
+            if "round_id" in changes:
+                with self.assertRaises(AssertionError):
+                    check(stale, dict(summary, diagnostics_complete=True))
+            else:
+                check(stale, dict(summary, diagnostics_complete=True))
         for bad in (dict(summary, task_error_count=1), dict(summary, diagnostics_complete=True)):
             with self.assertRaises(AssertionError):
                 check(journal, bad)
@@ -336,7 +340,7 @@ class ReportDeadlineTests(unittest.TestCase):
             verify([detail, incomplete], resume=True)
         combined = scan_detail(1)
         combined["diagnostics"]["events"].append(
-            scan_detail(1, origin="diagnostics", code="journal_unavailable")["diagnostics"]["events"][0]
+            scan_detail(2, origin="diagnostics", code="journal_unavailable")["diagnostics"]["events"][0]
         )
         verify([combined, incomplete], resume=True)
         with self.assertRaises(AssertionError):
@@ -400,6 +404,48 @@ class ReportDeadlineTests(unittest.TestCase):
                 [summary], 4, 4, failed=True, preflight=True, periodic=[scan_detail(3)]
             )
 
+    def test_diagnostic_uniqueness_is_independent_of_callback_retries(self):
+        detail = dict(scan_detail(1), job_id="j")
+        event, = detail["diagnostics"]["events"]
+        summary = dict(report("current", 3), job_id="j", diagnostics_complete=True, task_error_count=1)
+        for changes in ({}, {"code": "changed"}, {"event_id": "other"}, {"sequence": 2}):
+            other = dict(event, **changes)
+            combined = dict(detail, diagnostics={"events": [event, other]})
+            second = dict(detail, **report("current", 2), diagnostics={"events": [other]})
+            stored = [diagnostic(detail, 1)]
+            if other["sequence"] != event["sequence"]:
+                stored.append(diagnostic(second, 1))
+            for batches, periodic in (
+                ([dict(combined, **report("current", 2)), summary], []),
+                ([detail, second, summary], []),
+                ([second, summary], [detail]),
+                ([summary], [detail, second]),
+            ):
+                snapshot = [*stored, *(row(item, 1) for item in batches)]
+                with self.subTest(changes=changes, periodic=len(periodic), batches=len(batches)):
+                    with self.assertRaisesRegex(AssertionError, "duplicate diagnostic"):
+                        lab.check_final_delivery(batches, 4 - len(batches), 3, failed=True, periodic=periodic)
+                    with (patch.object(lab, "sql", return_value="1"),
+                          patch.object(lab, "rows", return_value=snapshot),
+                          self.assertRaisesRegex(AssertionError, "duplicate diagnostic")):
+                        lab.wait_for_reports("d", "j", "current", batches, periodic)
+            with self.assertRaisesRegex(AssertionError, "duplicate diagnostic"):
+                lab.check_final_delivery([combined], 1, 1, failed=True, callback=False)
+
+    def test_recovered_event_can_share_sequence_but_not_identity_with_current_event(self):
+        current = dict(scan_detail(1), job_id="j")
+        old = dict(scan_detail(2, attempt_id="old", sequence=1, event_id="old-1"), job_id="j")
+        summary = dict(report("current", 3), job_id="j", diagnostics_complete=True, task_error_count=1)
+        for first in (1, 2, 3):
+            progress = [current, old][:first - 1] * 2
+            batches = [summary, *[old, current][:3 - first]]
+            received = batches * 2
+            snapshot = [diagnostic(old, 1), diagnostic(current, 1), *(row(item, 1) for item in batches)]
+            with (self.subTest(first=first), patch.object(lab, "sql", return_value="1"),
+                  patch.object(lab, "rows", return_value=snapshot)):
+                lab.check_final_delivery(received, first, 3, failed=True, periodic=progress, resume=True)
+                self.assertEqual(lab.wait_for_reports("d", "j", "current", received, progress), batches)
+
     def test_duplicate_final_rows_are_not_http_redeliveries(self):
         detail = scan_detail(1)
         summary = report("current", 2)
@@ -427,7 +473,7 @@ class ReportDeadlineTests(unittest.TestCase):
         with self.assertRaises(AssertionError):
             verify(incomplete, resume=True)
         incomplete["diagnostics"]["events"].append(
-            scan_detail(1, origin="diagnostics", code="journal_unavailable")["diagnostics"]["events"][0]
+            scan_detail(2, origin="diagnostics", code="journal_unavailable")["diagnostics"]["events"][0]
         )
         verify(incomplete, resume=True)
         with self.assertRaises(AssertionError):
@@ -450,12 +496,16 @@ class ReportDeadlineTests(unittest.TestCase):
     def test_preflight_cannot_mix_stale_and_current_details(self):
         for changes in ({"round_id": "old"}, {"attempt_id": "old"}):
             detail = scan_detail(1)
-            detail["diagnostics"]["events"].extend(scan_detail(1, **changes)["diagnostics"]["events"])
+            detail["diagnostics"]["events"].extend(scan_detail(1, event_id="older", **changes)["diagnostics"]["events"])
             summary = dict(report("current", 2), task_error_count=1, diagnostics_complete=True)
             cli = dict(detail, task_error_count=1, diagnostics_complete=False)
             for callback, values in ((False, [cli]), (True, [detail, summary])):
                 with self.subTest(changes=changes, callback=callback):
-                    lab.check_final_delivery(values, 1, len(values), callback=callback, failed=True, resume=True)
+                    if "round_id" in changes:
+                        with self.assertRaises(AssertionError):
+                            lab.check_final_delivery(values, 1, len(values), callback=callback, failed=True, resume=True)
+                    else:
+                        lab.check_final_delivery(values, 1, len(values), callback=callback, failed=True, resume=True)
                     with self.assertRaises(AssertionError):
                         lab.check_final_delivery(
                             values, 1, len(values), callback=callback, failed=True, resume=True, preflight=True
