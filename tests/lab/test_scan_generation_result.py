@@ -99,6 +99,100 @@ class ReportDeadlineTests(unittest.TestCase):
         ):
             self.assertEqual(lab.archived_reports("d", "j"), [value])
 
+    def test_callback_must_receive_every_archived_batch_and_the_summary(self):
+        detail, summary = report("current", 1), report("current", 2)
+        for received in ([detail], [summary], [summary, summary, detail]):
+            with (
+                self.subTest(received=received),
+                patch.object(lab, "archived_reports", return_value=[detail, summary]),
+                patch.object(lab.time, "monotonic", side_effect=[0, 0, 1, 2]),
+                patch.object(lab.time, "sleep"),
+            ):
+                result = lab.wait_for_reports("d", "j", "current", received)
+                self.assertEqual(
+                    result, [detail, summary] if len(received) == 3 else []
+                )
+
+    def test_matching_detail_only_is_not_a_final_callback_summary(self):
+        detail = dict(report("current", 1), diagnostics={"events": ["error"]})
+        summary = dict(report("current", 2), diagnostics_complete=False)
+        with (
+            patch.object(lab, "archived_reports", return_value=[detail]),
+            self.assertRaises(AssertionError),
+        ):
+            lab.wait_for_reports("d", "j", "current", [detail])
+        with patch.object(lab, "archived_reports", return_value=[detail, summary]):
+            self.assertEqual(
+                lab.wait_for_reports("d", "j", "current", [summary, detail]),
+                [detail, summary],
+            )
+
+    def test_preflight_needs_the_current_scan_error_even_when_both_summaries_match(
+        self,
+    ):
+        summary = dict(
+            report("current", 2), task_error_count=1, diagnostics_complete=True
+        )
+        event = {
+            "origin": "operation",
+            "code": "Scan",
+            "attempt_id": "current",
+            "round_id": "round",
+        }
+        detail = dict(report("current", 1), diagnostics={"events": [event]})
+        lab.check_preflight_delivery([summary, detail, detail], summary, resume=False)
+        for changed in (
+            None,
+            {"attempt_id": "old"},
+            {"round_id": "old"},
+            {"code": "journal_unavailable"},
+        ):
+            received = [summary]
+            if changed:
+                received.append(
+                    dict(detail, diagnostics={"events": [{**event, **changed}]})
+                )
+            with self.subTest(changed=changed), self.assertRaises(AssertionError):
+                lab.check_preflight_delivery(received, summary, resume=False)
+        incomplete = dict(summary, diagnostics_complete=False, task_error_count=2)
+        with self.assertRaises(AssertionError):
+            lab.check_preflight_delivery([detail, incomplete], incomplete, resume=False)
+        lab.check_preflight_delivery([detail, incomplete], incomplete, resume=True)
+
+    def test_preflight_requires_all_batches_even_if_both_channels_lost_one(self):
+        event = {
+            "origin": "operation",
+            "code": "Scan",
+            "attempt_id": "current",
+            "round_id": "round",
+        }
+        first = dict(report("current", 1), diagnostics={"events": [event]})
+        second = dict(
+            report("current", 2),
+            diagnostics={"events": [{**event, "code": "journal_unavailable"}]},
+        )
+        summary = dict(
+            report("current", 3), task_error_count=2, diagnostics_complete=False
+        )
+        lab.check_preflight_delivery(
+            [second, summary, first, first], summary, resume=True
+        )
+        for received in (
+            [first, summary],
+            [first, first, summary],
+            [first, report("current", 2), summary],
+            [dict(second, diagnostics=first["diagnostics"]), summary],
+            [
+                first,
+                second,
+                dict(
+                    summary, callback_identity=report("current", 4)["callback_identity"]
+                ),
+            ],
+        ):
+            with self.subTest(received=received), self.assertRaises(AssertionError):
+                lab.check_preflight_delivery(received, received[-1], resume=True)
+
     def test_matching_reports_must_arrive_before_deadline(self):
         a, b, old = report("new", 1), report("new", 2), report("old", 1)
         for elapsed, received, expected in (

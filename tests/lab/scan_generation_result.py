@@ -350,20 +350,25 @@ def check_report_identities(reports, attempt):
         identity = report["callback_identity"]
         assert identity["attempt_id"] == attempt, (identity, attempt)
         rounds.add(identity["round_id"])
-        assert by_sequence.setdefault(identity["sequence"], report) == report, identity
+        previous = by_sequence.setdefault(identity["sequence"], report)
+        assert previous == report, identity
     assert len(rounds) <= 1, rounds
+    return by_sequence
 
 
 def wait_for_reports(database, job, attempt, received):
     # 超时退出后服务端仍可能落库。只接受本次执行，在同一份回读中逐批核对。
     deadline = time.monotonic() + 2
     assert isinstance(attempt, str) and attempt
-    check_report_identities(received, attempt)
+    delivered = check_report_identities(received, attempt)
+    if delivered:
+        assert not delivered[max(delivered)].get("diagnostics"), ("missing callback summary", attempt)
     while time.monotonic() < deadline:
         new = [report for report in archived_reports(database, job, deadline)
                if report["callback_identity"]["attempt_id"] == attempt]
-        check_report_identities(new, attempt)
-        matched = new and all(report in new for report in received)
+        saved = check_report_identities(new, attempt)
+        # 回调实验的接收端始终应答 204。去重后两端都必须有相同的明细和汇总。
+        matched = saved and (not delivered or saved == delivered)
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             break
@@ -371,6 +376,25 @@ def wait_for_reports(database, job, attempt, received):
             return new
         time.sleep(min(0.05, remaining))
     return []
+
+
+def check_preflight_delivery(received, summary, *, resume):
+    # 预检在周期上报之前失败，HTTP 终报中必须有本次扫描的错误，不能只比较两份相同的汇总。
+    identity = summary["callback_identity"]
+    batches = check_report_identities(received, identity["attempt_id"])
+    # 每次执行从 1 开始编号。预检没有周期回调，汇总前的每个序号都应对应一批明细。
+    assert batches.keys() == set(range(1, len(batches) + 1)), ("missing preflight batch", identity)
+    assert batches.get(len(batches)) == summary and not summary.get("diagnostics"), identity
+    details = [batches[i] for i in range(1, len(batches))]
+    assert all(item.get("diagnostics", {}).get("events") for item in details), identity
+    assert any(
+        event["origin"] == "operation" and event["code"] == "Scan"
+        and event["attempt_id"] == identity["attempt_id"] and event["round_id"] == identity["round_id"]
+        for item in details for event in item["diagnostics"]["events"]
+    ), ("missing preflight diagnostic", identity)
+    # 恢复未确认的代次可能同时报告归档故障，不能假定仅有一个错误。
+    if not resume:
+        assert summary["task_error_count"] == 1 and summary["diagnostics_complete"], summary
 
 
 def check_report(report, outcome, *, failed):
@@ -489,17 +513,14 @@ def run_scan(binary, work, config, source, database, name, relay, *, resume=Fals
     if fault in CANCEL_FAULTS and fault != "cancel-extension":
         assert "ClickHouse request termination could not be confirmed" in output, (name, log.name)
     if callback_driver:
-        for report in received:
-            check_report(report, outcome, failed=failed)
-            assert report in new, (name, report)
         (work / f"{name}-callbacks.json").write_text(json.dumps(received, ensure_ascii=False, indent=2) + "\n")
         assert all("generation_commit_result" not in report for report in relay.callbacks if not report["is_final"])
-    report = max(new, key=lambda value: value["callback_identity"]["sequence"])
+    report = max(received or new, key=lambda value: value["callback_identity"]["sequence"])
     if slow_archive_setup:
         assert relay.fault.archive_delayed and relay.fault.archive_checks == 1, (name, relay.fault.archive_checks)
         assert report["task_error_count"] == 1, (name, report)
-        if callback_driver:
-            assert report["diagnostics_complete"], (name, report)
+    if callback_driver and fault == "preflight":
+        check_preflight_delivery(received, report, resume=resume)
     (work / f"{name}.json").write_text(json.dumps(report, ensure_ascii=False, indent=2) + "\n")
     if not callback_driver:
         check_startup_log(scanner_log.read_text(), relay.mode, fault == "preflight")
