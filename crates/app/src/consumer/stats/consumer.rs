@@ -509,6 +509,14 @@ impl StatisticConsumer {
             None
         };
 
+        // 周期投递已停止。实验驱动从进程核对整段终报，不能从两端恰好相同的残缺批次推断范围。
+        #[cfg(feature = "lab-fault-injection")]
+        let first_final = if std::env::var_os("DEEPSYNC_LAB_SCAN_REPORT_IDENTITY").is_some() {
+            Some(consumer.lock().await.callback.identity.sequence.saturating_add(1))
+        } else {
+            None
+        };
+
         Self::send_final_with_database(
             &consumer,
             shared_client.as_ref(),
@@ -519,12 +527,11 @@ impl StatisticConsumer {
         .await;
 
         let mut c = consumer.lock().await;
-        // 故障实验从子进程独立取得执行身份，不能靠回调或入库先后推断。
         #[cfg(feature = "lab-fault-injection")]
-        if std::env::var_os("DEEPSYNC_LAB_SCAN_REPORT_IDENTITY").is_some() {
+        if let Some(first) = first_final {
             eprintln!(
-                "Lab final report identity attempt_id={}",
-                c.callback.identity.attempt_id
+                "Lab final report identity attempt_id={} first={first} last={}",
+                c.callback.identity.attempt_id, c.callback.identity.sequence
             );
         }
         c.finalize();

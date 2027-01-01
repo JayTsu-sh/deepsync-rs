@@ -9,6 +9,16 @@ def report(attempt, seq):
     return {"callback_identity": {"round_id": "round", "attempt_id": attempt, "sequence": seq}}
 
 
+def scan_detail(seq, **changes):
+    event = {
+        "origin": "operation",
+        "code": "Scan",
+        "attempt_id": "current",
+        "round_id": "round",
+    }
+    return dict(report("current", seq), diagnostics={"events": [{**event, **changes}]})
+
+
 class ReportDeadlineTests(unittest.TestCase):
     def test_late_attempt_does_not_replace_current_or_complete_a_missing_batch(self):
         current = report("current", 2)
@@ -46,11 +56,16 @@ class ReportDeadlineTests(unittest.TestCase):
         self,
     ):
         attempt = "00000000-0000-4000-8000-000000000003"
-        line = f"Lab final report identity attempt_id={attempt}\n"
-        self.assertEqual(lab.process_attempt(line), attempt)
-        for invalid in ("", line + line):
+        line = f"Lab final report identity attempt_id={attempt} first=4 last=6\n"
+        self.assertEqual(lab.process_final_range(line), (attempt, 4, 6))
+        for invalid in (
+            "",
+            line + line,
+            line.replace("first=4", "first=0"),
+            line.replace("last=6", "last=3"),
+        ):
             with self.assertRaises(AssertionError):
-                lab.process_attempt(invalid)
+                lab.process_final_range(invalid)
         with (
             patch.object(lab, "archived_reports", return_value=[report("late", 9)]),
             patch.object(lab.time, "monotonic", side_effect=[0, 0, 2]),
@@ -133,65 +148,83 @@ class ReportDeadlineTests(unittest.TestCase):
         summary = dict(
             report("current", 2), task_error_count=1, diagnostics_complete=True
         )
-        event = {
-            "origin": "operation",
-            "code": "Scan",
-            "attempt_id": "current",
-            "round_id": "round",
-        }
-        detail = dict(report("current", 1), diagnostics={"events": [event]})
-        lab.check_preflight_delivery([summary, detail, detail], summary, resume=False)
+        detail = scan_detail(1)
+
+        def verify(values, resume=False):
+            lab.check_final_delivery(
+                values, 1, 2, failed=True, preflight=True, resume=resume
+            )
+
+        verify([summary, detail, detail])
         for changed in (
-            None,
             {"attempt_id": "old"},
             {"round_id": "old"},
             {"code": "journal_unavailable"},
         ):
-            received = [summary]
-            if changed:
-                received.append(
-                    dict(detail, diagnostics={"events": [{**event, **changed}]})
-                )
             with self.subTest(changed=changed), self.assertRaises(AssertionError):
-                lab.check_preflight_delivery(received, summary, resume=False)
+                verify([scan_detail(1, **changed), summary])
         incomplete = dict(summary, diagnostics_complete=False, task_error_count=2)
         with self.assertRaises(AssertionError):
-            lab.check_preflight_delivery([detail, incomplete], incomplete, resume=False)
-        lab.check_preflight_delivery([detail, incomplete], incomplete, resume=True)
+            verify([detail, incomplete])
+        verify([detail, incomplete], resume=True)
 
-    def test_preflight_requires_all_batches_even_if_both_channels_lost_one(self):
-        event = {
-            "origin": "operation",
-            "code": "Scan",
-            "attempt_id": "current",
-            "round_id": "round",
-        }
-        first = dict(report("current", 1), diagnostics={"events": [event]})
-        second = dict(
-            report("current", 2),
-            diagnostics={"events": [{**event, "code": "journal_unavailable"}]},
+    def test_final_range_catches_joint_loss_before_between_or_after_details(self):
+        for start in (1, 4):
+            first = scan_detail(start)
+            second = scan_detail(
+                start + 1, origin="diagnostics", code="journal_unavailable"
+            )
+            summary = dict(
+                report("current", start + 2),
+                task_error_count=2,
+                diagnostics_complete=False,
+            )
+
+            def verify(values, start=start):
+                lab.check_final_delivery(
+                    values,
+                    start,
+                    start + 2,
+                    failed=True,
+                    preflight=start == 1,
+                    resume=True,
+                )
+
+            verify([second, summary, first, first])
+            for received in (
+                [first, summary],
+                [first, first, summary],
+                [summary],
+                [second, summary],
+                [first, second],
+                [first, report("current", start + 1), summary],
+                [first, second, report("current", start + 3)],
+            ):
+                with self.subTest(received=received), self.assertRaises(AssertionError):
+                    verify(received)
+
+    def test_scan_error_may_be_delivered_periodically_before_final_summary(self):
+        summary = report("current", 4)
+        lab.check_final_delivery(
+            [summary], 4, 4, failed=True, periodic=[scan_detail(3)]
         )
-        summary = dict(
-            report("current", 3), task_error_count=2, diagnostics_complete=False
-        )
-        lab.check_preflight_delivery(
-            [second, summary, first, first], summary, resume=True
-        )
-        for received in (
-            [first, summary],
-            [first, first, summary],
-            [first, report("current", 2), summary],
-            [dict(second, diagnostics=first["diagnostics"]), summary],
-            [
-                first,
-                second,
-                dict(
-                    summary, callback_identity=report("current", 4)["callback_identity"]
-                ),
-            ],
+        wrong_round = scan_detail(3)
+        wrong_round["callback_identity"]["round_id"] = "old"
+        for periodic in (
+            [wrong_round],
+            [],
+            [scan_detail(3, attempt_id="old")],
+            [dict(scan_detail(3), callback_identity=report("old", 3)["callback_identity"])],
+            [scan_detail(4)],
         ):
-            with self.subTest(received=received), self.assertRaises(AssertionError):
-                lab.check_preflight_delivery(received, received[-1], resume=True)
+            with self.assertRaises(AssertionError):
+                lab.check_final_delivery(
+                    [summary], 4, 4, failed=True, periodic=periodic
+                )
+        with self.assertRaises(AssertionError):
+            lab.check_final_delivery(
+                [summary], 4, 4, failed=True, preflight=True, periodic=[scan_detail(3)]
+            )
 
     def test_matching_reports_must_arrive_before_deadline(self):
         a, b, old = report("new", 1), report("new", 2), report("old", 1)

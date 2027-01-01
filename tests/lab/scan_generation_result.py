@@ -336,10 +336,14 @@ def archived_reports(database, job, deadline=None):
     return reports
 
 
-def process_attempt(log):
-    matches = re.findall(r"^Lab final report identity attempt_id=(\S+)$", log, re.MULTILINE)
+def process_final_range(log):
+    matches = re.findall(
+        r"^Lab final report identity attempt_id=(\S+) first=([0-9]+) last=([0-9]+)$", log, re.MULTILINE
+    )
     assert len(matches) == 1, ("expected one final report identity", matches)
-    return str(uuid.UUID(matches[0]))
+    attempt, first, last = matches[0]
+    assert 0 < int(first) <= int(last), matches
+    return str(uuid.UUID(attempt)), int(first), int(last)
 
 
 def check_report_identities(reports, attempt):
@@ -349,6 +353,7 @@ def check_report_identities(reports, attempt):
     for report in reports:
         identity = report["callback_identity"]
         assert identity["attempt_id"] == attempt, (identity, attempt)
+        assert type(identity["sequence"]) is int and identity["sequence"] > 0, identity
         rounds.add(identity["round_id"])
         previous = by_sequence.setdefault(identity["sequence"], report)
         assert previous == report, identity
@@ -378,23 +383,32 @@ def wait_for_reports(database, job, attempt, received):
     return []
 
 
-def check_preflight_delivery(received, summary, *, resume):
-    # 预检在周期上报之前失败，HTTP 终报中必须有本次扫描的错误，不能只比较两份相同的汇总。
+def check_final_delivery(received, first, last, *, failed=False, preflight=False, resume=False, periodic=()):
+    # 周期回调可能占用前面的序号。两端同时缺批时，只有进程记录的终报范围能证明完整性。
+    assert received
+    attempt = received[0]["callback_identity"]["attempt_id"]
+    batches = check_report_identities(received, attempt)
+    assert len(batches) == last - first + 1 and min(batches) == first and max(batches) == last, (
+        "missing final batch", first, last, sorted(batches)
+    )
+    summary = batches[last]
     identity = summary["callback_identity"]
-    batches = check_report_identities(received, identity["attempt_id"])
-    # 每次执行从 1 开始编号。预检没有周期回调，汇总前的每个序号都应对应一批明细。
-    assert batches.keys() == set(range(1, len(batches) + 1)), ("missing preflight batch", identity)
-    assert batches.get(len(batches)) == summary and not summary.get("diagnostics"), identity
-    details = [batches[i] for i in range(1, len(batches))]
-    assert all(item.get("diagnostics", {}).get("events") for item in details), identity
-    assert any(
-        event["origin"] == "operation" and event["code"] == "Scan"
-        and event["attempt_id"] == identity["attempt_id"] and event["round_id"] == identity["round_id"]
-        for item in details for event in item["diagnostics"]["events"]
-    ), ("missing preflight diagnostic", identity)
-    # 恢复未确认的代次可能同时报告归档故障，不能假定仅有一个错误。
-    if not resume:
-        assert summary["task_error_count"] == 1 and summary["diagnostics_complete"], summary
+    for sequence, item in check_report_identities(periodic, attempt).items():
+        assert sequence < first and item["callback_identity"]["round_id"] == identity["round_id"], identity
+    assert not summary.get("diagnostics"), identity
+    assert all(batches[i].get("diagnostics", {}).get("events") for i in range(first, last)), identity
+    if failed:
+        # 操作错误可能在结束周期投递前已被接收。不能用旧执行的诊断证明本次故障。
+        assert any(
+            event["origin"] == "operation" and event["code"] == "Scan"
+            and event["attempt_id"] == identity["attempt_id"] and event["round_id"] == identity["round_id"]
+            for item in (*periodic, *batches.values()) for event in item.get("diagnostics", {}).get("events", [])
+        ), ("missing scan diagnostic", identity)
+    if preflight:
+        assert first == 1 and not periodic, identity
+        # 恢复未确认的代次可能同时报告归档故障，不能假定仅有一个错误。
+        if not resume:
+            assert summary["task_error_count"] == 1 and summary["diagnostics_complete"], summary
 
 
 def check_report(report, outcome, *, failed):
@@ -496,7 +510,7 @@ def run_scan(binary, work, config, source, database, name, relay, *, resume=Fals
     if callback_driver:
         assert received, (name, log.name)
     output = Path(log.name).read_text()
-    attempt = process_attempt(output)
+    attempt, first, last = process_final_range(output)
     assert attempt not in seen, (name, "reused attempt", attempt)
     try:
         new = wait_for_reports(database, job, attempt, received)
@@ -514,13 +528,17 @@ def run_scan(binary, work, config, source, database, name, relay, *, resume=Fals
         assert "ClickHouse request termination could not be confirmed" in output, (name, log.name)
     if callback_driver:
         (work / f"{name}-callbacks.json").write_text(json.dumps(received, ensure_ascii=False, indent=2) + "\n")
-        assert all("generation_commit_result" not in report for report in relay.callbacks if not report["is_final"])
+        periodic = [item for item in relay.callbacks if not item["is_final"]]
+        assert all("generation_commit_result" not in item for item in periodic)
+        check_final_delivery(received, first, last, failed=failed, preflight=fault == "preflight",
+                             resume=resume, periodic=periodic)
+    else:
+        # 无 HTTP 接收端时只归档一次，可能是带明细的终报。
+        assert first == last and all(item["callback_identity"]["sequence"] == last for item in new), (name, first, last)
     report = max(received or new, key=lambda value: value["callback_identity"]["sequence"])
     if slow_archive_setup:
         assert relay.fault.archive_delayed and relay.fault.archive_checks == 1, (name, relay.fault.archive_checks)
         assert report["task_error_count"] == 1, (name, report)
-    if callback_driver and fault == "preflight":
-        check_preflight_delivery(received, report, resume=resume)
     (work / f"{name}.json").write_text(json.dumps(report, ensure_ascii=False, indent=2) + "\n")
     if not callback_driver:
         check_startup_log(scanner_log.read_text(), relay.mode, fault == "preflight")
