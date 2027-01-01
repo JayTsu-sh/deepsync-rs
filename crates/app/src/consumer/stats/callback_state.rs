@@ -205,6 +205,15 @@ impl Default for CallbackState {
 }
 
 impl CallbackState {
+    // 恢复后还要查询检查点之后的归档，即使内存队列为空也不能排除尚未交付的明细。
+    pub(super) fn may_have_pending_diagnostics(&self) -> bool {
+        self.outbox.pending_len() != 0
+            || self.archived_diagnostics
+            || self.journal.in_flight.is_some()
+            || !self.unconfirmed_archive.is_empty()
+            || !self.pending_acknowledgements.is_empty()
+    }
+
     // 双进程由发送端汇总并投递，扫描和单进程回调不启用本地暂存。
     #[cfg(any(feature = "remote", test))]
     pub(crate) fn remote() -> Self {

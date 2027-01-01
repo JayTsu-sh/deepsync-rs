@@ -298,14 +298,7 @@ pub(crate) async fn send_final(
         };
         if let Err(error) = result {
             // 归档失败不改变任务结果。确有未交付明细时才报告诊断不完整。
-            let has_diagnostics = {
-                let state = consumer.lock().await;
-                state.callback.outbox.pending_len() != 0
-                    || state.callback.archived_diagnostics
-                    || state.callback.journal.in_flight.is_some()
-                    || !state.callback.unconfirmed_archive.is_empty()
-                    || !state.callback.pending_acknowledgements.is_empty()
-            };
+            let has_diagnostics = consumer.lock().await.callback.may_have_pending_diagnostics();
             if has_diagnostics {
                 StatisticConsumer::diagnostic_failure(consumer, error).await;
             } else {
