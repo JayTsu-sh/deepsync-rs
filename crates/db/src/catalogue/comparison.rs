@@ -288,42 +288,13 @@ impl ClickHouseDatabase {
     }
 
     async fn retry_temporary_drops(&self, table: &str, first: TemporaryDrops) -> Result<()> {
-        let retryable = |result: &Result<()>| {
-            result.as_ref().is_err_and(|error| {
-                error.is_confirmed_scan_cancellation()
-                    || matches!(
-                        error,
-                        DatabaseError::ScanTerminationUnconfirmed { .. } | DatabaseError::ScanRequestFailed { .. }
-                    )
-            })
+        let Some(targets) = first.retry_targets() else {
+            return first.finish(self);
         };
-        let targets = match (retryable(&first.route), retryable(&first.storage)) {
-            (false, false) => return first.finish(self),
-            (true, true) => DropTargets::Both,
-            (true, false) => DropTargets::Only(TemporaryPart::Route),
-            (false, true) => DropTargets::Only(TemporaryPart::Storage),
-        };
-        let retry = match self.drop_comparison_table_bounded(table, targets).await {
-            Ok(result) => result,
-            Err(error) => return with_cleanup(first.finish(self), Err(error)),
-        };
-        let resolve = |original, retried: Result<()>| match retried {
-            Ok(()) => Ok(()),
-            Err(error) => with_cleanup(original, Err(error)),
-        };
-        TemporaryDrops {
-            route: if targets.includes(TemporaryPart::Route) {
-                resolve(first.route, retry.route)
-            } else {
-                first.route
-            },
-            storage: if targets.includes(TemporaryPart::Storage) {
-                resolve(first.storage, retry.storage)
-            } else {
-                first.storage
-            },
+        match self.drop_comparison_table_bounded(table, targets).await {
+            Ok(retry) => first.after_retry(targets, retry).finish(self),
+            Err(error) => with_cleanup(first.finish(self), Err(error)),
         }
-        .finish(self)
     }
 
     async fn drop_comparison_table_bounded(&self, table: &str, targets: DropTargets) -> Result<TemporaryDrops> {
@@ -337,6 +308,45 @@ impl ClickHouseDatabase {
             cleanup.drop_temporary_parts(table, targets, Some(deadline)),
         )
         .await
+    }
+}
+
+impl TemporaryDrops {
+    fn retry_targets(&self) -> Option<DropTargets> {
+        let retryable = |result: &Result<()>| {
+            result.as_ref().is_err_and(|error| {
+                error.is_confirmed_scan_cancellation()
+                    || matches!(
+                        error,
+                        DatabaseError::ScanTerminationUnconfirmed { .. } | DatabaseError::ScanRequestFailed { .. }
+                    )
+            })
+        };
+        Some(match (retryable(&self.route), retryable(&self.storage)) {
+            (false, false) => return None,
+            (true, true) => DropTargets::Both,
+            (true, false) => DropTargets::Only(TemporaryPart::Route),
+            (false, true) => DropTargets::Only(TemporaryPart::Storage),
+        })
+    }
+
+    fn after_retry(self, targets: DropTargets, retry: Self) -> Self {
+        let resolve = |original, retried: Result<()>| match retried {
+            Ok(()) => Ok(()),
+            Err(error) => with_cleanup(original, Err(error)),
+        };
+        TemporaryDrops {
+            route: if targets.includes(TemporaryPart::Route) {
+                resolve(self.route, retry.route)
+            } else {
+                self.route
+            },
+            storage: if targets.includes(TemporaryPart::Storage) {
+                resolve(self.storage, retry.storage)
+            } else {
+                self.storage
+            },
+        }
     }
 }
 
