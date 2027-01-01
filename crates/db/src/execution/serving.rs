@@ -7,7 +7,7 @@ use super::{
 use crate::{DatabaseError, Result, schema::identifier};
 use clickhouse::{Client, Row, RowOwned, RowRead, query::Query};
 use serde::Deserialize;
-use std::{future::Future, time::Duration};
+use std::{future::Future, sync::Arc, time::Duration};
 use tokio::time::Instant;
 
 /// 元数据广播每个目标只尝试一次。断电导致 TCP 静默时，默认三次连接重试会耗尽排空预算。
@@ -143,9 +143,57 @@ struct ReplicaBarrier {
     positions: Vec<(String, u64)>,
 }
 
+/// 源表追赶期限跨整轮封存的重试保留。新 UUID 表独立计时。
+#[derive(Default)]
+pub(crate) struct ReplicaSync {
+    deadline: Option<Instant>,
+    interrupted: Option<(String, Arc<DatabaseError>)>,
+}
+
+impl ReplicaSync {
+    pub(crate) fn expired(&self) -> bool {
+        self.deadline.is_some_and(|at| Instant::now() >= at)
+    }
+
+    // 只记录阻止本轮封存完成的步骤。源表同步、UUID 表建表与复制都可能触发重入。
+    pub(crate) fn observe(&mut self, table: &str, result: Result<()>) -> Result<()> {
+        self.interrupted = match &result {
+            Err(DatabaseError::ScanRequestFailed { source }) => Some((table.into(), source.clone())),
+            _ => None,
+        };
+        result
+    }
+
+    pub(crate) fn check_restart(&self) -> Result<()> {
+        if let Some((table, cause)) = &self.interrupted {
+            return Err(ReplicaDeadline::expired(table.clone(), Some(cause)));
+        }
+        Ok(())
+    }
+
+    fn not_started(&self, table: &str) -> DatabaseError {
+        self.check_restart()
+            .err()
+            .unwrap_or_else(|| DatabaseError::ReplicaSyncNotStarted { table: table.into() })
+    }
+
+    fn start(&mut self, table: &str) -> Result<Instant> {
+        let at = *self
+            .deadline
+            .get_or_insert_with(|| Instant::now() + Duration::from_secs(30));
+        // 重入后重新读取布局也可能耗尽剩余预算。仅当不能发出新一轮同步时沿用中断证据。
+        if Instant::now() >= at {
+            return Err(self.not_started(table));
+        }
+        self.interrupted = None;
+        Ok(at)
+    }
+}
+
 /// 先独立核实物理表存在，避免 SYNC 的多节点错误行掩盖缺表。各 Keeper 组分别固定日志水位。
 pub(crate) async fn synchronize(
     client: &Client, cluster: &str, database: &str, table: &str, partition: Option<&str>, qualified: &str,
+    budget: &mut ReplicaSync,
 ) -> Result<()> {
     let before = metadata(
         client,
@@ -156,7 +204,13 @@ pub(crate) async fn synchronize(
     )
     .bind(database)
     .bind(table);
-    let barrier = checked::<ReplicaBarrier>(before, |proof| proof.coverage).await?;
+    // 初次布局读取不占用追赶时间。整轮重入时，重新固定日志水位的每次尝试都受原期限约束。
+    let limit = budget.deadline.map(|at| ReplicaDeadline { at, table });
+    let barrier = match checked_until::<ReplicaBarrier>(before, |proof| proof.coverage, limit).await {
+        // 未取得布局就无法发出 SYNC，此时没有副本积压的证据。
+        Err(DatabaseError::ReplicaNotReady { .. }) => return Err(budget.not_started(table)),
+        result => result?,
+    };
     if barrier.present != 1 {
         return Err(DatabaseError::ClusterTableIncomplete { table: table.into() });
     }
@@ -204,7 +258,7 @@ pub(crate) async fn synchronize(
         "SYSTEM SYNC REPLICA ON CLUSTER {} {qualified} {mode}",
         identifier(cluster)?
     ));
-    let deadline = Instant::now() + Duration::from_secs(30);
+    let deadline = budget.start(table)?;
     sync.execute_scan().await?;
     await_replica(query.bind(database).bind(table), queue, table, deadline).await
 }
@@ -244,6 +298,29 @@ mod tests {
         Compression,
         test::{Mock, handlers},
     };
+    use tokio::time::advance;
+
+    #[tokio::test(start_paused = true)]
+    async fn a_recovered_peer_cannot_turn_a_missed_restart_into_replica_lag() -> Result<()> {
+        let mut slow = ReplicaSync::default();
+        let mut peer = ReplicaSync::default();
+        slow.start("slow")?;
+        advance(Duration::from_millis(500)).await;
+        peer.start("peer")?;
+        let interrupted = Err(DatabaseError::ScanRequestFailed {
+            source: Arc::new(DatabaseError::ClusterProbeIncomplete),
+        });
+        assert!(peer.observe("snapshot", interrupted).is_err());
+        advance(Duration::from_millis(29450)).await;
+        assert!(!slow.expired() && !peer.expired());
+        advance(Duration::from_millis(100)).await;
+        let late = slow.start("slow").map(|_| ());
+        let recovered = peer.start("peer").map(|_| ());
+        assert!(recovered.is_ok() && peer.check_restart().is_ok());
+
+        assert!(matches!(late, Err(DatabaseError::ReplicaSyncNotStarted { table }) if table=="slow"));
+        Ok(())
+    }
 
     #[tokio::test]
     async fn duplicate_server_identity_is_a_permanent_configuration_error() {
@@ -388,7 +465,11 @@ mod tests {
             Instant::now() + Duration::from_millis(25),
         )
         .await;
-        assert!(matches!(result, Err(DatabaseError::ReplicaNotReady { .. })));
+        assert!(
+            matches!(&result, Err(error @ DatabaseError::ReplicaReadDeadline { .. })
+            if error.diagnostic_class() == ("server_response", Some(289)) && !error.is_transient_connectivity_failure()),
+            "{result:?}"
+        );
         assert!(matches!(requests.await, Ok(rows) if rows.len() == 1));
     }
 }

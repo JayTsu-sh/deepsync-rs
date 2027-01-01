@@ -103,10 +103,19 @@ pub enum DatabaseError {
     CatalogueDdlPending { table: String },
     #[error("ClickHouse table {table} is missing on a responding replica")]
     ClusterTableIncomplete { table: String },
-    #[error("ClickHouse replication for {table} did not catch up before the deadline")]
+    #[error("ClickHouse replica deadline elapsed before synchronization of {table} could restart")]
+    ReplicaSyncNotStarted { table: String },
+    #[error("ClickHouse replication for {table} could not be confirmed before the deadline")]
     ReplicaNotReady { table: String },
-    #[error("ClickHouse replica check for {table} exhausted its deadline during recovery: {source}")]
+    #[error("ClickHouse replica deadline prevented retry of {table}: {source}")]
     ReplicaReadDeadline { table: String, source: Arc<DatabaseError> },
+    #[error("ClickHouse snapshot failed on {side}: {source}, other table: {other}")]
+    SnapshotPairFailed {
+        side: &'static str,
+        #[source]
+        source: Box<DatabaseError>,
+        other: Box<DatabaseError>,
+    },
     #[error("ClickHouse connectivity monitor ended unexpectedly")]
     ConnectivityMonitorStopped,
     #[error("ClickHouse scan request failed: {source}")]
@@ -337,7 +346,10 @@ impl DatabaseError {
             Self::ReplicaReadDeadline { source, .. }
             | Self::ScanRequestFailed { source }
             | Self::ScanDatabaseUnavailable { source, .. } => source.diagnostic_class(),
-            Self::DdlGuardFailed { source } | Self::RequestFailureInPhase { source, .. } => source.diagnostic_class(),
+            Self::DdlGuardFailed { source }
+            | Self::RequestFailureInPhase { source, .. }
+            | Self::SnapshotPairFailed { source, .. }
+            | Self::TemporaryDropFailed { source, .. } => source.diagnostic_class(),
             Self::ScanTerminationUnconfirmed { .. } => ("termination_unconfirmed", None),
             Self::RequestOutcomeUnconfirmed { .. } => ("request_unconfirmed", None),
             Self::ProbeTimeout { .. } => ("probe_timeout", None),
@@ -345,9 +357,9 @@ impl DatabaseError {
             Self::ClusterMembersMissing => ("cluster_members_missing", None),
             Self::CatalogueDdlPending { .. } => ("catalogue_ddl_pending", None),
             Self::ClusterTableIncomplete { .. } => ("cluster_table_incomplete", None),
+            Self::ReplicaSyncNotStarted { .. } => ("replica_sync_not_started", None),
             Self::ReplicaNotReady { .. } => ("replica_not_ready", None),
             Self::ConnectivityMonitorStopped => ("monitor_stopped", None),
-            Self::TemporaryDropFailed { source, .. } => source.diagnostic_class(),
             Self::TemporaryDropsFailed { .. } => ("temporary_drops_failed", None),
             Self::ComparisonCleanupTimeout { .. } => ("comparison_cleanup_timeout", None),
             Self::ScanCancelled => ("cancelled", None),
@@ -386,6 +398,9 @@ impl DatabaseError {
     }
     pub fn is_transient_connectivity_failure(&self) -> bool {
         match self {
+            Self::SnapshotPairFailed { source, other, .. } => {
+                source.is_transient_connectivity_failure() && other.is_transient_connectivity_failure()
+            }
             Self::ProbeTimeout { .. } | Self::ClusterProbeIncomplete | Self::NotificationRequestTimedOut { .. } => true,
             Self::ScanRequestFailed { source } | Self::ScanDatabaseUnavailable { source, .. } => {
                 source.is_transient_connectivity_failure()
@@ -414,6 +429,9 @@ impl DatabaseError {
             }
             Self::TemporaryDropsFailed { route, storage } => {
                 route.is_confirmed_scan_cancellation() && storage.is_confirmed_scan_cancellation()
+            }
+            Self::SnapshotPairFailed { source, other, .. } => {
+                source.is_confirmed_scan_cancellation() && other.is_confirmed_scan_cancellation()
             }
             Self::ScanCancelled => true,
             Self::RequestFailureInPhase { source, .. } => source.is_confirmed_scan_cancellation(),

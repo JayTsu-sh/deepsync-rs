@@ -60,27 +60,29 @@ where
             .await;
     }
     let started = Instant::now();
-    let mut retrying = false;
+    let mut first_failure = None;
     loop {
         check_scan_cancellation()?;
         if let Some(limit) = deadline {
-            limit.check()?;
+            limit.check(first_failure.as_ref())?;
         }
-        let request = if retrying {
+        let request = if first_failure.is_some() {
             query.clone().with_option("load_balancing", "random")
         } else {
             query.clone()
         };
         match operation(request).await {
-            Err(DatabaseError::ClickHouseError(Error::BadResponse(ref message)))
-                if message.contains("REPLICA_IS_NOT_IN_QUORUM") && started.elapsed() < Duration::from_secs(30) =>
+            Err(error)
+                if matches!(&error, DatabaseError::ClickHouseError(Error::BadResponse(message))
+                if message.contains("REPLICA_IS_NOT_IN_QUORUM"))
+                    && started.elapsed() < Duration::from_secs(30) =>
             {
-                if !retrying {
+                if first_failure.is_none() {
+                    first_failure = Some(error.into());
                     warn!(
                         "Replica has not reached the acknowledged quorum; retrying the consistent read on another replica"
                     );
                 }
-                retrying = true;
                 let delay = Duration::from_millis(50);
                 scan_retry_delay(deadline.map_or(delay, |limit| limit.backoff(delay))).await?;
             }

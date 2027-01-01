@@ -7,7 +7,10 @@ use crate::execution::queries::{
     ScanExecute, check_scan_cancellation, current_execution, job_query_prefix, scan_retry_delay,
 };
 use crate::execution::{ScanDatabaseExecution, queries::execute_request, recovery::RequestSafety};
-use crate::execution::{read::QuorumRead, serving};
+use crate::execution::{
+    read::QuorumRead,
+    serving::{self, ReplicaSync},
+};
 use crate::scan::ScanResumeState;
 use crate::{ClickHouseConfig, DatabaseError, Result, execution::base_client, schema::identifier};
 use clickhouse::{
@@ -145,7 +148,7 @@ impl ScanCuts {
         )
     }
 
-    async fn synchronize(&self, table: &str, partition: Option<&str>) -> Result<()> {
+    async fn synchronize(&self, table: &str, partition: Option<&str>, budget: &mut ReplicaSync) -> Result<()> {
         if let Some(cluster) = &self.cluster {
             serving::synchronize(
                 &self.client,
@@ -154,6 +157,7 @@ impl ScanCuts {
                 table,
                 partition,
                 &self.qualified(table)?,
+                budget,
             )
             .await?;
         }
@@ -167,7 +171,9 @@ impl ScanCuts {
         // writer 屏障保持 working 不变；失败尝试只留下未发布的独立 UUID 快照，可整体重启。
         // 同时封存两张表，包含各自的同步和复制检查。每次封存只分配一次，
         // 避免两个并行 Future 的大小沿请求重试和扫描启动链逐层放大。
-        execute_request(RequestSafety::IsolatedRestart, || Box::pin(self.capture_once())).await
+        // 外层请求按顺序重试。锁只属于这次封存，让每次异步调用独占上次的状态。
+        let tables = Mutex::new([ReplicaSync::default(), ReplicaSync::default()]);
+        execute_request(RequestSafety::IsolatedRestart, || Box::pin(self.capture_once(&tables))).await
     }
 
     pub(super) async fn ensure_prior_execution_quiescent(&self) -> Result<()> {
@@ -186,23 +192,59 @@ impl ScanCuts {
         Ok(())
     }
 
-    async fn capture_once(&self) -> Result<String> {
+    async fn capture_once(&self, tables: &Mutex<[ReplicaSync; 2]>) -> Result<String> {
+        let mut tables = tables.lock().await;
+        let [base, events] = &mut *tables;
+        // 到期只阻止整轮重入。报告上次真正失败的源表或 UUID 快照，不能假定源表落后。
+        if base.expired() || events.expired() {
+            Self::check_pair(base.check_restart(), events.check_restart())?;
+        }
         let token = Uuid::new_v4().simple().to_string();
-        let base = self.name(&token, false)?;
-        let events = self.name(&token, true)?;
-        let source_base = self.source(false);
-        let source_events = self.source(true);
-        // writer 已排空，两个独立事实表可以并行复制；两者都结束后才允许发布同一 token。
-        let (base_result, events_result) = tokio::join!(
-            self.clone_table(&source_base, &base, false),
-            self.clone_table(&source_events, &events, true),
+        let (base_cut, events_cut) = (self.name(&token, false)?, self.name(&token, true)?);
+        let (source_base, source_events) = (self.source(false), self.source(true));
+        let (left, right) = tokio::join!(
+            self.clone_table(&source_base, &base_cut, false, base),
+            self.clone_table(&source_events, &events_cut, true, events),
         );
-        base_result?;
-        events_result?;
+        Self::check_pair(left, right)?;
         Ok(token)
     }
 
-    async fn clone_table(&self, source: &str, cut: &str, events: bool) -> Result<()> {
+    // 并行两侧必须分别保留。只有两侧都允许重试或都确认取消，才能按相应状态处理。
+    fn check_pair(base: Result<()>, events: Result<()>) -> Result<()> {
+        match (base, events) {
+            (Err(base), Err(events)) => {
+                // 诊断分类和标准错误链使用相同的主因。先报告实际请求的确定失败，
+                // 再报告连接故障。未发出同步或同伴取消都不能掩盖实际请求的错误。
+                let secondary = |error: &DatabaseError| {
+                    (
+                        error.is_confirmed_scan_cancellation(),
+                        matches!(error, DatabaseError::ReplicaSyncNotStarted { .. }),
+                        error.is_transient_connectivity_failure(),
+                    )
+                };
+                let (side, source, other) = if secondary(&base) <= secondary(&events) {
+                    ("base", base, events)
+                } else {
+                    ("events", events, base)
+                };
+                Err(DatabaseError::SnapshotPairFailed {
+                    side,
+                    source: Box::new(source),
+                    other: Box::new(other),
+                })
+            }
+            (left, right) => left.and(right),
+        }
+    }
+
+    async fn clone_table(&self, source: &str, cut: &str, events: bool, state: &mut ReplicaSync) -> Result<()> {
+        let ready = self.synchronize(source, Some(&self.job), state).await;
+        state.observe(source, ready)?;
+        state.observe(cut, self.copy_partition(source, cut, events).await)
+    }
+
+    async fn copy_partition(&self, source: &str, cut: &str, events: bool) -> Result<()> {
         if self.cluster.is_none() {
             let (source, cut) = (self.qualified(source)?, self.qualified(cut)?);
             self.client
@@ -215,7 +257,6 @@ impl ScanCuts {
                 .await?;
             return Ok(());
         }
-        self.synchronize(source, Some(&self.job)).await?;
         let (target, original) = (self.qualified(cut)?, self.qualified(source)?);
         let path = format!("/clickhouse/deepsync/{}/{cut}/{{shard}}", self.database);
         let tombstone = if events { "" } else { ",is_deleted" };
@@ -235,7 +276,7 @@ impl ScanCuts {
             .bind(&self.job)
             .execute_scan()
             .await?;
-        self.synchronize(cut, None).await
+        self.synchronize(cut, None, &mut ReplicaSync::default()).await
     }
 
     async fn table_exists(&self, table: &str) -> Result<bool> {
@@ -259,7 +300,7 @@ impl ScanCuts {
                     "Saved scan metadata snapshot is missing; refusing partial recovery".into(),
                 ));
             }
-            self.synchronize(table, None).await?;
+            self.synchronize(table, None, &mut ReplicaSync::default()).await?;
         }
         for (events, table) in [false, true].into_iter().zip(pair) {
             self.restore_table(&table, &self.source(events)).await?;
@@ -297,7 +338,8 @@ impl ScanCuts {
         };
         serving::execute_strict(&self.client, self.cluster.as_deref(), query).await?;
         self.await_prior_operations().await?;
-        self.synchronize(source_local, Some(&self.job)).await
+        self.synchronize(source_local, Some(&self.job), &mut ReplicaSync::default())
+            .await
     }
 
     /// HTTP 查询退出后，DDL/mutation 仍可能在服务端执行。跨执行按稳定 job 标签排空，

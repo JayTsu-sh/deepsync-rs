@@ -9,10 +9,12 @@ use crate::{
     scan::{ScanDatabaseExecution, with_scan_cancellation},
 };
 use clickhouse::{
-    Compression,
+    Client, Compression,
+    error::Error as ClickHouseError,
     test::{Mock, handlers},
 };
 use std::{
+    error::Error as _,
     net::SocketAddr,
     str::from_utf8,
     sync::{
@@ -26,7 +28,7 @@ use tokio::{
     net::{TcpListener, TcpStream},
     sync::{Barrier, Notify},
     task::JoinSet,
-    time::{sleep, timeout},
+    time::{advance, sleep, timeout},
 };
 use tokio_util::{sync::CancellationToken, task::AbortOnDropHandle};
 use utils::app_config::ClickHouseMode;
@@ -681,6 +683,201 @@ async fn restore_checks_membership_immediately_before_each_partition_change() {
         );
         if let Some(drop) = drop {
             assert!(drop.query().await.contains("DROP PARTITION"));
+        }
+    }
+}
+
+/// 用完整封存路径验证读取重试和整轮重启。水位或队列丢多数派只重试原查询，
+/// SYNC 失败则以新 UUID 重新封存。两种情况都不能越过源表的初始截止点。
+#[tokio::test(start_paused = true)]
+async fn capture_retries_share_the_original_source_deadline() {
+    for table in ["base_local", "incremental_local", "_events_local", "_base_local"] {
+        let snapshot = table.starts_with('_');
+        for queue in [false, true] {
+            if snapshot && queue {
+                continue;
+            }
+            for (delay, layout_loss) in [
+                (100, false),
+                (29400, false),
+                (29900, false),
+                (29900, true),
+                (29980, false),
+                (29990, false),
+            ] {
+                let during_layout = delay == 29900;
+                let restart = during_layout || delay == 29990;
+                let late = delay >= 29980;
+                if restart && queue {
+                    continue;
+                }
+                let backlog = delay == 29400;
+                if backlog && !queue {
+                    continue;
+                }
+                let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let address = listener.local_addr().unwrap();
+                let mut cuts = single_cuts(address);
+                cuts.cluster = Some("ch".into());
+                cuts.client = Client::default()
+                    .with_url(format!("http://{address}"))
+                    .with_validation(false)
+                    .with_compression(Compression::None);
+                let execution = ScanDatabaseExecution::new(&single_config(address)).unwrap();
+                *cuts.prior_execution.lock().await = Some(execution.clone());
+                let probes = Arc::new(AtomicUsize::new(0));
+                let count = probes.clone();
+                let layouts = Arc::new(AtomicUsize::new(0));
+                let layout_count = layouts.clone();
+                let _server = AbortOnDropHandle::new(tokio::spawn(async move {
+                    loop {
+                        let (mut socket, _) = listener.accept().await.unwrap();
+                        let sql = request(&mut socket).await;
+                        let mut body = Vec::new();
+                        if restart
+                            && sql.contains("SYSTEM SYNC")
+                            && sql.contains(table)
+                            && sql.contains("scan_cut_") == snapshot
+                            && count.fetch_add(1, Ordering::Relaxed) == 0
+                        {
+                            advance(Duration::from_millis(delay)).await;
+                            let body = b"Code: 279. ALL_CONNECTION_TRIES_FAILED";
+                            let header = format!(
+                                "HTTP/1.1 500 Error\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                body.len()
+                            );
+                            socket.write_all(header.as_bytes()).await.unwrap();
+                            socket.write_all(body).await.unwrap();
+                            continue;
+                        }
+                        if sql.contains("AS positions") {
+                            let mut covered = true;
+                            if during_layout
+                                && count.load(Ordering::Relaxed) != 0
+                                && (sql.contains("'base_local'") || sql.contains("'incremental_local'"))
+                            {
+                                let n = layout_count.fetch_add(1, Ordering::Relaxed);
+                                covered = !layout_loss || n >= 2;
+                                advance(Duration::from_millis(110)).await;
+                            }
+                            // RowBinary，单组水位 (z, 1)。
+                            body.push(u8::from(covered));
+                            body.extend(1u64.to_le_bytes());
+                            body.extend([1, 1, b'z']);
+                            body.extend(1u64.to_le_bytes());
+                        } else if sql.contains("min(ready)") || sql.contains("replication_queue") {
+                            let is_queue = sql.contains("replication_queue");
+                            let target = if snapshot {
+                                sql.contains(&format!("{table}'"))
+                            } else {
+                                sql.contains(&format!("'{table}'"))
+                            };
+                            let fail =
+                                !restart && target && queue == is_queue && count.fetch_add(1, Ordering::Relaxed) == 0;
+                            if fail {
+                                advance(Duration::from_millis(delay)).await;
+                            }
+                            let pending = !fail && backlog && target && is_queue;
+                            if pending {
+                                // 恢复后已取得完整覆盖，但队列仍有积压。在途读取结束时刚好越过原截止点。
+                                advance(Duration::from_millis(600)).await;
+                            }
+                            body.push(u8::from(!fail));
+                            if !is_queue {
+                                body.extend(1u64.to_le_bytes());
+                            }
+                            body.extend(u64::from(!is_queue || pending).to_le_bytes());
+                            body.extend([1, b'x']);
+                        }
+                        let header = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            body.len()
+                        );
+                        socket.write_all(header.as_bytes()).await.unwrap();
+                        socket.write_all(&body).await.unwrap();
+                    }
+                }));
+                let result =
+                    with_scan_cancellation(CancellationToken::new(), Some(execution.clone()), cuts.capture()).await;
+                assert_eq!(
+                    probes.load(Ordering::Relaxed),
+                    if late || during_layout { 1 } else { 2 },
+                    "queue={queue} late={late} {result:?}"
+                );
+                if layout_loss {
+                    assert_eq!(layouts.load(Ordering::Relaxed), 2, "{result:?}");
+                    assert_eq!(result.unwrap_err().diagnostic_class().0, "cluster_unavailable");
+                } else if during_layout {
+                    let error = result.unwrap_err();
+                    assert!(
+                        matches!(&error, DatabaseError::SnapshotPairFailed { source, other, .. }
+                        if matches!(source.as_ref(), DatabaseError::ReplicaReadDeadline {table: actual, ..} if actual.ends_with(table))
+                        && matches!(other.as_ref(), DatabaseError::ReplicaSyncNotStarted { .. })),
+                        "{error:?}"
+                    );
+                    assert_eq!(error.diagnostic_class(), ("server_response", Some(279)), "{error:?}");
+                } else if backlog {
+                    assert!(
+                        matches!(&result, Err(DatabaseError::ReplicaNotReady { table: actual }) if actual == table),
+                        "{result:?}"
+                    );
+                } else if late {
+                    assert!(
+                        matches!(result, Err(DatabaseError::ReplicaReadDeadline { table: ref actual, ref source })
+                    if actual.ends_with(table) && source.diagnostic_class().0 == if restart { "server_response" } else { "cluster_unavailable" }),
+                        "{result:?}"
+                    );
+                } else {
+                    assert!(result.is_ok(), "{result:?}");
+                }
+                assert!(execution.recovery_started().await.is_none());
+            }
+        }
+    }
+}
+
+#[test]
+fn capture_does_not_retry_a_definitive_failure_on_either_side() {
+    for missing_base in [true, false] {
+        let missing = Err(DatabaseError::ClusterTableIncomplete {
+            table: "missing".into(),
+        });
+        let transient = Err(DatabaseError::ClusterProbeIncomplete);
+        let result = if missing_base {
+            ScanCuts::check_pair(missing, transient)
+        } else {
+            ScanCuts::check_pair(transient, missing)
+        };
+        let error = result.unwrap_err();
+        assert_eq!(error.diagnostic_class().0, "cluster_table_incomplete");
+        assert!(!error.is_transient_connectivity_failure());
+        assert!(error.source().is_some());
+        assert!(matches!(error, DatabaseError::SnapshotPairFailed { .. }));
+    }
+}
+
+#[test]
+fn capture_cancellation_cannot_hide_a_lost_write_response() {
+    for cancel_base in [true, false] {
+        for code in [None, Some(394), Some(735)] {
+            let cancelled = Err(match code {
+                Some(code) => DatabaseError::from(ClickHouseError::BadResponse(format!("Code: {code}. cancelled"))),
+                None => DatabaseError::ScanCancelled,
+            });
+            let lost = Err(DatabaseError::ScanRequestFailed {
+                source: Arc::new(DatabaseError::RequestOutcomeUnconfirmed {
+                    source: ClickHouseError::BadResponse("unknown".into()),
+                }),
+            });
+            let result = if cancel_base {
+                ScanCuts::check_pair(cancelled, lost)
+            } else {
+                ScanCuts::check_pair(lost, cancelled)
+            };
+            let error = result.unwrap_err();
+            assert!(!error.is_confirmed_scan_cancellation(), "{error:?}");
+            assert!(!error.is_transient_connectivity_failure(), "{error:?}");
+            assert_eq!(error.diagnostic_class().0, "request_unconfirmed");
         }
     }
 }
