@@ -321,20 +321,48 @@ class Relay(http.server.BaseHTTPRequestHandler):
 def archived_reports(database, job, deadline=None):
     if sql(f"EXISTS TABLE {database}.notifications_{job}", deadline=deadline).strip() == "0":
         return []
-    return [
-        json.loads(json.loads(row["payload_json"])["payload_json"])
-        for row in rows(
-            f"SELECT payload_json FROM {database}.notifications_{job} FINAL WHERE kind=2", deadline=deadline
-        )
-    ]
+    reports = []
+    for row in rows(
+        f"SELECT round_id,attempt_id,sequence,payload_json FROM {database}.notifications_{job} FINAL WHERE kind=2",
+        deadline=deadline,
+    ):
+        envelope = json.loads(row["payload_json"])
+        report = json.loads(envelope["payload_json"])
+        identity = report["callback_identity"]
+        assert envelope["job_id"] == report["job_id"] == job and envelope["identity"] == identity, identity
+        for field in ("round_id", "attempt_id", "sequence"):
+            assert str(row[field]) == str(identity[field]), (field, identity)
+        reports.append(report)
+    return reports
 
 
-def wait_for_reports(database, job, seen, received):
-    # 请求超时退出时，服务端可能仍在写入。只读回本次新 attempt，逐份匹配已收到的终报。
+def process_attempt(log):
+    matches = re.findall(r"^Lab final report identity attempt_id=(\S+)$", log, re.MULTILINE)
+    assert len(matches) == 1, ("expected one final report identity", matches)
+    return str(uuid.UUID(matches[0]))
+
+
+def check_report_identities(reports, attempt):
+    # 同一批可以重投，但同一序号不能对应不同的载荷，也不能跨轮次合并。
+    by_sequence = {}
+    rounds = set()
+    for report in reports:
+        identity = report["callback_identity"]
+        assert identity["attempt_id"] == attempt, (identity, attempt)
+        rounds.add(identity["round_id"])
+        assert by_sequence.setdefault(identity["sequence"], report) == report, identity
+    assert len(rounds) <= 1, rounds
+
+
+def wait_for_reports(database, job, attempt, received):
+    # 超时退出后服务端仍可能落库。只接受本次执行，在同一份回读中逐批核对。
     deadline = time.monotonic() + 2
+    assert isinstance(attempt, str) and attempt
+    check_report_identities(received, attempt)
     while time.monotonic() < deadline:
         new = [report for report in archived_reports(database, job, deadline)
-               if report["callback_identity"]["attempt_id"] not in seen]
+               if report["callback_identity"]["attempt_id"] == attempt]
+        check_report_identities(new, attempt)
         matched = new and all(report in new for report in received)
         remaining = deadline - time.monotonic()
         if remaining <= 0:
@@ -394,6 +422,7 @@ def run_scan(binary, work, config, source, database, name, relay, *, resume=Fals
     if resume:
         command.append("--resume")
     environment = {key: value for key, value in os.environ.items() if not key.startswith("DEEPSYNC_LAB_SCAN_")}
+    environment["DEEPSYNC_LAB_SCAN_REPORT_IDENTITY"] = "1"
     environment["RUST_LOG"] = "info,db::scan::checkpoint=debug,app::scan::persisted=debug,db::scan::rows=debug"
     if fault in ("before", "rollback"):
         environment["DEEPSYNC_LAB_SCAN_FAIL_AFTER_FINALIZING"] = "1"
@@ -440,15 +469,19 @@ def run_scan(binary, work, config, source, database, name, relay, *, resume=Fals
         assert relay.fault.preflight_rejections == 1, (name, relay.fault.preflight_rejections, log.name)
     assert (result != 0) == (failed is not False), (name, result, log.name)
     received = [report for report in relay.callbacks if report["is_final"]] if callback_driver else []
+    if callback_driver:
+        assert received, (name, log.name)
+    output = Path(log.name).read_text()
+    attempt = process_attempt(output)
+    assert attempt not in seen, (name, "reused attempt", attempt)
     try:
-        new = wait_for_reports(database, job, seen, received)
+        new = wait_for_reports(database, job, attempt, received)
     except (OSError, http.client.HTTPException) as error:
         raise AssertionError((name, "archive read failed", log.name)) from error
     assert new, (name, "archive did not match within 2 seconds", log.name)
     for report in new:
         check_report(report, outcome, failed=failed)
         assert report["detail"]["kind"] == kind, (name, report)
-    output = Path(log.name).read_text()
     if outcome is None:
         assert "Generation commit result:" not in output, name
     else:
@@ -456,7 +489,6 @@ def run_scan(binary, work, config, source, database, name, relay, *, resume=Fals
     if fault in CANCEL_FAULTS and fault != "cancel-extension":
         assert "ClickHouse request termination could not be confirmed" in output, (name, log.name)
     if callback_driver:
-        assert received, (name, log.name)
         for report in received:
             check_report(report, outcome, failed=failed)
             assert report in new, (name, report)

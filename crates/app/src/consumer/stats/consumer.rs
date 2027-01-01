@@ -519,6 +519,14 @@ impl StatisticConsumer {
         .await;
 
         let mut c = consumer.lock().await;
+        // 故障实验从子进程独立取得执行身份，不能靠回调或入库先后推断。
+        #[cfg(feature = "lab-fault-injection")]
+        if std::env::var_os("DEEPSYNC_LAB_SCAN_REPORT_IDENTITY").is_some() {
+            eprintln!(
+                "Lab final report identity attempt_id={}",
+                c.callback.identity.attempt_id
+            );
+        }
         c.finalize();
     }
 }

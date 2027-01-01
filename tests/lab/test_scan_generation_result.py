@@ -1,3 +1,4 @@
+import json
 import unittest
 from unittest.mock import patch
 
@@ -5,10 +6,99 @@ import scan_generation_result as lab
 
 
 def report(attempt, seq):
-    return {"callback_identity": {"attempt_id": attempt, "sequence": seq}}
+    return {"callback_identity": {"round_id": "round", "attempt_id": attempt, "sequence": seq}}
 
 
 class ReportDeadlineTests(unittest.TestCase):
+    def test_late_attempt_does_not_replace_current_or_complete_a_missing_batch(self):
+        current = report("current", 2)
+        late = report("late", 9)
+        for received in ([current], []):
+            with (
+                self.subTest(received=received),
+                patch.object(
+                    lab, "archived_reports", side_effect=[[late], [late, current]]
+                ) as read,
+                patch.object(lab.time, "sleep"),
+            ):
+                self.assertEqual(
+                    lab.wait_for_reports("d", "j", "current", received), [current]
+                )
+                self.assertEqual(read.call_count, 2)
+
+    def test_conflicting_attempt_or_sequence_cannot_pass(self):
+        current = report("current", 2)
+        changed = dict(current, modified=True)
+        for received, saved in (
+            ([report("late", 9)], [report("late", 9)]),
+            ([current, report("late", 9)], [current, report("late", 9)]),
+            ([current, changed], [current, changed]),
+            ([current], [current, changed]),
+        ):
+            with (
+                self.subTest(received=received, saved=saved),
+                patch.object(lab, "archived_reports", return_value=saved),
+                self.assertRaises(AssertionError),
+            ):
+                lab.wait_for_reports("d", "j", "current", received)
+
+    def test_driver_requires_one_process_identity_even_when_only_a_late_report_exists(
+        self,
+    ):
+        attempt = "00000000-0000-4000-8000-000000000003"
+        line = f"Lab final report identity attempt_id={attempt}\n"
+        self.assertEqual(lab.process_attempt(line), attempt)
+        for invalid in ("", line + line):
+            with self.assertRaises(AssertionError):
+                lab.process_attempt(invalid)
+        with (
+            patch.object(lab, "archived_reports", return_value=[report("late", 9)]),
+            patch.object(lab.time, "monotonic", side_effect=[0, 0, 2]),
+        ):
+            self.assertEqual(lab.wait_for_reports("d", "j", attempt, []), [])
+
+    def test_archive_identity_matches_storage_key_envelope_and_callback(self):
+        value = dict(report("current", 2), job_id="j")
+        identity = value["callback_identity"]
+        envelope = {
+            "identity": identity,
+            "job_id": "j",
+            "payload_json": json.dumps(value),
+        }
+        key = {**identity, "sequence": "2"}
+        invalid = [
+            (key, {**envelope, "job_id": "other"}),
+            (
+                key,
+                {**envelope, "payload_json": json.dumps(dict(value, job_id="other"))},
+            ),
+        ]
+        for field, other in (
+            ("attempt_id", "old"),
+            ("round_id", "old"),
+            ("sequence", 9),
+        ):
+            invalid.append(({**key, field: other}, envelope))
+            invalid.append((key, {**envelope, "identity": {**identity, field: other}}))
+        for bad_key, bad_envelope in invalid:
+            row = {**bad_key, "payload_json": json.dumps(bad_envelope)}
+            with (
+                self.subTest(row=row),
+                patch.object(lab, "sql", return_value="1"),
+                patch.object(lab, "rows", return_value=[row]),
+                self.assertRaises(AssertionError),
+            ):
+                lab.archived_reports("d", "j")
+        with (
+            patch.object(lab, "sql", return_value="1"),
+            patch.object(
+                lab,
+                "rows",
+                return_value=[{**key, "payload_json": json.dumps(envelope)}],
+            ),
+        ):
+            self.assertEqual(lab.archived_reports("d", "j"), [value])
+
     def test_matching_reports_must_arrive_before_deadline(self):
         a, b, old = report("new", 1), report("new", 2), report("old", 1)
         for elapsed, received, expected in (
@@ -29,7 +119,7 @@ class ReportDeadlineTests(unittest.TestCase):
                     patch.object(lab, "archived_reports", read),
                 ):
                     self.assertEqual(
-                        lab.wait_for_reports("d", "j", {"old"}, received), expected
+                        lab.wait_for_reports("d", "j", "new", received), expected
                     )
 
     def test_incomplete_or_stale_attempt_cannot_extend_wait(self):
@@ -49,7 +139,7 @@ class ReportDeadlineTests(unittest.TestCase):
             patch.object(lab.time, "sleep", sleep),
             patch.object(lab, "archived_reports", read),
         ):
-            self.assertEqual(lab.wait_for_reports("d", "j", {"old"}, [a, b]), [])
+            self.assertEqual(lab.wait_for_reports("d", "j", "new", [a, b]), [])
             self.assertEqual(now[0], 2)
 
     def test_existence_check_and_query_share_the_same_deadline(self):
@@ -69,7 +159,7 @@ class ReportDeadlineTests(unittest.TestCase):
             ) as read,
             patch.object(lab.time, "sleep"),
         ):
-            self.assertEqual(lab.wait_for_reports("d", "j", set(), [a, b]), [b, a])
+            self.assertEqual(lab.wait_for_reports("d", "j", "new", [a, b]), [b, a])
             self.assertEqual(read.call_count, 3)
 
     def test_expired_read_never_connects_and_failed_read_reaps_timer(self):
