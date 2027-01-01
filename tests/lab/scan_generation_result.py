@@ -372,7 +372,8 @@ def wait_for_reports(database, job, attempt, received):
         new = [report for report in archived_reports(database, job, deadline)
                if report["callback_identity"]["attempt_id"] == attempt]
         saved = check_report_identities(new, attempt)
-        # 回调实验的接收端始终应答 204。去重后两端都必须有相同的明细和汇总。
+        # HTTP 可重投。FINAL 后同一批次的多行代表不同归档记录，即便解析出的 JSON 相同。
+        assert len(saved) == len(new), ("duplicate archive", attempt)
         matched = saved and (not delivered or saved == delivered)
         remaining = deadline - time.monotonic()
         if remaining <= 0:
@@ -383,7 +384,8 @@ def wait_for_reports(database, job, attempt, received):
     return []
 
 
-def check_final_delivery(received, first, last, *, failed=False, preflight=False, resume=False, periodic=()):
+def check_final_delivery(received, first, last, *, failed=False, preflight=False, resume=False, periodic=(),
+                         callback=True):
     # 周期回调可能占用前面的序号。两端同时缺批时，只有进程记录的终报范围能证明完整性。
     assert received
     attempt = received[0]["callback_identity"]["attempt_id"]
@@ -395,20 +397,35 @@ def check_final_delivery(received, first, last, *, failed=False, preflight=False
     identity = summary["callback_identity"]
     for sequence, item in check_report_identities(periodic, attempt).items():
         assert sequence < first and item["callback_identity"]["round_id"] == identity["round_id"], identity
-    assert not summary.get("diagnostics"), identity
-    assert all(batches[i].get("diagnostics", {}).get("events") for i in range(first, last)), identity
-    if failed:
-        # 操作错误可能在结束周期投递前已被接收。不能用旧执行的诊断证明本次故障。
-        assert any(
-            event["origin"] == "operation" and event["code"] == "Scan"
-            and event["attempt_id"] == identity["attempt_id"] and event["round_id"] == identity["round_id"]
-            for item in (*periodic, *batches.values()) for event in item.get("diagnostics", {}).get("events", [])
-        ), ("missing scan diagnostic", identity)
-    if preflight:
-        assert first == 1 and not periodic, identity
-        # 恢复未确认的代次可能同时报告归档故障，不能假定仅有一个错误。
-        if not resume:
-            assert summary["task_error_count"] == 1 and summary["diagnostics_complete"], summary
+    if callback:
+        assert not summary.get("diagnostics"), identity
+        assert all(batches[i].get("diagnostics", {}).get("events") for i in range(first, last)), identity
+    else:
+        # CLI 只归档一批，内含的明细没有 HTTP 接收端确认。
+        assert first == last and len(received) == 1 and not periodic, identity
+        if summary.get("diagnostics"):
+            assert summary["diagnostics_complete"] is False, identity
+    if failed or preflight:
+        # 操作错误可能已在周期投递中确认，不能用旧执行的诊断证明本次故障。
+        events = [event for item in (*periodic, *batches.values())
+                  for event in item.get("diagnostics", {}).get("events", [])]
+        errors = [
+            (event["origin"], event["code"]) for event in events
+            if event["attempt_id"] == identity["attempt_id"] and event["round_id"] == identity["round_id"]
+        ]
+        assert ("operation", "Scan") in errors, ("missing scan diagnostic", identity)
+        if preflight:
+            assert first == 1 and not periodic and len(events) == len(errors), identity
+            check_preflight_errors(summary, errors, resume, callback)
+
+
+def check_preflight_errors(summary, errors, resume, callback):
+    # 预检先于统计恢复。恢复未确认代次时可能同时报告归档故障，计数和明细必须对应。
+    expected = [("operation", "Scan")]
+    if resume and summary["task_error_count"] == 2:
+        expected.append(("diagnostics", "journal_unavailable"))
+    assert summary["task_error_count"] == len(expected) and sorted(errors) == sorted(expected), summary
+    assert summary["diagnostics_complete"] is (callback and len(expected) == 1), summary
 
 
 def check_report(report, outcome, *, failed):
@@ -526,15 +543,13 @@ def run_scan(binary, work, config, source, database, name, relay, *, resume=Fals
         assert f"Generation commit result: {outcome}" in output, name
     if fault in CANCEL_FAULTS and fault != "cancel-extension":
         assert "ClickHouse request termination could not be confirmed" in output, (name, log.name)
+    periodic = []
     if callback_driver:
         (work / f"{name}-callbacks.json").write_text(json.dumps(received, ensure_ascii=False, indent=2) + "\n")
         periodic = [item for item in relay.callbacks if not item["is_final"]]
         assert all("generation_commit_result" not in item for item in periodic)
-        check_final_delivery(received, first, last, failed=failed, preflight=fault == "preflight",
-                             resume=resume, periodic=periodic)
-    else:
-        # 无 HTTP 接收端时只归档一次，可能是带明细的终报。
-        assert first == last and all(item["callback_identity"]["sequence"] == last for item in new), (name, first, last)
+    check_final_delivery(received or new, first, last, failed=failed, preflight=fault == "preflight",
+                         resume=resume, periodic=periodic, callback=bool(callback_driver))
     report = max(received or new, key=lambda value: value["callback_identity"]["sequence"])
     if slow_archive_setup:
         assert relay.fault.archive_delayed and relay.fault.archive_checks == 1, (name, relay.fault.archive_checks)

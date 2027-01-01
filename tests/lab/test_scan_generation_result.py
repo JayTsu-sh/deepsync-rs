@@ -166,7 +166,15 @@ class ReportDeadlineTests(unittest.TestCase):
         incomplete = dict(summary, diagnostics_complete=False, task_error_count=2)
         with self.assertRaises(AssertionError):
             verify([detail, incomplete])
-        verify([detail, incomplete], resume=True)
+        with self.assertRaises(AssertionError):
+            verify([detail, incomplete], resume=True)
+        combined = scan_detail(1)
+        combined["diagnostics"]["events"].append(
+            scan_detail(1, origin="diagnostics", code="journal_unavailable")["diagnostics"]["events"][0]
+        )
+        verify([combined, incomplete], resume=True)
+        with self.assertRaises(AssertionError):
+            lab.check_final_delivery([summary], 2, 2, preflight=True, resume=True)
 
     def test_final_range_catches_joint_loss_before_between_or_after_details(self):
         for start in (1, 4):
@@ -226,10 +234,71 @@ class ReportDeadlineTests(unittest.TestCase):
                 [summary], 4, 4, failed=True, preflight=True, periodic=[scan_detail(3)]
             )
 
+    def test_duplicate_final_rows_are_not_http_redeliveries(self):
+        detail = scan_detail(1)
+        summary = report("current", 2)
+        for rows in ([summary], [detail, summary]):
+            for repeated in rows:
+                for received in ([], rows + rows):
+                    with (
+                        self.subTest(rows=rows, repeated=repeated, http=bool(received)),
+                        patch.object(lab, "archived_reports", return_value=[repeated, *rows]),
+                        self.assertRaisesRegex(AssertionError, "duplicate archive"),
+                    ):
+                        lab.wait_for_reports("d", "j", "current", received)
+
+    def test_cli_preflight_requires_current_unacknowledged_scan_detail(self):
+        def verify(value, resume=False):
+            lab.check_final_delivery(
+                [value], 1, 1, failed=True, preflight=True, resume=resume, callback=False
+            )
+
+        def final(**changes):
+            return dict(scan_detail(1, **changes), task_error_count=1, diagnostics_complete=False)
+
+        verify(final())
+        incomplete = dict(final(), task_error_count=2)
+        with self.assertRaises(AssertionError):
+            verify(incomplete, resume=True)
+        incomplete["diagnostics"]["events"].append(
+            scan_detail(1, origin="diagnostics", code="journal_unavailable")["diagnostics"]["events"][0]
+        )
+        verify(incomplete, resume=True)
+        with self.assertRaises(AssertionError):
+            lab.check_final_delivery(
+                [dict(report("current", 1), task_error_count=1, diagnostics_complete=False)],
+                1, 1, callback=False, preflight=True
+            )
+        for bad in (
+            dict(report("current", 1), task_error_count=1, diagnostics_complete=True),
+            dict(final(), diagnostics_complete=True),
+            final(attempt_id="old"),
+            final(round_id="old"),
+            final(origin="diagnostics"),
+            final(code="journal_unavailable"),
+        ):
+            for resume in (True, False):
+                with self.subTest(bad=bad, resume=resume), self.assertRaises(AssertionError):
+                    verify(bad, resume=resume)
+
+    def test_preflight_cannot_mix_stale_and_current_details(self):
+        for changes in ({"round_id": "old"}, {"attempt_id": "old"}):
+            detail = scan_detail(1)
+            detail["diagnostics"]["events"].extend(scan_detail(1, **changes)["diagnostics"]["events"])
+            summary = dict(report("current", 2), task_error_count=1, diagnostics_complete=True)
+            cli = dict(detail, task_error_count=1, diagnostics_complete=False)
+            for callback, values in ((False, [cli]), (True, [detail, summary])):
+                with self.subTest(changes=changes, callback=callback):
+                    lab.check_final_delivery(values, 1, len(values), callback=callback, failed=True, resume=True)
+                    with self.assertRaises(AssertionError):
+                        lab.check_final_delivery(
+                            values, 1, len(values), callback=callback, failed=True, resume=True, preflight=True
+                        )
+
     def test_matching_reports_must_arrive_before_deadline(self):
         a, b, old = report("new", 1), report("new", 2), report("old", 1)
         for elapsed, received, expected in (
-            (1.99, [a, b], [b, b, a]),
+            (1.99, [a, b, a], [b, a]),
             (2, [a, b], []),
             (3, [], []),
             (3, [a, b], []),
@@ -239,7 +308,7 @@ class ReportDeadlineTests(unittest.TestCase):
 
                 def read(*args, now=now, elapsed=elapsed, **kwargs):
                     now[0] = elapsed
-                    return [old, b, b, a]
+                    return [old, old, b, a]
 
                 with (
                     patch.object(lab.time, "monotonic", lambda now=now: now[0]),
