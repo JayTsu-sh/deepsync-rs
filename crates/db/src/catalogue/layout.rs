@@ -1,19 +1,17 @@
 //! 通用目录的部署差异：业务查询复用同一投影，集群 DDL 和物理表名只在这里出现。
 
 use clickhouse::Client;
-use std::collections::HashSet;
-use tokio::{
-    sync::MutexGuard,
-    time::{Instant, timeout_at},
-};
+use std::{collections::HashSet, time::Duration};
+use tokio::{sync::MutexGuard, time::Instant};
 use uuid::Uuid;
 
 use super::ClickHouseDatabase;
 use super::lifecycle::CopyFactRange;
 use crate::config::ClickHouseConfig;
 use crate::error::{DatabaseError, Result, TemporaryPart};
-use crate::execution::queries::{ScanExecute, check_scan_cancellation};
+use crate::execution::queries::{ScanExecute, check_scan_cancellation, current_execution};
 use crate::execution::read::QuorumRead;
+use crate::execution::recovery::drop_before;
 use crate::execution::{WriteQuorum, serving};
 use crate::schema::identifier;
 use crate::schema::records::ExcludeRecord;
@@ -231,13 +229,8 @@ impl CatalogueWrite<'_> {
 }
 
 // 两条请求共用同一截止时间，分别结算。对整个 join 计时会丢掉先返回的一侧。
-async fn drop_before(deadline: Option<Instant>, drop: impl Future<Output = Result<()>>) -> Result<()> {
-    match deadline {
-        None => drop.await,
-        Some(end) => timeout_at(end, drop)
-            .await
-            .map_err(|source| DatabaseError::ComparisonCleanupTimeout { source })?,
-    }
+pub(super) fn cleanup_deadline() -> Instant {
+    Instant::now() + Duration::from_millis(500)
 }
 
 #[derive(Clone, Copy)]
@@ -497,25 +490,30 @@ impl ClickHouseDatabase {
 
     /// 只接收本批已建成的 UUID 暂存表。离线实例回归时补执行不会删除下一批数据。
     pub(super) async fn drop_temporary(&self, table: &str) -> Result<()> {
-        self.drop_temporary_parts(table, DropTargets::Both, None)
-            .await?
-            .finish(self)
+        let (first, _) = self.drop_temporary_parts(table, DropTargets::Both, None).await?;
+        first.finish(self)
     }
 
+    /// 将剩余预算交给同一张表的补偿操作。单机首次 DROP 沿用普通请求时限。
     pub(super) async fn drop_temporary_parts(
         &self, table: &str, targets: DropTargets, deadline: Option<Instant>,
-    ) -> Result<TemporaryDrops> {
+    ) -> Result<(TemporaryDrops, Instant)> {
         let public = identifier(table)?;
         let Some(cluster) = &self.catalogue_cluster else {
-            return Ok(TemporaryDrops {
-                route: if targets.includes(TemporaryPart::Route) {
-                    drop_before(deadline, self.execute(&format!("DROP TABLE IF EXISTS {public}"), &[])).await
-                } else {
-                    Ok(())
-                },
-                storage: Ok(()),
-            });
+            let route = if targets.includes(TemporaryPart::Route) {
+                let sql = format!("DROP TABLE IF EXISTS {public}");
+                let request = self.execute(&sql, &[]);
+                match deadline {
+                    Some(end) => drop_before(end, request).await,
+                    None => request.await,
+                }
+            } else {
+                Ok(())
+            };
+            let first = TemporaryDrops { route, storage: Ok(()) };
+            return Ok((first, deadline.unwrap_or_else(cleanup_deadline)));
         };
+        let deadline = deadline.unwrap_or_else(cleanup_deadline);
         let local = ClusterCatalogue::local(table)?;
         let on_cluster = cluster.on_cluster()?;
         let client = serving::active_ddl(&self.sync_client);
@@ -525,13 +523,16 @@ impl ClickHouseDatabase {
                 return Ok(());
             }
             let query = client.query(&format!("DROP TABLE IF EXISTS {name} {on_cluster} SYNC"));
-            drop_before(deadline, query.execute_scan()).await
+            match current_execution() {
+                Some(execution) => execution.drop_temporary_once(query, deadline).await,
+                None => drop_before(deadline, query.execute_scan()).await,
+            }
         };
         let (route, storage) = tokio::join!(
             drop_table(public, targets.includes(TemporaryPart::Route)),
             drop_table(local, targets.includes(TemporaryPart::Storage))
         );
-        Ok(TemporaryDrops { route, storage })
+        Ok((TemporaryDrops { route, storage }, deadline))
     }
 
     pub(super) async fn drop_catalogue_table(&self, table: &str) -> Result<()> {

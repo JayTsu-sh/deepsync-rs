@@ -9,7 +9,7 @@ use crate::{
 use clickhouse::{Client, query::Query};
 use rustc_hash::FxHashMap;
 use std::{
-    future::Future,
+    future::{Future, pending},
     sync::{
         Arc,
         atomic::{AtomicBool, AtomicU64, Ordering},
@@ -129,6 +129,18 @@ impl ConnectivityWatch {
         self.task.await?;
         Ok(())
     }
+}
+
+pub(crate) async fn drop_before(deadline: Instant, drop: impl Future<Output = Result<()>>) -> Result<()> {
+    // timeout_at 会先轮询内部 future。截止后不能再发起请求，包括等待同伴后才轮到的重试。
+    timeout_at(deadline, async {
+        if Instant::now() >= deadline {
+            return pending().await;
+        }
+        drop.await
+    })
+    .await
+    .map_err(|source| DatabaseError::ComparisonCleanupTimeout { source })?
 }
 
 impl ScanDatabaseExecution {
@@ -384,6 +396,27 @@ impl ScanDatabaseExecution {
                 return Ok(());
             }
             select! { () = self.inner.stopping.cancelled() => return Err(DatabaseError::ScanCancelled), () = changed => {} }
+        }
+    }
+
+    /// 独占临时表由调用方在短期限内按对象补偿。沿用执行域的准入与取消，
+    /// 但不为可被超时丢弃的 DROP 登记需要 3 秒恢复的操作，否则会阻塞同伴。
+    pub(crate) async fn drop_temporary_once(&self, query: Query, deadline: Instant) -> Result<()> {
+        check_scan_cancellation()?;
+        let id = self.inner.next_operation.fetch_add(1, Ordering::Relaxed);
+        drop_before(deadline, self.before_request(id, false)).await?;
+        check_scan_cancellation()?;
+        match drop_before(deadline, async { query.execute().await.map_err(DatabaseError::from) }).await {
+            Ok(()) => {
+                self.acknowledged();
+                Ok(())
+            }
+            Err(error) if error.is_transient_connectivity_failure() && !self.inner.stopping.is_cancelled() => {
+                Err(DatabaseError::ScanRequestFailed {
+                    source: self.recovery_cause(error),
+                })
+            }
+            result => result,
         }
     }
 

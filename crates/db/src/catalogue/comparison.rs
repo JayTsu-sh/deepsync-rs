@@ -1,7 +1,6 @@
 //! 比对批次的暂存、分类、发布及清理。分类结果重新绑定输入观察，保留源端版本顺序。
 
 use std::sync::Arc;
-use std::time::Duration;
 
 use data_mover::model::ObservedEntry;
 use serde::Deserialize;
@@ -14,7 +13,7 @@ use tokio_util::sync::CancellationToken;
 use tracing::{debug, info};
 
 use super::ClickHouseDatabase;
-use super::layout::{DropTargets, TemporaryDrops};
+use super::layout::{DropTargets, TemporaryDrops, cleanup_deadline};
 use super::lifecycle::CopyFactRange;
 use super::versions::CatalogueVersions;
 use crate::scan::rows::OBSERVED_COLUMNS;
@@ -279,35 +278,39 @@ impl ClickHouseDatabase {
         }
         if operation_failed {
             return self
-                .drop_comparison_table_bounded(table, DropTargets::Both)
+                .drop_comparison_table_bounded(table, DropTargets::Both, cleanup_deadline())
                 .await?
                 .finish(self);
         }
-        let first = self.drop_temporary_parts(table, DropTargets::Both, None).await?;
-        self.retry_temporary_drops(table, first).await
+        let (first, deadline) = self.drop_temporary_parts(table, DropTargets::Both, None).await?;
+        self.retry_temporary_drops(table, first, deadline).await
     }
 
-    async fn retry_temporary_drops(&self, table: &str, first: TemporaryDrops) -> Result<()> {
+    async fn retry_temporary_drops(&self, table: &str, first: TemporaryDrops, deadline: Instant) -> Result<()> {
         let Some(targets) = first.retry_targets() else {
             return first.finish(self);
         };
-        match self.drop_comparison_table_bounded(table, targets).await {
+        if Instant::now() >= deadline {
+            return first.finish(self);
+        }
+        match self.drop_comparison_table_bounded(table, targets, deadline).await {
             Ok(retry) => first.after_retry(targets, retry).finish(self),
             Err(error) => with_cleanup(first.finish(self), Err(error)),
         }
     }
 
-    async fn drop_comparison_table_bounded(&self, table: &str, targets: DropTargets) -> Result<TemporaryDrops> {
-        // 本批最多两张已确认建成的暂存表，额外预算合计不超过一秒。
+    async fn drop_comparison_table_bounded(
+        &self, table: &str, targets: DropTargets, deadline: Instant,
+    ) -> Result<TemporaryDrops> {
         let mut cleanup = self.clone();
         cleanup.sync_client = base_client(&self.connection_config)?;
-        let deadline = Instant::now() + Duration::from_millis(500);
         with_scan_cancellation(
             CancellationToken::new(),
             None,
             cleanup.drop_temporary_parts(table, targets, Some(deadline)),
         )
         .await
+        .map(|(drops, _)| drops)
     }
 }
 

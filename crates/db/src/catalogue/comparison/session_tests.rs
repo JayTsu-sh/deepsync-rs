@@ -292,7 +292,11 @@ async fn only_interrupted_drop_is_retried_without_hiding_permission_failure() ->
             (pending, permanent)
         };
         let result = database
-            .retry_temporary_drops("exclude_batch", TemporaryDrops { route, storage: local })
+            .retry_temporary_drops(
+                "exclude_batch",
+                TemporaryDrops { route, storage: local },
+                super::cleanup_deadline(),
+            )
             .await;
         let Err(DatabaseError::TemporaryDropFailed { part, source }) = result else {
             panic!("missing drop identity: {result:?}");
@@ -316,40 +320,45 @@ async fn only_interrupted_drop_is_retried_without_hiding_permission_failure() ->
 
 #[tokio::test]
 async fn bounded_cleanup_preserves_a_completed_failure_when_its_peer_stalls() -> Result<()> {
-    for stalled_storage in [true, false] {
-        let listener = TcpListener::bind("127.0.0.1:0").await?;
-        let database = cluster_catalogue(&format!("http://{}", listener.local_addr()?))?;
-        let server = async {
-            let mut pending = None;
-            for _ in 0..2 {
-                let (mut stream, storage) = accept_drop(&listener).await?;
-                if storage == stalled_storage {
-                    pending = Some(stream);
-                } else {
-                    stream
-                        .write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 9\r\nConnection: close\r\n\r\nForbidden")
-                        .await?;
+    for (copying, failed) in [(true, false), (true, true), (false, false), (false, true)] {
+        for stalled_storage in [true, false] {
+            let listener = TcpListener::bind("127.0.0.1:0").await?;
+            let database = cluster_catalogue(&format!("http://{}", listener.local_addr()?))?;
+            let server = async {
+                let denied = b"HTTP/1.1 403 Forbidden\r\nContent-Length: 9\r\nConnection: close\r\n\r\nForbidden";
+                let mut pending = None;
+                for _ in 0..2 {
+                    let (mut stream, storage) = accept_drop(&listener).await?;
+                    if storage == stalled_storage {
+                        pending = Some(stream);
+                    } else {
+                        stream.write_all(denied).await?;
+                    }
                 }
-            }
-            std::io::Result::Ok(pending)
-        };
-        // 若实现遗漏其中一侧，不能永久等待第二个连接。
-        let accept = timeout(Duration::from_secs(3), server);
-        let (pending, result) = tokio::join!(accept, database.drop_comparison_table("exclude_batch", true, true));
-        assert!(pending.map_err(std::io::Error::other)??.is_some());
-        let Err(DatabaseError::TemporaryDropsFailed { route, storage }) = result else {
-            panic!("expected refusal and timeout: {result:?}");
-        };
-        let (denied, expired) = if stalled_storage {
-            (route, storage)
-        } else {
-            (storage, route)
-        };
-        assert!(matches!(
-            *denied,
-            DatabaseError::ClickHouseError(ClickHouseError::BadResponse(_))
-        ));
-        assert!(matches!(*expired, DatabaseError::ComparisonCleanupTimeout { .. }));
+                std::io::Result::Ok(pending)
+            };
+            // 若实现遗漏其中一侧，不能永久等待第二个连接。
+            let accept = timeout(Duration::from_secs(3), server);
+            let (pending, result) =
+                tokio::join!(accept, database.drop_comparison_table("exclude_batch", copying, failed));
+            assert!(pending.map_err(std::io::Error::other)??.is_some());
+            let Err(DatabaseError::TemporaryDropsFailed { route, storage }) = result else {
+                panic!("expected refusal and timeout: {result:?}");
+            };
+            let (denied, expired) = if stalled_storage {
+                (route, storage)
+            } else {
+                (storage, route)
+            };
+            assert!(matches!(
+                *denied,
+                DatabaseError::ClickHouseError(ClickHouseError::BadResponse(_))
+            ));
+            assert!(
+                matches!(*expired, DatabaseError::ComparisonCleanupTimeout { .. }),
+                "copying={copying}, failed={failed}: {expired:?}"
+            );
+        }
     }
     Ok(())
 }
@@ -413,5 +422,104 @@ async fn both_drops_repeatedly_cancelled_are_classified_after_real_retries() -> 
         result.as_ref().is_err_and(|e| e.is_confirmed_scan_cancellation()),
         "{result:?}"
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn interrupted_cluster_drop_does_not_hold_the_execution_in_recovery() -> Result<()> {
+    use crate::execution::ScanDatabaseExecution;
+    use tokio_util::sync::CancellationToken;
+    // 服务端在本地截止前明确返回连接错误，与请求响应丢失都允许补偿。
+    for response in [None, Some("Code: 209. DB::Exception: Timeout")] {
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let database = cluster_catalogue(&format!("http://{}", listener.local_addr()?))?;
+        let execution = ScanDatabaseExecution::new(&database.connection_config)?;
+        let server = async {
+            for _ in 0..2 {
+                let (mut stream, storage) = accept_drop(&listener).await?;
+                if !storage {
+                    stream
+                        .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                        .await?;
+                } else if let Some(body) = response {
+                    let header = format!(
+                        "HTTP/1.1 500 Internal Server Error\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    stream.write_all(header.as_bytes()).await?;
+                }
+                // 无响应时直接关闭物理表请求的连接。
+            }
+            let (mut retry, storage) = accept_drop(&listener).await?;
+            assert!(storage);
+            retry
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                .await?;
+            std::io::Result::Ok(())
+        };
+        let (requests, result) = tokio::join!(
+            timeout(Duration::from_secs(2), server),
+            with_scan_cancellation(
+                CancellationToken::new(),
+                Some(execution.clone()),
+                database.drop_comparison_table("exclude_batch", true, false)
+            )
+        );
+        requests.map_err(std::io::Error::other)??;
+        result?;
+        assert!(execution.recovery_started().await.is_none());
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn expired_table_does_not_start_another_drop() -> Result<()> {
+    use tokio::time::Instant;
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let database = cluster_catalogue(&format!("http://{}", listener.local_addr()?))?;
+    let first = TemporaryDrops {
+        route: Err(DatabaseError::ScanCancelled),
+        storage: Err(DatabaseError::ClusterProbeIncomplete),
+    };
+    let result = database
+        .retry_temporary_drops("exclude_batch", first, Instant::now())
+        .await;
+    let Err(DatabaseError::TemporaryDropsFailed { route, storage }) = result else {
+        panic!("expected both original causes: {result:?}");
+    };
+    assert!(matches!(*route, DatabaseError::ScanCancelled));
+    assert!(matches!(*storage, DatabaseError::ClusterProbeIncomplete));
+    assert!(timeout(Duration::from_millis(20), listener.accept()).await.is_err());
+    Ok(())
+}
+
+#[tokio::test]
+async fn interrupted_drop_retries_with_only_the_remaining_table_budget() -> Result<()> {
+    use tokio::time::Instant;
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let database = cluster_catalogue(&format!("http://{}", listener.local_addr()?))?;
+    let first = TemporaryDrops {
+        route: Ok(()),
+        storage: Err(DatabaseError::ScanCancelled),
+    };
+    let deadline = Instant::now() + Duration::from_millis(150);
+    let (request, result) = tokio::join!(
+        timeout(Duration::from_secs(1), accept_drop(&listener)),
+        timeout(
+            Duration::from_millis(400),
+            database.retry_temporary_drops("exclude_batch", first, deadline)
+        )
+    );
+    let (_silent, storage) = request.map_err(std::io::Error::other)??;
+    assert!(storage);
+    let result = result.map_err(std::io::Error::other)?;
+    let Err(DatabaseError::TemporaryDropFailed { source: failure, .. }) = result else {
+        panic!("expected failed storage: {result:?}");
+    };
+    let DatabaseError::CatalogueBatchCleanupFailed { source, cleanup } = *failure else {
+        panic!("expected interruption and timeout: {failure:?}");
+    };
+    assert!(matches!(*source, DatabaseError::ScanCancelled));
+    assert!(matches!(*cleanup, DatabaseError::ComparisonCleanupTimeout { .. }));
     Ok(())
 }
