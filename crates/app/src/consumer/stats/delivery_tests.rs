@@ -351,7 +351,15 @@ async fn stalled_requests_have_four_bounded_attempts_and_leave_errors_unacknowle
 
 #[tokio::test]
 async fn stalled_cluster_initialization_is_bounded_once_and_keeps_http_diagnostics() {
-    for (cancelled, limit_ms) in [(true, 500), (false, 1000)] {
+    for (cancelled, restored, failed) in [
+        (true, false, false),
+        (false, false, false),
+        (true, true, false),
+        (false, true, false),
+        (true, true, true),
+        (true, false, true),
+    ] {
+        let limit_ms = if cancelled { 500 } else { 1000 };
         // 仅监听，不回任何元数据响应。客户端读超时长于预期的初始化时限。
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let config = ClickHouseConfig {
@@ -368,11 +376,35 @@ async fn stalled_cluster_initialization_is_bounded_once_and_keeps_http_diagnosti
         let database = ClickHouseDatabase::new(&config, "callback-final").unwrap();
         let server = server(vec![Reply::Ack]).await;
         let consumer = consumer(&server.endpoint);
+        if restored {
+            // 已获 HTTP 2xx，数据库回执仍待确认。冷启动收尾不得重发原明细。
+            let mut state = consumer.lock().await;
+            state.callback.journal.database = Some(database.clone());
+            let prepared = PreparedCallback::new(&mut state, false).unwrap();
+            drop(state);
+            prepared.received(&consumer).await;
+            let mut state = consumer.lock().await;
+            let saved = serde_json::to_string(&state.callback).unwrap();
+            state.callback = CallbackState::with_database(Some(database.new_execution_scope()));
+            state
+                .callback
+                .restore_checkpoint(serde_json::from_str(&saved).unwrap())
+                .unwrap();
+            assert_eq!(state.callback.pending_acknowledgements.len(), 1);
+        }
+        if failed {
+            if !restored {
+                // 已尝试归档但响应丢失。后续 HTTP 成功只确认原记录，不为本地错误伪造回执。
+                let mut state = consumer.lock().await;
+                state.callback.unconfirmed_archive = journal::records(&state.callback.outbox.archive_prefix()).unwrap();
+            }
+            StatisticConsumer::diagnostic_failure(&consumer, DatabaseError::ClusterMembersMissing.into()).await;
+        }
         let started = Instant::now();
         let limit = Duration::from_millis(limit_ms);
         timeout(
             limit + Duration::from_secs(1),
-            StatisticConsumer::end_with_database(consumer, None, Some(&database), cancelled),
+            StatisticConsumer::end_with_database(consumer.clone(), None, Some(&database), cancelled),
         )
         .await
         .unwrap();
@@ -383,7 +415,19 @@ async fn stalled_cluster_initialization_is_bounded_once_and_keeps_http_diagnosti
             .unwrap();
         assert!(timeout(Duration::from_millis(50), listener.accept()).await.is_err());
         let bodies = server.bodies.lock().await;
-        assert!(bodies[0].contains("AccessDenied"));
+        assert_eq!(bodies.len(), 2);
+        assert_eq!(bodies.iter().any(|body| body.contains("AccessDenied")), !restored);
+        assert_eq!(
+            consumer.lock().await.callback.pending_acknowledgements.len(),
+            usize::from(restored || failed)
+        );
+        if failed && !restored {
+            let state = consumer.lock().await;
+            assert_eq!(
+                state.callback.pending_acknowledgements[0].record_id(),
+                state.callback.unconfirmed_archive[0].record_id()
+            );
+        }
         let reports: Vec<ProgressReport> = bodies.iter().map(|body| serde_json::from_str(body).unwrap()).collect();
         assert!(
             reports

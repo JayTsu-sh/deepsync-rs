@@ -489,9 +489,6 @@ impl StatisticConsumer {
         consumer: Arc<Mutex<Self>>, callback: Option<CallbackGuard>, database: Option<&ClickHouseDatabase>,
         cancelled: bool,
     ) {
-        if let Some(database) = database {
-            consumer.lock().await.callback.journal.database = Some(database.clone());
-        }
         let budget = if cancelled {
             Duration::from_millis(500)
         } else {

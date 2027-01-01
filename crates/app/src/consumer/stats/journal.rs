@@ -76,6 +76,15 @@ impl DiagnosticJournal {
     }
 
     pub(super) async fn initialize_archive(&self, database: &ClickHouseDatabase) -> Result<()> {
+        // 周期归档已终止时不重开恢复窗口，仍允许收尾在独立时限内检查一次。
+        if self.failed {
+            return Ok(with_scan_cancellation(
+                CancellationToken::new(),
+                None,
+                database.prepare_cluster_notification_archive(),
+            )
+            .await?);
+        }
         self.request(Operation::Initialize, || {
             database.prepare_cluster_notification_archive()
         })
