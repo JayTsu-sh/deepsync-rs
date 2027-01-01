@@ -125,7 +125,7 @@ pub(super) async fn consume(
         count(&count_statistics, stat_rx).await;
     }));
     let writer_statistics = statistics.clone();
-    // 写入任务包含批次、封存和恢复分支。每轮只分配一次，避免 join 和上层调用逐层携带大 Future。
+    // 写入和批处理分别在 join 与取消作用域前固定在堆上，避免逐层内嵌封存与恢复状态。
     let writer = Box::pin(async {
         let result = if let Some(template) = template {
             workers::consume(
@@ -142,7 +142,7 @@ pub(super) async fn consume(
             .await
         } else {
             cancel
-                .operation(batch::write(
+                .operation(Box::pin(batch::write(
                     database,
                     writer_state,
                     &writer_statistics,
@@ -153,7 +153,7 @@ pub(super) async fn consume(
                         resume,
                     },
                     &cancel,
-                ))
+                )))
                 .await
         };
         if result.is_err() {
