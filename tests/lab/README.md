@@ -452,9 +452,11 @@ archived envelope. Final reports remain queryable after ACK via
 `notifications_<sanitized_job_id>` table stores kind 2 for reports and delivery_revision 0/1
 for pending/ACK, with the exact report in the envelope's `payload_json` field.
 The archive proxy separately checks lost initial-write/ACK replies, disconnects, and silent
-stalls during that lifecycle. Normal final HTTP delivery has a shared two-second budget,
-plus at most one second shared by initial archival and durable ACK; cancelled lifecycle
-uses 500 ms for each. Expired archival has an unknown write outcome and does not claim delivery.
+stalls during that lifecycle. Final HTTP delivery shares a two-second budget across batches.
+Diagnostic details, final reports and durable ACKs share a separate one-second archive budget.
+Cluster mode allows up to one additional second once per finalization to check or create
+the notification tables. On cancellation each of these budgets is 500 ms. Single mode
+initializes the archive within the first database operation. Expired archival has an unknown write outcome and does not claim delivery.
 The app journal tests drive 1280 version failures through the real statistics consumer and bounded
 broadcast queue. They check 64 failed entries, all 1280 unique diagnostics delivered in pages,
 a memory prefix of at most 64 events during healthy archival, and no recounting during replay.
