@@ -308,13 +308,13 @@ class Relay(http.server.BaseHTTPRequestHandler):
             upstream.close()
 
 
-def archived_reports(database, job):
-    if sql(f"EXISTS TABLE {database}.notifications_{job}").strip() == "0":
+def archived_reports(database, job, deadline=None):
+    if sql(f"EXISTS TABLE {database}.notifications_{job}", deadline=deadline).strip() == "0":
         return []
     return [
         json.loads(json.loads(row["payload_json"])["payload_json"])
         for row in rows(
-            f"SELECT payload_json FROM {database}.notifications_{job} FINAL WHERE kind=2"
+            f"SELECT payload_json FROM {database}.notifications_{job} FINAL WHERE kind=2", deadline=deadline
         )
     ]
 
@@ -322,14 +322,17 @@ def archived_reports(database, job):
 def wait_for_reports(database, job, seen, received):
     # 请求超时退出时，服务端可能仍在写入。只读回本次新 attempt，逐份匹配已收到的终报。
     deadline = time.monotonic() + 2
-    while True:
-        new = [report for report in archived_reports(database, job)
+    while time.monotonic() < deadline:
+        new = [report for report in archived_reports(database, job, deadline)
                if report["callback_identity"]["attempt_id"] not in seen]
-        if new and all(report in new for report in received):
+        matched = new and all(report in new for report in received)
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        if matched:
             return new
-        if time.monotonic() >= deadline:
-            return new  # 调用方保留缺失或不一致的断言及日志位置。
-        time.sleep(0.05)
+        time.sleep(min(0.05, remaining))
+    return []
 
 
 def check_report(report, outcome, *, failed):
@@ -427,8 +430,11 @@ def run_scan(binary, work, config, source, database, name, relay, *, resume=Fals
         assert relay.fault.preflight_rejections == 1, (name, relay.fault.preflight_rejections, log.name)
     assert (result != 0) == (failed is not False), (name, result, log.name)
     received = [report for report in relay.callbacks if report["is_final"]] if callback_driver else []
-    new = wait_for_reports(database, job, seen, received)
-    assert new, (name, log.name)
+    try:
+        new = wait_for_reports(database, job, seen, received)
+    except (OSError, http.client.HTTPException) as error:
+        raise AssertionError((name, "archive read failed", log.name)) from error
+    assert new, (name, "archive did not match within 2 seconds", log.name)
     for report in new:
         check_report(report, outcome, failed=failed)
         assert report["detail"]["kind"] == kind, (name, report)
