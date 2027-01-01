@@ -94,30 +94,39 @@ impl ClusterCatalogue {
     async fn check_pending_ddl(&self, client: &Client, table: &str) -> Result<()> {
         // 旧请求可能仍在入口执行，尚未向 Keeper 排队。先检查可见提交者，
         // 再查队列，最后核对布局。只匹配本程序使用的目标表和集群。
+        // 只读取程序生成的 DDL 头部。AS 来源、引擎参数和作业字符串均可能含有相同表名。
+        // 库、表和集群名只包含字母、数字和下划线。队列会补齐库名并去掉 ON CLUSTER。
+        const TARGET: &str = r"^(?:CREATE|DROP|TRUNCATE) TABLE (?:IF (?:NOT )?EXISTS )?([a-zA-Z0-9_.]+)";
         let local = format!("__catalogue_{table}");
         let submitters = serving::metadata(
-            client, &self.cluster,
+            client,
+            &self.cluster,
             "view(SELECT count() AS pending FROM system.processes
                 WHERE is_initial_query AND current_database=?
-                AND (startsWith(query,'DROP TABLE ') OR startsWith(query,'CREATE TABLE ') OR startsWith(query,'TRUNCATE TABLE '))
-                AND hasAny(splitByChar(' ',replaceAll(query,'`','')), [?,?])
-                AND position(concat(replaceAll(query,'`',''),' '), ?) > 0)",
+                AND extract(replaceAll(query,'`',''), ?) IN (?,?))",
             "toUInt8(covered),sum(pending)",
-        ).bind(&self.database).bind(table).bind(&local).bind(format!(" ON CLUSTER {} ", self.cluster));
+        )
+        .bind(&self.database)
+        .bind(format!("{TARGET} ON CLUSTER {}(?: |$)", self.cluster))
+        .bind(table)
+        .bind(&local);
         let (_, pending) = serving::checked::<(u8, u64)>(submitters, |row| row.0).await?;
         if pending != 0 {
             return Err(DatabaseError::CatalogueDdlPending { table: table.into() });
         }
         // 队列保存补齐库名的规范化 SQL。完整标识符匹配，不能阻塞同前缀作业和 UUID 暂存表。
-        let pending = client.query(
-            "SELECT count() FROM system.distributed_ddl_queue
-             WHERE cluster=? AND (status IS NULL OR status NOT IN ('Finished','Removing'))
-             AND (startsWith(query,'DROP TABLE ') OR startsWith(query,'CREATE TABLE ') OR startsWith(query,'TRUNCATE TABLE '))
-             AND hasAny(splitByChar(' ',replaceAll(query,'`','')), [?,?])"
-        ).bind(&self.cluster)
-        .bind(format!("{}.{table}", self.database))
-        .bind(format!("{}.__catalogue_{table}", self.database))
-        .fetch_quorum_one::<u64>().await?;
+        let pending = client
+            .query(
+                "SELECT count() FROM system.distributed_ddl_queue
+                 WHERE cluster=? AND (status IS NULL OR status NOT IN ('Finished','Removing'))
+                 AND extract(replaceAll(query,'`',''), ?) IN (?,?)",
+            )
+            .bind(&self.cluster)
+            .bind(format!("{TARGET}(?: |$)"))
+            .bind(format!("{}.{table}", self.database))
+            .bind(format!("{}.__catalogue_{table}", self.database))
+            .fetch_quorum_one::<u64>()
+            .await?;
         if pending != 0 {
             return Err(DatabaseError::CatalogueDdlPending { table: table.into() });
         }

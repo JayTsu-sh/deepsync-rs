@@ -11,6 +11,7 @@ import time
 import urllib.error
 import urllib.request
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 from rust_cases import binary_case
@@ -206,12 +207,40 @@ def membership(base, args, start, stop, ready):
     # 把已入队的删除留在旧 DDL 后面，核实检查命中过渡状态，不能只看删除后的结果。
     barrier = f"{db}.barrier"
     sql(f"CREATE TABLE {barrier} ON CLUSTER {cluster} (id UInt8) ENGINE=MergeTree ORDER BY tuple()", timeout=40)
-    for i in FULL:
-        sql(f"INSERT INTO {barrier} VALUES (1)", i)
-    sql(
-        f"ALTER TABLE {barrier} ON CLUSTER {cluster} DELETE WHERE id=1 AND sleep(2.8)=0 "
-        "SETTINGS distributed_ddl_task_timeout=0, mutations_sync=2, allow_nondeterministic_mutations=1"
+
+    def hold_ddl():
+        for i in FULL:
+            sql(f"INSERT INTO {barrier} VALUES (1)", i)
+        sql(
+            f"ALTER TABLE {barrier} ON CLUSTER {cluster} DELETE WHERE id=1 AND sleep(2.8)=0 "
+            "SETTINGS distributed_ddl_task_timeout=0, mutations_sync=2, allow_nondeterministic_mutations=1"
+        )
+
+    # 另一作业的分片键含有目标表名。它同时出现在提交者和 DDL 队列中，不能阻塞复用。
+    hold_ddl()
+    unrelated = (
+        f"CREATE TABLE IF NOT EXISTS `other_route` ON CLUSTER `{cluster}` AS `__catalogue_notifications_probe` "
+        f"ENGINE = Distributed('{cluster}', '{db}', '__catalogue_notifications_probe', "
+        f"cityHash64('A notifications_probe {archive} B'))"
     )
+    queued = (
+        "SELECT count() FROM system.distributed_ddl_queue WHERE startsWith(query,'CREATE TABLE') "
+        f"AND position(query,'{db}.other_route') AND (status IS NULL OR status!='Finished')"
+    )
+
+    def create_other_route():
+        with LOCAL.open(f"http://127.0.0.1:28123/?database={db}", unrelated.encode(), 40) as response:
+            response.read()
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        create_route = pool.submit(create_other_route)
+        wait(lambda: sql(queued) == "6")
+        run("archive")
+        assert sql(queued) == "6"
+        create_route.result()
+    sql(f"DROP TABLE {db}.other_route ON CLUSTER {cluster} SYNC", timeout=40)
+
+    hold_ddl()
     sql(f"DROP TABLE IF EXISTS {archive} ON CLUSTER {cluster} SYNC SETTINGS distributed_ddl_task_timeout=0")
     pending = (
         "SELECT count() FROM system.distributed_ddl_queue WHERE startsWith(query,'DROP') "
