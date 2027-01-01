@@ -19,16 +19,20 @@ use crate::{
 };
 
 impl ClickHouseDatabase {
+    pub(super) fn copy_catalogue_tables(&self) -> [String; 5] {
+        [
+            get_incremental_scan_base_table_name(&self.job_id),
+            get_tar_manifest_table_name(&self.job_id),
+            get_scan_base_table_name(&self.job_id),
+            get_scan_state_table_name(&self.job_id),
+            self.copy_runs_table(),
+        ]
+    }
+
     /// 只清理作业独占的正式目录表；共享扫描分区和快照由扫描存储负责。
     pub(crate) async fn clear_task_catalogue(&self, copy: bool) -> Result<()> {
         if copy {
-            for table in [
-                get_incremental_scan_base_table_name(&self.job_id),
-                get_tar_manifest_table_name(&self.job_id),
-                get_scan_base_table_name(&self.job_id),
-                get_scan_state_table_name(&self.job_id),
-                self.copy_runs_table(),
-            ] {
+            for table in self.copy_catalogue_tables() {
                 self.drop_catalogue_table(&table).await?;
             }
         }

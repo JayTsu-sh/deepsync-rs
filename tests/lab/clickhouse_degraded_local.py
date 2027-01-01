@@ -184,6 +184,7 @@ def membership(base, args, start, stop, ready):
             ).splitlines()
         )
 
+    run("ownership")
     run("job_literals")
     run("healthy")
     permanent = tables(1)

@@ -260,12 +260,11 @@ impl ClickHouseDatabase {
         let mut initialized = self.notifications_initialized.lock().await;
         if !*initialized {
             let table = self.notification_table();
-            self.create_catalogue_table_identified(
+            self.create_catalogue_table(
                 &table,
                 DEFINITION,
                 "(round_id, attempt_id, sequence, kind, record_id)",
                 CatalogueEngine::ReplacingVersion("delivery_revision"),
-                Some(&table),
             )
             .await?;
             *initialized = true;

@@ -264,16 +264,20 @@ class Relay(http.server.BaseHTTPRequestHandler):
                 probe.resolved = owner
             if extension_query and response.status != 200:
                 fault.extension_error = response.getheader("X-ClickHouse-Exception-Code")
-            if archive_layout and not fault.archive_delayed and response.status == 200:
+            if archive_layout and fault.mode != "slow-archive" and not fault.archive_delayed and response.status == 200:
                 # 整段目录检查跨过原明细阶段的 500 ms，不额外叠加一次完整延迟。
                 assert fault.archive_checks == 1
                 time.sleep(max(0, 0.54 - (time.monotonic() - fault.archive_setup)))
                 fault.archive_delayed = True
             if (fault.mode == "slow-archive" and not fault.archive_delayed and response.status == 200
-                    and "CREATE TABLE IF NOT EXISTS" in query and "NOTIFICATIONS_SCAN_RESULT" in query):
-                # 无 callback 时归档可使用完整的 1 秒预算。延迟首次建表响应，覆盖集群两步建表之间的超时。
+                    and "CREATE TABLE " in query and "NOTIFICATIONS_SCAN_RESULT" in query):
+                # 首次建表响应跨过 500 ms。集群预查也在这一段内，不能再叠加固定延迟。
+                if self.server.mode == "cluster":
+                    assert fault.archive_checks == 1 and "__CATALOGUE_NOTIFICATIONS_SCAN_RESULT" in query
+                    time.sleep(max(0, 0.55 - (time.monotonic() - fault.archive_setup)))
+                else:
+                    time.sleep(0.55)
                 fault.archive_delayed = True
-                time.sleep(0.55)
             if (fault.mode in ("stage-flash", "stage-timeout", "cancel-stage") and not fault.published
                     and response.status == 200 and "SCAN_RESUME_BATCH_LOCAL" in query and " DROP PARTITION " in query):
                 fault.stage_drops.append(body)
@@ -517,7 +521,7 @@ def run_scan(binary, work, config, source, database, name, relay, *, resume=Fals
     scanner_log = log_root / "logs" / job / "app.log"
     seen = {report["callback_identity"]["attempt_id"] for report in archived_reports(database, job)}
     relay.fault = Fault(fault)
-    if slow_archive_setup:
+    if slow_archive_setup or (fault == "slow-archive" and relay.mode == "cluster"):
         relay.fault.archive_setup = 0.0
     relay.fault.held = replay
     relay.fault.database = database

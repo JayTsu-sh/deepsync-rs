@@ -28,6 +28,18 @@ fn record(sequence: u64) -> Result<NotificationRecord> {
     )
 }
 
+fn archive_id(db: &ClickHouseDatabase) -> String {
+    db.catalogue_cluster
+        .as_ref()
+        .unwrap()
+        .owner_id(&db.notification_table())
+}
+
+fn provide_archive(mock: &Mock, db: &ClickHouseDatabase, routes: u64) {
+    let id = archive_id(db);
+    mock.add(handlers::provide([(1u8, 6u64, 6u64, 6u64, routes, 0u64, id)]));
+}
+
 fn mocked_database(mock: &Mock) -> Result<ClickHouseDatabase> {
     mocked_catalogue(mock, None)
 }
@@ -72,7 +84,7 @@ async fn notification_ddl_invalidates_cached_single_replica_registration() -> Re
         }
         mock.add(handlers::provide([(1u8, 0u64)]));
         mock.add(handlers::provide([0u64]));
-        mock.add(handlers::provide([(1u8, 1u64, 1u64, 0u64, 0u64, 0u64)]));
+        mock.add(handlers::provide([(1u8, 1u64, 1u64, 0u64, 0u64, 0u64, String::new())]));
         let local = mock.add(handlers::record_ddl());
         let public = mock.add(handlers::record_ddl());
         mock.add(handlers::provide([(1u64, 1u64)]));
@@ -82,8 +94,10 @@ async fn notification_ddl_invalidates_cached_single_replica_registration() -> Re
             matches!(result, Err(DatabaseError::ConfigError(ref message)) if message.contains("registered")),
             "{result:?}"
         );
-        assert!(local.query().await.contains("ReplicatedReplacingMergeTree"));
-        assert!(public.query().await.contains("Distributed("));
+        let local = local.query().await;
+        let public = public.query().await;
+        assert!(local.contains("ReplicatedReplacingMergeTree") && !local.contains("IF NOT EXISTS"));
+        assert!(public.contains("Distributed(") && !public.contains("IF NOT EXISTS"));
 
         // 冲突不能被缓存。注册恢复后重新探测，后续 ACK 复用成功的决策。
         mock.add(handlers::provide([(1u64, 1u64)]));
@@ -517,7 +531,11 @@ async fn real_archive_rejects_a_preexisting_physical_table_on_an_unrelated_keepe
         .fetch_one::<u64>()
         .await?;
     assert_eq!(rows, 0);
-    database.drop_catalogue_table(&table).await?;
+    // 故意建立的外来表由测试数据库守卫回收，作业本身无权清除。
+    assert!(matches!(
+        database.drop_catalogue_table(&table).await,
+        Err(DatabaseError::ConfigError(_))
+    ));
     Ok(())
 }
 
@@ -660,7 +678,15 @@ async fn degraded_catalogue_reuses_only_complete_matching_routes() -> Result<()>
         let database = mocked_catalogue(&mock, Some("clickhouse".into()))?;
         mock.add(handlers::provide([(1u8, 0u64)]));
         mock.add(handlers::provide([0u64]));
-        mock.add(handlers::provide([(covered, 6u64, 4u64, physical, routes, wrong)]));
+        mock.add(handlers::provide([(
+            covered,
+            6u64,
+            4u64,
+            physical,
+            routes,
+            wrong,
+            archive_id(&database),
+        )]));
         // 没有为 CREATE 安装 handler，缺表时不能向只有部分响应的集群补建永久表。
         let result = database.ensure_notification_archive().await;
         if ready {
@@ -681,7 +707,7 @@ async fn permanent_drop_refuses_partial_membership_before_any_ddl() -> Result<()
     for copy in [true, false] {
         let mock = Mock::new();
         let database = mocked_catalogue(&mock, Some("cluster".into()))?;
-        mock.add(handlers::provide([(1u8, 0u8)]));
+        mock.add(handlers::provide([(1u8, 6u64, 4u64, 0u64, 0u64, 0u64, String::new())]));
         assert!(matches!(
             database.clear_task_catalogue(copy).await,
             Err(DatabaseError::ClusterMembersMissing)
@@ -728,6 +754,44 @@ async fn isolated_membership_and_catalogue_drop() -> Result<()> {
     let mut db = ClickHouseDatabase::new(&config, "probe")?;
     let task = TaskData::new(&config, "probe")?;
     match env::var("LAB_CH_STAGE").unwrap().as_str() {
+        "ownership" => {
+            let owner = ClickHouseDatabase::new(&config, "a-b")?;
+            let other = ClickHouseDatabase::new(&config, "a_b")?;
+            owner.ensure_notification_archive().await?;
+            owner.create_copy_runs_table().await?;
+            owner.create_scan_state_table().await?;
+            for table in [
+                owner.notification_table(),
+                owner.copy_runs_table(),
+                crate::get_scan_state_table_name("a-b"),
+            ] {
+                db.sync_client
+                    .query(&format!("DROP TABLE {table} ON CLUSTER notification_cluster SYNC"))
+                    .execute()
+                    .await?;
+            }
+            assert!(matches!(
+                other.ensure_notification_archive().await,
+                Err(DatabaseError::ConfigError(_))
+            ));
+            assert!(matches!(
+                other.create_copy_runs_table().await,
+                Err(DatabaseError::ConfigError(_))
+            ));
+            assert!(matches!(
+                other.create_scan_state_table().await,
+                Err(DatabaseError::ConfigError(_))
+            ));
+            assert!(matches!(
+                other.clear_task_catalogue(false).await,
+                Err(DatabaseError::ConfigError(_))
+            ));
+            let retry = ClickHouseDatabase::new(&config, "a-b")?;
+            retry.ensure_notification_archive().await?;
+            retry.create_copy_runs_table().await?;
+            retry.create_scan_state_table().await?;
+            retry.clear_task_catalogue(true).await?;
+        }
         "job_literals" => {
             for name in ["H`I", "F\tG", "G\nH", "L\rM", "D'E", "A\\B", "a?b", "空 格"] {
                 for _ in 0..2 {
@@ -837,7 +901,7 @@ async fn incomplete_catalogue_cannot_republish_rows_left_by_interrupted_drop() -
     let database = mocked_catalogue(&mock, Some("cluster".into()))?;
     mock.add(handlers::provide([(1u8, 0u64)]));
     mock.add(handlers::provide([0u64]));
-    mock.add(handlers::provide([(1u8, 6u64, 6u64, 6u64, 0u64, 0u64)]));
+    provide_archive(&mock, &database, 0);
     mock.add(handlers::provide([(1u8, 1u8, 1u64)]));
     let result = database.ensure_notification_archive().await;
     assert!(
@@ -861,10 +925,29 @@ async fn interrupted_create_retries_only_proven_empty_and_reconstructible_layout
         let database = mocked_catalogue(&mock, Some("cluster".into()))?;
         mock.add(handlers::provide([(1u8, 0u64)]));
         mock.add(handlers::provide([0u64]));
-        mock.add(handlers::provide([(1u8, 6u64, 6u64, physical, routes, 0u64)]));
+        let id = if stable {
+            archive_id(&database)
+        } else {
+            let name = crate::get_scan_state_table_name(&database.job_id);
+            format!(
+                "{}-{}",
+                database.catalogue_cluster.as_ref().unwrap().owner_id(&name),
+                Uuid::new_v4().simple()
+            )
+        };
+        mock.add(handlers::provide([(
+            1u8,
+            6u64,
+            6u64,
+            physical,
+            routes,
+            0u64,
+            id.clone(),
+        )]));
         if can_finish {
             mock.add(handlers::provide([(1u8, 1u8, 0u64)]));
             mock.add(handlers::record_ddl());
+            mock.add(handlers::provide([(1u8, 6u64, 6u64, 6u64, routes, 0u64, id)]));
             mock.add(handlers::record_ddl());
         }
         let result = if stable {
@@ -882,12 +965,81 @@ async fn interrupted_create_retries_only_proven_empty_and_reconstructible_layout
 }
 
 #[tokio::test]
+async fn legacy_layout_requires_a_matching_route_to_prove_job_identity() -> Result<()> {
+    for stable in [true, false] {
+        for routes in [0u64, 4] {
+            let mock = Mock::new();
+            let db = mocked_catalogue(&mock, Some("cluster".into()))?;
+            let id = if stable {
+                db.catalogue_cluster
+                    .as_ref()
+                    .unwrap()
+                    .legacy_keeper_id(&db.notification_table())
+            } else {
+                Uuid::new_v4().simple().to_string()
+            };
+            mock.add(handlers::provide([(1u8, 0u64)]));
+            mock.add(handlers::provide([0u64]));
+            let live = if routes == 0 { 6u64 } else { 4 };
+            mock.add(handlers::provide([(1u8, 6u64, live, live, routes, 0u64, id)]));
+            let result = if stable {
+                db.ensure_notification_archive().await
+            } else {
+                db.create_scan_state_table().await
+            };
+            if routes == 0 {
+                assert!(matches!(result, Err(DatabaseError::ConfigError(_))));
+            } else {
+                result?;
+            }
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn concurrent_physical_create_must_prove_ownership_before_publishing() -> Result<()> {
+    let mock = Mock::new();
+    let database = mocked_catalogue(&mock, Some("cluster".into()))?;
+    for (live, id) in [
+        (6u64, "a".repeat(64)),
+        (4, archive_id(&database)),
+        (6, archive_id(&database)),
+    ] {
+        mock.add(handlers::provide([(1u8, 0u64)]));
+        mock.add(handlers::provide([0u64]));
+        let owner = archive_id(&database);
+        mock.add(handlers::provide([(1u8, 6u64, 6u64, 1u64, 0u64, 0u64, owner)]));
+        mock.add(handlers::provide([(1u8, 1u8, 0u64)]));
+        let create = mock.add(handlers::record_ddl());
+        mock.add(handlers::provide([(1u8, 6u64, live, live, 0u64, 0u64, id.clone())]));
+        if live < 6 {
+            assert!(matches!(
+                database.ensure_notification_archive().await,
+                Err(DatabaseError::ClusterTableIncomplete { .. })
+            ));
+        } else if id != archive_id(&database) {
+            assert!(matches!(
+                database.ensure_notification_archive().await,
+                Err(DatabaseError::ConfigError(_))
+            ));
+        } else {
+            let route = mock.add(handlers::record_ddl());
+            database.ensure_notification_archive().await?;
+            assert!(route.query().await.contains("Distributed("));
+        }
+        assert!(create.query().await.contains("IF NOT EXISTS"));
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn partial_create_losing_a_member_does_not_cache_readiness() -> Result<()> {
     let mock = Mock::new();
     let database = mocked_catalogue(&mock, Some("cluster".into()))?;
     mock.add(handlers::provide([(1u8, 0u64)]));
     mock.add(handlers::provide([0u64]));
-    mock.add(handlers::provide([(1u8, 6u64, 6u64, 6u64, 0u64, 0u64)]));
+    provide_archive(&mock, &database, 0);
     mock.add(handlers::provide([(1u8, 0u8, 0u64)]));
     assert!(matches!(
         database.ensure_notification_archive().await,
@@ -895,7 +1047,7 @@ async fn partial_create_losing_a_member_does_not_cache_readiness() -> Result<()>
     ));
     mock.add(handlers::provide([(1u8, 0u64)]));
     mock.add(handlers::provide([0u64]));
-    mock.add(handlers::provide([(1u8, 6u64, 6u64, 6u64, 6u64, 0u64)]));
+    provide_archive(&mock, &database, 6);
     tokio::try_join!(
         database.ensure_notification_archive(),
         database.ensure_notification_archive()
@@ -926,7 +1078,7 @@ async fn only_workers_in_the_same_execution_share_a_live_archive() -> Result<()>
     let db = mocked_catalogue(&mock, Some("cluster".into()))?;
     mock.add(handlers::provide([(1u8, 0u64)]));
     mock.add(handlers::provide([0u64]));
-    mock.add(handlers::provide([(1u8, 6u64, 6u64, 6u64, 6u64, 0u64)]));
+    provide_archive(&mock, &db, 6);
     db.ensure_notification_archive().await?;
     let worker = db.clone();
     worker.ensure_notification_archive().await?;
@@ -936,6 +1088,7 @@ async fn only_workers_in_the_same_execution_share_a_live_archive() -> Result<()>
         db.new_execution_scope().ensure_notification_archive().await,
         Err(DatabaseError::CatalogueDdlPending { .. })
     ));
+    provide_archive(&mock, &db, 6);
     mock.add(handlers::provide([(1u8, 1u8)]));
     mock.add(handlers::record_ddl());
     mock.add(handlers::provide([(1u8, 0u8)]));
