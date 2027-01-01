@@ -1,7 +1,7 @@
 //! 一次扫描内共享的连通性恢复窗口；探测入口可达不等于失败操作已恢复。
 #[cfg(test)]
 mod tests;
-use super::serving;
+use super::{queries::check_scan_cancellation, serving};
 use crate::{
     ClickHouseConfig, DatabaseError, Result,
     execution::transport::{ScanHttpCancellation, build_client},
@@ -19,7 +19,7 @@ use std::{
 use tokio::{
     select,
     sync::{Mutex, Notify, watch},
-    time::{Instant, sleep, sleep_until, timeout},
+    time::{Instant, sleep, sleep_until, timeout, timeout_at},
 };
 use tokio_util::{sync::CancellationToken, task::AbortOnDropHandle};
 use tracing::{debug, warn};
@@ -37,6 +37,28 @@ pub(crate) enum RequestSafety {
     IdempotentWrite,
     IsolatedRestart,
     UnconfirmedWrite,
+}
+
+/// 水位与队列读取共享表级截止点。只限制发起请求，不取消在途读取。
+#[derive(Clone, Copy)]
+pub(super) struct ReplicaDeadline<'a> {
+    pub(super) at: Instant,
+    pub(super) table: &'a str,
+}
+
+impl ReplicaDeadline<'_> {
+    pub(super) fn backoff(self, delay: Duration) -> Duration {
+        delay.min(self.at.saturating_duration_since(Instant::now()))
+    }
+
+    pub(super) fn check(self) -> Result<()> {
+        if Instant::now() >= self.at {
+            return Err(DatabaseError::ReplicaNotReady {
+                table: self.table.into(),
+            });
+        }
+        Ok(())
+    }
 }
 
 #[derive(Default)]
@@ -355,7 +377,18 @@ impl ScanDatabaseExecution {
         }
     }
 
-    pub(crate) async fn request<T, F, Fut>(&self, safety: RequestSafety, mut operation: F) -> Result<T>
+    // 直接返回内部 future，避免在每层嵌套请求中再次保存整份操作状态。
+    pub(crate) fn request<T, F, Fut>(&self, safety: RequestSafety, operation: F) -> impl Future<Output = Result<T>>
+    where
+        F: FnMut() -> Fut,
+        Fut: Future<Output = Result<T>>,
+    {
+        self.request_until(safety, None, operation)
+    }
+
+    pub(super) async fn request_until<T, F, Fut>(
+        &self, safety: RequestSafety, deadline: Option<ReplicaDeadline<'_>>, mut operation: F,
+    ) -> Result<T>
     where
         F: FnMut() -> Fut,
         Fut: Future<Output = Result<T>>,
@@ -366,6 +399,9 @@ impl ScanDatabaseExecution {
             .ok()
             .flatten();
         if let Some(id) = parent {
+            if let Some(limit) = deadline {
+                limit.check()?;
+            }
             return match operation().await {
                 Err(error) if error.is_transient_connectivity_failure() && !self.inner.stopping.is_cancelled() => {
                     let source = self.recovery_cause(error);
@@ -378,11 +414,34 @@ impl ScanDatabaseExecution {
         let id = self.inner.next_operation.fetch_add(1, Ordering::Relaxed);
         let mut first_failure = None;
         loop {
-            if let Err(error) = self.before_request(id).await {
+            let ready = if let Some(limit) = deadline {
+                // 同伴恢复可能跨过表级时限。只结束自己的恢复记录，不能替同伴确认成功。
+                match timeout_at(limit.at, self.before_request(id)).await {
+                    Ok(Err(error)) => Err(error),
+                    Ok(Ok(())) if Instant::now() < limit.at => Ok(()),
+                    _ => {
+                        self.resolve_operation(id, false).await;
+                        let table = limit.table.into();
+                        return Err(match first_failure {
+                            Some(source) => DatabaseError::ReplicaReadDeadline { table, source },
+                            None => DatabaseError::ReplicaNotReady { table },
+                        });
+                    }
+                }
+            } else {
+                self.before_request(id).await
+            };
+            if let Err(error) = ready {
                 return Err(match first_failure {
                     Some(source) if self.request_phase.is_some() => DatabaseError::ScanRequestFailed { source },
                     _ => error,
                 });
+            }
+            if deadline.is_some()
+                && let Err(error) = check_scan_cancellation()
+            {
+                self.resolve_operation(id, false).await;
+                return Err(error);
             }
             match REQUEST_SCOPE.scope((self.clone(), id), operation()).await {
                 Ok(result) => {
@@ -408,13 +467,13 @@ impl ScanDatabaseExecution {
                     }
                     select! {
                         () = self.inner.stopping.cancelled() => return Err(DatabaseError::ScanRequestFailed { source }),
-                        _ = sleep(RETRY_DELAY) => {},
+                        () = sleep(deadline.map_or(RETRY_DELAY, |limit| limit.backoff(RETRY_DELAY))) => {},
                     }
                     self.expire_if_due().await;
                 }
                 Err(error) => {
-                    // 前几次都确认未发送，重试得到明确拒绝时不能留下阻塞其他请求的恢复票据。
-                    if first_failure.as_ref().is_some_and(|e| e.request_was_not_sent()) {
+                    // 限时副本读取或先前确认未发送的写收到明确拒绝，不留下阻塞同伴的恢复记录。
+                    if deadline.is_some() || first_failure.as_ref().is_some_and(|e| e.request_was_not_sent()) {
                         self.resolve_operation(id, false).await;
                     }
                     return Err(error);

@@ -1,12 +1,13 @@
 //! 只对元数据广播允许跳过失联实例。业务读写始终使用部署的完整集群。
 use super::{
     queries::{ScanExecute, check_scan_cancellation, current_execution, execute_unconfirmed, scan_retry_delay},
-    read::read_quorum,
+    read::read_quorum_until,
+    recovery::ReplicaDeadline,
 };
 use crate::{DatabaseError, Result, schema::identifier};
 use clickhouse::{Client, Row, RowOwned, RowRead, query::Query};
 use serde::Deserialize;
-use std::time::Duration;
+use std::{future::Future, time::Duration};
 use tokio::time::Instant;
 
 /// 元数据广播每个目标只尝试一次。断电导致 TCP 静默时，默认三次连接重试会耗尽排空预算。
@@ -54,13 +55,19 @@ pub(super) fn check_coverage(value: u8) -> Result<()> {
 }
 
 /// 解析覆盖结果也属于读取尝试，避免无多数派的 HTTP 200 重置故障窗口。
-pub(crate) async fn checked<T: RowOwned + RowRead>(query: Query, covered: fn(&T) -> u8) -> Result<T> {
-    read_quorum(query, |request| async move {
+pub(crate) fn checked<T: RowOwned + RowRead>(query: Query, covered: fn(&T) -> u8) -> impl Future<Output = Result<T>> {
+    checked_until(query, covered, None)
+}
+
+fn checked_until<T: RowOwned + RowRead>(
+    query: Query, covered: fn(&T) -> u8, deadline: Option<ReplicaDeadline<'_>>,
+) -> impl Future<Output = Result<T>> {
+    // 目录广播嵌套在扫描和恢复路径中，隔离重试状态，避免回调线程栈随外层状态机膨胀。
+    Box::pin(read_quorum_until(query, deadline, move |request| async move {
         let result = request.fetch_one::<T>().await?;
         check_coverage(covered(&result))?;
         Ok(result)
-    })
-    .await
+    }))
 }
 
 pub(crate) async fn ping(client: &Client, cluster: &str) -> Result<()> {
@@ -204,8 +211,10 @@ pub(crate) async fn synchronize(
 
 /// 同步与后续轮询共用截止时间。两次证明必须来自同一组响应成员。
 async fn await_replica(query: Query, queue: Option<Query>, table: &str, deadline: Instant) -> Result<()> {
+    let limit = Some(ReplicaDeadline { at: deadline, table });
     while Instant::now() < deadline {
-        let (_, rows, ready, members) = checked::<(u8, u64, u64, String)>(query.clone(), |row| row.0).await?;
+        let (_, rows, ready, members) =
+            checked_until::<(u8, u64, u64, String)>(query.clone(), |row| row.0, limit).await?;
         if rows != 1 {
             return Err(DatabaseError::ClusterTableIncomplete { table: table.into() });
         }
@@ -216,7 +225,8 @@ async fn await_replica(query: Query, queue: Option<Query>, table: &str, deadline
             if Instant::now() >= deadline {
                 break;
             }
-            let (_, pending, responders) = checked::<(u8, u64, String)>(queue.clone(), |row| row.0).await?;
+            let (_, pending, responders) =
+                checked_until::<(u8, u64, String)>(queue.clone(), |row| row.0, limit).await?;
             if pending == 0 && members == responders {
                 return Ok(());
             }
@@ -307,5 +317,78 @@ mod tests {
             Err(DatabaseError::ClusterProbeIncomplete)
         ));
         Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn replica_deadline_stops_retries_and_releases_the_recovery_ticket() -> Result<()> {
+        use crate::execution::{
+            queries::with_scan_cancellation, recovery::ScanDatabaseExecution, transport::tests::Blackhole,
+        };
+        use tokio_util::sync::CancellationToken;
+        let server = Blackhole::start(false).await;
+        let execution = ScanDatabaseExecution::new(&server.config)?;
+        for queue in [false, true] {
+            let mock = Mock::new();
+            let client = Client::default()
+                .with_url(mock.url())
+                .with_validation(false)
+                .with_compression(Compression::None);
+            if queue {
+                mock.add(handlers::provide([(1u8, 1u64, 1u64, "x".to_owned())]));
+                mock.add(handlers::provide([(0u8, 0u64, "x".to_owned())]));
+            } else {
+                mock.add(handlers::provide([(0u8, 1u64, 1u64, "x".to_owned())]));
+            }
+            // 退避 50 ms 后才可重试。下一份有效响应只能由新的读取消费。
+            mock.add(handlers::provide([(1u8, 1u64, 1u64, "x".to_owned())]));
+            let result = with_scan_cancellation(
+                CancellationToken::new(),
+                Some(execution.clone()),
+                await_replica(
+                    client.query("SELECT pointer"),
+                    queue.then(|| client.query("SELECT queue")),
+                    "t",
+                    Instant::now() + Duration::from_millis(25),
+                ),
+            )
+            .await;
+            assert!(
+                matches!(&result,Err(DatabaseError::ReplicaReadDeadline{table,source}) if table=="t" && matches!(source.as_ref(), DatabaseError::ClusterProbeIncomplete)),
+                "{result:?}"
+            );
+            assert!(execution.recovery_started().await.is_none());
+            with_scan_cancellation(
+                CancellationToken::new(),
+                Some(execution.clone()),
+                await_replica(
+                    client.query("SELECT fresh"),
+                    None,
+                    "t",
+                    Instant::now() + Duration::from_secs(1),
+                ),
+            )
+            .await?;
+        }
+        server.stop().await;
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn replica_deadline_also_bounds_quorum_retries_without_an_execution() {
+        use crate::execution::read::tests::server;
+        let (url, requests) = server(vec![(500, b"Code: 289. REPLICA_IS_NOT_IN_QUORUM".to_vec())]).await;
+        let client = Client::default()
+            .with_url(url)
+            .with_validation(false)
+            .with_compression(Compression::None);
+        let result = await_replica(
+            client.query("SELECT pointer"),
+            None,
+            "t",
+            Instant::now() + Duration::from_millis(25),
+        )
+        .await;
+        assert!(matches!(result, Err(DatabaseError::ReplicaNotReady { .. })));
+        assert!(matches!(requests.await, Ok(rows) if rows.len() == 1));
     }
 }

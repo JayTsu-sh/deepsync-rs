@@ -597,3 +597,32 @@ async fn guard_survives_a_recovered_peer_and_observes_the_next_window() {
     }
     server.stop().await;
 }
+
+#[tokio::test(start_paused = true)]
+async fn replica_deadline_limits_peer_wait_but_allows_an_in_flight_read_to_finish() {
+    let server = Blackhole::start(false).await;
+    let execution = ScanDatabaseExecution::new(&server.config).unwrap();
+    let limit = || {
+        Some(ReplicaDeadline {
+            at: Instant::now() + Duration::from_millis(25),
+            table: "t",
+        })
+    };
+    execution.failed_operation(0, Arc::new(disconnected())).await;
+    let started = execution.recovery_started().await;
+    let waiting = execution
+        .request_until(RequestSafety::ReadOnly, limit(), || async { Ok(()) })
+        .await;
+    assert!(matches!(waiting, Err(DatabaseError::ReplicaNotReady { .. })));
+    assert_eq!(execution.recovery_started().await, started);
+    assert!(execution.failure().is_none());
+    execution.recovered(0).await;
+    let completed = execution
+        .request_until(RequestSafety::ReadOnly, limit(), || async {
+            sleep(Duration::from_millis(50)).await;
+            Ok(42)
+        })
+        .await;
+    assert_eq!(completed.unwrap(), 42);
+    server.stop().await;
+}

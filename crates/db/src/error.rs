@@ -105,6 +105,8 @@ pub enum DatabaseError {
     ClusterTableIncomplete { table: String },
     #[error("ClickHouse replication for {table} did not catch up before the deadline")]
     ReplicaNotReady { table: String },
+    #[error("ClickHouse replica check for {table} exhausted its deadline during recovery: {source}")]
+    ReplicaReadDeadline { table: String, source: Arc<DatabaseError> },
     #[error("ClickHouse connectivity monitor ended unexpectedly")]
     ConnectivityMonitorStopped,
     #[error("ClickHouse scan request failed: {source}")]
@@ -332,9 +334,9 @@ impl DatabaseError {
     pub fn diagnostic_class(&self) -> (&'static str, Option<u32>) {
         match self {
             Self::RenameAssociationInvalid { .. } => ("rename_association_invalid", None),
-            Self::ScanRequestFailed { source } | Self::ScanDatabaseUnavailable { source, .. } => {
-                source.diagnostic_class()
-            }
+            Self::ReplicaReadDeadline { source, .. }
+            | Self::ScanRequestFailed { source }
+            | Self::ScanDatabaseUnavailable { source, .. } => source.diagnostic_class(),
             Self::DdlGuardFailed { source } | Self::RequestFailureInPhase { source, .. } => source.diagnostic_class(),
             Self::ScanTerminationUnconfirmed { .. } => ("termination_unconfirmed", None),
             Self::RequestOutcomeUnconfirmed { .. } => ("request_unconfirmed", None),
