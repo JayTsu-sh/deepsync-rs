@@ -968,26 +968,22 @@ async fn interrupted_create_retries_only_proven_empty_and_reconstructible_layout
 async fn physical_ownership_must_survive_route_removal() -> Result<()> {
     // cluster 下 notifications_notification_test 的旧表路径只包含集群和表名。
     let unowned = "1baca08b0f969de7ed3b5d67ec6c98e2fb93803368124cbb985fb42d021be989";
-    for stable in [true, false] {
+    let uuid = Uuid::new_v4().simple().to_string();
+    for (stable, id) in [(true, unowned), (false, uuid.as_str())] {
         for (live, routes) in [(6u64, 6u64), (6, 1), (6, 0), (4, 4)] {
             let mock = Mock::new();
             let db = mocked_catalogue(&mock, Some("cluster".into()))?;
-            let (table, id) = if stable {
-                (db.notification_table(), unowned.to_owned())
-            } else {
-                (
-                    get_scan_state_table_name(&db.job_id),
-                    Uuid::new_v4().simple().to_string(),
-                )
-            };
-            let layout = (1u8, 6u64, live, live, routes, 0u64, id);
+            let layout = (1u8, 6u64, live, live, routes, 0u64, id.to_owned());
             mock.add(handlers::provide([(1u8, 0u64)]));
             mock.add(handlers::provide([0u64]));
             mock.add(handlers::provide([layout.clone()]));
-            let result = if stable {
-                db.ensure_notification_archive().await
+            let (table, result) = if stable {
+                (db.notification_table(), db.ensure_notification_archive().await)
             } else {
-                db.create_scan_state_table().await
+                (
+                    get_scan_state_table_name(&db.job_id),
+                    db.create_scan_state_table().await,
+                )
             };
             assert!(matches!(result, Err(DatabaseError::ConfigError(_))));
             if live == 6 {

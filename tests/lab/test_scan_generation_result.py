@@ -1,5 +1,6 @@
 import json
 import unittest
+from contextlib import nullcontext
 from unittest.mock import patch
 
 import scan_generation_result as lab
@@ -32,6 +33,10 @@ def diagnostic(value, revision, **changes):
     event = {**event, **changes}
     key = {k: event[k] for k in ("round_id", "attempt_id", "sequence")}
     return dict(key, kind=1, delivery_revision=str(revision), payload_json=json.dumps(event))
+
+
+# 普通续扫可重放同轮旧执行的明细，不能借用其他轮次。
+REPLAY_CASES = (({"round_id": "old"}, False), ({"attempt_id": "old"}, True))
 
 
 class ReportDeadlineTests(unittest.TestCase):
@@ -229,14 +234,11 @@ class ReportDeadlineTests(unittest.TestCase):
             lab.check_final_delivery([final], 3, 3, failed=True, periodic=[event, detail])
 
         check(journal, summary)
-        for changes in ({"round_id": "old"}, {"attempt_id": "old"}):
+        for changes, allowed in REPLAY_CASES:
             stale = scan_detail(2, origin="diagnostics", code="journal_unavailable", **changes)
             with self.assertRaises(AssertionError):
                 check(stale, summary)
-            if "round_id" in changes:
-                with self.assertRaises(AssertionError):
-                    check(stale, dict(summary, diagnostics_complete=True))
-            else:
+            with nullcontext() if allowed else self.assertRaises(AssertionError):
                 check(stale, dict(summary, diagnostics_complete=True))
         for bad in (dict(summary, task_error_count=1), dict(summary, diagnostics_complete=True)):
             with self.assertRaises(AssertionError):
@@ -494,17 +496,14 @@ class ReportDeadlineTests(unittest.TestCase):
                     verify(bad, resume=resume)
 
     def test_preflight_cannot_mix_stale_and_current_details(self):
-        for changes in ({"round_id": "old"}, {"attempt_id": "old"}):
+        for changes, allowed in REPLAY_CASES:
             detail = scan_detail(1)
             detail["diagnostics"]["events"].extend(scan_detail(1, event_id="older", **changes)["diagnostics"]["events"])
             summary = dict(report("current", 2), task_error_count=1, diagnostics_complete=True)
             cli = dict(detail, task_error_count=1, diagnostics_complete=False)
             for callback, values in ((False, [cli]), (True, [detail, summary])):
                 with self.subTest(changes=changes, callback=callback):
-                    if "round_id" in changes:
-                        with self.assertRaises(AssertionError):
-                            lab.check_final_delivery(values, 1, len(values), callback=callback, failed=True, resume=True)
-                    else:
+                    with nullcontext() if allowed else self.assertRaises(AssertionError):
                         lab.check_final_delivery(values, 1, len(values), callback=callback, failed=True, resume=True)
                     with self.assertRaises(AssertionError):
                         lab.check_final_delivery(
