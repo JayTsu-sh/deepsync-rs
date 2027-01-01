@@ -90,3 +90,21 @@ class ReportDeadlineTests(unittest.TestCase):
             timer.return_value.cancel.assert_called_once()
             timer.return_value.join.assert_called_once()
             connection.close.assert_called_once()
+
+
+class SnapshotCollectionTests(unittest.TestCase):
+    def test_counts_only_scan_snapshot_enumeration(self):
+        predicate = " WHERE DATABASE='D' AND STARTSWITH(NAME,'SCAN_CUT_0123_')"
+        for table in ("SYSTEM.TABLES", "CLUSTERALLREPLICAS(`CH`, SYSTEM.TABLES)"):
+            query = f"SELECT DISTINCT NAME FROM {table}" + predicate
+            with self.subTest(table=table):
+                self.assertTrue(lab.is_snapshot_collection(query))
+                for other in (
+                    query.replace("SCAN_CUT_", "SCAN_RESUME_"),
+                    query.replace("DISTINCT NAME", "COUNT()"),
+                    query.replace("DISTINCT NAME", "NAME"),
+                    "SELECT 1 WHERE EXISTS (" + query + ")",
+                    query.replace("SYSTEM.TABLES", "SYSTEM.PROCESSES"),
+                    query.replace(predicate, " WHERE DATABASE='D' AND NAME='SCAN_CUT_0123_'"),
+                ):
+                    self.assertFalse(lab.is_snapshot_collection(other), other)

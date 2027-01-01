@@ -60,6 +60,15 @@ class Fault:
         self.database = None
 
 
+def is_snapshot_collection(sql_prefix):
+    # 只计按作业前缀列举快照的查询。集群通过所有副本去重，存在性和布局检查不计入。
+    return "STARTSWITH(NAME,'SCAN_CUT_" in sql_prefix and bool(re.match(
+        r"\s*SELECT\s+DISTINCT\s+NAME\s+FROM\s+"
+        r"(?:SYSTEM\.TABLES|CLUSTERALLREPLICAS\([^,]+,\s*SYSTEM\.TABLES\))\s+WHERE\b",
+        sql_prefix,
+    ))
+
+
 class Relay(http.server.BaseHTTPRequestHandler):
     def log_message(self, *_):
         pass
@@ -80,7 +89,8 @@ class Relay(http.server.BaseHTTPRequestHandler):
             self.send_response(204)
             self.end_headers()
             return
-        query = urllib.parse.unquote_plus(self.path).upper() + body[:512].decode(errors="ignore").upper()
+        sql_prefix = body[:512].decode(errors="ignore").upper()
+        query = urllib.parse.unquote_plus(self.path).upper() + sql_prefix
         fault = self.server.fault
         archive_layout = False
         if fault.archive_setup is not None:
@@ -214,7 +224,7 @@ class Relay(http.server.BaseHTTPRequestHandler):
                     time.sleep(1.5)
                     self.disconnect()
                     return
-        if "SELECT NAME FROM SYSTEM.TABLES" in query and "STARTSWITH(NAME,'SCAN_CUT_" in query:
+        if is_snapshot_collection(sql_prefix):
             fault.snapshot_collections.append(fault.published)
         if "CREATE TABLE " in query and "SCAN_CUT_" in query:
             fault.snapshot_creates += 1
