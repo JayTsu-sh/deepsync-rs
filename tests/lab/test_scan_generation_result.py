@@ -16,7 +16,7 @@ def scan_detail(seq, **changes):
         "attempt_id": "current",
         "round_id": "round",
     }
-    return dict(report("current", seq), diagnostics={"events": [{**event, **changes}]})
+    return dict(report("current", seq), diagnostics_complete=False, diagnostics={"events": [{**event, **changes}]})
 
 
 class ReportDeadlineTests(unittest.TestCase):
@@ -72,6 +72,80 @@ class ReportDeadlineTests(unittest.TestCase):
         ):
             self.assertEqual(lab.wait_for_reports("d", "j", attempt, []), [])
 
+    def test_archive_waits_for_the_current_delivery_and_round_diagnostics(self):
+        def row(value, revision):
+            identity = value["callback_identity"]
+            envelope = {"job_id": "j", "identity": identity, "payload_json": json.dumps(value)}
+            return dict(identity, kind=2, delivery_revision=str(revision), payload_json=json.dumps(envelope))
+
+        detail = dict(scan_detail(1), job_id="j")
+        summary = dict(report("current", 2), job_id="j", diagnostics_complete=True)
+        accepted = [row(summary, 1), row(detail, 1)]
+        pending = {"kind": 1, "attempt_id": "old", "round_id": "round", "delivery_revision": "0"}
+        other = dict(pending, round_id="unrelated")
+        for snapshot in (
+            [row(summary, 0), row(detail, 1)],
+            [row(summary, 1), row(detail, 0)],
+            [pending, *accepted],
+            [*accepted, pending],
+        ):
+            with (
+                self.subTest(snapshot=snapshot),
+                patch.object(lab, "sql", return_value="1"),
+                patch.object(lab, "rows", side_effect=[snapshot, [other, *accepted]]) as read,
+                patch.object(lab.time, "sleep"),
+            ):
+                saved = lab.wait_for_reports("d", "j", "current", [detail, summary, detail])
+                self.assertEqual(saved, [summary, detail])
+                self.assertEqual(read.call_count, 2)
+
+        # CLI 无接收端。暂存阶段失败后同轮重试，旧执行可以保留未确认诊断。
+        cli = row(summary, 0)
+        current = dict(pending, attempt_id="current")
+        for received, snapshot, expected in (
+            ([], [pending, cli], [summary]),
+            ([], [cli, pending], [summary]),
+            ([], [current, row(detail, 0)], [detail]),
+            ([], [cli, current], []),
+            ([], [row(summary, 1)], []),
+            ([], [row(detail, 0), dict(current, delivery_revision="1")], []),
+            ([summary], [row(summary, 0)], []),
+            ([summary], [row(summary, 1), pending], []),
+        ):
+            with (
+                self.subTest(received=received, snapshot=snapshot),
+                patch.object(lab, "sql", return_value="1"),
+                patch.object(lab, "rows", return_value=snapshot),
+                patch.object(lab.time, "monotonic", side_effect=[0, 0, 1, 2]),
+                patch.object(lab.time, "sleep"),
+            ):
+                self.assertEqual(lab.wait_for_reports("d", "j", "current", received), expected)
+
+    def test_normal_callback_requires_complete_summary_even_when_reports_agree(self):
+        for details in ([], [scan_detail(1)]):
+            last = len(details) + 1
+            summary = dict(report("current", last), diagnostics_complete=False)
+            with self.assertRaises(AssertionError):
+                lab.check_final_delivery([*details, summary], 1, last)
+
+    def test_only_current_journal_failure_explains_an_incomplete_summary(self):
+        summary = dict(report("current", 3), task_error_count=2, diagnostics_complete=False)
+        detail = scan_detail(1)
+        journal = scan_detail(2, origin="diagnostics", code="journal_unavailable")
+
+        def check(event, final):
+            lab.check_final_delivery([final], 3, 3, failed=True, periodic=[event, detail])
+
+        check(journal, summary)
+        for changes in ({"round_id": "old"}, {"attempt_id": "old"}):
+            stale = scan_detail(2, origin="diagnostics", code="journal_unavailable", **changes)
+            with self.assertRaises(AssertionError):
+                check(stale, summary)
+            check(stale, dict(summary, diagnostics_complete=True))
+        for bad in (dict(summary, task_error_count=1), dict(summary, diagnostics_complete=True)):
+            with self.assertRaises(AssertionError):
+                check(journal, bad)
+
     def test_archive_identity_matches_storage_key_envelope_and_callback(self):
         value = dict(report("current", 2), job_id="j")
         identity = value["callback_identity"]
@@ -80,7 +154,7 @@ class ReportDeadlineTests(unittest.TestCase):
             "job_id": "j",
             "payload_json": json.dumps(value),
         }
-        key = {**identity, "sequence": "2"}
+        key = {**identity, "sequence": "2", "kind": 2, "delivery_revision": "0"}
         invalid = [
             (key, {**envelope, "job_id": "other"}),
             (
@@ -212,7 +286,7 @@ class ReportDeadlineTests(unittest.TestCase):
                     verify(received)
 
     def test_scan_error_may_be_delivered_periodically_before_final_summary(self):
-        summary = report("current", 4)
+        summary = dict(report("current", 4), diagnostics_complete=True)
         lab.check_final_delivery(
             [summary], 4, 4, failed=True, periodic=[scan_detail(3)]
         )

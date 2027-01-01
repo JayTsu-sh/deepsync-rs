@@ -318,21 +318,45 @@ class Relay(http.server.BaseHTTPRequestHandler):
             upstream.close()
 
 
-def archived_reports(database, job, deadline=None):
+def archived_reports(database, job, deadline=None, *, attempt=None, callback=False):
     if sql(f"EXISTS TABLE {database}.notifications_{job}", deadline=deadline).strip() == "0":
         return []
     reports = []
+    pending_rounds = set()
+    complete_rounds = set()
+    delivery_matches = True
+    # 回调会排空同轮待发诊断。CLI 只归档本次结果，旧执行的未确认明细可保留。
+    kinds = "kind=2" if attempt is None else "kind IN (1,2)"
     for row in rows(
-        f"SELECT round_id,attempt_id,sequence,payload_json FROM {database}.notifications_{job} FINAL WHERE kind=2",
+        "SELECT round_id,attempt_id,sequence,kind,delivery_revision,if(kind=2,payload_json,'') AS payload_json "
+        f"FROM {database}.notifications_{job} FINAL WHERE {kinds}",
         deadline=deadline,
     ):
+        revision = str(row["delivery_revision"])
+        assert revision in ("0", "1"), (row["attempt_id"], revision)
+        if row["kind"] == 1:
+            if not callback and row["attempt_id"] != attempt:
+                continue
+            if revision == "0":
+                pending_rounds.add(row["round_id"])
+            elif not callback:
+                delivery_matches = False
+            continue
         envelope = json.loads(row["payload_json"])
         report = json.loads(envelope["payload_json"])
         identity = report["callback_identity"]
         assert envelope["job_id"] == report["job_id"] == job and envelope["identity"] == identity, identity
         for field in ("round_id", "attempt_id", "sequence"):
             assert str(row[field]) == str(identity[field]), (field, identity)
+        if identity["attempt_id"] == attempt:
+            if (revision == "1") != callback:
+                delivery_matches = False
+            if report["diagnostics_complete"]:
+                complete_rounds.add(identity["round_id"])
         reports.append(report)
+    # 归档及确认可能先后可见。只接受单次读取即能证明投递结果的快照。
+    if not delivery_matches or pending_rounds & complete_rounds:
+        return []
     return reports
 
 
@@ -369,8 +393,8 @@ def wait_for_reports(database, job, attempt, received):
     if delivered:
         assert not delivered[max(delivered)].get("diagnostics"), ("missing callback summary", attempt)
     while time.monotonic() < deadline:
-        new = [report for report in archived_reports(database, job, deadline)
-               if report["callback_identity"]["attempt_id"] == attempt]
+        snapshot = archived_reports(database, job, deadline, attempt=attempt, callback=bool(delivered))
+        new = [report for report in snapshot if report["callback_identity"]["attempt_id"] == attempt]
         saved = check_report_identities(new, attempt)
         # HTTP 可重投。FINAL 后同一批次的多行代表不同归档记录，即便解析出的 JSON 相同。
         assert len(saved) == len(new), ("duplicate archive", attempt)
@@ -395,37 +419,43 @@ def check_final_delivery(received, first, last, *, failed=False, preflight=False
     )
     summary = batches[last]
     identity = summary["callback_identity"]
-    for sequence, item in check_report_identities(periodic, attempt).items():
+    progress = check_report_identities(periodic, attempt)
+    for sequence, item in progress.items():
         assert sequence < first and item["callback_identity"]["round_id"] == identity["round_id"], identity
+    # 旧执行的诊断允许重放，但不能解释本次错误或本次汇总不完整。
+    events = [event for item in (*progress.values(), *batches.values())
+              for event in item.get("diagnostics", {}).get("events", [])]
+    errors = [
+        (event["origin"], event["code"]) for event in events
+        if event["attempt_id"] == identity["attempt_id"] and event["round_id"] == identity["round_id"]
+    ]
     if callback:
         assert not summary.get("diagnostics"), identity
-        assert all(batches[i].get("diagnostics", {}).get("events") for i in range(first, last)), identity
+        journal_failed = ("diagnostics", "journal_unavailable") in errors
+        if journal_failed:
+            assert (failed or preflight) and summary["task_error_count"] >= 2, identity
+        assert summary.get("diagnostics_complete") is (not journal_failed), identity
+        for i in range(first, last):
+            assert batches[i].get("diagnostics", {}).get("events"), identity
+            assert batches[i]["diagnostics_complete"] is False, identity
     else:
         # CLI 只归档一批，内含的明细没有 HTTP 接收端确认。
         assert first == last and len(received) == 1 and not periodic, identity
         if summary.get("diagnostics"):
             assert summary["diagnostics_complete"] is False, identity
     if failed or preflight:
-        # 操作错误可能已在周期投递中确认，不能用旧执行的诊断证明本次故障。
-        events = [event for item in (*periodic, *batches.values())
-                  for event in item.get("diagnostics", {}).get("events", [])]
-        errors = [
-            (event["origin"], event["code"]) for event in events
-            if event["attempt_id"] == identity["attempt_id"] and event["round_id"] == identity["round_id"]
-        ]
         assert ("operation", "Scan") in errors, ("missing scan diagnostic", identity)
         if preflight:
             assert first == 1 and not periodic and len(events) == len(errors), identity
-            check_preflight_errors(summary, errors, resume, callback)
+            check_preflight_errors(summary, errors, resume)
 
 
-def check_preflight_errors(summary, errors, resume, callback):
+def check_preflight_errors(summary, errors, resume):
     # 预检先于统计恢复。恢复未确认代次时可能同时报告归档故障，计数和明细必须对应。
     expected = [("operation", "Scan")]
     if resume and summary["task_error_count"] == 2:
         expected.append(("diagnostics", "journal_unavailable"))
     assert summary["task_error_count"] == len(expected) and sorted(errors) == sorted(expected), summary
-    assert summary["diagnostics_complete"] is (callback and len(expected) == 1), summary
 
 
 def check_report(report, outcome, *, failed):
