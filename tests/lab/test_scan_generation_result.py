@@ -11,12 +11,27 @@ def report(attempt, seq):
 
 def scan_detail(seq, **changes):
     event = {
+        "event_id": f"event-{seq}",
+        "sequence": seq,
         "origin": "operation",
         "code": "Scan",
         "attempt_id": "current",
         "round_id": "round",
     }
     return dict(report("current", seq), diagnostics_complete=False, diagnostics={"events": [{**event, **changes}]})
+
+
+def row(value, revision):
+    identity = value["callback_identity"]
+    envelope = {"job_id": "j", "identity": identity, "payload_json": json.dumps(value)}
+    return dict(identity, kind=2, delivery_revision=str(revision), payload_json=json.dumps(envelope))
+
+
+def diagnostic(value, revision, **changes):
+    event, = value["diagnostics"]["events"]
+    event = {**event, **changes}
+    key = {k: event[k] for k in ("round_id", "attempt_id", "sequence")}
+    return dict(key, kind=1, delivery_revision=str(revision), payload_json=json.dumps(event))
 
 
 class ReportDeadlineTests(unittest.TestCase):
@@ -73,16 +88,11 @@ class ReportDeadlineTests(unittest.TestCase):
             self.assertEqual(lab.wait_for_reports("d", "j", attempt, []), [])
 
     def test_archive_waits_for_the_current_delivery_and_round_diagnostics(self):
-        def row(value, revision):
-            identity = value["callback_identity"]
-            envelope = {"job_id": "j", "identity": identity, "payload_json": json.dumps(value)}
-            return dict(identity, kind=2, delivery_revision=str(revision), payload_json=json.dumps(envelope))
-
         detail = dict(scan_detail(1), job_id="j")
         summary = dict(report("current", 2), job_id="j", diagnostics_complete=True)
-        accepted = [row(summary, 1), row(detail, 1)]
-        pending = {"kind": 1, "attempt_id": "old", "round_id": "round", "delivery_revision": "0"}
-        other = dict(pending, round_id="unrelated")
+        accepted = [row(summary, 1), row(detail, 1), diagnostic(detail, 1)]
+        pending = diagnostic(detail, 0, attempt_id="old")
+        other = diagnostic(detail, 0, attempt_id="old", round_id="unrelated")
         for snapshot in (
             [row(summary, 0), row(detail, 1)],
             [row(summary, 1), row(detail, 0)],
@@ -101,7 +111,7 @@ class ReportDeadlineTests(unittest.TestCase):
 
         # CLI 无接收端。暂存阶段失败后同轮重试，旧执行可以保留未确认诊断。
         cli = row(summary, 0)
-        current = dict(pending, attempt_id="current")
+        current = diagnostic(detail, 0)
         for received, snapshot, expected in (
             ([], [pending, cli], [summary]),
             ([], [cli, pending], [summary]),
@@ -120,6 +130,88 @@ class ReportDeadlineTests(unittest.TestCase):
                 patch.object(lab.time, "sleep"),
             ):
                 self.assertEqual(lab.wait_for_reports("d", "j", "current", received), expected)
+
+    def test_diagnostic_payload_and_delivery_are_proven_in_one_snapshot(self):
+        detail = dict(scan_detail(1), job_id="j")
+        summary = dict(report("current", 2), job_id="j", diagnostics_complete=True)
+        for callback, periodic in ((False, False), (True, False), (True, True)):
+            revision = int(callback)
+            archive = [row(detail, revision)] if not periodic else []
+            if callback:
+                archive.append(row(summary, revision))
+            original = diagnostic(detail, revision)
+
+            def read(records, archive=archive, callback=callback, periodic=periodic):
+                with patch.object(lab, "sql", return_value="1"), patch.object(lab, "rows", return_value=records):
+                    return lab.archived_reports("d", "j", attempt="current", callback=callback,
+                                                periodic=[detail] if periodic else [])
+
+            self.assertTrue(read([original, *archive]))
+            for records in ([], [dict(original, delivery_revision=str(1 - revision))],
+                            [diagnostic(detail, revision, event_id="other")],
+                            [diagnostic(detail, revision, code="other")],
+                            [diagnostic(detail, revision, sequence=2)],
+                            [diagnostic(detail, revision, attempt_id="old")],
+                            [original, diagnostic(detail, revision, sequence=2, event_id="lost")]):
+                with self.subTest(callback=callback, periodic=periodic, records=records):
+                    self.assertFalse(read([*archive, *records]))
+            for records in ([original, original], [dict(original, sequence=2)],
+                            [diagnostic(detail, revision, sequence=True)]):
+                with self.assertRaises(AssertionError):
+                    read([*archive, *records])
+
+    def test_partial_reads_cannot_combine_a_periodic_ack_and_final_ack(self):
+        detail = dict(scan_detail(1), job_id="j")
+        summary = dict(report("current", 2), job_id="j", diagnostics_complete=True)
+        snapshots = [[row(summary, 1), diagnostic(detail, 0)], [diagnostic(detail, 1), row(summary, 0)]]
+        with (patch.object(lab, "sql", return_value="1"),
+              patch.object(lab, "rows", side_effect=snapshots) as read,
+              patch.object(lab.time, "monotonic", side_effect=[0, 0, 0, 1, 1, 2]),
+              patch.object(lab.time, "sleep")):
+            self.assertEqual(lab.wait_for_reports("d", "j", "current", [summary], [detail, detail]), [])
+            self.assertEqual(read.call_count, 2)
+
+    def test_current_detail_cannot_borrow_an_older_journal_failure(self):
+        detail = dict(scan_detail(1), job_id="j")
+        old = dict(scan_detail(2, origin="diagnostics", code="journal_unavailable", attempt_id="old"), job_id="j")
+        summary = dict(report("current", 3), job_id="j", diagnostics_complete=False, task_error_count=2)
+        snapshot = [diagnostic(old, 1), row(detail, 1), row(old, 1), row(summary, 1)]
+        with patch.object(lab, "sql", return_value="1"), patch.object(lab, "rows", return_value=snapshot):
+            self.assertFalse(lab.archived_reports("d", "j", attempt="current", callback=True))
+
+    def test_only_a_current_journal_failure_can_explain_memory_only_events(self):
+        detail = dict(scan_detail(1), job_id="j")
+        journal = dict(scan_detail(2, origin="diagnostics", code="journal_unavailable"), job_id="j")
+        summary = dict(report("current", 3), job_id="j", diagnostics_complete=False, task_error_count=2)
+        for final, include in ((summary, True), (dict(summary, diagnostics_complete=True), False),
+                               (dict(summary, task_error_count=1), False)):
+            snapshot = [row(item, 1) for item in [detail, journal, final]]
+            with patch.object(lab, "sql", return_value="1"), patch.object(lab, "rows", return_value=snapshot):
+                self.assertEqual(bool(lab.archived_reports("d", "j", attempt="current", callback=True)), include)
+                snapshot.append(diagnostic(detail, 1, code="wrong"))
+                self.assertFalse(lab.archived_reports("d", "j", attempt="current", callback=True))
+
+    def test_json_types_survive_callback_retries_and_archive_comparison(self):
+        summary = dict(report("current", 1), diagnostics_complete=True, task_error_count=1)
+        for change in ({"diagnostics_complete": 1}, {"task_error_count": True}, {"task_error_count": 1.0}):
+            altered = {**summary, **change}
+            with self.assertRaises(AssertionError):
+                lab.check_report_identities([summary, altered], "current")
+            with (patch.object(lab, "archived_reports", return_value=[summary]),
+                  patch.object(lab.time, "monotonic", side_effect=[0, 0, 1, 2]),
+                  patch.object(lab.time, "sleep")):
+                self.assertFalse(lab.wait_for_reports("d", "j", "current", [altered]))
+        lab.check_report_identities([summary, dict(reversed(list(summary.items())))], "current")
+
+    def test_detail_and_periodic_omissions_cannot_be_declared_complete(self):
+        summary = dict(report("current", 2), diagnostics_complete=True)
+        detail = scan_detail(1)
+        for invalid in (dict(detail, diagnostics_complete=True),
+                        dict(detail, diagnostics={**detail["diagnostics"], "omitted_count": 1})):
+            with self.assertRaises(AssertionError):
+                lab.check_final_delivery([summary], 2, 2, periodic=[invalid])
+            with self.assertRaises(AssertionError):
+                lab.check_final_delivery([invalid, summary], 1, 2)
 
     def test_normal_callback_requires_complete_summary_even_when_reports_agree(self):
         for details in ([], [scan_detail(1)]):
