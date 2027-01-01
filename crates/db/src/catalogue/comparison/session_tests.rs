@@ -426,6 +426,99 @@ async fn both_drops_repeatedly_cancelled_are_classified_after_real_retries() -> 
 }
 
 #[tokio::test]
+async fn temporary_drops_neither_wait_for_nor_resolve_a_recovering_peer() -> Result<()> {
+    use crate::execution::recovery::RequestSafety;
+    use tokio::sync::Notify;
+    use tokio_util::sync::CancellationToken;
+
+    let mock = Mock::new();
+    let database = cluster_catalogue(mock.url())?;
+    let (database, queries) = database.with_query_cancellation()?;
+    let execution = queries.execution();
+    let retrying = Notify::new();
+    let cleaned = Notify::new();
+    let mut first = true;
+    let peer = execution.request(RequestSafety::ReadOnly, || {
+        let fail = std::mem::take(&mut first);
+        let (retrying, cleaned) = (&retrying, &cleaned);
+        async move {
+            if fail {
+                return Err(DatabaseError::ClusterProbeIncomplete);
+            }
+            retrying.notify_one();
+            cleaned.notified().await;
+            Ok(())
+        }
+    });
+    let cleanup = Box::pin(async {
+        retrying.notified().await;
+        let started = execution.recovery_started().await;
+        assert!(started.is_some());
+        for copying in [true, false] {
+            let first = mock.add(handlers::record_ddl());
+            let second = mock.add(handlers::record_ddl());
+            with_scan_cancellation(
+                CancellationToken::new(),
+                Some(execution.clone()),
+                database.drop_comparison_table("exclude_batch", copying, false),
+            )
+            .await?;
+            let drops = [first.query().await, second.query().await];
+            assert!(drops.iter().all(|q| q.starts_with("DROP TABLE IF EXISTS")));
+            assert_eq!(drops.iter().filter(|q| q.contains("__catalogue_")).count(), 1);
+            assert_eq!(execution.recovery_started().await, started);
+        }
+        cleaned.notify_one();
+        Ok(())
+    });
+    timeout(Duration::from_secs(2), async { tokio::try_join!(peer, cleanup) })
+        .await
+        .map_err(std::io::Error::other)??;
+    assert!(execution.recovery_started().await.is_none());
+    Ok(())
+}
+
+#[tokio::test]
+async fn temporary_drops_respect_task_cancellation_and_execution_stop() -> Result<()> {
+    use tokio_util::sync::CancellationToken;
+
+    for stop_execution in [false, true] {
+        let mock = Mock::new();
+        let database = cluster_catalogue(mock.url())?;
+        let (database, queries) = database.with_query_cancellation()?;
+        let execution = queries.execution();
+        let cancel = CancellationToken::new();
+        if stop_execution {
+            execution.begin_stop();
+        } else {
+            cancel.cancel();
+        }
+        // 非复制路径不能在停止后发出首轮请求。复制路径仅允许独立补偿。
+        let result = with_scan_cancellation(
+            cancel.clone(),
+            Some(execution.clone()),
+            database.drop_comparison_table("exclude_batch", false, false),
+        )
+        .await;
+        assert!(
+            result
+                .as_ref()
+                .is_err_and(DatabaseError::is_confirmed_scan_cancellation)
+        );
+        let first = mock.add(handlers::record_ddl());
+        let second = mock.add(handlers::record_ddl());
+        with_scan_cancellation(
+            cancel,
+            Some(execution),
+            database.drop_comparison_table("exclude_batch", true, false),
+        )
+        .await?;
+        assert_ne!(first.query().await, second.query().await);
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn interrupted_cluster_drop_does_not_hold_the_execution_in_recovery() -> Result<()> {
     use crate::execution::ScanDatabaseExecution;
     use tokio_util::sync::CancellationToken;

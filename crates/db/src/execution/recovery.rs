@@ -364,12 +364,7 @@ impl ScanDatabaseExecution {
             result = guard => Some(result),
         };
         self.expire_if_due().await;
-        if let Some(source) = self.failure() {
-            return Err(DatabaseError::ScanRequestFailed { source });
-        }
-        if self.inner.stopping.is_cancelled() {
-            return Err(DatabaseError::ScanCancelled);
-        }
+        self.check_running()?;
         match result {
             Some(Err(source)) if source.is_transient_connectivity_failure() => Err(DatabaseError::DdlGuardFailed {
                 source: Box::new(source),
@@ -379,15 +374,20 @@ impl ScanDatabaseExecution {
         }
     }
 
+    fn check_running(&self) -> Result<()> {
+        if let Some(source) = self.failure() {
+            return Err(DatabaseError::ScanRequestFailed { source });
+        }
+        if self.inner.stopping.is_cancelled() {
+            return Err(DatabaseError::ScanCancelled);
+        }
+        Ok(())
+    }
+
     async fn before_request(&self, operation: u64, snapshot_read: bool) -> Result<()> {
         loop {
             let changed = self.inner.changed.notified();
-            if let Some(source) = self.failure() {
-                return Err(DatabaseError::ScanRequestFailed { source });
-            }
-            if self.inner.stopping.is_cancelled() {
-                return Err(DatabaseError::ScanCancelled);
-            }
+            self.check_running()?;
             // 已经开始的封存内不能互等。每个只读步骤仍受同一个终止信号和恢复窗口约束。
             if snapshot_read
                 || !self.inner.recovering.load(Ordering::Acquire)
@@ -399,13 +399,11 @@ impl ScanDatabaseExecution {
         }
     }
 
-    /// 独占临时表由调用方在短期限内按对象补偿。沿用执行域的准入与取消，
-    /// 但不为可被超时丢弃的 DROP 登记需要 3 秒恢复的操作，否则会阻塞同伴。
+    /// 独占表清理仍服从取消和终止，但不排队等待同伴恢复，也不登记共享恢复操作。
+    /// 两侧与补偿共用调用方的截止时间，只有发起清理的批次负责处理失败。
     pub(crate) async fn drop_temporary_once(&self, query: Query, deadline: Instant) -> Result<()> {
         check_scan_cancellation()?;
-        let id = self.inner.next_operation.fetch_add(1, Ordering::Relaxed);
-        drop_before(deadline, self.before_request(id, false)).await?;
-        check_scan_cancellation()?;
+        self.check_running()?;
         match drop_before(deadline, async { query.execute().await.map_err(DatabaseError::from) }).await {
             Ok(()) => {
                 self.acknowledged();
