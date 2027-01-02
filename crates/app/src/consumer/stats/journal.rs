@@ -33,6 +33,7 @@ struct Recovery {
 enum Operation {
     Archive = 1,
     Confirm = 4,
+    Initialize = 8,
     Read = 2,
 }
 
@@ -72,6 +73,22 @@ impl DiagnosticJournal {
         self.cursor = None;
         self.head_checked_revision = None;
         self.in_flight = None;
+    }
+
+    pub(super) async fn initialize_archive(&self, database: &ClickHouseDatabase) -> Result<()> {
+        // 周期归档已终止时不重开恢复窗口，仍允许收尾在独立时限内检查一次。
+        if self.failed {
+            return Ok(with_scan_cancellation(
+                CancellationToken::new(),
+                None,
+                database.prepare_cluster_notification_archive(),
+            )
+            .await?);
+        }
+        self.request(Operation::Initialize, || {
+            database.prepare_cluster_notification_archive()
+        })
+        .await
     }
 
     /// 所有分页、归档和确认共用同一次连接故障的预算，不按批次重新计时。

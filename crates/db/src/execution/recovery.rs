@@ -1,6 +1,7 @@
 //! 一次扫描内共享的连通性恢复窗口；探测入口可达不等于失败操作已恢复。
 #[cfg(test)]
 mod tests;
+use super::{queries::check_scan_cancellation, serving};
 use crate::{
     ClickHouseConfig, DatabaseError, Result,
     execution::transport::{ScanHttpCancellation, build_client},
@@ -8,7 +9,7 @@ use crate::{
 use clickhouse::{Client, query::Query};
 use rustc_hash::FxHashMap;
 use std::{
-    future::Future,
+    future::{Future, pending},
     sync::{
         Arc,
         atomic::{AtomicBool, AtomicU64, Ordering},
@@ -18,7 +19,7 @@ use std::{
 use tokio::{
     select,
     sync::{Mutex, Notify, watch},
-    time::{Instant, sleep, sleep_until, timeout},
+    time::{Instant, sleep, sleep_until, timeout, timeout_at},
 };
 use tokio_util::{sync::CancellationToken, task::AbortOnDropHandle};
 use tracing::{debug, warn};
@@ -28,7 +29,7 @@ const RECOVERY_WINDOW: Duration = Duration::from_secs(3);
 const PROBE_INTERVAL: Duration = Duration::from_secs(1);
 const PROBE_TIMEOUT: Duration = Duration::from_secs(1);
 const RETRY_DELAY: Duration = Duration::from_millis(50);
-tokio::task_local! { static REQUEST_SCOPE: (ScanDatabaseExecution, u64); }
+tokio::task_local! { static REQUEST_SCOPE: (ScanDatabaseExecution, u64, RequestSafety); }
 
 #[derive(Clone, Copy)]
 pub(crate) enum RequestSafety {
@@ -36,6 +37,36 @@ pub(crate) enum RequestSafety {
     IdempotentWrite,
     IsolatedRestart,
     UnconfirmedWrite,
+}
+
+/// 水位与队列读取共享表级截止点。只限制发起请求，不取消在途读取。
+#[derive(Clone, Copy)]
+pub(super) struct ReplicaDeadline<'a> {
+    pub(super) at: Instant,
+    pub(super) table: &'a str,
+}
+
+impl ReplicaDeadline<'_> {
+    pub(super) fn backoff(self, delay: Duration) -> Duration {
+        delay.min(self.at.saturating_duration_since(Instant::now()))
+    }
+
+    pub(super) fn expired(table: String, source: Option<&Arc<DatabaseError>>) -> DatabaseError {
+        match source {
+            Some(source) => DatabaseError::ReplicaReadDeadline {
+                table,
+                source: source.clone(),
+            },
+            None => DatabaseError::ReplicaNotReady { table },
+        }
+    }
+
+    pub(super) fn check(self, source: Option<&Arc<DatabaseError>>) -> Result<()> {
+        if Instant::now() >= self.at {
+            return Err(Self::expired(self.table.into(), source));
+        }
+        Ok(())
+    }
 }
 
 #[derive(Default)]
@@ -98,6 +129,18 @@ impl ConnectivityWatch {
         self.task.await?;
         Ok(())
     }
+}
+
+pub(crate) async fn drop_before(deadline: Instant, drop: impl Future<Output = Result<()>>) -> Result<()> {
+    // timeout_at 会先轮询内部 future。截止后不能再发起请求，包括等待同伴后才轮到的重试。
+    timeout_at(deadline, async {
+        if Instant::now() >= deadline {
+            return pending().await;
+        }
+        drop.await
+    })
+    .await
+    .map_err(|source| DatabaseError::ComparisonCleanupTimeout { source })?
 }
 
 impl ScanDatabaseExecution {
@@ -312,16 +355,42 @@ impl ScanDatabaseExecution {
         deadline
     }
 
-    async fn before_request(&self, operation: u64) -> Result<()> {
+    /// 探针发出时可能仍有预算，返回时却已过期。未提交的 DDL 不得越过停止信号。
+    pub(super) async fn confirm_ddl(&self, guard: impl Future<Output = Result<()>>) -> Result<()> {
+        let result = select! {
+            biased;
+            // 同伴可能在探针期间恢复或开启下一轮故障，始终跟随执行域的当前窗口。
+            () = self.wait_for_end() => None,
+            result = guard => Some(result),
+        };
+        self.expire_if_due().await;
+        self.check_running()?;
+        match result {
+            Some(Err(source)) if source.is_transient_connectivity_failure() => Err(DatabaseError::DdlGuardFailed {
+                source: Box::new(source),
+            }),
+            Some(result) => result,
+            None => Err(DatabaseError::ScanCancelled),
+        }
+    }
+
+    fn check_running(&self) -> Result<()> {
+        if let Some(source) = self.failure() {
+            return Err(DatabaseError::ScanRequestFailed { source });
+        }
+        if self.inner.stopping.is_cancelled() {
+            return Err(DatabaseError::ScanCancelled);
+        }
+        Ok(())
+    }
+
+    async fn before_request(&self, operation: u64, snapshot_read: bool) -> Result<()> {
         loop {
             let changed = self.inner.changed.notified();
-            if let Some(source) = self.failure() {
-                return Err(DatabaseError::ScanRequestFailed { source });
-            }
-            if self.inner.stopping.is_cancelled() {
-                return Err(DatabaseError::ScanCancelled);
-            }
-            if !self.inner.recovering.load(Ordering::Acquire)
+            self.check_running()?;
+            // 已经开始的封存内不能互等。每个只读步骤仍受同一个终止信号和恢复窗口约束。
+            if snapshot_read
+                || !self.inner.recovering.load(Ordering::Acquire)
                 || self.inner.recovery.lock().await.failed.contains_key(&operation)
             {
                 return Ok(());
@@ -330,17 +399,57 @@ impl ScanDatabaseExecution {
         }
     }
 
-    pub(crate) async fn request<T, F, Fut>(&self, safety: RequestSafety, mut operation: F) -> Result<T>
+    /// 独占表清理仍服从取消和终止，但不排队等待同伴恢复，也不登记共享恢复操作。
+    /// 两侧与补偿共用调用方的截止时间，只有发起清理的批次负责处理失败。
+    pub(crate) async fn drop_temporary_once(&self, query: Query, deadline: Instant) -> Result<()> {
+        check_scan_cancellation()?;
+        self.check_running()?;
+        match drop_before(deadline, async { query.execute().await.map_err(DatabaseError::from) }).await {
+            Ok(()) => {
+                self.acknowledged();
+                Ok(())
+            }
+            Err(error) if error.is_transient_connectivity_failure() && !self.inner.stopping.is_cancelled() => {
+                Err(DatabaseError::ScanRequestFailed {
+                    source: self.recovery_cause(error),
+                })
+            }
+            result => result,
+        }
+    }
+
+    // 直接返回内部 future，避免在每层嵌套请求中再次保存整份操作状态。
+    pub(crate) fn request<T, F, Fut>(&self, safety: RequestSafety, operation: F) -> impl Future<Output = Result<T>>
     where
         F: FnMut() -> Fut,
         Fut: Future<Output = Result<T>>,
     {
-        // 子步骤立即报告故障，但由同一逻辑操作决定如何重试，不能另建互相等待的 ticket。
+        self.request_until(safety, None, operation)
+    }
+
+    pub(super) async fn request_until<T, F, Fut>(
+        &self, safety: RequestSafety, deadline: Option<ReplicaDeadline<'_>>, mut operation: F,
+    ) -> Result<T>
+    where
+        F: FnMut() -> Fut,
+        Fut: Future<Output = Result<T>>,
+    {
+        // 封存中的完整只读查询可直接重试并以自己的有效响应结算，后续复制积压不占用网络窗口。
+        // 其余嵌套步骤仍由外层操作负责，尤其不能对结果未知的写直接重放。
         let parent = REQUEST_SCOPE
-            .try_with(|(execution, id)| self.same_execution(execution).then_some(*id))
+            .try_with(|(execution, id, kind)| self.same_execution(execution).then_some((*id, *kind)))
             .ok()
             .flatten();
-        if let Some(id) = parent {
+        let snapshot_read = matches!(
+            (parent, safety),
+            (Some((_, RequestSafety::IsolatedRestart)), RequestSafety::ReadOnly)
+        );
+        if let Some((id, _)) = parent
+            && !snapshot_read
+        {
+            if let Some(limit) = deadline {
+                limit.check(None)?;
+            }
             return match operation().await {
                 Err(error) if error.is_transient_connectivity_failure() && !self.inner.stopping.is_cancelled() => {
                     let source = self.recovery_cause(error);
@@ -353,13 +462,32 @@ impl ScanDatabaseExecution {
         let id = self.inner.next_operation.fetch_add(1, Ordering::Relaxed);
         let mut first_failure = None;
         loop {
-            if let Err(error) = self.before_request(id).await {
+            let ready = if let Some(limit) = deadline {
+                // 同伴恢复可能跨过表级时限。只结束自己的恢复记录，不能替同伴确认成功。
+                match timeout_at(limit.at, self.before_request(id, snapshot_read)).await {
+                    Ok(Err(error)) => Err(error),
+                    Ok(Ok(())) if Instant::now() < limit.at => Ok(()),
+                    _ => {
+                        self.resolve_operation(id, false).await;
+                        return Err(ReplicaDeadline::expired(limit.table.into(), first_failure.as_ref()));
+                    }
+                }
+            } else {
+                self.before_request(id, snapshot_read).await
+            };
+            if let Err(error) = ready {
                 return Err(match first_failure {
                     Some(source) if self.request_phase.is_some() => DatabaseError::ScanRequestFailed { source },
                     _ => error,
                 });
             }
-            match REQUEST_SCOPE.scope((self.clone(), id), operation()).await {
+            if (snapshot_read || deadline.is_some())
+                && let Err(error) = check_scan_cancellation()
+            {
+                self.resolve_operation(id, false).await;
+                return Err(error);
+            }
+            match REQUEST_SCOPE.scope((self.clone(), id, safety), operation()).await {
                 Ok(result) => {
                     self.recovered(id).await;
                     return Ok(result);
@@ -383,11 +511,20 @@ impl ScanDatabaseExecution {
                     }
                     select! {
                         () = self.inner.stopping.cancelled() => return Err(DatabaseError::ScanRequestFailed { source }),
-                        _ = sleep(RETRY_DELAY) => {},
+                        () = sleep(deadline.map_or(RETRY_DELAY, |limit| limit.backoff(RETRY_DELAY))) => {},
                     }
                     self.expire_if_due().await;
                 }
-                Err(error) => return Err(error),
+                Err(error) => {
+                    // 只读操作明确结束后不再等待恢复。隔离封存失败后不会发布任何快照。子请求可能已登记同一 id，
+                    // 即使并行的另一侧先返回明确错误，封存结束也要释放自己的记录。
+                    if matches!(safety, RequestSafety::ReadOnly | RequestSafety::IsolatedRestart)
+                        || first_failure.as_ref().is_some_and(|e| e.request_was_not_sent())
+                    {
+                        self.resolve_operation(id, false).await;
+                    }
+                    return Err(error);
+                }
             }
         }
     }
@@ -485,8 +622,10 @@ impl ScanDatabaseExecution {
             return;
         }
         let error = match result {
-            Ok(Ok(1)) => return self.recovered(id).await,
-            Ok(Ok(_)) => DatabaseError::ClusterProbeIncomplete,
+            Ok(Ok(value)) => match serving::check_coverage(value) {
+                Ok(()) => return self.recovered(id).await,
+                Err(error) => error,
+            },
             Ok(Err(error)) => DatabaseError::from(error),
             Err(source) => DatabaseError::ProbeTimeout { source },
         };
@@ -512,13 +651,10 @@ impl ScanDatabaseExecution {
     fn probe_query(&self) -> Query {
         match &self.inner.probe_cluster {
             None => self.inner.probe.query("SELECT 1"),
-            Some(cluster) => {
-                // 当前快照发布使用全节点 DDL，任务最终确认本就要求全部配置节点可达。
-                // 这里只读 system.one，不向业务表写探测数据；失败操作仍有独立 ticket。
-                // 标量子查询保留 Nullable，必须消除空值标记再按 RowBinary UInt8 读取。
-                self.inner.probe.query("SELECT ifNull(toUInt8((SELECT count() FROM clusterAllReplicas(?,system.one))=(SELECT count() FROM system.clusters WHERE cluster=?)),toUInt8(0)) SETTINGS skip_unavailable_shards=0,connect_timeout_with_failover_ms=250,receive_timeout=1,send_timeout=1,max_execution_time=1")
-                    .bind(cluster).bind(cluster)
-            }
+            Some(cluster) => serving::probe(&self.inner.probe, cluster)
+                .with_option("receive_timeout", "1")
+                .with_option("send_timeout", "1")
+                .with_option("max_execution_time", "1"),
         }
     }
 }

@@ -41,7 +41,7 @@ pub(super) async fn consume(
         let cancel = cancel.clone();
         tasks.spawn(async move {
             let result = cancel
-                .operation(batch::write(
+                .operation(Box::pin(batch::write(
                     &mut writer,
                     state,
                     &statistics,
@@ -52,7 +52,7 @@ pub(super) async fn consume(
                         resume: false,
                     },
                     &cancel,
-                ))
+                )))
                 .await;
             if result.is_err() {
                 cancel.cancel();
@@ -61,9 +61,9 @@ pub(super) async fn consume(
         });
     }
     info!(workers, batch_size, "Using parallel database scan workers");
-    let mut result = cancel
-        .operation(route(database, plan, receiver, control, &senders, &mut tasks, &cancel))
-        .await;
+    // 每轮只创建一个路由任务。将包含检查点封存的状态留在堆上，避免取消和查询作用域逐层内嵌。
+    let routing = Box::pin(route(database, plan, receiver, control, &senders, &mut tasks, &cancel));
+    let mut result = cancel.operation(routing).await;
     if result.is_err() {
         cancel.cancel();
     }

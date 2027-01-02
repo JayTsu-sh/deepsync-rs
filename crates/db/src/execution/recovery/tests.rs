@@ -479,3 +479,252 @@ async fn dropping_last_shard_guard_releases_only_path_probe_failures() {
     watch.finish().await.unwrap();
     server.stop().await;
 }
+
+#[tokio::test]
+async fn strict_ddl_rechecks_members_after_refusal_and_releases_the_gate() {
+    use crate::execution::{serving, with_scan_cancellation};
+    use clickhouse::{
+        Compression,
+        test::{Mock, handlers},
+    };
+    use tokio::net::TcpListener;
+
+    let server = Blackhole::start(false).await;
+    let execution = ScanDatabaseExecution::new(&server.config).unwrap();
+    let mock = Mock::new();
+    let guard = Client::default()
+        .with_url(mock.url())
+        .with_validation(false)
+        .with_compression(Compression::None);
+    let closed = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let target = Client::default().with_url(format!("http://{}", closed.local_addr().unwrap()));
+    drop(closed);
+    mock.add(handlers::provide([(0u8, 0u8)]));
+    mock.add(handlers::provide([(1u8, 1u8)]));
+    mock.add(handlers::provide([(1u8, 0u8)]));
+    let result = with_scan_cancellation(
+        CancellationToken::new(),
+        Some(execution.clone()),
+        serving::execute_strict(&guard, Some("c"), target.query("DROP TABLE t")),
+    )
+    .await;
+    assert!(
+        matches!(result, Err(DatabaseError::ClusterMembersMissing)),
+        "{result:?}"
+    );
+    assert!(execution.recovery_started().await.is_none());
+    server.stop().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_guard_cannot_authorize_ddl_after_the_shared_recovery_deadline() {
+    let server = Blackhole::start(false).await;
+    let execution = ScanDatabaseExecution::new(&server.config).unwrap();
+    let attempts = AtomicUsize::new(0);
+    let sent = AtomicBool::new(false);
+    let result = execution
+        .request(RequestSafety::UnconfirmedWrite, || async {
+            let attempt = attempts.fetch_add(1, Ordering::Relaxed);
+            execution
+                .confirm_ddl(async {
+                    if attempt == 0 {
+                        return Err(DatabaseError::ClusterProbeIncomplete);
+                    }
+                    sleep(RECOVERY_WINDOW).await;
+                    Ok(())
+                })
+                .await?;
+            sent.store(true, Ordering::Relaxed);
+            Ok(())
+        })
+        .await;
+    assert!(matches!(result, Err(DatabaseError::ScanRequestFailed { .. })));
+    assert_eq!(attempts.load(Ordering::Relaxed), 2);
+    assert!(!sent.load(Ordering::Relaxed));
+    assert_eq!(execution.recovery_window(), RECOVERY_WINDOW);
+    server.stop().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_stalled_guard_wakes_when_a_peer_exhausts_the_execution_window() {
+    let server = Blackhole::start(false).await;
+    let execution = ScanDatabaseExecution::new(&server.config).unwrap();
+    let guard = execution.confirm_ddl(pending());
+    let peer = async {
+        yield_now().await;
+        execution.settle_failure(DatabaseError::ClusterProbeIncomplete).await
+    };
+    let (result, failure) = tokio::join!(timeout(RECOVERY_WINDOW * 2, guard), peer);
+    assert!(matches!((result,failure),
+        (Ok(Err(DatabaseError::ScanRequestFailed {source: left})),
+         DatabaseError::ScanRequestFailed {source: right}) if Arc::ptr_eq(&left,&right)));
+    server.stop().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn guard_survives_a_recovered_peer_and_observes_the_next_window() {
+    let server = Blackhole::start(false).await;
+    for fail_again in [false, true] {
+        let execution = ScanDatabaseExecution::new(&server.config).unwrap();
+        let result = execution
+            .request(RequestSafety::UnconfirmedWrite, || async {
+                // 同伴在本请求通过入口后才开始恢复，第一次窗口结束时探针仍在运行。
+                execution.failed_operation(998, Arc::new(disconnected())).await;
+                let peer = async {
+                    sleep(Duration::from_millis(100)).await;
+                    execution.recovered(998).await;
+                    if fail_again {
+                        sleep(Duration::from_millis(100)).await;
+                        execution.failed_operation(999, Arc::new(disconnected())).await;
+                    }
+                };
+                let proof = execution.confirm_ddl(async {
+                    sleep(RECOVERY_WINDOW * 2).await;
+                    Ok(())
+                });
+                let (result, ()) = tokio::join!(proof, peer);
+                result
+            })
+            .await;
+        if fail_again {
+            assert!(
+                matches!(result, Err(DatabaseError::ScanRequestFailed { .. })),
+                "{result:?}"
+            );
+        } else {
+            assert!(result.is_ok(), "{result:?}");
+        }
+    }
+    server.stop().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn replica_deadline_limits_peer_wait_but_allows_an_in_flight_read_to_finish() {
+    let server = Blackhole::start(false).await;
+    let execution = ScanDatabaseExecution::new(&server.config).unwrap();
+    let limit = || {
+        Some(ReplicaDeadline {
+            at: Instant::now() + Duration::from_millis(25),
+            table: "t",
+        })
+    };
+    execution.failed_operation(0, Arc::new(disconnected())).await;
+    let started = execution.recovery_started().await;
+    let waiting = execution
+        .request_until(RequestSafety::ReadOnly, limit(), || async { Ok(()) })
+        .await;
+    assert!(matches!(waiting, Err(DatabaseError::ReplicaNotReady { .. })));
+    assert_eq!(execution.recovery_started().await, started);
+    assert!(execution.failure().is_none());
+    execution.recovered(0).await;
+    let completed = execution
+        .request_until(RequestSafety::ReadOnly, limit(), || async {
+            sleep(Duration::from_millis(50)).await;
+            Ok(42)
+        })
+        .await;
+    assert_eq!(completed.unwrap(), 42);
+    server.stop().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn isolated_restart_releases_its_ticket_after_terminal_failure() {
+    let server = Blackhole::start(false).await;
+    for simultaneous in [false, true] {
+        let execution = ScanDatabaseExecution::new(&server.config).unwrap();
+        let attempts = AtomicUsize::new(0);
+        let result = execution
+            .request(RequestSafety::IsolatedRestart, || async {
+                let first = attempts.fetch_add(1, Ordering::Relaxed) == 0;
+                let (base, events) = tokio::join!(
+                    async {
+                        if simultaneous || !first {
+                            return Err(DatabaseError::ClusterTableIncomplete {
+                                table: "base_local".into(),
+                            });
+                        }
+                        Ok(())
+                    },
+                    execution.request(RequestSafety::UnconfirmedWrite, || async {
+                        if first {
+                            Err(DatabaseError::ClusterProbeIncomplete)
+                        } else {
+                            Ok(())
+                        }
+                    })
+                );
+                base.and(events)
+            })
+            .await;
+        assert!(matches!(result, Err(DatabaseError::ClusterTableIncomplete { .. })));
+        let peer = execution.request(RequestSafety::ReadOnly, || async { Ok(()) });
+        assert!(
+            matches!(timeout(RETRY_DELAY, peer).await, Ok(Ok(()))),
+            "simultaneous={simultaneous}"
+        );
+        assert!(execution.recovery_started().await.is_none());
+    }
+    server.stop().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn read_only_rejection_releases_a_previous_majority_failure() {
+    let server = Blackhole::start(false).await;
+    let execution = ScanDatabaseExecution::new(&server.config).unwrap();
+    let attempts = AtomicUsize::new(0);
+    let result = execution
+        .request(RequestSafety::ReadOnly, || async {
+            if attempts.fetch_add(1, Ordering::Relaxed) == 0 {
+                Err::<(), _>(DatabaseError::ClusterProbeIncomplete)
+            } else {
+                Err(DatabaseError::ConfigError("duplicate member".into()))
+            }
+        })
+        .await;
+    assert!(matches!(result, Err(DatabaseError::ConfigError(_))));
+    let peer = execution.request(RequestSafety::ReadOnly, || async { Ok(()) });
+    assert!(matches!(timeout(RETRY_DELAY, peer).await, Ok(Ok(()))));
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn a_recovered_snapshot_read_does_not_charge_replication_lag_to_the_monitor() {
+    let server = Blackhole::start(false).await;
+    server.responsive.store(true, Ordering::SeqCst);
+    let execution = ScanDatabaseExecution::new(&server.config).unwrap();
+    let watch = execution.start_monitor().unwrap();
+    let reads = AtomicUsize::new(0);
+    let captures = AtomicUsize::new(0);
+    let deadline = ReplicaDeadline {
+        at: Instant::now() + Duration::from_secs(30),
+        table: "base_local",
+    };
+    let result = execution
+        .request(RequestSafety::IsolatedRestart, || async {
+            captures.fetch_add(1, Ordering::Relaxed);
+            loop {
+                let pending = execution
+                    .request_until(RequestSafety::ReadOnly, Some(deadline), || async {
+                        match reads.fetch_add(1, Ordering::Relaxed) {
+                            0 => Err(DatabaseError::ClusterProbeIncomplete),
+                            1 => Ok(true),
+                            _ => Ok(false),
+                        }
+                    })
+                    .await?;
+                if !pending {
+                    return Ok(());
+                }
+                // 同一队列恢复完整覆盖，却仍有积压。消化积压需要超过一个网络恢复窗口。
+                sleep(RECOVERY_WINDOW + PROBE_INTERVAL).await;
+            }
+        })
+        .await;
+    watch.finish().await.unwrap();
+    assert!(execution.failure().is_none(), "{:?}", execution.failure());
+    assert!(result.is_ok(), "{result:?}");
+    assert_eq!(reads.load(Ordering::Relaxed), 3);
+    assert_eq!(captures.load(Ordering::Relaxed), 1);
+    assert!(execution.recovery_started().await.is_none());
+    server.stop().await;
+}

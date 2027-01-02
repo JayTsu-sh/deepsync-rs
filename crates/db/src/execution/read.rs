@@ -1,7 +1,7 @@
 //! 保留原有一致性设置；副本尚未到达已确认 quorum 时切换副本重试读取。
 use crate::execution::{
-    queries::{execute_request, execution_active},
-    recovery::RequestSafety,
+    queries::current_execution,
+    recovery::{ReplicaDeadline, RequestSafety},
 };
 use crate::{
     error::{DatabaseError, Result},
@@ -29,44 +29,62 @@ impl QuorumRead for Query {
 }
 
 /// 每次尝试独立消费整个响应，读取中断后丢弃本次结果并从查询起点重试。
-pub(crate) async fn read_quorum<T, F, Fut>(query: Query, mut operation: F) -> Result<T>
+pub(crate) fn read_quorum<T, F, Fut>(query: Query, operation: F) -> impl Future<Output = Result<T>>
 where
     F: FnMut(Query) -> Fut,
     Fut: Future<Output = Result<T>>,
 {
-    if execution_active() {
+    read_quorum_until(query, None, operation)
+}
+
+pub(super) async fn read_quorum_until<T, F, Fut>(
+    query: Query, deadline: Option<ReplicaDeadline<'_>>, mut operation: F,
+) -> Result<T>
+where
+    F: FnMut(Query) -> Fut,
+    Fut: Future<Output = Result<T>>,
+{
+    if let Some(execution) = current_execution() {
+        check_scan_cancellation()?;
         let mut retried = false;
-        return execute_request(RequestSafety::ReadOnly, || {
-            let request = if retried {
-                query.clone().with_option("load_balancing", "random")
-            } else {
-                query.clone()
-            };
-            retried = true;
-            operation(request)
-        })
-        .await;
+        return execution
+            .request_until(RequestSafety::ReadOnly, deadline, || {
+                let request = if retried {
+                    query.clone().with_option("load_balancing", "random")
+                } else {
+                    query.clone()
+                };
+                retried = true;
+                operation(request)
+            })
+            .await;
     }
     let started = Instant::now();
-    let mut retrying = false;
+    let mut first_failure = None;
     loop {
         check_scan_cancellation()?;
-        let request = if retrying {
+        if let Some(limit) = deadline {
+            limit.check(first_failure.as_ref())?;
+        }
+        let request = if first_failure.is_some() {
             query.clone().with_option("load_balancing", "random")
         } else {
             query.clone()
         };
         match operation(request).await {
-            Err(DatabaseError::ClickHouseError(Error::BadResponse(ref message)))
-                if message.contains("REPLICA_IS_NOT_IN_QUORUM") && started.elapsed() < Duration::from_secs(30) =>
+            Err(error)
+                if matches!(&error, DatabaseError::ClickHouseError(Error::BadResponse(message))
+                if message.contains("REPLICA_IS_NOT_IN_QUORUM"))
+                    && started.elapsed() < Duration::from_secs(30) =>
             {
-                if !retrying {
+                if first_failure.is_none() {
+                    first_failure = Some(error.into());
                     warn!(
                         "Replica has not reached the acknowledged quorum; retrying the consistent read on another replica"
                     );
                 }
-                retrying = true;
-                scan_retry_delay(Duration::from_millis(50)).await?;
+                let delay = Duration::from_millis(50);
+                scan_retry_delay(deadline.map_or(delay, |limit| limit.backoff(delay))).await?;
             }
             result => return result,
         }

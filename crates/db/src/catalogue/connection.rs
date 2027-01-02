@@ -4,11 +4,11 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, Ordering};
 
 use clickhouse::Client;
-use tokio::sync::OnceCell;
+use tokio::sync::Mutex;
 use tracing::debug;
 
 use super::{CatalogueLifecycle, ClickHouseDatabase, ClusterCatalogue};
-use crate::execution::{ScanQueryCancellation, read::QuorumRead};
+use crate::execution::{ScanQueryCancellation, read::QuorumRead, serving};
 use crate::{config::ClickHouseConfig, error::Result, execution::base_client, scan::ScanStore};
 
 impl ClickHouseDatabase {
@@ -20,6 +20,7 @@ impl ClickHouseDatabase {
         next.cached_scan_state = AtomicU8::new(255);
         next.resume_base_has_typed_handles = None;
         next.generation_lifecycle = Arc::new(CatalogueLifecycle::default());
+        next.notifications_initialized = Arc::default();
         next
     }
 
@@ -69,7 +70,7 @@ impl ClickHouseDatabase {
             cached_scan_state: AtomicU8::new(255),
             resume_base_has_typed_handles: None,
             generation_lifecycle: Arc::new(CatalogueLifecycle::default()),
-            notifications_initialized: Arc::new(OnceCell::new()),
+            notifications_initialized: Arc::new(Mutex::new(false)),
         })
     }
 }
@@ -107,9 +108,13 @@ fn catalogue_clients(cluster: Option<&ClusterCatalogue>, client: Client) -> (Cli
 }
 
 impl ClickHouseDatabase {
-    /// 通过 SELECT 1 测试连接
+    /// 集群按分片校验多数派，单机探测入口连接。
     pub async fn ping(&self) -> Result<()> {
-        self.sync_client.query("SELECT 1").fetch_quorum_one::<u8>().await?;
+        if let Some(cluster) = self.connection_config.cluster_name()? {
+            serving::ping(&self.sync_client, cluster).await?;
+        } else {
+            self.sync_client.query("SELECT 1").fetch_quorum_one::<u8>().await?;
+        }
 
         debug!("ClickHouse connection established successfully");
         Ok(())

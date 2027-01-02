@@ -1,7 +1,6 @@
 //! 比对批次的暂存、分类、发布及清理。分类结果重新绑定输入观察，保留源端版本顺序。
 
 use std::sync::Arc;
-use std::time::Duration;
 
 use data_mover::model::ObservedEntry;
 use serde::Deserialize;
@@ -9,11 +8,12 @@ use serde_json::Value;
 use task_model::migration::TargetCleanupPolicy;
 use task_model::observation::{ObservedItem, ObservedView};
 use task_model::{ChangeKind, EntryChange, MetadataTargetVersion};
-use tokio::time::timeout;
+use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, info};
 
 use super::ClickHouseDatabase;
+use super::layout::{DropTargets, TemporaryDrops, cleanup_deadline};
 use super::lifecycle::CopyFactRange;
 use super::versions::CatalogueVersions;
 use crate::scan::rows::OBSERVED_COLUMNS;
@@ -22,7 +22,7 @@ use crate::schema::columns::{
     CATALOGUE_COLUMNS_WITH_T_PREFIX as FILE_SCAN_COLUMNS_LIST_WITH_T_PREFIX,
 };
 use crate::{
-    error::{DatabaseError, Result},
+    error::{DatabaseError, Result, TemporaryPart},
     execution::{base_client, read::QuorumRead, with_scan_cancellation},
     get_scan_base_table_name,
 };
@@ -273,39 +273,83 @@ impl ClickHouseDatabase {
     }
 
     async fn drop_comparison_table(&self, table: &str, copying: bool, operation_failed: bool) -> Result<()> {
-        if copying && operation_failed {
-            return self.drop_comparison_table_bounded(table).await;
+        if !copying {
+            return self.drop_temporary(table).await;
         }
-        let result = self.drop_catalogue_table(table).await;
-        if copying
-            && result.as_ref().is_err_and(|error| {
+        if operation_failed {
+            return self
+                .drop_comparison_table_bounded(table, DropTargets::Both, cleanup_deadline())
+                .await?
+                .finish(self);
+        }
+        let (first, deadline) = self.drop_temporary_parts(table, DropTargets::Both, None).await?;
+        self.retry_temporary_drops(table, first, deadline).await
+    }
+
+    async fn retry_temporary_drops(&self, table: &str, first: TemporaryDrops, deadline: Instant) -> Result<()> {
+        let Some(targets) = first.retry_targets() else {
+            return first.finish(self);
+        };
+        if Instant::now() >= deadline {
+            return first.finish(self);
+        }
+        match self.drop_comparison_table_bounded(table, targets, deadline).await {
+            Ok(retry) => first.after_retry(targets, retry).finish(self),
+            Err(error) => with_cleanup(first.finish(self), Err(error)),
+        }
+    }
+
+    async fn drop_comparison_table_bounded(
+        &self, table: &str, targets: DropTargets, deadline: Instant,
+    ) -> Result<TemporaryDrops> {
+        let mut cleanup = self.clone();
+        cleanup.sync_client = base_client(&self.connection_config)?;
+        with_scan_cancellation(
+            CancellationToken::new(),
+            None,
+            cleanup.drop_temporary_parts(table, targets, Some(deadline)),
+        )
+        .await
+        .map(|(drops, _)| drops)
+    }
+}
+
+impl TemporaryDrops {
+    fn retry_targets(&self) -> Option<DropTargets> {
+        let retryable = |result: &Result<()>| {
+            result.as_ref().is_err_and(|error| {
                 error.is_confirmed_scan_cancellation()
                     || matches!(
                         error,
                         DatabaseError::ScanTerminationUnconfirmed { .. } | DatabaseError::ScanRequestFailed { .. }
                     )
             })
-        {
-            let retry = self.drop_comparison_table_bounded(table).await;
-            return if retry.is_ok() {
-                Ok(())
-            } else {
-                with_cleanup(result, retry)
-            };
-        }
-        result
+        };
+        Some(match (retryable(&self.route), retryable(&self.storage)) {
+            (false, false) => return None,
+            (true, true) => DropTargets::Both,
+            (true, false) => DropTargets::Only(TemporaryPart::Route),
+            (false, true) => DropTargets::Only(TemporaryPart::Storage),
+        })
     }
 
-    async fn drop_comparison_table_bounded(&self, table: &str) -> Result<()> {
-        // 本批最多两张已确认建成的暂存表，额外预算合计不超过一秒。
-        let mut cleanup = self.clone();
-        cleanup.sync_client = base_client(&self.connection_config)?;
-        timeout(
-            Duration::from_millis(500),
-            with_scan_cancellation(CancellationToken::new(), None, cleanup.drop_catalogue_table(table)),
-        )
-        .await
-        .map_err(|source| DatabaseError::ComparisonCleanupTimeout { source })?
+    fn after_retry(self, targets: DropTargets, retry: Self) -> Self {
+        let resolve = |original, retried: Result<()>| match retried {
+            Ok(()) => Ok(()),
+            Err(error) => with_cleanup(original, Err(error)),
+        };
+        TemporaryDrops {
+            route: if targets.includes(TemporaryPart::Route) {
+                resolve(self.route, retry.route)
+            } else {
+                self.route
+            },
+            storage: if targets.includes(TemporaryPart::Storage) {
+                resolve(self.storage, retry.storage)
+            } else {
+                self.storage
+            },
+        }
     }
 }
 

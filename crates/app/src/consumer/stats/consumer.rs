@@ -489,9 +489,6 @@ impl StatisticConsumer {
         consumer: Arc<Mutex<Self>>, callback: Option<CallbackGuard>, database: Option<&ClickHouseDatabase>,
         cancelled: bool,
     ) {
-        if let Some(database) = database {
-            consumer.lock().await.callback.journal.database = Some(database.clone());
-        }
         let budget = if cancelled {
             Duration::from_millis(500)
         } else {
@@ -512,6 +509,14 @@ impl StatisticConsumer {
             None
         };
 
+        // 周期投递已停止。实验驱动从进程核对整段终报，不能从两端恰好相同的残缺批次推断范围。
+        #[cfg(feature = "lab-fault-injection")]
+        let first_final = if std::env::var_os("DEEPSYNC_LAB_SCAN_REPORT_IDENTITY").is_some() {
+            Some(consumer.lock().await.callback.identity.sequence.saturating_add(1))
+        } else {
+            None
+        };
+
         Self::send_final_with_database(
             &consumer,
             shared_client.as_ref(),
@@ -522,6 +527,13 @@ impl StatisticConsumer {
         .await;
 
         let mut c = consumer.lock().await;
+        #[cfg(feature = "lab-fault-injection")]
+        if let Some(first) = first_final {
+            eprintln!(
+                "Lab final report identity attempt_id={} first={first} last={}",
+                c.callback.identity.attempt_id, c.callback.identity.sequence
+            );
+        }
         c.finalize();
     }
 }

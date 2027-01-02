@@ -7,6 +7,7 @@ import json
 import os
 from pathlib import Path
 import signal
+import socket
 import subprocess
 import tempfile
 import threading
@@ -26,20 +27,43 @@ class WriteGate:
         self.payload = None
 
 
-def sql(query, port=8123):
-    connection = http.client.HTTPConnection("127.0.0.1", port, timeout=90)
+def _interrupt(sock):
+    # 慢响应每次分块读取都可能重置套接字超时，按同一个截止点中止回读。
     try:
+        sock.shutdown(socket.SHUT_RDWR)
+    except OSError:
+        pass  # 响应可能刚刚关掉连接。
+
+
+def sql(query, port=8123, *, deadline=None):
+    timeout = 90 if deadline is None else deadline - time.monotonic()
+    if timeout <= 0:
+        raise TimeoutError("ClickHouse read deadline elapsed")
+    connection = http.client.HTTPConnection("127.0.0.1", port, timeout=timeout)
+    timer = None
+    try:
+        if deadline is not None:
+            connection.connect()
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError("ClickHouse read deadline elapsed")
+            interrupt = threading.Timer(remaining, _interrupt, args=(connection.sock,))
+            interrupt.start()
+            timer = interrupt
         connection.request("POST", "/", body=query.encode())
         response = connection.getresponse()
         body = response.read().decode()
         assert response.status == 200, (response.status, query, body)
         return body
     finally:
+        if timer is not None:
+            timer.cancel()
+            timer.join()
         connection.close()
 
 
-def rows(query, port=8123):
-    return [json.loads(line) for line in sql(query + " FORMAT JSONEachRow", port).splitlines()]
+def rows(query, port=8123, *, deadline=None):
+    return [json.loads(line) for line in sql(query + " FORMAT JSONEachRow", port, deadline=deadline).splitlines()]
 
 
 def request_body(handler):

@@ -22,8 +22,12 @@ use thiserror::Error;
 #[error("scan cancellation deadline expired; remote request completion is unconfirmed")]
 pub(crate) struct ScanCancellationDeadline;
 
-// 内部模块
-// 无
+/// 集群暂存表需要独立清理的两个对象。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TemporaryPart {
+    Route,
+    Storage,
+}
 
 /// 数据库操作的错误类型定义
 /// 使用thiserror库实现错误处理和转换
@@ -86,8 +90,32 @@ pub enum DatabaseError {
     },
     #[error("Notification archive batch exceeds bounds: records={records}, payload_bytes={bytes}")]
     NotificationBatchTooLarge { records: usize, bytes: usize },
-    #[error("ClickHouse probe could not reach all nodes required by scan snapshot publication")]
+    #[error("ClickHouse could not confirm a majority of configured replicas in every shard")]
     ClusterProbeIncomplete,
+    #[error("ClickHouse operation requires all configured replicas to respond")]
+    ClusterMembersMissing,
+    #[error("ClickHouse DDL was not sent because membership verification failed: {source}")]
+    DdlGuardFailed {
+        #[source]
+        source: Box<DatabaseError>,
+    },
+    #[error("ClickHouse catalogue {table} still has pending DDL; finish recovery before reuse")]
+    CatalogueDdlPending { table: String },
+    #[error("ClickHouse table {table} is missing on a responding replica")]
+    ClusterTableIncomplete { table: String },
+    #[error("ClickHouse replica deadline elapsed before synchronization of {table} could restart")]
+    ReplicaSyncNotStarted { table: String },
+    #[error("ClickHouse replication for {table} could not be confirmed before the deadline")]
+    ReplicaNotReady { table: String },
+    #[error("ClickHouse replica deadline prevented retry of {table}: {source}")]
+    ReplicaReadDeadline { table: String, source: Arc<DatabaseError> },
+    #[error("ClickHouse snapshot failed on {side}: {source}, other table: {other}")]
+    SnapshotPairFailed {
+        side: &'static str,
+        #[source]
+        source: Box<DatabaseError>,
+        other: Box<DatabaseError>,
+    },
     #[error("ClickHouse connectivity monitor ended unexpectedly")]
     ConnectivityMonitorStopped,
     #[error("ClickHouse scan request failed: {source}")]
@@ -139,6 +167,18 @@ pub enum DatabaseError {
         #[source]
         source: Box<DatabaseError>,
         cleanup: Box<DatabaseError>,
+    },
+    #[error("Temporary {part:?} drop failed: {source}")]
+    TemporaryDropFailed {
+        part: TemporaryPart,
+        #[source]
+        source: Box<DatabaseError>,
+    },
+    #[error("Temporary route drop failed: {route}; storage drop also failed: {storage}")]
+    TemporaryDropsFailed {
+        #[source]
+        route: Box<DatabaseError>,
+        storage: Box<DatabaseError>,
     },
     #[error("ClickHouse comparison staging cleanup exceeded the shutdown deadline: {source}")]
     ComparisonCleanupTimeout {
@@ -275,7 +315,9 @@ pub enum ScanPreflightFailure {
 impl DatabaseError {
     pub fn scan_preflight_failure(&self) -> ScanPreflightFailure {
         match self {
-            Self::RequestFailureInPhase { source, .. } => source.scan_preflight_failure(),
+            Self::DdlGuardFailed { source }
+            | Self::RequestFailureInPhase { source, .. }
+            | Self::TemporaryDropFailed { source, .. } => source.scan_preflight_failure(),
             Self::ScanRequestFailed { source } | Self::ScanDatabaseUnavailable { source, .. } => {
                 source.scan_preflight_failure()
             }
@@ -301,15 +343,24 @@ impl DatabaseError {
     pub fn diagnostic_class(&self) -> (&'static str, Option<u32>) {
         match self {
             Self::RenameAssociationInvalid { .. } => ("rename_association_invalid", None),
-            Self::ScanRequestFailed { source } | Self::ScanDatabaseUnavailable { source, .. } => {
-                source.diagnostic_class()
-            }
-            Self::RequestFailureInPhase { source, .. } => source.diagnostic_class(),
+            Self::ReplicaReadDeadline { source, .. }
+            | Self::ScanRequestFailed { source }
+            | Self::ScanDatabaseUnavailable { source, .. } => source.diagnostic_class(),
+            Self::DdlGuardFailed { source }
+            | Self::RequestFailureInPhase { source, .. }
+            | Self::SnapshotPairFailed { source, .. }
+            | Self::TemporaryDropFailed { source, .. } => source.diagnostic_class(),
             Self::ScanTerminationUnconfirmed { .. } => ("termination_unconfirmed", None),
             Self::RequestOutcomeUnconfirmed { .. } => ("request_unconfirmed", None),
             Self::ProbeTimeout { .. } => ("probe_timeout", None),
             Self::ClusterProbeIncomplete => ("cluster_unavailable", None),
+            Self::ClusterMembersMissing => ("cluster_members_missing", None),
+            Self::CatalogueDdlPending { .. } => ("catalogue_ddl_pending", None),
+            Self::ClusterTableIncomplete { .. } => ("cluster_table_incomplete", None),
+            Self::ReplicaSyncNotStarted { .. } => ("replica_sync_not_started", None),
+            Self::ReplicaNotReady { .. } => ("replica_not_ready", None),
             Self::ConnectivityMonitorStopped => ("monitor_stopped", None),
+            Self::TemporaryDropsFailed { .. } => ("temporary_drops_failed", None),
             Self::ComparisonCleanupTimeout { .. } => ("comparison_cleanup_timeout", None),
             Self::ScanCancelled => ("cancelled", None),
             Self::ClickHouseError(clickhouse::error::Error::BadResponse(message)) => {
@@ -334,8 +385,11 @@ impl DatabaseError {
 
     pub(crate) fn request_was_not_sent(&self) -> bool {
         match self {
+            Self::DdlGuardFailed { .. } => true,
             Self::ScanRequestFailed { source } => source.request_was_not_sent(),
-            Self::RequestFailureInPhase { source, .. } => source.request_was_not_sent(),
+            Self::RequestFailureInPhase { source, .. } | Self::TemporaryDropFailed { source, .. } => {
+                source.request_was_not_sent()
+            }
             Self::ClickHouseError(clickhouse::error::Error::Network(error)) => error
                 .downcast_ref::<HyperClientError>()
                 .is_some_and(HyperClientError::is_connect),
@@ -344,11 +398,16 @@ impl DatabaseError {
     }
     pub fn is_transient_connectivity_failure(&self) -> bool {
         match self {
+            Self::SnapshotPairFailed { source, other, .. } => {
+                source.is_transient_connectivity_failure() && other.is_transient_connectivity_failure()
+            }
             Self::ProbeTimeout { .. } | Self::ClusterProbeIncomplete | Self::NotificationRequestTimedOut { .. } => true,
             Self::ScanRequestFailed { source } | Self::ScanDatabaseUnavailable { source, .. } => {
                 source.is_transient_connectivity_failure()
             }
-            Self::RequestFailureInPhase { source, .. } => source.is_transient_connectivity_failure(),
+            Self::DdlGuardFailed { source }
+            | Self::RequestFailureInPhase { source, .. }
+            | Self::TemporaryDropFailed { source, .. } => source.is_transient_connectivity_failure(),
             Self::RequestOutcomeUnconfirmed { .. } => true,
             Self::ClickHouseError(source) => match source {
                 clickhouse::error::Error::Network(_) | clickhouse::error::Error::TimedOut => true,
@@ -364,6 +423,16 @@ impl DatabaseError {
     }
     pub fn is_confirmed_scan_cancellation(&self) -> bool {
         match self {
+            Self::TemporaryDropFailed { source, .. } => source.is_confirmed_scan_cancellation(),
+            Self::CatalogueBatchCleanupFailed { source, cleanup } => {
+                source.is_confirmed_scan_cancellation() && cleanup.is_confirmed_scan_cancellation()
+            }
+            Self::TemporaryDropsFailed { route, storage } => {
+                route.is_confirmed_scan_cancellation() && storage.is_confirmed_scan_cancellation()
+            }
+            Self::SnapshotPairFailed { source, other, .. } => {
+                source.is_confirmed_scan_cancellation() && other.is_confirmed_scan_cancellation()
+            }
             Self::ScanCancelled => true,
             Self::RequestFailureInPhase { source, .. } => source.is_confirmed_scan_cancellation(),
             Self::ClickHouseError(clickhouse::error::Error::BadResponse(message)) => {

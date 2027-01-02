@@ -29,12 +29,11 @@ impl ClickHouseDatabase {
 
     pub(super) async fn create_copy_runs_table(&self) -> Result<()> {
         let table = self.copy_runs_table();
-        self.create_catalogue_table_identified(
+        self.create_catalogue_table(
             &table,
             "sequence UInt64, execution_id String, revision UInt64, descriptor String, root_snapshot String",
             "sequence",
             CatalogueEngine::ReplacingVersion("revision"),
-            Some(&table),
         )
         .await
     }

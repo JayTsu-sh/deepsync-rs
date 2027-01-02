@@ -10,9 +10,9 @@ use serde::Serialize;
 use task_model::StorageEntryMessage;
 use utils::sanitize_job_id;
 
-use super::ClickHouseDatabase;
 use super::layout::SINGLE_WRITE_SETTINGS;
 use super::lifecycle::ScanGenerationLifecycle;
+use super::{ClickHouseDatabase, ScanStage};
 use crate::execution::queries::{ScanExecute, execute_request, idempotent_insert_client};
 use crate::execution::read::QuorumRead;
 use crate::execution::recovery::RequestSafety;
@@ -103,7 +103,7 @@ impl ClickHouseDatabase {
         )
         .await?;
         self.execute(&format!("TRUNCATE TABLE {table}"), &[]).await?;
-        self.scan_temp_table_name = Some(table);
+        self.scan_temp_table_name = Some(ScanStage::Resume(table));
         Ok(())
     }
 

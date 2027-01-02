@@ -1,17 +1,18 @@
 //! 通用目录的部署差异：业务查询复用同一投影，集群 DDL 和物理表名只在这里出现。
 
 use clickhouse::Client;
-use std::collections::HashSet;
-use tokio::sync::MutexGuard;
+use std::{collections::HashSet, time::Duration};
+use tokio::{sync::MutexGuard, time::Instant};
 use uuid::Uuid;
 
 use super::ClickHouseDatabase;
 use super::lifecycle::CopyFactRange;
 use crate::config::ClickHouseConfig;
-use crate::error::{DatabaseError, Result};
-use crate::execution::WriteQuorum;
-use crate::execution::queries::{ScanExecute, check_scan_cancellation};
+use crate::error::{DatabaseError, Result, TemporaryPart};
+use crate::execution::queries::{ScanExecute, check_scan_cancellation, current_execution};
 use crate::execution::read::QuorumRead;
+use crate::execution::recovery::drop_before;
+use crate::execution::{WriteQuorum, serving};
 use crate::schema::identifier;
 use crate::schema::records::ExcludeRecord;
 
@@ -77,6 +78,7 @@ impl ClusterCatalogue {
             .with_option("skip_unavailable_shards", "0")
             .with_option("distributed_product_mode", "global")
             .with_option("distributed_ddl_task_timeout", "60")
+            .with_option("distributed_ddl_output_mode", "throw")
     }
 
     fn local(table: &str) -> Result<String> {
@@ -87,24 +89,65 @@ impl ClusterCatalogue {
         Ok(format!("ON CLUSTER {}", identifier(&self.cluster)?))
     }
 
+    async fn check_pending_ddl(&self, client: &Client, table: &str) -> Result<()> {
+        // 旧请求可能仍在入口执行，尚未向 Keeper 排队。先检查可见提交者，
+        // 再查队列，最后核对布局。只匹配本程序使用的目标表和集群。
+        // 只读取程序生成的 DDL 头部。AS 来源、引擎参数和作业字符串均可能含有相同表名。
+        // 库、表和集群名只包含字母、数字和下划线。队列会补齐库名并去掉 ON CLUSTER。
+        const TARGET: &str = r"^(?:CREATE|DROP|TRUNCATE) TABLE (?:IF (?:NOT )?EXISTS )?([a-zA-Z0-9_.]+)";
+        let local = format!("__catalogue_{table}");
+        let submitters = serving::metadata(
+            client,
+            &self.cluster,
+            "view(SELECT count() AS pending FROM system.processes
+                WHERE is_initial_query AND current_database=?
+                AND extract(replaceAll(query,'`',''), ?) IN (?,?))",
+            "toUInt8(covered),sum(pending)",
+        )
+        .bind(&self.database)
+        .bind(format!("{TARGET} ON CLUSTER {}(?: |$)", self.cluster))
+        .bind(table)
+        .bind(&local);
+        let (_, pending) = serving::checked::<(u8, u64)>(submitters, |row| row.0).await?;
+        if pending != 0 {
+            return Err(DatabaseError::CatalogueDdlPending { table: table.into() });
+        }
+        // 队列保存补齐库名的规范化 SQL。完整标识符匹配，不能阻塞同前缀作业和 UUID 暂存表。
+        let pending = client
+            .query(
+                "SELECT count() FROM system.distributed_ddl_queue
+                 WHERE cluster=? AND (status IS NULL OR status NOT IN ('Finished','Removing'))
+                 AND extract(replaceAll(query,'`',''), ?) IN (?,?)",
+            )
+            .bind(&self.cluster)
+            .bind(format!("{TARGET}(?: |$)"))
+            .bind(format!("{}.{table}", self.database))
+            .bind(format!("{}.__catalogue_{table}", self.database))
+            .fetch_quorum_one::<u64>()
+            .await?;
+        if pending != 0 {
+            return Err(DatabaseError::CatalogueDdlPending { table: table.into() });
+        }
+        Ok(())
+    }
+
+    pub(super) fn owner_id(&self, table: &str) -> String {
+        // 表名经过清洗，不能单独证明作业归属。路径的上一级已经隔离数据库。
+        let mut hash = blake3::Hasher::new();
+        hash.update(b"deepsync/persistent-table/v2\0");
+        for field in [&*self.cluster, table, &self.job_id] {
+            hash.update(&(field.len() as u64).to_le_bytes());
+            hash.update(field.as_bytes());
+        }
+        hash.finalize().to_hex().to_string()
+    }
+
     fn create_statements(
-        &self, table: &str, columns: &str, order: &str, engine: CatalogueEngine, identity: Option<&str>,
+        &self, table: &str, columns: &str, order: &str, engine: CatalogueEngine, table_id: &str, resume: bool,
     ) -> Result<[String; 2]> {
         let local = Self::local(table)?;
         let public = identifier(table)?;
         let on_cluster = self.on_cluster()?;
-        // 普通目录重建使用独立 Keeper 路径；持久表显式绑定身份以便重试部分 DDL。
-        let table_id = identity.map_or_else(
-            || Uuid::new_v4().simple().to_string(),
-            |identity| {
-                let mut hash = blake3::Hasher::new();
-                hash.update(b"deepsync/persistent-table/v1\0");
-                hash.update(&(self.cluster.len() as u64).to_le_bytes());
-                hash.update(self.cluster.as_bytes());
-                hash.update(identity.as_bytes());
-                hash.finalize().to_hex().to_string()
-            },
-        );
         let path = format!("/deepsync/catalogue/{}/{}/{{shard}}", self.database, table_id);
         let version = engine.version()?;
         let version = if version.is_empty() {
@@ -112,11 +155,11 @@ impl ClusterCatalogue {
         } else {
             format!(", {version}")
         };
-        // 临时表的名字和 Keeper 路径都是本批新生成的。拒绝同名表，避免复用未知布局。
-        let create = if matches!(engine, CatalogueEngine::Temporary) {
-            "CREATE TABLE"
-        } else {
+        // 首次建表必须排他成功。仅为已核实归属的残表补建缺失副本时允许同名。
+        let create = if resume {
             "CREATE TABLE IF NOT EXISTS"
+        } else {
+            "CREATE TABLE"
         };
         let engine = engine.name(true);
         let local_sql = format!(
@@ -129,6 +172,35 @@ impl ClusterCatalogue {
              ENGINE = Distributed(?, ?, ?, cityHash64(?))"
         );
         Ok([local_sql, public_sql])
+    }
+}
+
+struct CatalogueLayout {
+    configured: u64,
+    live: u64,
+    physical: u64,
+    routes: u64,
+    wrong: u64,
+    keeper_id: String,
+}
+
+impl CatalogueLayout {
+    fn verify(&self, cluster: &ClusterCatalogue, table: &str, stable: bool) -> Result<()> {
+        let owner = cluster.owner_id(table);
+        // DROP 先移除路由。物理表必须能独立证明归属，才能在中断后继续清理。
+        let matches_job = if stable {
+            self.keeper_id == owner
+        } else {
+            self.keeper_id.split_once('-').is_some_and(|(prefix, id)| {
+                prefix == owner && id.len() == 32 && id.bytes().all(|b| b.is_ascii_hexdigit())
+            })
+        };
+        if self.wrong != 0 || (self.physical != 0 && !matches_job) {
+            return Err(DatabaseError::ConfigError(format!(
+                "ClickHouse cluster catalogue {table} already exists with a different layout or route or registered replica identity, or ownership is unproven; use a separate database or migrate it before enabling cluster mode"
+            )));
+        }
+        Ok(())
     }
 }
 
@@ -187,6 +259,55 @@ impl CatalogueWrite<'_> {
     }
 }
 
+// 两条请求共用同一截止时间，分别结算。对整个 join 计时会丢掉先返回的一侧。
+pub(super) fn cleanup_deadline() -> Instant {
+    Instant::now() + Duration::from_millis(500)
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum DropTargets {
+    Both,
+    Only(TemporaryPart),
+}
+
+impl DropTargets {
+    pub fn includes(self, part: TemporaryPart) -> bool {
+        match self {
+            Self::Both => true,
+            Self::Only(target) => target == part,
+        }
+    }
+}
+
+pub(super) struct TemporaryDrops {
+    pub route: Result<()>,
+    pub storage: Result<()>,
+}
+
+impl TemporaryDrops {
+    pub fn finish(self, database: &ClickHouseDatabase) -> Result<()> {
+        // 单机只有一张表，不把它误报为集群路由。
+        if database.catalogue_cluster.is_none() {
+            return self.route;
+        }
+        match (self.route, self.storage) {
+            (Ok(()), Ok(())) => Ok(()),
+            (Err(source), Ok(())) => Err(DatabaseError::TemporaryDropFailed {
+                part: TemporaryPart::Route,
+                source: Box::new(source),
+            }),
+            (Ok(()), Err(source)) => Err(DatabaseError::TemporaryDropFailed {
+                part: TemporaryPart::Storage,
+                source: Box::new(source),
+            }),
+            (Err(route), Err(storage)) => Err(DatabaseError::TemporaryDropsFailed {
+                route: Box::new(route),
+                storage: Box::new(storage),
+            }),
+        }
+    }
+}
+
 impl ClickHouseDatabase {
     pub(super) async fn catalogue_write_guard(&self) -> CatalogueWrite<'_> {
         CatalogueWrite(match &self.catalogue_cluster {
@@ -235,14 +356,6 @@ impl ClickHouseDatabase {
     pub(super) async fn create_catalogue_table(
         &self, table: &str, columns: &str, order: &str, engine: CatalogueEngine,
     ) -> Result<()> {
-        self.create_catalogue_table_identified(table, columns, order, engine, None)
-            .await
-    }
-
-    /// 持久通知表使用稳定建表身份，部分集群 DDL 重试时不能分裂 Keeper 路径。
-    pub(super) async fn create_catalogue_table_identified(
-        &self, table: &str, columns: &str, order: &str, engine: CatalogueEngine, identity: Option<&str>,
-    ) -> Result<()> {
         let Some(cluster) = &self.catalogue_cluster else {
             self.execute(&format!(
                 "CREATE TABLE IF NOT EXISTS {table} ({columns}) ENGINE = {}({}) ORDER BY {order} SETTINGS allow_nullable_key = 1, {SINGLE_WRITE_SETTINGS}",
@@ -251,17 +364,43 @@ impl ClickHouseDatabase {
             return Ok(());
         };
         let temporary = matches!(engine, CatalogueEngine::Temporary);
-        if !temporary {
-            self.validate_catalogue_frontend(table).await?;
-        }
-        let [local, public] = cluster.create_statements(table, columns, order, engine, identity)?;
         check_scan_cancellation()?;
+        // 与同一目录的删除串行，检查到建表之间不能插入另一轮本地 DDL。
         let mut writes = self.generation_lifecycle.writes.lock().await;
+        let stable = self.stable_catalogue(table);
+        let (id, resume) = if temporary {
+            (Uuid::new_v4().simple().to_string(), false)
+        } else {
+            // 先查未决操作，再读表状态。反序查询会在 DROP 刚完成时复用删除前的布局。
+            Box::pin(cluster.check_pending_ddl(&self.sync_client, table)).await?;
+            let layout = Box::pin(self.catalogue_layout(cluster, table)).await?;
+            layout.verify(cluster, table, stable)?;
+            if layout.physical == layout.live && layout.routes == layout.live {
+                return Ok(());
+            }
+            Box::pin(self.check_interrupted_create(cluster, table, stable, &layout)).await?;
+            let owner = cluster.owner_id(table);
+            let id = if stable {
+                owner
+            } else {
+                format!("{owner}-{}", Uuid::new_v4().simple())
+            };
+            (id, layout.physical != 0)
+        };
+        let [local, public] = cluster.create_statements(table, columns, order, engine, &id, resume)?;
         // CREATE 可能接入已有 Keeper 路径。即使 DDL 超时或取消，后续写入也必须重新核对注册副本。
         if !temporary {
             *writes = CatalogueWrites::default();
         }
         self.sync_client.query(&local).execute_scan().await?;
+        if resume {
+            // 并发作业可能先建成同名表。IF NOT EXISTS 成功不证明实际采用了本作业的路径。
+            let layout = Box::pin(self.catalogue_layout(cluster, table)).await?;
+            layout.verify(cluster, table, stable)?;
+            if layout.physical != layout.configured {
+                return Err(DatabaseError::ClusterTableIncomplete { table: table.into() });
+            }
+        }
         self.sync_client
             .query(&public)
             .bind(&cluster.cluster)
@@ -273,28 +412,94 @@ impl ClickHouseDatabase {
         Ok(())
     }
 
-    async fn validate_catalogue_frontend(&self, table: &str) -> Result<()> {
-        let Some(cluster) = &self.catalogue_cluster else {
-            return Ok(());
-        };
-        let engines = self
-            .sync_client
-            .query("SELECT engine, engine_full FROM clusterAllReplicas(?, system.tables) WHERE database=? AND name=?")
-            .bind(&cluster.cluster)
-            .bind(&cluster.database)
-            .bind(table)
-            .fetch_quorum_all::<(String, String)>()
-            .await?;
-        let expected = format!(
-            "Distributed('{}','{}','__catalogue_{table}',",
+    fn stable_catalogue(&self, table: &str) -> bool {
+        table == self.notification_table() || table == self.copy_runs_table()
+    }
+
+    async fn catalogue_layout(&self, cluster: &ClusterCatalogue, table: &str) -> Result<CatalogueLayout> {
+        // 让 ClickHouse 自己生成带括号的字符串字面量。驱动绑定用的转义与
+        // engine_full 的规范拼写不同，不能按原始 SQL 比较或删掉作业名中的字符。
+        let route_prefix = format!(
+            "Distributed('{}', '{}', '__catalogue_{table}', cityHash64",
             cluster.cluster, cluster.database
         );
-        if engines.iter().any(|(engine, definition)| {
-            engine != "Distributed" || !definition.replace([' ', '`'], "").starts_with(&expected)
-        }) {
-            return Err(DatabaseError::ConfigError(format!(
-                "ClickHouse cluster catalogue {table} already exists with a different layout or route; use a separate database or migrate it before enabling cluster mode"
-            )));
+        let local = format!("__catalogue_{table}");
+        let query = serving::metadata(
+            &self.sync_client,
+            &cluster.cluster,
+            "view(SELECT countIf(name=?) AS local_n, countIf(name=?) AS routes,
+                getMacro('shard') AS shard_id,
+                anyIf(splitByChar('/',zookeeper_path)[5], name=?) AS keeper_id,
+                countIf((name=? AND (engine!=? OR replica_name!=getMacro('replica')
+                    OR zookeeper_path!=concat(?,splitByChar('/',zookeeper_path)[5], '/',getMacro('shard'))))
+                    OR (name=? AND engine_full!=concat(?,toString(tuple(?)),')'))) AS wrong
+             FROM system.tables AS t LEFT JOIN
+                (SELECT database,table,zookeeper_path,replica_name FROM system.replicas WHERE database=? AND table=?) AS r
+             ON t.database=r.database AND t.name=r.table
+             WHERE t.database=? AND name IN (?,?))",
+            "toUInt8(covered),length(cfg),count(),sum(local_n),sum(routes),
+             sum(wrong)+toUInt64(uniqExactIf(keeper_id,local_n>0)>1
+                 OR uniqExact((cfg[_shard_num].1,shard_id))!=uniqExact(cfg[_shard_num].1)
+                 OR uniqExact(shard_id)!=uniqExact(cfg[_shard_num].1)),anyIf(keeper_id,local_n>0)",
+        )
+        .bind(&local)
+        .bind(table)
+        .bind(&local)
+        .bind(&local)
+        .bind(CatalogueEngine::Replacing.name(true))
+        .bind(format!("/deepsync/catalogue/{}/",cluster.database))
+        .bind(table)
+        .bind(route_prefix)
+        .bind(&cluster.job_id)
+        .bind(&cluster.database)
+        .bind(&local)
+        .bind(&cluster.database)
+        .bind(&local)
+        .bind(table);
+        let (_, configured, live, physical, routes, wrong, keeper_id) =
+            serving::checked::<(u8, u64, u64, u64, u64, u64, String)>(query, |row| row.0).await?;
+        Ok(CatalogueLayout {
+            configured,
+            live,
+            physical,
+            routes,
+            wrong,
+            keeper_id,
+        })
+    }
+
+    async fn check_interrupted_create(
+        &self, cluster: &ClusterCatalogue, table: &str, stable: bool, layout: &CatalogueLayout,
+    ) -> Result<()> {
+        let incomplete = || DatabaseError::ClusterTableIncomplete { table: table.into() };
+        let CatalogueLayout {
+            configured,
+            live,
+            physical,
+            routes,
+            ..
+        } = *layout;
+        if live != configured {
+            return Err(incomplete());
+        }
+        if physical == 0 && routes == 0 {
+            return Ok(());
+        }
+        // CREATE 先建物理表，再发布路由。随机 Keeper 路径无法续建部分物理表。
+        if physical != configured && (!stable || routes != 0 || physical == 0) {
+            return Err(incomplete());
+        }
+        // DROP 顺序相反。仅在可证明所有遗留物理表为空时续建，不能重新发布旧任务数据。
+        let nonempty = serving::count_query(
+            &self.sync_client,
+            &cluster.cluster,
+            "system.tables WHERE database=? AND name=? AND ifNull(total_rows,1)!=0",
+        )
+        .bind(&cluster.database)
+        .bind(format!("__catalogue_{table}"));
+        // 只让中断恢复分配这次读取。常规通知归档的 Future 不再内嵌另一套完整重试状态。
+        if Box::pin(serving::full_count(nonempty)).await? != 0 {
+            return Err(incomplete());
         }
         Ok(())
     }
@@ -336,20 +541,82 @@ impl ClickHouseDatabase {
         }
     }
 
+    /// 只接收本批已建成的 UUID 暂存表。离线实例回归时补执行不会删除下一批数据。
+    pub(super) async fn drop_temporary(&self, table: &str) -> Result<()> {
+        let (first, _) = self.drop_temporary_parts(table, DropTargets::Both, None).await?;
+        first.finish(self)
+    }
+
+    /// 将剩余预算交给同一张表的补偿操作。单机首次 DROP 沿用普通请求时限。
+    pub(super) async fn drop_temporary_parts(
+        &self, table: &str, targets: DropTargets, deadline: Option<Instant>,
+    ) -> Result<(TemporaryDrops, Instant)> {
+        let public = identifier(table)?;
+        let Some(cluster) = &self.catalogue_cluster else {
+            let route = if targets.includes(TemporaryPart::Route) {
+                let sql = format!("DROP TABLE IF EXISTS {public}");
+                let request = self.execute(&sql, &[]);
+                match deadline {
+                    Some(end) => drop_before(end, request).await,
+                    None => request.await,
+                }
+            } else {
+                Ok(())
+            };
+            let first = TemporaryDrops { route, storage: Ok(()) };
+            return Ok((first, deadline.unwrap_or_else(cleanup_deadline)));
+        };
+        let deadline = deadline.unwrap_or_else(cleanup_deadline);
+        let local = ClusterCatalogue::local(table)?;
+        let on_cluster = cluster.on_cluster()?;
+        let client = serving::active_ddl(&self.sync_client);
+        // 清理有独立超时预算。两个名字均不再复用，即使一个响应丢失也要提交另一个。
+        let drop_table = async |name: String, requested: bool| {
+            if !requested {
+                return Ok(());
+            }
+            let query = client.query(&format!("DROP TABLE IF EXISTS {name} {on_cluster} SYNC"));
+            match current_execution() {
+                Some(execution) => execution.drop_temporary_once(query, deadline).await,
+                None => drop_before(deadline, query.execute_scan()).await,
+            }
+        };
+        let (route, storage) = tokio::join!(
+            drop_table(public, targets.includes(TemporaryPart::Route)),
+            drop_table(local, targets.includes(TemporaryPart::Storage))
+        );
+        Ok((TemporaryDrops { route, storage }, deadline))
+    }
+
     pub(super) async fn drop_catalogue_table(&self, table: &str) -> Result<()> {
         let public = identifier(table)?;
+        // 路由删除可能部分生效或丢失响应，所有 worker 都要放弃旧的初始化证明。
+        let archive_guard = if table == self.notification_table() {
+            let mut initialized = self.notifications_initialized.lock().await;
+            *initialized = false;
+            Some(initialized)
+        } else {
+            None
+        };
         if let Some(cluster) = &self.catalogue_cluster {
             let local = ClusterCatalogue::local(table)?;
             let on_cluster = cluster.on_cluster()?;
             check_scan_cancellation()?;
             let mut writes = self.generation_lifecycle.writes.lock().await;
-            // 删除可部分生效。只撤销目标表的证明，清理本身不依赖拓扑查询。
+            // 删除可部分生效。只撤销目标表的证明。
             writes.verified.remove(table);
+            if archive_guard.is_some() || self.copy_catalogue_tables().iter().any(|name| name == table) {
+                let layout = Box::pin(self.catalogue_layout(cluster, table)).await?;
+                if layout.live != layout.configured {
+                    return Err(DatabaseError::ClusterMembersMissing);
+                }
+                layout.verify(cluster, table, self.stable_catalogue(table))?;
+            }
             for name in [public, local] {
-                self.sync_client
-                    .query(&format!("DROP TABLE IF EXISTS {name} {on_cluster} SYNC"))
-                    .execute_scan()
-                    .await?;
+                let query = self
+                    .sync_client
+                    .query(&format!("DROP TABLE IF EXISTS {name} {on_cluster} SYNC"));
+                serving::execute_strict(&self.sync_client, Some(&cluster.cluster), query).await?;
             }
         } else {
             self.execute(&format!("DROP TABLE IF EXISTS {public}"), &[]).await?;

@@ -47,7 +47,7 @@ impl ClickHouseDatabase {
             client: &self.sync_client,
             base: get_scan_base_table_name(&self.job_id),
             events: get_incremental_scan_base_table_name(&self.job_id),
-            stage: self.scan_temp_table_name.clone().unwrap_or_default(),
+            stage: self.scan_temp_table_name.as_deref().unwrap_or_default().to_owned(),
             scope: "1".into(),
             stage_scope: "1".into(),
             active: format!("current_state={}", self.get_cached_scan_state().await?),

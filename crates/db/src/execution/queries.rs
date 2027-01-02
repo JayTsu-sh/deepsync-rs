@@ -127,32 +127,40 @@ pub(crate) fn job_query_prefix(database: &str, job: &str) -> String {
     format!("deepsync-scan-{}-", &blake3::hash(identity.as_bytes()).to_hex()[..16])
 }
 
+#[track_caller]
+pub(super) fn execute_unconfirmed<F, Fut>(operation: F) -> impl Future<Output = Result<()>> + Send
+where
+    F: FnMut() -> Fut + Send,
+    Fut: Future<Output = Result<()>> + Send,
+{
+    // 记录语句调用位置，既能定位未确认阶段，又不输出 SQL、URL 或认证配置。
+    let origin = Location::caller();
+    async move {
+        check_scan_cancellation()?;
+        let result = execute_request(RequestSafety::UnconfirmedWrite, operation).await;
+        if let Err(error) = &result
+            && !error.is_confirmed_scan_cancellation()
+        {
+            let (error_class, server_code) = error.diagnostic_class();
+            warn!(
+                operation_file = origin.file(),
+                operation_line = origin.line(),
+                error_class,
+                server_code,
+                "ClickHouse statement did not complete successfully"
+            );
+        }
+        result
+    }
+}
+
 impl ScanExecute for Query {
     #[track_caller]
     fn execute_scan(self) -> impl Future<Output = Result<()>> + Send {
-        // 记录语句调用位置，既能定位未确认阶段，又不输出 SQL、URL 或认证配置。
-        let origin = Location::caller();
-        async move {
-            check_scan_cancellation()?;
-            let result = execute_request(RequestSafety::UnconfirmedWrite, || {
-                let query = self.clone();
-                async move { query.execute().await.map_err(DatabaseError::from) }
-            })
-            .await;
-            if let Err(error) = &result
-                && !error.is_confirmed_scan_cancellation()
-            {
-                let (error_class, server_code) = error.diagnostic_class();
-                warn!(
-                    operation_file = origin.file(),
-                    operation_line = origin.line(),
-                    error_class,
-                    server_code,
-                    "ClickHouse statement did not complete successfully"
-                );
-            }
-            result
-        }
+        execute_unconfirmed(move || {
+            let query = self.clone();
+            async move { query.execute().await.map_err(DatabaseError::from) }
+        })
     }
 
     async fn execute_idempotent_scan(self) -> Result<()> {

@@ -518,15 +518,9 @@ mod resume_tests {
         Ok(())
     }
 
-    #[tokio::test]
-    async fn migration_reports_independent_causes_without_recounting_propagated_or_entry_errors() -> Result<()> {
+    fn migration_failure_manager(job: &str) -> ConsumerManager {
         let stats = StatisticConsumer {
-            stats: StatsKind::Full(FullStats::new(
-                JobType::Copy,
-                "version-failure".into(),
-                String::new(),
-                String::new(),
-            )),
+            stats: StatsKind::Full(FullStats::new(JobType::Copy, job.into(), String::new(), String::new())),
             progress_bar: ProgressBar::new(),
             callback_url: None,
             generation_commit_result: None,
@@ -535,14 +529,83 @@ mod resume_tests {
             scan_snapshot: None,
             callback: Default::default(),
         };
-        let manager = ConsumerManager {
+        ConsumerManager {
             database_consumer: None,
             stats_consumer: Some(Arc::new(Mutex::new(stats))),
             callback_guard: None,
             notification_database: None,
             copy_pipeline_prepared: false,
             copy_database_execution: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn migration_preserves_both_drop_failures_and_suppresses_secondary_cancellation() -> Result<()> {
+        use clickhouse::error::Error as ClickHouseError;
+        use db::error::TemporaryPart;
+        let manager = migration_failure_manager("temporary-drop");
+        let error = |code: u32| {
+            DatabaseError::ClickHouseError(ClickHouseError::BadResponse(format!("Code: {code}. DB::Exception")))
         };
+        let drops = |route, storage| DatabaseError::TemporaryDropsFailed {
+            route: Box::new(route),
+            storage: Box::new(storage),
+        };
+        let failure = DatabaseError::CatalogueBatchCleanupFailed {
+            source: Box::new(error(60)),
+            cleanup: Box::new(drops(error(497), error(516))),
+        };
+        manager.record_migration_error(&AppError::from(failure)).await;
+        manager
+            .record_migration_error(&AppError::from(drops(DatabaseError::ScanCancelled, error(241))))
+            .await;
+        for (part, code) in [(TemporaryPart::Storage, 497), (TemporaryPart::Route, 516)] {
+            let failure = DatabaseError::TemporaryDropFailed {
+                part,
+                source: Box::new(DatabaseError::CatalogueBatchCleanupFailed {
+                    source: Box::new(DatabaseError::ScanCancelled),
+                    cleanup: Box::new(DatabaseError::RequestFailureInPhase {
+                        phase: "incremental_compare",
+                        source: Box::new(error(code)),
+                    }),
+                }),
+            };
+            manager.record_migration_error(&AppError::from(failure)).await;
+        }
+        let mut consumer = manager
+            .stats_consumer
+            .as_ref()
+            .ok_or(AppError::ScanWorkerStopped)?
+            .lock()
+            .await;
+        assert_eq!(consumer.to_report(true).task_error_count, 6);
+        let batch = consumer
+            .callback
+            .outbox
+            .prepare_batch()
+            .ok_or(AppError::DiagnosticDeliveryUnavailable)?;
+        let causes: Vec<_> = batch
+            .events
+            .iter()
+            .map(|event| (event.origin.as_str(), event.code.as_str()))
+            .collect();
+        assert_eq!(
+            causes,
+            [
+                ("migration", "clickhouse_server_60"),
+                ("catalogue_route_cleanup", "clickhouse_server_497"),
+                ("catalogue_storage_cleanup", "clickhouse_server_516"),
+                ("catalogue_storage_cleanup", "clickhouse_server_241"),
+                ("catalogue_storage_cleanup", "clickhouse_server_497"),
+                ("catalogue_route_cleanup", "clickhouse_server_516"),
+            ]
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn migration_reports_independent_causes_without_recounting_propagated_or_entry_errors() -> Result<()> {
+        let manager = migration_failure_manager("version-failure");
         let source = AppError::CopyError("version v2 upload refused".into());
         let failure = AppError::ReportedCopyFailure {
             source: Box::new(source),

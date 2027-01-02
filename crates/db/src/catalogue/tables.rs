@@ -4,8 +4,8 @@ use clickhouse::error::Error as ClickHouseError;
 use tracing::debug;
 use tracing::trace;
 
-use super::ClickHouseDatabase;
 use super::layout::CatalogueEngine;
+use super::{ClickHouseDatabase, ScanStage};
 use crate::error::{DatabaseError, Result};
 use crate::execution::read::QuorumRead;
 use crate::schema::columns::{FILE_INCREMENTAL_SCAN_COLUMNS_DEFINITION, FILE_SCAN_COLUMNS_DEFINITION};
@@ -19,16 +19,20 @@ use crate::{
 };
 
 impl ClickHouseDatabase {
+    pub(super) fn copy_catalogue_tables(&self) -> [String; 5] {
+        [
+            get_incremental_scan_base_table_name(&self.job_id),
+            get_tar_manifest_table_name(&self.job_id),
+            get_scan_base_table_name(&self.job_id),
+            get_scan_state_table_name(&self.job_id),
+            self.copy_runs_table(),
+        ]
+    }
+
     /// 只清理作业独占的正式目录表；共享扫描分区和快照由扫描存储负责。
     pub(crate) async fn clear_task_catalogue(&self, copy: bool) -> Result<()> {
         if copy {
-            for table in [
-                get_incremental_scan_base_table_name(&self.job_id),
-                get_tar_manifest_table_name(&self.job_id),
-                get_scan_base_table_name(&self.job_id),
-                get_scan_state_table_name(&self.job_id),
-                self.copy_runs_table(),
-            ] {
+            for table in self.copy_catalogue_tables() {
                 self.drop_catalogue_table(&table).await?;
             }
         }
@@ -211,19 +215,20 @@ impl ClickHouseDatabase {
             "ClickHouse scan temporary table '{}' created successfully",
             temp_table_name
         );
-        self.scan_temp_table_name = Some(temp_table_name);
+        self.scan_temp_table_name = Some(ScanStage::Batch(temp_table_name));
         Ok(())
     }
 
     /// 删除扫描临时表并清空 `scan_temp_table_name`
     pub async fn drop_scan_temporary_table(&mut self) -> Result<()> {
-        if let Some(temp_table_name) = &self.scan_temp_table_name {
-            self.drop_catalogue_table(temp_table_name).await?;
+        if let Some(stage) = &self.scan_temp_table_name {
+            match stage {
+                ScanStage::Batch(name) => self.drop_temporary(name).await?,
+                ScanStage::Resume(name) => self.drop_catalogue_table(name).await?,
+            }
 
-            debug!(
-                "ClickHouse scan temporary table '{}' dropped successfully",
-                temp_table_name
-            );
+            let name: &str = stage;
+            debug!("ClickHouse scan temporary table '{name}' dropped successfully");
 
             self.scan_temp_table_name = None;
         } else {

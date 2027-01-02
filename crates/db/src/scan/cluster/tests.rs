@@ -53,6 +53,33 @@ fn provide_scan_layout(mock: &Mock) {
 }
 
 #[tokio::test]
+async fn reset_rechecks_membership_after_successful_layout_validation() -> Result<()> {
+    let mock = Mock::new();
+    let store = mock_schema_store(&mock)?;
+    mock.add(handlers::provide([(
+        "state_local".to_owned(),
+        format!(
+            "ReplicatedReplacingMergeTree('{}', '{{replica}}', ver) PARTITION BY job_id",
+            store.keeper_path("state")
+        ),
+        "job_id".to_owned(),
+        "job_id".to_owned(),
+    )]));
+    mock.add(handlers::provide([layout::TableColumns {
+        table: "state_local".to_owned(),
+        columns: ["job_id String", "generation UInt8", "epoch UInt64", "ver DateTime64(9)"]
+            .map(String::from)
+            .to_vec(),
+    }]));
+    mock.add(handlers::provide([(1u8, 0u8)]));
+    assert!(matches!(
+        store.clear_job().await,
+        Err(DatabaseError::ClusterMembersMissing)
+    ));
+    Ok(())
+}
+
+#[tokio::test]
 async fn layout_rejects_a_manifest_routed_to_another_database() -> Result<()> {
     let mock = Mock::new();
     mock.add(handlers::provide([(
@@ -73,13 +100,13 @@ async fn binding_requires_database_and_configured_cluster_even_without_scan_layo
     let mock = Mock::new();
     let mut config = mock_config(&mock);
     mock.add(handlers::provide([1u64]));
-    mock.add(handlers::provide([0u64]));
+    mock.add(handlers::provide([0u8]));
     assert!(matches!(
         ScanStore::preflight_binding(&config, "job", false)?.await,
-        Err(DatabaseError::ConfigError(_))
+        Err(DatabaseError::ClusterProbeIncomplete)
     ));
     mock.add(handlers::provide([1u64]));
-    mock.add(handlers::provide([6u64]));
+    mock.add(handlers::provide([1u8]));
     ScanStore::preflight_binding(&config, "job", false)?.await?;
 
     config.mode = ClickHouseMode::Single;
@@ -97,10 +124,10 @@ async fn binding_requires_database_and_configured_cluster_even_without_scan_layo
 async fn cluster_ping_checks_connectivity_and_membership_in_one_request() -> Result<()> {
     let mock = Mock::new();
     let store = mock_schema_store(&mock)?;
-    mock.add(handlers::provide([6u64]));
+    mock.add(handlers::provide([1u8]));
     store.ping().await?;
-    mock.add(handlers::provide([0u64]));
-    assert!(matches!(store.ping().await, Err(DatabaseError::ConfigError(_))));
+    mock.add(handlers::provide([0u8]));
+    assert!(matches!(store.ping().await, Err(DatabaseError::ClusterProbeIncomplete)));
     Ok(())
 }
 
@@ -138,9 +165,9 @@ async fn generation_start_rejects_epoch_overflow() -> Result<()> {
 async fn generation_start_reads_latest_manifest_once_after_startup_cleanup() -> Result<()> {
     let mock = Mock::new();
     let store = crate::scan::ScanStore::new(&mock_config(&mock), "job")?;
-    for _ in 0..3 {
-        mock.add(handlers::provide([0u64]));
-    }
+    mock.add(handlers::provide([(1u8, 1u8, 0u64)]));
+    mock.add(handlers::provide([0u64]));
+    mock.add(handlers::provide([(1u8, 1u8, 0u64)]));
     provide_scan_layout(&mock);
     mock.add(handlers::provide([(72u64, 6u64)]));
     mock.add(handlers::provide::<(u8, u64)>([]));

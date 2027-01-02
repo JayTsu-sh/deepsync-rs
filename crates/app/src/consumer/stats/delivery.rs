@@ -5,7 +5,7 @@ use db::scan::with_scan_cancellation;
 use db::{ClickHouseDatabase, DatabaseError, NotificationKind, NotificationRecord};
 use reqwest::{Client, StatusCode};
 use serde::{Deserialize, Serialize};
-use task_model::diagnostics::{CallbackIdentity, DiagnosticBatch};
+use task_model::diagnostics::{CallbackIdentity, DiagnosticBatch, safe_diagnostic_text};
 use thiserror::Error;
 use tokio::{
     sync::Mutex,
@@ -65,7 +65,7 @@ impl PreparedCallback {
         let from_database = archived.is_some();
         let records = if let Some(rows) = archived {
             rows
-        } else if consumer.callback.journal.database.is_some() {
+        } else if consumer.callback.journal.database.is_some() || !consumer.callback.unconfirmed_archive.is_empty() {
             batch
                 .as_ref()
                 .map(|batch| journal::records(&batch.events))
@@ -143,29 +143,28 @@ impl PreparedCallback {
             state.callback.journal.cursor = self.records.last().map(NotificationRecord::cursor);
             state.callback.journal.in_flight = None;
         }
-        if state.callback.journal.database.is_some() {
-            for row in &self.records {
-                let attempted = !state.callback.journal.failed
-                    || self.from_database
-                    || state
-                        .callback
-                        .unconfirmed_archive
-                        .iter()
-                        .any(|other| other.record_id() == row.record_id());
-                if attempted
-                    && !state
-                        .callback
-                        .pending_acknowledgements
-                        .iter()
-                        .any(|other| other.record_id() == row.record_id())
-                {
-                    if state.callback.pending_acknowledgements.len() >= journal::MAX_PENDING_CONFIRMATIONS {
-                        state.callback.diagnostics_incomplete = true;
-                        state.callback.journal.failed = true;
-                        break;
-                    }
-                    state.callback.pending_acknowledgements.push(row.clone());
+        // 初始化失败只停用本次数据库请求。HTTP 已收到的未知写仍须保留原身份待确认。
+        for row in &self.records {
+            let attempted = !state.callback.journal.failed
+                || self.from_database
+                || state
+                    .callback
+                    .unconfirmed_archive
+                    .iter()
+                    .any(|other| other.record_id() == row.record_id());
+            if attempted
+                && !state
+                    .callback
+                    .pending_acknowledgements
+                    .iter()
+                    .any(|other| other.record_id() == row.record_id())
+            {
+                if state.callback.pending_acknowledgements.len() >= journal::MAX_PENDING_CONFIRMATIONS {
+                    state.callback.diagnostics_incomplete = true;
+                    state.callback.journal.failed = true;
+                    break;
                 }
+                state.callback.pending_acknowledgements.push(row.clone());
             }
         }
     }
@@ -271,7 +270,9 @@ async fn archive(
     *remaining = remaining.saturating_sub(started.elapsed());
     match result {
         Ok(Ok(())) => (),
-        Ok(Err(error)) => warn!(round_id = %record.round_id(), %error, "Final report archival was not confirmed"),
+        Ok(Err(error)) => {
+            warn!(round_id = %record.round_id(), error = %safe_diagnostic_text(&error.to_string()), "Final report archival was not confirmed");
+        }
         Err(_) => warn!(round_id = %record.round_id(), "Final report archival timed out with unknown write outcome"),
     }
 }
@@ -284,12 +285,34 @@ pub(crate) async fn send_final(
     if database.is_none() && callback.is_none() {
         return;
     }
-    if let Some(database) = database {
-        consumer.lock().await.callback.journal.database = Some(database.clone());
-    }
     let gate = consumer.lock().await.callback.journal.delivery.clone();
     let _delivery = gate.lock().await;
-    let failed = consumer.lock().await.callback.journal.failed;
+    // 集群初始化只给一次独立时限，正常 1 秒，取消 500 毫秒。
+    // 之后的明细、终报和 ACK 仍共用原归档预算，不能按批次重新计时。
+    let mut database = database;
+    if let Some(db) = database {
+        let journal = consumer.lock().await.callback.journal.clone();
+        let result = match timeout(archive_budget, journal.initialize_archive(db)).await {
+            Ok(result) => result,
+            Err(source) => Err(DatabaseError::NotificationRequestTimedOut { source }.into()),
+        };
+        if let Err(error) = result {
+            // 归档失败不改变任务结果。确有未交付明细时才报告诊断不完整。
+            let has_diagnostics = consumer.lock().await.callback.may_have_pending_diagnostics();
+            if has_diagnostics {
+                StatisticConsumer::diagnostic_failure(consumer, error).await;
+            } else {
+                warn!(error = %safe_diagnostic_text(&error.to_string()), "Final report archive initialization failed");
+            }
+            database = None;
+        }
+    }
+    // 在同一投递锁下发布唯一的可用归档。恢复回执、明细和终报都只能使用本次初始化结果。
+    let failed = {
+        let mut state = consumer.lock().await;
+        state.callback.journal.database = database.cloned();
+        state.callback.journal.failed
+    };
     if !failed && database.is_some() {
         let started = Instant::now();
         let result = timeout(archive_budget / 2, journal::flush_all(consumer)).await;

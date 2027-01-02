@@ -29,9 +29,12 @@ class Fault:
         self.mode = mode
         self.writes = 0
         self.published = 0
+        self.preflight_rejections = 0
         self.probes = 0
         self.cleanups = 0
         self.archive_delayed = False
+        self.archive_setup = None
+        self.archive_checks = 0
         self.snapshot_collections = []
         self.snapshot_creates = 0
         self.candidate_cleanups = 0
@@ -57,6 +60,15 @@ class Fault:
         self.database = None
 
 
+def is_snapshot_collection(sql_prefix):
+    # 只计按作业前缀列举快照的查询。集群通过所有副本去重，存在性和布局检查不计入。
+    return "STARTSWITH(NAME,'SCAN_CUT_" in sql_prefix and bool(re.match(
+        r"\s*SELECT\s+DISTINCT\s+NAME\s+FROM\s+"
+        r"(?:SYSTEM\.TABLES|CLUSTERALLREPLICAS\([^,]+,\s*SYSTEM\.TABLES\))\s+WHERE\b",
+        sql_prefix,
+    ))
+
+
 class Relay(http.server.BaseHTTPRequestHandler):
     def log_message(self, *_):
         pass
@@ -77,8 +89,18 @@ class Relay(http.server.BaseHTTPRequestHandler):
             self.send_response(204)
             self.end_headers()
             return
-        query = urllib.parse.unquote_plus(self.path).upper() + body[:512].decode(errors="ignore").upper()
+        sql_prefix = body[:512].decode(errors="ignore").upper()
+        query = urllib.parse.unquote_plus(self.path).upper() + sql_prefix
         fault = self.server.fault
+        archive_layout = False
+        if fault.archive_setup is not None:
+            statement = body[:4096].decode(errors="ignore").upper()
+            if "NOTIFICATIONS_SCAN_RESULT" in statement:
+                if "SYSTEM.PROCESSES" in statement:
+                    fault.archive_checks += 1
+                    if fault.archive_checks == 1:
+                        fault.archive_setup = time.monotonic()
+                archive_layout = "SYSTEM.TABLES" in statement and "ENGINE_FULL" in statement
         topology = "FROM SYSTEM.CLUSTERS" in query and "GROUP BY SHARD_NUM" in query
         registration = "SYSTEM.REPLICAS" in query and "TOTAL_REPLICAS != 1" in query
         if "INSERT INTO" in query:
@@ -152,10 +174,15 @@ class Relay(http.server.BaseHTTPRequestHandler):
         write = "INSERT INTO STATE (JOB_ID,GENERATION,EPOCH,VER)" in query or (
             "INSERT INTO STATE_SCAN_RESULT " in query and "SCAN_EPOCH" in query
         )
-        ping = "SELECT COUNT() FROM SYSTEM.CLUSTERS WHERE CLUSTER=" if self.server.mode == "cluster" else "SELECT 1"
-        if fault.mode == "preflight" and "LOG_COMMENT=DEEPSYNC-SCAN-" in query and ping in query:
-            self.send_error(403, "owned fixture rejects the initial scanner ping")
-            return
+        if fault.mode == "preflight" and "LOG_COMMENT=DEEPSYNC-SCAN-" in query:
+            # 成员探针包含长 WITH 子句。只匹配探针投影，不能把布局或清理检查当作启动失败。
+            statement = urllib.parse.unquote_plus(self.path).upper() + body[:2048].decode(errors="ignore").upper()
+            ping = (r"SELECT\s+TOUINT8\(COVERED\)\s+FROM\s+CLUSTERALLREPLICAS\([^,]+,\s*SYSTEM\.ONE\)"
+                    if self.server.mode == "cluster" else r"SELECT\s+1\b")
+            if re.search(ping, statement):
+                fault.preflight_rejections += 1
+                self.send_error(403, "owned fixture rejects the initial scanner ping")
+                return
         headers = {key: value for key, value in self.headers.items()
                    if key.lower() not in ("host", "content-length", "connection", "transfer-encoding")}
         headers["Content-Length"] = str(len(body))
@@ -197,7 +224,7 @@ class Relay(http.server.BaseHTTPRequestHandler):
                     time.sleep(1.5)
                     self.disconnect()
                     return
-        if "SELECT NAME FROM SYSTEM.TABLES" in query and "STARTSWITH(NAME,'SCAN_CUT_" in query:
+        if is_snapshot_collection(sql_prefix):
             fault.snapshot_collections.append(fault.published)
         if "CREATE TABLE " in query and "SCAN_CUT_" in query:
             fault.snapshot_creates += 1
@@ -237,11 +264,20 @@ class Relay(http.server.BaseHTTPRequestHandler):
                 probe.resolved = owner
             if extension_query and response.status != 200:
                 fault.extension_error = response.getheader("X-ClickHouse-Exception-Code")
-            if (fault.mode == "slow-archive" and not fault.archive_delayed and response.status == 200
-                    and "CREATE TABLE IF NOT EXISTS" in query and "NOTIFICATIONS_SCAN_RESULT" in query):
-                # 无 callback 时归档可使用完整的 1 秒预算。延迟首次建表响应，覆盖集群两步建表之间的超时。
+            if archive_layout and fault.mode != "slow-archive" and not fault.archive_delayed and response.status == 200:
+                # 整段目录检查跨过原明细阶段的 500 ms，不额外叠加一次完整延迟。
+                assert fault.archive_checks == 1
+                time.sleep(max(0, 0.54 - (time.monotonic() - fault.archive_setup)))
                 fault.archive_delayed = True
-                time.sleep(0.55)
+            if (fault.mode == "slow-archive" and not fault.archive_delayed and response.status == 200
+                    and "CREATE TABLE " in query and "NOTIFICATIONS_SCAN_RESULT" in query):
+                # 首次建表响应跨过 500 ms。集群预查也在这一段内，不能再叠加固定延迟。
+                if self.server.mode == "cluster":
+                    assert fault.archive_checks == 1 and "__CATALOGUE_NOTIFICATIONS_SCAN_RESULT" in query
+                    time.sleep(max(0, 0.55 - (time.monotonic() - fault.archive_setup)))
+                else:
+                    time.sleep(0.55)
+                fault.archive_delayed = True
             if (fault.mode in ("stage-flash", "stage-timeout", "cancel-stage") and not fault.published
                     and response.status == 200 and "SCAN_RESUME_BATCH_LOCAL" in query and " DROP PARTITION " in query):
                 fault.stage_drops.append(body)
@@ -286,19 +322,203 @@ class Relay(http.server.BaseHTTPRequestHandler):
             upstream.close()
 
 
-def archived_reports(database, job):
-    if sql(f"EXISTS TABLE {database}.notifications_{job}").strip() == "0":
+def canonical(value):
+    # Python 的 True、1、1.0 比较相等，JSON 载荷必须区分类型，同时允许对象键乱序。
+    return json.dumps(value, sort_keys=True, separators=(",", ":"), allow_nan=False)
+
+
+def identity_key(value):
+    assert all(isinstance(value[k], str) and value[k] for k in ("round_id", "attempt_id")), value
+    assert type(value["sequence"]) is int and value["sequence"] > 0, value
+    return value["round_id"], value["attempt_id"], value["sequence"]
+
+
+def checked_diagnostics(reports, summary):
+    # 调用方已按 HTTP 批次去重。此次交付中，每条明细的存储键和事件 ID 都只能出现一次。
+    round_id, attempt, _ = identity_key(summary["callback_identity"])
+    sent = {}
+    event_ids = set()
+    errors = []
+    for report in reports:
+        for event in report.get("diagnostics", {}).get("events", []):
+            key = identity_key(event)
+            event_id = event["event_id"]
+            assert key[0] == round_id and isinstance(event_id, str) and event_id, key
+            assert key not in sent and event_id not in event_ids, ("duplicate diagnostic", key)
+            sent[key] = canonical(event)
+            event_ids.add(event_id)
+            if key[1] == attempt:
+                errors.append((event["origin"], event["code"]))
+
+    # 只有本次扫描失败并同时报告归档故障，才允许内存明细缺少归档行。
+    degraded = (summary["diagnostics_complete"] is False and summary.get("task_error_count", 0) >= 2
+                and ("operation", "Scan") in errors and ("diagnostics", "journal_unavailable") in errors)
+    return sent, errors, degraded
+
+
+def diagnostics_match(current, periodic, stored, callback):
+    if not current:
+        return False
+    summary = max(current, key=lambda item: item["callback_identity"]["sequence"])
+    round_id, attempt, _ = identity_key(summary["callback_identity"])
+    sent, _, degraded = checked_diagnostics([*periodic, *current], summary)
+    for key, payload in sent.items():
+        if key not in stored:
+            if degraded and key[1] == attempt:
+                continue
+            return False
+        if stored[key] != (payload, int(callback)):
+            return False
+    for key, (_, revision) in stored.items():
+        # 同轮 CLI 重试允许保留旧执行待投递的行，当前执行的行必须全部出现在报告中。
+        if key[1] == attempt and key not in sent:
+            return False
+        if callback and summary["diagnostics_complete"] and key[0] == round_id and not revision:
+            return False
+    return True
+
+
+def archived_reports(database, job, deadline=None, *, attempt=None, callback=False, periodic=()):
+    if sql(f"EXISTS TABLE {database}.notifications_{job}", deadline=deadline).strip() == "0":
         return []
-    return [
-        json.loads(json.loads(row["payload_json"])["payload_json"])
-        for row in rows(
-            f"SELECT payload_json FROM {database}.notifications_{job} FINAL WHERE kind=2"
-        )
-    ]
+    reports = []
+    stored = {}
+    kinds = "kind=2" if attempt is None else "kind IN (1,2)"
+    for row in rows(
+        "SELECT round_id,attempt_id,sequence,kind,delivery_revision,payload_json "
+        f"FROM {database}.notifications_{job} FINAL WHERE {kinds}",
+        deadline=deadline,
+    ):
+        revision = str(row["delivery_revision"])
+        assert revision in ("0", "1"), (row["attempt_id"], revision)
+        payload = json.loads(row["payload_json"])
+        if row["kind"] == 1:
+            identity = payload
+            key = identity_key(identity)
+            assert key not in stored, ("duplicate diagnostic", key)
+            stored[key] = (canonical(payload), int(revision))
+        else:
+            assert row["kind"] == 2
+            report = json.loads(payload["payload_json"])
+            identity = report["callback_identity"]
+            identity_key(identity)
+            assert payload["job_id"] == report["job_id"] == job, identity
+            assert canonical(payload["identity"]) == canonical(identity), identity
+            if identity["attempt_id"] == attempt and int(revision) != int(callback):
+                return []
+            reports.append(report)
+        for field in ("round_id", "attempt_id", "sequence"):
+            assert str(row[field]) == str(identity[field]), (field, identity)
+    # 归档及确认可能先后可见。只接受单次读取即能证明投递结果的快照。
+    if attempt is not None:
+        current = [item for item in reports if item["callback_identity"]["attempt_id"] == attempt]
+        if not diagnostics_match(current, periodic, stored, callback):
+            return []
+    return reports
+
+
+def process_final_range(log):
+    matches = re.findall(
+        r"^Lab final report identity attempt_id=(\S+) first=([0-9]+) last=([0-9]+)$", log, re.MULTILINE
+    )
+    assert len(matches) == 1, ("expected one final report identity", matches)
+    attempt, first, last = matches[0]
+    assert 0 < int(first) <= int(last), matches
+    return str(uuid.UUID(attempt)), int(first), int(last)
+
+
+def check_report_identities(reports, attempt):
+    # 同一批可以重投，但同一序号不能对应不同的载荷，也不能跨轮次合并。
+    by_sequence = {}
+    rounds = set()
+    for report in reports:
+        identity = report["callback_identity"]
+        assert identity["attempt_id"] == attempt, (identity, attempt)
+        identity_key(identity)
+        rounds.add(identity["round_id"])
+        previous = by_sequence.setdefault(identity["sequence"], report)
+        assert canonical(previous) == canonical(report), identity
+    assert len(rounds) <= 1, rounds
+    return by_sequence
+
+
+def wait_for_reports(database, job, attempt, received, periodic=()):
+    # 超时退出后服务端仍可能落库。只接受本次执行，在同一份回读中逐批核对。
+    deadline = time.monotonic() + 2
+    assert isinstance(attempt, str) and attempt
+    delivered = check_report_identities(received, attempt)
+    progress = check_report_identities(periodic, attempt)
+    if delivered:
+        assert not delivered[max(delivered)].get("diagnostics"), ("missing callback summary", attempt)
+    while time.monotonic() < deadline:
+        snapshot = archived_reports(database, job, deadline, attempt=attempt, callback=bool(delivered),
+                                    periodic=progress.values())
+        new = [report for report in snapshot if report["callback_identity"]["attempt_id"] == attempt]
+        saved = check_report_identities(new, attempt)
+        # HTTP 可重投。FINAL 后同一批次的多行代表不同归档记录，即便解析出的 JSON 相同。
+        assert len(saved) == len(new), ("duplicate archive", attempt)
+        matched = saved and (not delivered or canonical(saved) == canonical(delivered))
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        if matched:
+            return new
+        time.sleep(min(0.05, remaining))
+    return []
+
+
+def check_final_delivery(received, first, last, *, failed=False, preflight=False, resume=False, periodic=(),
+                         callback=True):
+    # 周期回调可能占用前面的序号。两端同时缺批时，只有进程记录的终报范围能证明完整性。
+    assert received
+    attempt = received[0]["callback_identity"]["attempt_id"]
+    batches = check_report_identities(received, attempt)
+    assert len(batches) == last - first + 1 and min(batches) == first and max(batches) == last, (
+        "missing final batch", first, last, sorted(batches)
+    )
+    summary = batches[last]
+    identity = summary["callback_identity"]
+    progress = check_report_identities(periodic, attempt)
+    for sequence, item in progress.items():
+        assert sequence < first and item["callback_identity"]["round_id"] == identity["round_id"], identity
+        assert item["diagnostics_complete"] is False, identity
+    items = [*progress.values(), *batches.values()]
+    for item in items:
+        count = item.get("task_error_count", 0)
+        assert type(count) is int and count >= 0, identity
+        omitted = item.get("diagnostics", {}).get("omitted_count", 0)
+        assert type(omitted) is int and omitted == 0, ("omitted diagnostics", identity)
+    # 旧执行的诊断允许重放，但不能解释本次错误或本次汇总不完整。
+    sent, errors, degraded = checked_diagnostics(items, summary)
+    if ("diagnostics", "journal_unavailable") in errors:
+        assert (failed or preflight) and degraded, identity
+    if callback:
+        assert not summary.get("diagnostics"), identity
+        assert summary.get("diagnostics_complete") is (not degraded), identity
+        for i in range(first, last):
+            assert batches[i].get("diagnostics", {}).get("events"), identity
+            assert batches[i]["diagnostics_complete"] is False, identity
+    else:
+        # CLI 只归档一批，内含的明细没有 HTTP 接收端确认。
+        assert first == last and len(received) == 1 and not periodic, identity
+        assert summary["diagnostics_complete"] is (not bool(summary.get("diagnostics"))), identity
+    if failed or preflight:
+        assert ("operation", "Scan") in errors, ("missing scan diagnostic", identity)
+        if preflight:
+            assert first == 1 and not periodic and len(sent) == len(errors), identity
+            check_preflight_errors(summary, errors, resume)
+
+
+def check_preflight_errors(summary, errors, resume):
+    # 预检先于统计恢复。恢复未确认代次时可能同时报告归档故障，计数和明细必须对应。
+    expected = [("operation", "Scan")]
+    if resume and summary["task_error_count"] == 2:
+        expected.append(("diagnostics", "journal_unavailable"))
+    assert summary["task_error_count"] == len(expected) and sorted(errors) == sorted(expected), summary
 
 
 def check_report(report, outcome, *, failed):
-    assert report["is_final"] and report.get("generation_commit_result") == outcome, report
+    assert report["is_final"] is True and report.get("generation_commit_result") == outcome, report
     assert "generation_committed" not in report, report
     if failed is not None:
         assert (report["detail"]["error_count"] > 0 or report["task_error_count"] > 0) == failed, report
@@ -339,12 +559,14 @@ def exhausted_window(log_lines):
 
 
 def run_scan(binary, work, config, source, database, name, relay, *, resume=False,
-             fault=None, outcome="committed", failed=False, kind="Incremental", callback_driver=None, replay=None):
+             fault=None, outcome="committed", failed=False, kind="Incremental", callback_driver=None, replay=None,
+             slow_archive_setup=False):
     job = "scan_result"
     command = [str(binary), "-c", str(config), "scan", "--id", job]
     if resume:
         command.append("--resume")
     environment = {key: value for key, value in os.environ.items() if not key.startswith("DEEPSYNC_LAB_SCAN_")}
+    environment["DEEPSYNC_LAB_SCAN_REPORT_IDENTITY"] = "1"
     environment["RUST_LOG"] = "info,db::scan::checkpoint=debug,app::scan::persisted=debug,db::scan::rows=debug"
     if fault in ("before", "rollback"):
         environment["DEEPSYNC_LAB_SCAN_FAIL_AFTER_FINALIZING"] = "1"
@@ -354,6 +576,8 @@ def run_scan(binary, work, config, source, database, name, relay, *, resume=Fals
     scanner_log = log_root / "logs" / job / "app.log"
     seen = {report["callback_identity"]["attempt_id"] for report in archived_reports(database, job)}
     relay.fault = Fault(fault)
+    if slow_archive_setup or (fault == "slow-archive" and relay.mode == "cluster"):
+        relay.fault.archive_setup = 0.0
     relay.fault.held = replay
     relay.fault.database = database
     relay.callbacks.clear()
@@ -385,29 +609,42 @@ def run_scan(binary, work, config, source, database, name, relay, *, resume=Fals
                 process.kill()
                 process.wait()
                 raise
+    if fault == "preflight":
+        assert relay.fault.preflight_rejections == 1, (name, relay.fault.preflight_rejections, log.name)
     assert (result != 0) == (failed is not False), (name, result, log.name)
-    new = [report for report in archived_reports(database, job)
-           if report["callback_identity"]["attempt_id"] not in seen]
-    assert new, (name, log.name)
+    received, periodic = [], []
+    if callback_driver:
+        for item in relay.callbacks:
+            assert type(item["is_final"]) is bool, item["callback_identity"]
+            (received if item["is_final"] else periodic).append(item)
+        # 在验收前保留接收端原始顺序和重投。归档缺行时也能独立核实周期明细。
+        for suffix, items in (("callbacks", received), ("periodic", periodic)):
+            (work / f"{name}-{suffix}.json").write_text(json.dumps(items, ensure_ascii=False, indent=2) + "\n")
+        assert all("generation_commit_result" not in item for item in periodic)
+        assert received, (name, log.name)
+    output = Path(log.name).read_text()
+    attempt, first, last = process_final_range(output)
+    assert attempt not in seen, (name, "reused attempt", attempt)
+    try:
+        new = wait_for_reports(database, job, attempt, received, periodic)
+    except (OSError, http.client.HTTPException) as error:
+        raise AssertionError((name, "archive read failed", log.name)) from error
+    assert new, (name, "archive did not match within 2 seconds", log.name)
     for report in new:
         check_report(report, outcome, failed=failed)
         assert report["detail"]["kind"] == kind, (name, report)
-    output = Path(log.name).read_text()
     if outcome is None:
         assert "Generation commit result:" not in output, name
     else:
         assert f"Generation commit result: {outcome}" in output, name
     if fault in CANCEL_FAULTS and fault != "cancel-extension":
         assert "ClickHouse request termination could not be confirmed" in output, (name, log.name)
-    if callback_driver:
-        received = [report for report in relay.callbacks if report["is_final"]]
-        assert received, (name, log.name)
-        for report in received:
-            check_report(report, outcome, failed=failed)
-            assert report in new, (name, report)
-        (work / f"{name}-callbacks.json").write_text(json.dumps(received, ensure_ascii=False, indent=2) + "\n")
-        assert all("generation_commit_result" not in report for report in relay.callbacks if not report["is_final"])
-    report = max(new, key=lambda value: value["callback_identity"]["sequence"])
+    check_final_delivery(received or new, first, last, failed=failed, preflight=fault == "preflight",
+                         resume=resume, periodic=periodic, callback=bool(callback_driver))
+    report = max(received or new, key=lambda value: value["callback_identity"]["sequence"])
+    if slow_archive_setup:
+        assert relay.fault.archive_delayed and relay.fault.archive_checks == 1, (name, relay.fault.archive_checks)
+        assert report["task_error_count"] == 1, (name, report)
     (work / f"{name}.json").write_text(json.dumps(report, ensure_ascii=False, indent=2) + "\n")
     if not callback_driver:
         check_startup_log(scanner_log.read_text(), relay.mode, fault == "preflight")
@@ -748,20 +985,28 @@ read_timeout = {relay.extension_timeout}
         check_deletion_boundary(scan, source, database, mode, relay)
         return
     full_only = group == "cli-resume"
+    pending = None
     if callback_driver or full_only:
         full_attempt = scan("full-before", resume=True, fault="before", outcome="not_committed",
                             failed=True, kind="Full")["callback_identity"]
+        # 请求提前超时也会返回未提交。确认已持久化 FINALIZING，避免把一次新扫描误判成续扫。
+        pending = manifest(database, mode)
+        assert pending["phase"] == 1 and relay.fault.writes == 0, (pending, relay.fault.writes)
         full_retry = scan("full-retry", resume=True, kind="Full")["callback_identity"]
         assert full_retry["round_id"] == full_attempt["round_id"]
+        assert full_retry["attempt_id"] != full_attempt["attempt_id"]
     else:
         scan("full", kind="Full", fault="slow-archive")
         assert relay.fault.archive_delayed
     full, baseline, phase = evidence(database, mode)
     assert full == baseline and phase == 2
+    if pending is not None:
+        assert full == int(pending["event_time"])
     assert not snapshot_tables(database, mode)
     if not callback_driver and not full_only:
         assert relay.fault.snapshot_collections == [0, 1], relay.fault.snapshot_collections
-    startup = scan("preflight", fault="preflight", outcome="not_committed", failed=True, kind="Full")
+    startup = scan("preflight", fault="preflight", outcome="not_committed", failed=True, kind="Full",
+                   slow_archive_setup=mode == "cluster" and (full_only or callback_driver is not None))
     assert "extension_stats" not in startup["final_stats"]
     assert relay.fault.writes == 0 and evidence(database, mode) == (full, full, 2)
     if full_only:
